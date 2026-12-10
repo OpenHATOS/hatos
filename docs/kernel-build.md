@@ -244,8 +244,10 @@ window per process, a 32 GiB supervisor identity map, and twenty-two 832 MiB
 allocator arenas reserved at boot. The ordinary x86 build uses its existing
 64 MiB private window and smaller heap. The desktop profile reserves backing
 for each live process, so the VM needs enough RAM for the configured arenas.
-On exec, the kernel clears the pages used by the new ELF image and stack.
-New mappings and heap growth initialize their pages when first exposed.
+The kernel reserves the private backing at fork or exec and initializes pages
+as they become accessible. Fork copies existing mapped pages. Exec clears
+the pages used by the new ELF image and stack. Mapping and heap operations
+initialize their new pages before exposing them.
 
 ```sh
 HATOS_X86_SMOKE_DESKTOP_MEMORY=1 just smoke-x86-rust-uefi

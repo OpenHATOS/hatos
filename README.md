@@ -174,7 +174,8 @@ OVMF framebuffer modes during boot and exposes a supported mode as `/dev/fb0`.
 The QEMU PS/2 keyboard and relative mouse are available through evdev. An opt-in
 [x86 desktop memory profile](docs/kernel-build.md#x86-desktop-memory-profile)
 provides larger private process windows for experimental sessions and supports
-VirtIO GPU buffers above 4 GiB.
+VirtIO GPU buffers above 4 GiB. The x86 kernel initializes private pages as it
+maps them into each process.
 `just run-x86-rust-desktop` opens the stock desktop.
 `just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
 The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)

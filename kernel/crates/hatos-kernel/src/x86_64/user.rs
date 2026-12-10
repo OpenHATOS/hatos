@@ -7,6 +7,7 @@ use alloc::{
 };
 use core::{
     arch::{asm, naked_asm},
+    mem::MaybeUninit,
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
 use kernel_core::abi::clock_id;
@@ -70,11 +71,9 @@ static mut CLEAR_CHILD_TID: u64 = 0;
 
 #[cfg(feature = "x86-desktop-memory")]
 pub(super) unsafe fn install_initial_backing(address: *mut u8) {
-    // SAFETY: Firmware reserved a disjoint writable range of USER_SIZE bytes.
-    unsafe {
-        address.write_bytes(0, USER_SIZE);
-        INITIAL_BACKING = address;
-    }
+    // SAFETY: Firmware reserved the range and ELF loading initializes
+    // the image pages and stack before installing user mappings.
+    unsafe { INITIAL_BACKING = address };
 }
 
 pub(super) fn load(elf: &[u8]) -> Entry {
@@ -482,7 +481,7 @@ struct Context {
 type SharedMappings = BTreeMap<usize, super::gop::Mapping>;
 
 struct Image {
-    memory: Option<Vec<u8>>,
+    memory: Option<Vec<MaybeUninit<u8>>>,
     rights: Vec<u64>,
     mapping_floor: usize,
     next_mapping: usize,
@@ -507,7 +506,7 @@ static mut ACTIVE: Identity = Identity {
     pending_control: 0,
     nofile: [super::fs::FD_LIMIT; 2],
 };
-static mut ACTIVE_MEMORY: Option<Vec<u8>> = None;
+static mut ACTIVE_MEMORY: Option<Vec<MaybeUninit<u8>>> = None;
 static mut SHARED_MAPPINGS: SharedMappings = BTreeMap::new();
 static mut VFORK_PARENT: Option<Context> = None;
 static mut RUNNABLE: VecDeque<Task> = VecDeque::new();
@@ -563,7 +562,7 @@ fn active_backing() -> *mut u8 {
                 }
             },
             |memory| {
-                let p = memory.as_mut_ptr();
+                let p = memory.as_mut_ptr().cast::<u8>();
                 p.add(p.align_offset(PAGE_SIZE))
             },
         )
@@ -575,7 +574,8 @@ fn new_image() -> Result<Image, i64> {
     memory
         .try_reserve_exact(USER_SIZE + PAGE_SIZE)
         .map_err(|_| -errno::ENOMEM)?;
-    memory.resize(USER_SIZE + PAGE_SIZE, 0);
+    // ELF loading, mmap and brk initialize pages before exposing them.
+    memory.resize(USER_SIZE + PAGE_SIZE, MaybeUninit::uninit());
     let mut rights = Vec::new();
     rights
         .try_reserve_exact(PAGE_COUNT)
@@ -873,7 +873,12 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         let next = NEXT_PID.checked_add(1).ok_or(-errno::EAGAIN)?;
         runnable.try_reserve(1).map_err(|_| -errno::ENOMEM)?;
         let mut image = new_image()?;
-        let memory = image.memory.as_mut().ok_or(-errno::ENOMEM)?.as_mut_ptr();
+        let memory = image
+            .memory
+            .as_mut()
+            .ok_or(-errno::ENOMEM)?
+            .as_mut_ptr()
+            .cast::<u8>();
         let target = memory.add(memory.align_offset(PAGE_SIZE));
         let source = active_backing();
         let rights = addr_of_mut!(RIGHTS).cast::<u64>();
@@ -1616,17 +1621,27 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
     // SAFETY: The task owns the full destination range. pread returns before
     // touching it if the regular file or descriptor cannot be read.
     unsafe {
-        let output = core::slice::from_raw_parts_mut(active_backing().add(range.start), size);
-        let populated = if flags & MAP_ANONYMOUS == 0 {
+        let backing = active_backing();
+        let start = backing.add(range.start);
+        if flags & MAP_ANONYMOUS != 0 {
+            start.write_bytes(0, size);
+        } else {
+            // Initialize holes before creating the slice passed to pread.
+            // Leave existing pages intact if a fixed file mapping fails.
+            let page_rights = addr_of_mut!(RIGHTS).cast::<u64>();
+            for offset in range.clone().step_by(PAGE_SIZE) {
+                if page_rights.add(offset / PAGE_SIZE).read() == 0 {
+                    backing.add(offset).write_bytes(0, PAGE_SIZE);
+                }
+            }
+            let output = core::slice::from_raw_parts_mut(start, size);
             let count = super::fs::pread(fd, output, file_offset);
             if count < 0 {
                 return Err(count);
             }
-            usize::try_from(count).map_err(|_| -errno::EIO)?
-        } else {
-            0
-        };
-        output[populated..].fill(0);
+            let populated = usize::try_from(count).map_err(|_| -errno::EIO)?;
+            output[populated..].fill(0);
+        }
         if !fixed {
             NEXT_MAPPING = NEXT_MAPPING.max(range.end);
         }

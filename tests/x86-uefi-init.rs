@@ -1893,7 +1893,9 @@ fn test_private_file_mapping() -> bool {
             return false;
         }
         page.write_volatile(b'X');
-        if read(file, original.as_mut_ptr(), original.len()) != 4
+        if mmap(page, 4096, 1, 0x12, -1, 0).addr() != usize::MAX
+            || page.read_volatile() != b'X'
+            || read(file, original.as_mut_ptr(), original.len()) != 4
             || original != *b"\x7fELF"
             || close(file) != 0
             || syscall(11, page, 4096_usize) != 0
