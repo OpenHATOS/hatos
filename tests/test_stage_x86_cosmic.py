@@ -37,6 +37,7 @@ class CosmicManifestTests(unittest.TestCase):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.touch()
             (alpine / "usr/bin/cosmic-panel-button").symlink_to("/usr/bin/cosmic-applets")
+            (alpine / "usr/bin/cosmic-applet-status-area").symlink_to("/usr/bin/cosmic-applets")
             files = {
                 "usr/share/cosmic/theme/v1/name": "example",
                 "usr/share/X11/locale/compose.dir": "en_US.UTF-8/Compose en_US.UTF-8\n",
@@ -87,6 +88,11 @@ class CosmicManifestTests(unittest.TestCase):
                     self.assertIn("/usr/lib/pop-launcher/plugins/desktop_entries/plugin.ron", entries)
                     self.assertIn("/usr/bin/cosmic-panel-button", entries)
                     self.assertIn("/usr/bin/cosmic-files-applet", entries)
+                    self.assertIn("/usr/bin/cosmic-applet-status-area", entries)
+                    self.assertIn(
+                        "/usr/share/dbus-1/services/com.system76.CosmicStatusNotifierWatcher.service",
+                        entries,
+                    )
                     self.assertIn("/usr/share/applications/com.system76.CosmicSettings.desktop", entries)
                     self.assertNotIn("/usr/share/applications/com.system76.CosmicMissing.desktop", entries)
                     self.assertEqual("/usr/bin/hatos-verify-cosmic-editor" in entries, proof)

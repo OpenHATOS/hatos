@@ -103,5 +103,6 @@
 /usr/sbin/greetd usr/sbin/greetd 755
 /usr/sbin/unix_chkpwd usr/sbin/unix_chkpwd 755
 /usr/share/applications/com.system76.CosmicEdit.desktop usr/share/applications/com.system76.CosmicEdit.desktop 644
+/usr/share/dbus-1/services/com.system76.CosmicStatusNotifierWatcher.service usr/share/dbus-1/services/com.system76.CosmicStatusNotifierWatcher.service 644
 /usr/share/dbus-1/session.conf usr/share/dbus-1/session.conf 644
 /usr/share/dbus-1/system.d/com.system76.CosmicGreeter.conf usr/share/dbus-1/system.d/com.system76.CosmicGreeter.conf 644
