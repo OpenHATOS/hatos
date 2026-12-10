@@ -302,6 +302,12 @@ environment intact.
 base compatibility, and active or previous pointer status. Pass a compatible
 ID to `rack rollback <generation>` to select that snapshot explicitly.
 
+`rack verify` checks every app selected for the running base. Pass an app ID
+to check one app. It compares the retained archive digest with the generation
+record, then checks the installed manifest, entry points, and each payload
+file's size, mode, and digest. It reports missing or unexpected files and
+leaves the installation untouched.
+
 The static x86-64 build passed a two-boot QEMU test with the Linux kernel.
 The guest installed Tuido from a signed bundle with the base mounted read-only,
 added a todo, and read it back after reboot and again after removal and rollback.
@@ -317,4 +323,4 @@ fixture with keyboard input. The compositor logged the package digest and
 process ID and focused the Wayland surface. The captured frame showed the
 fixture's Console prompt. RustyWX's static build still requires a compatible
 Wayland backend. Native Rust-kernel verification, app-data schema checks,
-installed verification, and garbage collection remain in development.
+and garbage collection remain in development.

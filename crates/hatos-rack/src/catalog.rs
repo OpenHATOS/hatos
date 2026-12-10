@@ -533,7 +533,9 @@ mod tests {
     }
     #[test]
     fn activates_upgrades_removes_and_restores_generations() -> io::Result<()> {
-        use crate::{Change, Source, apply, installed, plan, resolve_command, wayland_apps};
+        use crate::{
+            Change, Source, apply, installed, plan, resolve_command, verify, wayland_apps,
+        };
         let temp = tempfile::tempdir()?;
         let store = temp.path();
         let key = SigningKey::from_bytes(&[7; 32]);
@@ -578,6 +580,12 @@ mod tests {
         apply(store, None, 1, Change::Rollback(None))?;
         assert_eq!(resolve_command(store, 1, "sample")?.0, v1);
         assert!(installed(store, 2)?.is_empty());
+        assert_eq!(verify(store, 1, None)?, ["sample"]);
+        assert!(verify(store, 1, Some("missing")).is_err());
+        let mut altered = fs::read(&v1)?;
+        altered[0] ^= 1;
+        fs::write(&v1, altered)?;
+        assert!(verify(store, 1, Some("sample")).is_err());
         Ok(())
     }
 }

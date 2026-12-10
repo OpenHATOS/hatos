@@ -11,7 +11,7 @@ pub use package::{CliEntry, EntryPoints, WaylandEntry, extract};
 
 pub use store::{
     Change, Installed, Plan, RetainedGeneration, Source, apply, history, installed, plan,
-    resolve_command,
+    resolve_command, verify,
 };
 
 pub use store::{WaylandApp, system_wayland_apps, wayland_apps};

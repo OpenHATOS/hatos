@@ -18,21 +18,21 @@ use crate::{
     ustar::{Archive, invalid},
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CliEntry {
     pub name: String,
     pub executable: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WaylandEntry {
     pub name: String,
     pub executable: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EntryPoints {
     pub cli: Vec<CliEntry>,
@@ -296,13 +296,7 @@ fn unpack<R: Read>(
 }
 
 pub(crate) fn preview(source: &Path, release: &Release) -> io::Result<(EntryPoints, u64)> {
-    let mut raw = Vec::new();
-    let gzip = GzDecoder::new(BufReader::new(File::open(source)?));
-    let mut archive = Archive::bounded(gzip, 256 * 1024 * 1024);
-    let size = archive.entry("manifest.json", 256 * 1024)?;
-    archive.contents(&mut raw, size)?;
-    let manifest: Manifest = serde_json::from_slice(&raw).map_err(io::Error::other)?;
-    validate_manifest(&manifest, release)?;
+    let (_, manifest) = read_manifest(&mut package_archive(File::open(source)?), release)?;
     let bytes = manifest.files.iter().try_fold(8192_u64, |total, file| {
         if file.size > 256 * 1024 * 1024 {
             return Err(invalid("payload file exceeds format size limit"));
@@ -314,12 +308,7 @@ pub(crate) fn preview(source: &Path, release: &Release) -> io::Result<(EntryPoin
     Ok((manifest.entry_points, bytes))
 }
 
-/// Verify and stage the signed archive in an empty manager-owned directory.
-///
-/// # Errors
-///
-/// Returns invalid-data errors for format or identity mismatches and propagates I/O errors.
-pub fn extract(source: &Path, release: &Release, stage: &Path) -> io::Result<EntryPoints> {
+fn verified_archive(source: &Path, release: &Release) -> io::Result<File> {
     use std::io::{Seek, SeekFrom};
     let mut file = File::open(source)?;
     if !(1..=64 * 1024 * 1024).contains(&release.size)
@@ -329,13 +318,33 @@ pub fn extract(source: &Path, release: &Release, stage: &Path) -> io::Result<Ent
         return Err(invalid("cached package differs from its signed catalog"));
     }
     file.seek(SeekFrom::Start(0))?;
-    let gzip = GzDecoder::new(BufReader::new(file));
-    let mut archive = Archive::bounded(gzip, 256 * 1024 * 1024);
+    Ok(file)
+}
+
+fn package_archive(file: File) -> Archive<GzDecoder<BufReader<File>>> {
+    Archive::bounded(GzDecoder::new(BufReader::new(file)), 256 * 1024 * 1024)
+}
+
+fn read_manifest(
+    archive: &mut Archive<impl Read>,
+    release: &Release,
+) -> io::Result<(Vec<u8>, Manifest)> {
     let size = archive.entry("manifest.json", 256 * 1024)?;
     let mut raw = Vec::new();
     archive.contents(&mut raw, size)?;
     let manifest: Manifest = serde_json::from_slice(&raw).map_err(io::Error::other)?;
     validate_manifest(&manifest, release)?;
+    Ok((raw, manifest))
+}
+
+/// Verify and stage the signed archive in an empty manager-owned directory.
+///
+/// # Errors
+///
+/// Returns invalid-data errors for format or identity mismatches and propagates I/O errors.
+pub fn extract(source: &Path, release: &Release, stage: &Path) -> io::Result<EntryPoints> {
+    let mut archive = package_archive(verified_archive(source, release)?);
+    let (raw, manifest) = read_manifest(&mut archive, release)?;
     let mut files = BTreeMap::new();
     for entry in &manifest.files {
         if !valid_path(&entry.path)
@@ -366,4 +375,76 @@ pub fn extract(source: &Path, release: &Release, stage: &Path) -> io::Result<Ent
     saved.sync_all()?;
     sync_dirs(stage)?;
     Ok(manifest.entry_points)
+}
+
+pub(crate) fn verify_installed(
+    source: &Path,
+    release: &Release,
+    object: &Path,
+    entries: &EntryPoints,
+) -> io::Result<()> {
+    let payload = object.join("payload");
+    if !object.symlink_metadata()?.is_dir() || !payload.symlink_metadata()?.is_dir() {
+        return Err(invalid("expected an installed payload directory"));
+    }
+    let (raw, manifest) = read_manifest(
+        &mut package_archive(verified_archive(source, release)?),
+        release,
+    )?;
+    let saved = object.join("manifest.json");
+    if !saved.symlink_metadata()?.is_file()
+        || saved.metadata()?.len() != raw.len() as u64
+        || fs::read(saved)? != raw
+        || &manifest.entry_points != entries
+    {
+        return Err(invalid(
+            "installed metadata differs from the package manifest",
+        ));
+    }
+    let mut expected: BTreeMap<_, _> = manifest
+        .files
+        .iter()
+        .map(|entry| (payload.join(&entry.path), entry))
+        .collect();
+    let mut directories = vec![payload];
+    let mut visited = 0;
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            visited += 1;
+            if visited > 4095 {
+                return Err(invalid("installed payload exceeds the entry limit"));
+            }
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            let expected = expected.remove(&path).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected payload entry {}", path.display()),
+                )
+            })?;
+            let meta = entry.metadata()?;
+            if !kind.is_file()
+                || meta.len() != expected.size
+                || meta.permissions().mode() & 0o7777 != mode(&expected.mode)?
+                || hash(&mut File::open(&path)?)? != expected.sha256
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("payload differs at {}", path.display()),
+                ));
+            }
+        }
+    }
+    if let Some((path, _)) = expected.first_key_value() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("missing payload file {}", path.display()),
+        ));
+    }
+    Ok(())
 }

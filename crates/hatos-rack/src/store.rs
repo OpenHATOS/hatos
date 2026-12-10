@@ -150,6 +150,46 @@ pub fn installed(store: &Path, base_api: u32) -> io::Result<Vec<Installed>> {
     Ok(Vec::new())
 }
 
+/// Verify the effective generation against its retained package archives.
+///
+/// # Errors
+/// Returns an error if the requested app is absent or a selected package fails verification.
+pub fn verify(store: &Path, base_api: u32, id: Option<&str>) -> io::Result<Vec<String>> {
+    let mut verified = Vec::new();
+    for app in installed(store, base_api)?
+        .into_iter()
+        .filter(|app| id.is_none_or(|id| app.release.id == id))
+    {
+        let digest = &app.release.sha256;
+        if !is_digest(digest) {
+            return Err(invalid("invalid installed package digest"));
+        }
+        let object = store.join("objects").join(digest);
+        crate::package::verify_installed(
+            &store.join("archives").join(digest),
+            &app.release,
+            &object,
+            &app.entry_points,
+        )?;
+        let metadata = object.join("entries.json");
+        if !metadata.symlink_metadata()?.is_file()
+            || read_optional::<EntryPoints>(&metadata)?.as_ref() != Some(&app.entry_points)
+        {
+            return Err(invalid(
+                "cached entry points differ from the installed package",
+            ));
+        }
+        verified.push(app.release.id);
+    }
+    if id.is_some() && verified.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "app is not installed",
+        ));
+    }
+    Ok(verified)
+}
+
 #[derive(Debug, Serialize)]
 pub struct RetainedGeneration {
     id: String,

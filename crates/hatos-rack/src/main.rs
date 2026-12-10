@@ -17,7 +17,7 @@ use serde::Deserialize;
 const USAGE: &str = "usage: rack [--store PATH] [--trust FILE] [--base-api-file FILE] [--plan]
     import <bundle> | list | install <id>[@<version>] | upgrade [<id>]
     remove <id> | rollback [<generation>] | run <command> [<args>...]
-    search [<substring>] | info <id> | history";
+    search [<substring>] | info <id> | history | verify [<id>]";
 const STORE: &str = "/var/lib/hatos/rack";
 const TRUST: &str = "/etc/local/rack/trust.json";
 const BASE_API: &str = "/etc/hatos/app-api";
@@ -154,7 +154,7 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
             return import(&store, &trust_file, Path::new(&bundle), &mut output);
         }
         "list" | "run" | "install" | "upgrade" | "remove" | "rollback" => {}
-        "search" | "info" | "history" if !plan_only => {}
+        "search" | "info" | "history" | "verify" if !plan_only => {}
         _ => return Err(usage()),
     }
     let base = fs::read_to_string(base_api)?
@@ -189,6 +189,12 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
         return Err(Command::new(program).args(args).exec());
     }
     require_end(&mut args)?;
+    if command == "verify" {
+        for id in hatos_rack::verify(&store, base, operand.as_deref())? {
+            writeln!(output, "Verified {id}")?;
+        }
+        return Ok(());
+    }
     if matches!(command.as_str(), "search" | "info") {
         if command == "info" && operand.is_none() {
             return Err(usage());
@@ -209,8 +215,19 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
         "rollback" => Change::Rollback(operand.as_deref()),
         _ => return Err(usage()),
     };
+    transact(&store, &trust_file, base, plan_only, change, output)
+}
+
+fn transact(
+    store: &Path,
+    trust_file: &Path,
+    base: u32,
+    plan_only: bool,
+    change: Change<'_>,
+    mut output: impl io::Write,
+) -> io::Result<()> {
     let trust = if matches!(change, Change::Install(_) | Change::Upgrade(_)) {
-        Some(Trust::read(&trust_file)?)
+        Some(Trust::read(trust_file)?)
     } else {
         None
     };
@@ -221,9 +238,9 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
         now: trust.trusted_time(),
     });
     let result = if plan_only {
-        hatos_rack::plan(&store, source.as_ref(), base, change)?
+        hatos_rack::plan(store, source.as_ref(), base, change)?
     } else {
-        hatos_rack::apply(&store, source.as_ref(), base, change)?
+        hatos_rack::apply(store, source.as_ref(), base, change)?
     };
     serde_json::to_writer_pretty(&mut output, &result).map_err(io::Error::other)?;
     writeln!(output)
