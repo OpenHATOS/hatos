@@ -190,6 +190,10 @@ adaptation of System76 COSMIC Notifications Epoch 1.0.15 for the
 notification center on the VM.
 The [optional HATOS COSMIC Store probe](docs/kernel-build.md#cosmic-login-and-editor-vm)
 is based on System76 COSMIC Store and uses signed offline Hat Rack catalogs.
+One persistent x86-64 VM image exercised all five apps under HATOS PID 1.
+The run verified a Files-to-Edit save after reboot, Player playback and
+subtitles, and the signed Store install, launch, upgrade, and removal workflow.
+See the [test results and limits](docs/kernel-build.md#cosmic-vm-qualification).
 Native x86 userspace supports alternate signal stacks and can use
 `mkdir -p` through existing system directories. The kernel exposes pending
 control, alarm, and child-exit signals through `signalfd` and `signalfd4`.

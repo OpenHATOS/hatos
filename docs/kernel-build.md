@@ -465,12 +465,13 @@ The WAV backend writes `virtio-sound.wav` in the printed VM artifact
 directory. The PipeWire backend uses the host’s default playback device.
 The audio device is optional. The sink reports a failed open when the
 device is absent, allowing GStreamer to try other sinks. A signed-in
-Player probe decoded a VP8/Vorbis sample and recorded its audio in QEMU.
+Player session decoded a VP8/Vorbis sample and recorded its audio in QEMU.
 Player window responsiveness and reopen behavior are tracked in
 [#355](https://github.com/OpenHATOS/hatos/issues/355) and
 [#376](https://github.com/OpenHATOS/hatos/issues/376).
 The image uses a solid background when the Alpine payload omits the default
 wallpaper.
+
 The panel loads the packaged Wayland server library at runtime. The VM
 image includes Mesa’s software DRI drivers for EGL clients. To reproduce the editor
 test, rebuild with `HATOS_COSMIC_EDITOR_PROOF=1` alongside
@@ -523,6 +524,32 @@ virtual window for shared mappings, including audio and graphics buffers. XWayla
 unavailable. The panel and some desktop services may fail during
 initialization. Keep the COSMIC VM separate from physical hardware and the
 ordinary HATOS boot targets.
+
+#### COSMIC VM qualification
+
+The persistent VM test used the HATOS Rust x86-64 kernel and PID 1 built at
+`0b22d8d`, the Alpine COSMIC 1.0.15-r0 packages, and the HATOS COSMIC Store
+probe built from System76 COSMIC Store 1.0.15. The same EFI image and ext4
+disk were used before and after reboot. QEMU q35 ran with KVM, one vCPU,
+and 49,152 MiB of configured RAM. With Terminal and Store open after reboot,
+the QEMU process used 10,915,392 KiB RSS and 10,905,089 KiB PSS.
+
+- The ordinary COSMIC user launched Terminal and ran a shell command.
+- Files opened a text document in COSMIC Edit. Edit saved a two-line,
+  60-byte fixture. The bytes matched the expected file at shutdown, and
+  Terminal read both lines after reboot.
+- Player opened a local Matroska file through the COSMIC file chooser,
+  rendered VP8 video and embedded text subtitles, and decoded Vorbis audio.
+  Pause held a video frame, resume advanced it, and seeking displayed the
+  new segment. The finalized QEMU WAV contained 32 seconds of stereo PCM
+  at 48 kHz. With QEMU’s PipeWire backend, both channels carried non-silent
+  samples and had active links to the host’s HDMI playback device.
+- The Store installed and launched a signed offline Hat Rack package,
+  upgraded it from 1.0.0 to 2.0.0, and removed it after reboot. The on-disk
+  active generation confirmed the upgrade, its persistence, and removal.
+
+The qualification record includes the EFI hash and the remaining app checks.
+See [the combined VM test in #357](https://github.com/OpenHATOS/hatos/issues/357#issuecomment-7593988772).
 
 
 ## Linux fallback inputs and generated outputs
