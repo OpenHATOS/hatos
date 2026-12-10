@@ -193,10 +193,20 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
                     serial(" connected=");
                     serial_hex(u64::from(report.connected));
                     serial(if report.reset_ok {
-                        " reset=ok\r\n"
+                        " reset=ok"
                     } else {
-                        " reset=FAILED\r\n"
+                        " reset=FAILED"
                     });
+                    serial(if report.noop_ok {
+                        " noop=ok"
+                    } else {
+                        " noop=FAILED"
+                    });
+                    for word in report.detail {
+                        serial(" ");
+                        serial_hex(u64::from(word));
+                    }
+                    serial("\r\n");
                 }
             });
             enter_kernel();
