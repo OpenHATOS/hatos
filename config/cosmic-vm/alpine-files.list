@@ -13,6 +13,7 @@
 /usr/bin/cosmic-greeter-daemon usr/bin/cosmic-greeter-daemon 755
 /usr/bin/cosmic-idle usr/bin/cosmic-idle 755
 /usr/bin/cosmic-launcher usr/bin/cosmic-launcher 755
+/usr/bin/notify-send usr/bin/notify-send 755
 /usr/bin/cosmic-notifications usr/bin/cosmic-notifications 755
 /usr/bin/cosmic-osd usr/bin/cosmic-osd 755
 /usr/bin/cosmic-panel usr/bin/cosmic-panel 755
@@ -88,6 +89,11 @@
 /usr/lib/libgallium-26.1.6.so usr/lib/libgallium-26.1.6.so 755
 /usr/lib/libgbm.so.1 usr/lib/libgbm.so.1 755
 /usr/lib/libgcc_s.so.1 usr/lib/libgcc_s.so.1 755
+/usr/lib/libgdk_pixbuf-2.0.so.0 usr/lib/libgdk_pixbuf-2.0.so.0 755
+/usr/lib/libglycin-2.so.0 usr/lib/libglycin-2.so.0 755
+/usr/lib/liblcms2.so.2 usr/lib/liblcms2.so.2 755
+/usr/lib/libnotify.so.4 usr/lib/libnotify.so.4 755
+/usr/lib/libseccomp.so.2 usr/lib/libseccomp.so.2 755
 /usr/lib/libgio-2.0.so.0 usr/lib/libgio-2.0.so.0 755
 /usr/lib/libglib-2.0.so.0 usr/lib/libglib-2.0.so.0 755
 /usr/lib/libgmodule-2.0.so.0 usr/lib/libgmodule-2.0.so.0 755

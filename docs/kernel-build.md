@@ -371,6 +371,8 @@ The payload stages the shared MIME database and COSMIC desktop associations
 used by Files to identify documents and select an application. COSMIC Text
 Editor’s Git management uses the Alpine Git executable for local operations.
 The image includes the main executable and its runtime libraries.
+In a COSMIC Terminal session, run `notify-send "HATOS notification"` to
+send a desktop notification over the session bus.
 COSMIC startup provisions
 `/home/cosmic` with guest UID and GID 1001. The data-enabled image is
 `boot-data.efi`. Hat Rack’s CLI is included in the base guest payload.
