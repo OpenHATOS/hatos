@@ -156,7 +156,16 @@ USB side is not answering on the mini PC right now, although it worked under
 Linux earlier in the bring-up. Replug its native USB cable on the mini PC side
 (or try another cable or port) before debugging the kernel any further. Port
 status-change events arrive first and must be skipped. There is no USB device
-enumeration, NIC or GPU driver yet.
+enumeration, GPU driver or NIC data path yet.
+
+### igc (I225-V) probe
+
+`x86_64/igc.rs` reads the I225-V (`8086:15f3`, 04:00.0) through its BAR0
+(0xfca00000, below 4 GiB). It prints the device status register and the station
+address, and does not set up descriptor rings yet. On the mini PC it reports
+`status=0x40380683` (full duplex, link up, 1000 Mb/s) and station address
+`1C:83:41:32:15:0F`, the NIC the cable is plugged into. Packet transmit and
+receive, DMA rings, interrupts and DHCP are not written.
 
 - **Visibility.** The kernel mirrors its serial log to the UEFI GOP framebuffer
   (`x86_64/fb.rs`, 8x13 font from `font.rs`), because this machine has no COM1.

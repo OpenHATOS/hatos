@@ -112,6 +112,7 @@ static mut TABLES: PageTables = PageTables([[0; 512]; 14]);
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
 mod fb;
 mod font;
+mod igc;
 mod pci;
 mod user;
 mod xhci;
@@ -211,6 +212,18 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
                         serial_hex(u64::from(word));
                         serial(" ");
                     }
+                    serial("\r\n");
+                }
+                if let Some(report) = igc::probe(found) {
+                    serial("igc ");
+                    serial_hex(u64::from(report.location));
+                    serial(" bar=");
+                    serial_hex(u64::from(report.base));
+                    serial(" status=");
+                    serial_hex(u64::from(report.status));
+                    serial(" mac=");
+                    serial_hex(u64::from(report.mac[1]));
+                    serial_hex(u64::from(report.mac[0]));
                     serial("\r\n");
                 }
             });
