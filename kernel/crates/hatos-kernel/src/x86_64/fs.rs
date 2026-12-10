@@ -12,7 +12,10 @@ use alloc::{
 };
 use core::cell::UnsafeCell;
 use kernel_core::{
-    abi::{Stat, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags, open_flags, sock},
+    abi::{
+        Stat, StatFs, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags, open_flags,
+        sock,
+    },
     cred::Credentials,
     lock::{FileKey, LockOwner, LockTable},
     mount::{
@@ -603,15 +606,24 @@ impl Namespace {
 
     fn chmod(&mut self, path: &str, mode: u32) -> Result<(), i64> {
         let location = self.lookup(path)?;
-        let mounted = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
-        if mounted.flags.bits() & mount_flags::MS_RDONLY != 0 {
-            return Err(-errno::EROFS);
-        }
+        let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::EINVAL);
         };
+        self.chmod_inode(filesystem, inode, mode)
+    }
+
+    fn chmod_inode(&mut self, filesystem: FsId, inode: u64, mode: u32) -> Result<(), i64> {
+        // Each x86 MemFs has one mount. Bind mounts are not supported.
+        if self.tree.mounts_of(filesystem).into_iter().any(|mount| {
+            self.tree
+                .spec(mount)
+                .is_some_and(|spec| spec.flags.bits() & mount_flags::MS_RDONLY != 0)
+        }) {
+            return Err(-errno::EROFS);
+        }
         self.volumes
-            .get_mut(&mounted.fs)
+            .get_mut(&filesystem)
             .ok_or(-errno::ENOENT)?
             .chmod(inode, mode, &super::user::current_credentials())
     }
@@ -1965,6 +1977,27 @@ pub(super) fn fstat(fd: u64) -> Result<Stat, i64> {
     with_root(|ns| ns.stat_fd(fd))
 }
 
+pub(super) fn statfs(path: &str) -> Result<StatFs, i64> {
+    with_root(|ns| {
+        let location = ns.lookup(path)?;
+        let fs = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+        ns.volumes.get(&fs).map(MemFs::statfs).ok_or(-errno::ENOENT)
+    })
+}
+
+pub(super) fn fstatfs(fd: u64) -> Result<StatFs, i64> {
+    with_root(|ns| {
+        let fs = match ns.file(fd)? {
+            File::Regular { filesystem, .. } => *filesystem,
+            File::Directory { location, .. } => {
+                ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs
+            }
+            _ => return Err(-errno::ENODEV),
+        };
+        ns.volumes.get(&fs).map(MemFs::statfs).ok_or(-errno::ENOENT)
+    })
+}
+
 pub(super) fn chown(path: &str, uid: u32, gid: u32, follow: bool) -> Result<(), i64> {
     with_root(|ns| {
         let location = ns.lookup_path(path, follow)?;
@@ -1984,6 +2017,26 @@ pub(super) fn chown(path: &str, uid: u32, gid: u32, follow: bool) -> Result<(), 
 
 pub(super) fn chmod(path: &str, mode: u32) -> i64 {
     with_root(|ns| ns.chmod(path, mode)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn fchmod(fd: u64, mode: u32) -> i64 {
+    with_root(|ns| {
+        let (fs, inode) = match ns.file(fd)? {
+            File::Regular {
+                filesystem, inode, ..
+            } => (*filesystem, *inode),
+            File::Directory { location, .. } => {
+                let fs = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+                let VnodeKey::Ino(inode) = location.vnode else {
+                    return Err(-errno::EINVAL);
+                };
+                (fs, inode)
+            }
+            _ => return Err(-errno::EINVAL),
+        };
+        ns.chmod_inode(fs, inode, mode)
+    })
+    .map_or_else(|error| error, |()| 0)
 }
 
 pub(super) fn unlink(fd: Option<u64>, path: &str) -> i64 {
@@ -2608,16 +2661,52 @@ pub(super) fn sync_file(fd: u64) -> i64 {
 }
 
 pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> i64 {
-    with_root(|ns| match ns.file_mut(fd)? {
-        File::DmaBuf { buffer, .. } => match (offset, whence) {
-            (0, 0) => Ok(0),
-            (0, 2) => i64::try_from(buffer.size()).map_err(|_| -errno::EOVERFLOW),
-            _ => Err(-errno::EINVAL),
-        },
-        File::Memfd(file) => file.seek(i64::from_ne_bytes(offset.to_ne_bytes()), whence),
-        _ => Err(-errno::ENODEV),
+    with_root(|ns| {
+        let length = match (ns.file(fd)?, whence) {
+            (
+                File::Regular {
+                    filesystem, inode, ..
+                },
+                2,
+            ) => usize::try_from(ns.stat_inode(*filesystem, *inode)?.st_size)
+                .map_err(|_| -errno::EOVERFLOW)?,
+            _ => 0,
+        };
+        let displacement = i64::from_ne_bytes(offset.to_ne_bytes());
+        match ns.file_mut(fd)? {
+            File::Regular {
+                offset: current, ..
+            } => seek_offset(current, length, displacement, whence),
+            File::DmaBuf { buffer, .. } => match (offset, whence) {
+                (0, 0) => Ok(0),
+                (0, 2) => i64::try_from(buffer.size()).map_err(|_| -errno::EOVERFLOW),
+                _ => Err(-errno::EINVAL),
+            },
+            File::Memfd(file) => file.seek(displacement, whence),
+            _ => Err(-errno::ENODEV),
+        }
     })
     .unwrap_or_else(|error| error)
+}
+
+pub(super) fn seek_offset(
+    current: &mut usize,
+    length: usize,
+    displacement: i64,
+    whence: u64,
+) -> Result<i64, i64> {
+    let base = match whence {
+        0 => 0,
+        1 => *current,
+        2 => length,
+        _ => return Err(-errno::EINVAL),
+    };
+    let position = i64::try_from(base)
+        .map_err(|_| -errno::EOVERFLOW)?
+        .checked_add(displacement)
+        .ok_or(-errno::EOVERFLOW)?;
+    *current = usize::try_from(position).map_err(|_| -errno::EINVAL)?;
+    Ok(position)
 }
 
 pub(super) fn is_drm_card(fd: u64) -> bool {

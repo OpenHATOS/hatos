@@ -35,6 +35,8 @@ directories on the device and runtime RAM filesystems. It also mounts
 `devpts`, unlocks a pseudo-terminal, exchanges bytes in both directions,
 and checks slave EOF after master close. The fixture verifies the x86-64
 `stat` layout for regular files, symbolic links, and open descriptors.
+It checks `statfs` and `fstatfs` on bounded tmpfs, regular-file `lseek`,
+and file permission changes through `fchmod`.
 The fixture also sets and reads back runtime directory permissions and
 exercises pathname Unix datagrams with bounded queues and nonblocking
 receives. It checks directory iteration and directory-relative file

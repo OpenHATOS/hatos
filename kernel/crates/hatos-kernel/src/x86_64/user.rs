@@ -11,7 +11,7 @@ use core::{
 };
 use kernel_core::abi::clock_id;
 use kernel_core::{
-    abi::{CMsgHdr, IoVec, MsgHdr, errno, sock},
+    abi::{CMsgHdr, IoVec, MsgHdr, StatFs, errno, sock},
     elf::ElfImage,
 };
 
@@ -3184,6 +3184,24 @@ fn stat_path(address: u64, output: u64, follow: bool) -> i64 {
     )
 }
 
+fn statfs_call(number: u64, input: u64, address: u64) -> i64 {
+    let stats = if number == 137 {
+        read_path(input).and_then(|path| super::fs::statfs(&path))
+    } else {
+        super::fs::fstatfs(input)
+    };
+    let stats = match stats {
+        Ok(stats) => stats,
+        Err(error) => return error,
+    };
+    let Some(output) = user_buffer(address, size_of::<StatFs>(), true) else {
+        return -errno::EFAULT;
+    };
+    // SAFETY: The validated user range is writable for the complete statfs layout.
+    unsafe { output.cast::<StatFs>().write_unaligned(stats) };
+    0
+}
+
 fn newfstatat(args: &[u64; 6]) -> i64 {
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     const AT_NO_AUTOMOUNT: u64 = 0x800;
@@ -3638,6 +3656,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         4 => stat_path(args[0], args[1], true),
         5 => stat_to_user(args[1], super::fs::fstat(args[0])),
         6 => stat_path(args[0], args[1], false),
+        137 | 138 => statfs_call(number, args[0], args[1]),
         283 | 290 => {
             super::fs::notification_create(number, args[0], args[1]).unwrap_or_else(|error| error)
         }
@@ -3669,6 +3688,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
             |error| error,
             |path| super::fs::chmod(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
         ),
+        91 => super::fs::fchmod(args[0], u32::try_from(args[1] & 0o7777).unwrap_or(0)),
         165 => mount(&args),
         258 => mkdir(dirfd(args[0]), args[1], args[2]),
         217 => getdents64(args[0], args[1], args[2]),

@@ -459,8 +459,9 @@ per app and sends input only to the foreground app. See the
   CLI launch, removal and generation rollback passed a two-boot Tuido test
   in the x86-64 Linux QEMU guest. A packaged Iced fixture also rendered
   after a normal launcher selection. The Fedora-built RustyWX package also
-  rendered through the launcher using its private runtime. The hosted Ubuntu
-  packaging workflow and native Rust-kernel execution remain unverified.
+  rendered through the launcher using its private runtime. The native x86-64
+  Rust kernel passed the Tuido CLI lifecycle in a temporary RAM store.
+  Persistent native storage and the hosted Ubuntu workflow remain unverified.
   Use `rack verify` to check
   installed payloads against their retained package archives and
   `rack --plan gc` to preview cleanup of interrupted staging.

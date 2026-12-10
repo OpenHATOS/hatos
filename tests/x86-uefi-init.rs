@@ -149,7 +149,7 @@ extern "C" fn main(
             return 9;
         }
     }
-    if !test_metadata() {
+    if !test_metadata() || !test_statfs() {
         return 11;
     }
     if !test_pty() {
@@ -266,6 +266,35 @@ extern "C" fn main(
         0
     } else {
         4
+    }
+}
+
+fn test_statfs() -> bool {
+    let mut path_stats = [0_u64; 15];
+    let mut fd_stats = [0_u64; 15];
+    // SAFETY: Paths are NUL-terminated. The two arrays match the 120-byte
+    // Linux x86-64 statfs layout. Null is passed only to check EFAULT.
+    unsafe {
+        let fd = open(c"/run".as_ptr(), 0);
+        if fd < 0 {
+            return false;
+        }
+        let path_result = syscall(137, c"/run/test".as_ptr(), path_stats.as_mut_ptr());
+        let fd_result = syscall(138, fd, fd_stats.as_mut_ptr());
+        let closed = close(fd);
+        path_result == 0
+            && fd_result == 0
+            && closed == 0
+            && path_stats == fd_stats
+            && path_stats[1] == 4096
+            && path_stats[2] == 64 * 1024 * 1024 / 4096
+            && path_stats[4] > 0
+            && syscall(137, c"/run/missing".as_ptr(), path_stats.as_mut_ptr()) == -1
+            && *__errno_location() == 2
+            && syscall(137, c"/run".as_ptr(), ptr::null_mut::<u8>()) == -1
+            && *__errno_location() == 14
+            && syscall(138, -1_i32, fd_stats.as_mut_ptr()) == -1
+            && *__errno_location() == 9
     }
 }
 
@@ -719,6 +748,7 @@ fn test_file_write() -> bool {
     let stage = c"/run/status.tmp";
     let final_path = c"/run/status";
     let mut output = [0_u8; 4];
+    let mut metadata = [0_u64; 18];
     // SAFETY: C strings and data buffers remain live for their syscall lengths.
     unsafe {
         let fd = open(stage.as_ptr(), 0x241, 0o644_u32);
@@ -744,8 +774,21 @@ fn test_file_write() -> bool {
         }
         let fd = open(final_path.as_ptr(), 0);
         fd >= 0
+            && syscall(91, fd, 0o640_u32) == 0
+            && syscall(5, fd, metadata.as_mut_ptr()) == 0
+            && metadata[3] & 0o777 == 0o640
             && read(fd, output.as_mut_ptr(), output.len()) == 3
             && &output[..3] == b"ok!"
+            && syscall(8, fd, -1_i64, 2_u64) == 2
+            && syscall(8, fd, -3_i64, 1_u64) == -1
+            && *__errno_location() == 22
+            && read(fd, output.as_mut_ptr(), 1) == 1
+            && output[0] == b'!'
+            && syscall(8, fd, 7_i64, 0_u64) == 7
+            && read(fd, output.as_mut_ptr(), 1) == 0
+            && syscall(8, fd, 0_i64, 0_u64) == 0
+            && read(fd, output.as_mut_ptr(), 1) == 1
+            && output[0] == b'o'
             && close(fd) == 0
     }
 }

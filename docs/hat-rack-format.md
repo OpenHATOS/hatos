@@ -410,7 +410,11 @@ HTTPS initialization. The compositor focused the RustyWX window and the
 captured frame showed the radar controls. The manual Ubuntu packaging
 workflow still needs a run with a published HATOS builder revision.
 
-Native Rust-kernel verification and generation pruning remain in development.
+A native x86-64 Rust-kernel QEMU probe used a bounded tmpfs store to import
+the signed Tuido catalog, install and verify Tuido, run its help command,
+remove the app, and verify it again after rollback. This probe runs within a
+single boot and keeps its store in memory. Native persistent storage and
+generation pruning remain in development.
 
 Run `cargo test --locked -p hatos-rack` for the signed fixture tests and
 the CLI integration test. The integration test runs the shipped `rack`
