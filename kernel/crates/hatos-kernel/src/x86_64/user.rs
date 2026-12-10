@@ -2207,7 +2207,13 @@ fn poll_task(frame: &mut SyscallFrame, number: u64) -> Result<i64, i64> {
         if let Some(result) =
             readiness_wait(frame, i64::try_from(number).unwrap_or(7), duration, ready)?
         {
-            return Ok(result);
+            // A client that repeatedly polls with no timeout must let the
+            // processes that can produce its events run.
+            return Ok(if ready == 0 && duration == Some(0) {
+                schedule(frame, result)
+            } else {
+                result
+            });
         }
         core::hint::spin_loop();
     }

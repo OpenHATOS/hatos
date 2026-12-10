@@ -51,7 +51,8 @@ connect or listen and the guest’s current root-only UID and GID. Connected Uni
 include regular files, `/dev/null`, graphics and input devices, memfds, Unix listeners,
 and anonymous pipe ends. Connected Unix sockets are excluded. A transfer that would
 create a cycle through a listener’s pending connections returns `ETOOMANYREFS`.
-An empty accept queue returns `EAGAIN`. The x86 epoll API exposes packed
+An empty accept queue returns `EAGAIN`. Empty, zero-timeout `poll` and `ppoll`
+calls let queued tasks run before returning zero. The x86 epoll API exposes packed
 readiness events, level-triggered watches and one-shot rearming. The current
 implementation accepts `epoll_pwait2` timeouts and has no edge-triggered watches. File unlink supports absolute and directory-relative paths and
 keeps open files readable after their names are removed. Reads and writes that would block return `EAGAIN`.

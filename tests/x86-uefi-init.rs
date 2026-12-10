@@ -1079,6 +1079,41 @@ fn test_poll_and_signals() -> bool {
             && close(pipe[0]) == 0
             && syscall(7, &raw mut fd, 1_u64, 0_i32) == 1
             && fd.revents == 0x20
+            && test_immediate_ppoll_yields()
+    }
+}
+
+fn test_immediate_ppoll_yields() -> bool {
+    let mut pipe = [-1_i32; 2];
+    let mut status = -1_i32;
+    let timeout = [0_i64; 2];
+    // SAFETY: The pipe and wait buffers match the Linux syscall ABI.
+    unsafe {
+        if syscall(22, pipe.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let child = syscall(57);
+        if child == 0 {
+            let sent = write(pipe[1], b"p".as_ptr(), 1) == 1;
+            syscall(231, i32::from(!sent));
+            return false;
+        }
+        if child < 0 {
+            return false;
+        }
+        let mut fd = [pipe[0], 1_i32];
+        let first = syscall(271, fd.as_mut_ptr(), 1_u64, timeout.as_ptr(), 0_u64, 8_u64);
+        let mut observed = false;
+        for _ in 0..16 {
+            if syscall(271, fd.as_mut_ptr(), 1_u64, timeout.as_ptr(), 0_u64, 8_u64) == 1 {
+                observed = true;
+                break;
+            }
+        }
+        first == 0 && observed
+            && syscall(61, child, &raw mut status, 0_i32, 0_u64) == child
+            && status == 0
+            && close(pipe[0]) == 0 && close(pipe[1]) == 0
     }
 }
 

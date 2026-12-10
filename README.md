@@ -182,7 +182,8 @@ uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
 payload, including Compose tables for the en_US.UTF-8 greeter and session. Build with
 `HATOS_COSMIC_EDITOR_PROOF=1` to verify graphical login
 and a byte-for-byte save in COSMIC Text Editor. The x86 kernel supports passing
-Unix listeners and pipe descriptors for COSMIC panel applets.
+Unix listeners and pipe descriptors for COSMIC panel applets. Empty, zero-timeout
+polls let other runnable tasks make progress.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
