@@ -380,6 +380,16 @@ impl Keyboard {
         if !core::mem::replace(&mut self.usb_seen, true) {
             super::serial("HATOS x86 USB keyboard: first report\r\n");
         }
+        // Bring-up diagnostic: show the first reports' bytes.
+        static SHOWN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+        if SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 6 {
+            super::serial("kbd report ");
+            for &byte in report {
+                super::serial_hex(u64::from(byte));
+                super::serial(" ");
+            }
+            super::serial("\r\n");
+        }
         let mut now = [false; 128];
         for (bit, &code) in USB_MODIFIERS.iter().enumerate() {
             now[usize::from(code)] = report[0] & (1 << bit) != 0;
@@ -510,14 +520,16 @@ impl Pointer {
 /// (HATOS: the mini PC has no i8042 controller).
 #[cfg(feature = "x86-hardware")]
 pub(super) fn attach_usb() {
-    let xhci_has = super::xhci::hid_has;
+    if !super::xhci::live() {
+        return;
+    }
     // SAFETY: Boot has exclusive access before entering userspace.
     let controller = unsafe { &mut *DEVICE.0.get() };
-    if xhci_has(1) && !controller.keyboard.enabled {
+    if !controller.keyboard.enabled {
         controller.keyboard.enabled = true;
         super::serial("HATOS x86 USB keyboard ready\r\n");
     }
-    if xhci_has(2) && !controller.pointer.enabled {
+    if !controller.pointer.enabled {
         controller.pointer.enabled = true;
         super::serial("HATOS x86 USB pointer ready\r\n");
     }

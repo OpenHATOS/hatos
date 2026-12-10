@@ -3396,7 +3396,7 @@ fn test_keyboard_device() -> bool {
             events: 1,
             revents: 0,
         };
-        syscall(7, &raw mut poll, 1_u64, 5000_i32) == 1
+        syscall(7, &raw mut poll, 1_u64, if cfg!(hatos_hardware_input) { 120_000_i32 } else { 5000_i32 }) == 1
             && poll.revents == 1
             && read(keyboard, event.as_mut_ptr(), event.len()) == 24
             && event[16..24] == [1, 0, 30, 0, 1, 0, 0, 0]
@@ -3424,7 +3424,7 @@ fn test_pointer_device() -> bool {
             events: 1,
             revents: 0,
         };
-        syscall(7, &raw mut poll, 1_u64, 5000_i32) == 1
+        syscall(7, &raw mut poll, 1_u64, if cfg!(hatos_hardware_input) { 120_000_i32 } else { 5000_i32 }) == 1
             && poll.revents == 1
             && read(pointer, event.as_mut_ptr(), event.len()) == 24
             && event[16..24] == [2, 0, 0, 0, 19, 0, 0, 0]

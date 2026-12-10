@@ -80,6 +80,7 @@ pub fn probe(function: Function) -> Option<Report> {
         let version = (capability >> 16) as u16;
         let ports = read_volatile(reg(base, 4)) >> 24;
 
+        take_from_firmware(base);
         let command_register = reg(operational, 0);
         let status = reg(operational, 4);
         write_volatile(
@@ -127,6 +128,76 @@ pub fn probe(function: Function) -> Option<Report> {
     }
 }
 
+/// Claims the controller from firmware through the USB Legacy Support extended
+/// capability and turns its SMIs off, as Linux's `quirk_usb_handoff_xhci` does.
+/// Firmware that keeps handling the controller in SMM disturbs transfers.
+///
+/// # Safety
+/// `base` must address an xHCI controller's capability registers.
+unsafe fn take_from_firmware(base: usize) {
+    // SAFETY: Per the function contract. HCCPARAMS1 bits 16 to 31 give the first
+    // extended capability's offset in 32-bit words; each capability's bits 8 to
+    // 15 give the next one's.
+    unsafe {
+        let mut offset = (read_volatile(reg(base, 0x10)) >> 16) as usize * 4;
+        for _ in 0..64 {
+            if offset == 0 {
+                return;
+            }
+            let capability = reg(base, offset);
+            let value = read_volatile(capability);
+            if value & 0xff == 1 {
+                if value & 1 << 16 != 0 {
+                    write_volatile(capability, value | 1 << 24);
+                    let mut released = false;
+                    for _ in 0..1000 {
+                        released = read_volatile(capability) & 1 << 16 == 0;
+                        if released {
+                            break;
+                        }
+                        delay_ms(1);
+                    }
+                    serial(if released {
+                        "xhci: firmware released the controller\r\n"
+                    } else {
+                        "xhci: firmware kept the controller; taking it\r\n"
+                    });
+                    if !released {
+                        write_volatile(capability, read_volatile(capability) & !(1 << 16));
+                    }
+                }
+                // USBLEGCTLSTS: clear the SMI enables, and the RW1C event bits.
+                let control = reg(base, offset + 4);
+                let legacy = read_volatile(control);
+                write_volatile(control, legacy & 0x000e_1fee | 0xe000_0000);
+                return;
+            }
+            offset = if value >> 8 & 0xff == 0 {
+                0
+            } else {
+                offset + (value >> 8 & 0xff) as usize * 4
+            };
+        }
+    }
+}
+
+/// Waits about `milliseconds`, by the clock once it runs and by spinning before.
+fn delay_ms(milliseconds: i64) {
+    let now = || {
+        super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC)
+            .map(|[seconds, nanoseconds]| seconds * 1000 + nanoseconds / 1_000_000)
+    };
+    if let Ok(start) = now() {
+        while now().is_ok_and(|time| time - start < milliseconds) {
+            core::hint::spin_loop();
+        }
+    } else {
+        for _ in 0..milliseconds * 300_000 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
 const TRB_TYPE_LINK: u32 = 6 << 10;
 const TRB_TYPE_NOOP: u32 = 23 << 10;
 const TRB_TYPE_ENABLE_SLOT: u32 = 9 << 10;
@@ -136,9 +207,12 @@ const RING_TRBS: usize = 16;
 /// Transfer ring for endpoint 0: room for the full enumeration and HID setup.
 const CONTROL_TRBS: usize = 64;
 
-/// Allocates zeroed, aligned memory below 4 GiB (the heap lies below 3 GiB).
+/// Allocates zeroed memory below 4 GiB (the heap lies below 3 GiB), in whole
+/// pages. xHCI contexts and ring segments must not cross a page boundary (xHCI
+/// 1.1 section 6), and with a smaller alignment the mini PC's controller
+/// stopped polling interrupt endpoints on most boots.
 pub(super) fn dma(size: usize, align: usize) -> Option<usize> {
-    let layout = Layout::from_size_align(size, align).ok()?;
+    let layout = Layout::from_size_align(size.next_multiple_of(4096), align.max(4096)).ok()?;
     // SAFETY: The layout has a non-zero size.
     let pointer = unsafe { alloc_zeroed(layout) } as usize;
     (pointer != 0 && pointer < 1 << 32).then_some(pointer)
@@ -209,44 +283,59 @@ unsafe fn start_and_noop(base: usize, operational: usize, device: &mut [u32; 3])
             doorbells,
             erdp: interrupter + 0x18,
             enqueue: 0,
+            produce: 1,
             dequeue: 0,
             cycle: 1,
             last_parameter: 0,
         };
-        let noop = ring.submit(0, TRB_TYPE_NOOP);
-        let slot = noop.and_then(|_| ring.submit(0, TRB_TYPE_ENABLE_SLOT));
-        let (done, status, control) = match (noop, slot) {
-            (Some(_), Some(event)) => (true, event.0, event.1),
-            (Some(event), None) | (None, Some(event)) => (false, event.0, event.1),
-            (None, None) => (false, 0, 0),
+        let Some((status, _)) = ring.submit(0, TRB_TYPE_NOOP) else {
+            write_volatile(
+                command_register,
+                read_volatile(command_register) & !USBCMD_RUN,
+            );
+            return [3, read_volatile(reg(operational, 4)), 0, 0];
         };
-        if done && status >> 24 == 1 {
-            let slot_id = control >> 24;
-            *device = describe_device(base, operational, &mut ring, dcbaa, slot_id);
+        if status >> 24 != 1 {
+            return [4, read_volatile(reg(operational, 4)), status, 0];
+        }
+        // HATOS: the controller keeps running so `poll_hid` can take reports and
+        // enumerate devices that connect later.
+        let ports = ((read_volatile(reg(base, 4)) >> 24) as usize).min(MAX_PORTS);
+        let mut controller = Controller {
+            base,
+            operational,
+            dcbaa,
+            ports,
+            ring,
+            devices: [None; MAX_PORTS],
+            memory: [None; MAX_PORTS],
+            due: [0; MAX_PORTS],
+            scanned: 0,
+        };
+        let mut first = true;
+        for port in 0..ports {
+            let portsc = reg(operational, 0x400 + port * 16);
+            let value = read_volatile(portsc);
+            // Clear the change bits so a later connect raises a new one.
+            write_volatile(portsc, value & PORT_PRESERVE | PORT_POWER | PORT_CHANGES);
+            if value & PORT_CONNECTED != 0 {
+                let result = controller.enumerate(port);
+                if core::mem::replace(&mut first, false) {
+                    *device = result;
+                }
+            }
         }
         let usbsts = read_volatile(reg(operational, 4));
-        // Stop again so later code starts from a halted controller, unless HID
-        // devices are being polled through it.
-        if (*LIVE.0.get()).is_none() {
+        let slots = &mut *CONTROLLERS.0.get();
+        if let Some(free) = slots.iter_mut().find(|slot| slot.is_none()) {
+            *free = Some(controller);
+        } else {
             write_volatile(
                 command_register,
                 read_volatile(command_register) & !USBCMD_RUN,
             );
         }
-        let stage = if !done {
-            3
-        } else if status >> 24 != 1 {
-            4
-        } else {
-            0
-        };
-        // On success report the slot ID the controller assigned (control bits 24 to 31).
-        [
-            stage,
-            usbsts,
-            status,
-            if done { control >> 24 } else { control },
-        ]
+        [0, usbsts, status, 0]
     }
 }
 
@@ -259,6 +348,8 @@ struct CommandRing {
     /// Address of the interrupter's event ring dequeue pointer register.
     erdp: usize,
     enqueue: usize,
+    /// Producer cycle state of the command ring.
+    produce: u32,
     dequeue: usize,
     /// Consumer cycle state of the event ring.
     cycle: u32,
@@ -301,15 +392,22 @@ impl CommandRing {
     /// control) words of its Command Completion event. Other events are skipped.
     ///
     /// # Safety
-    /// The rings and doorbell array must belong to a running controller, and
-    /// fewer than `RING_TRBS - 1` commands may be submitted in total.
+    /// The rings and doorbell array must belong to a running controller.
     unsafe fn submit(&mut self, parameter: u64, control: u32) -> Option<(u32, u32)> {
         // SAFETY: Per the function contract the ring memory is valid.
         unsafe {
             let slot = self.commands + self.enqueue * 16;
             write_volatile(slot as *mut u64, parameter);
-            write_volatile((slot + 12) as *mut u32, control | TRB_CYCLE);
+            write_volatile((slot + 8) as *mut u32, 0);
+            write_volatile((slot + 12) as *mut u32, control | self.produce);
             self.enqueue += 1;
+            if self.enqueue == RING_TRBS - 1 {
+                // Hand the Link TRB over; it toggles the cycle state.
+                let link = self.commands + self.enqueue * 16;
+                write_volatile((link + 12) as *mut u32, TRB_TYPE_LINK | 2 | self.produce);
+                self.enqueue = 0;
+                self.produce ^= 1;
+            }
             write_volatile(self.doorbells as *mut u32, 0);
             loop {
                 let (status, event_control) = self.next_event()?;
@@ -330,9 +428,9 @@ const PORT_ENABLED: u32 = 1 << 1;
 const PORT_RESET: u32 = 1 << 4;
 const PORT_RESET_CHANGE: u32 = 1 << 21;
 
-/// Resets and addresses the first connected port's device, then reads its
-/// device descriptor. Returns `[stage, vendor << 16 | product, class]`, where
-/// stage 0 is success.
+/// Resets and addresses the device on `port`, then reads its device descriptor.
+/// Returns `[stage, vendor << 16 | product, class]`, where stage 0 is success,
+/// and the device's boot-protocol HID state if it has any.
 ///
 /// # Safety
 /// The controller must be running with `ring` and `dcbaa` registered, and the
@@ -343,15 +441,28 @@ unsafe fn describe_device(
     ring: &mut CommandRing,
     dcbaa: usize,
     slot: u32,
+    port: usize,
+    memory: &Memory,
+) -> ([u32; 3], Option<HidDevice>) {
+    let mut hid_device = None;
+    // SAFETY: Per the function contract. Context layouts follow xHCI 1.1 section 6.
+    let result = unsafe { describe(base, operational, ring, dcbaa, slot, port, memory, &mut hid_device) };
+    (result, hid_device)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn describe(
+    base: usize,
+    operational: usize,
+    ring: &mut CommandRing,
+    dcbaa: usize,
+    slot: u32,
+    port: usize,
+    memory: &Memory,
+    hid_device: &mut Option<HidDevice>,
 ) -> [u32; 3] {
     // SAFETY: Per the function contract. Context layouts follow xHCI 1.1 section 6.
     unsafe {
-        let ports = read_volatile(reg(base, 4)) >> 24;
-        let Some(port) = (0..ports as usize)
-            .find(|port| read_volatile(reg(operational, 0x400 + port * 16)) & PORT_CONNECTED != 0)
-        else {
-            return [10, 0, 0];
-        };
         let portsc = reg(operational, 0x400 + port * 16);
         // Always reset: firmware may already have addressed the device (boot
         // keyboards), and a reset returns it to the default address.
@@ -368,6 +479,8 @@ unsafe fn describe_device(
                 read_volatile(portsc) & PORT_PRESERVE | PORT_POWER | PORT_RESET_CHANGE,
             );
         }
+        // Reset recovery time (USB 2.0 section 7.1.7.5).
+        delay_ms(20);
         let status = read_volatile(portsc);
         if status & PORT_ENABLED == 0 {
             return [11, status, 0];
@@ -386,14 +499,8 @@ unsafe fn describe_device(
             4 => 512,
             _ => 8,
         };
-        let (Some(input), Some(output), Some(transfers), Some(buffer)) = (
-            dma(34 * 64, 64),
-            dma(32 * 64, 64),
-            dma(CONTROL_TRBS * 16, 64),
-            dma(256, 64),
-        ) else {
-            return [12, 0, 0];
-        };
+        let (input, output, transfers, buffer) =
+            (memory.input, memory.output, memory.transfers, memory.buffer);
         // Input control context: add the slot and endpoint 0 contexts.
         write_volatile((input + 4) as *mut u32, 3);
         write_volatile((input + context) as *mut u32, speed << 20 | 1 << 27);
@@ -457,6 +564,8 @@ unsafe fn describe_device(
             Some((code, _)) if code >> 24 == 1 => {}
             _ => return [15, 0, origin],
         }
+        // SET_ADDRESS recovery time (USB 2.0 section 9.2.6.3).
+        delay_ms(5);
         let code = control_in(ring, slot, transfers, &mut next_trb, buffer, 18);
         if code != 1 && code != 13 {
             return [16, code, origin];
@@ -464,7 +573,7 @@ unsafe fn describe_device(
         let vendor = read_volatile((buffer + 8) as *const u16);
         let product = read_volatile((buffer + 10) as *const u16);
         // HATOS: set up boot-protocol HID interfaces and poll their reports.
-        hid(
+        *hid_device = hid(
             ring,
             &Endpoint0 {
                 slot,
@@ -474,6 +583,8 @@ unsafe fn describe_device(
                 output,
                 transfers,
                 buffer,
+                rings: memory.rings,
+                buffers: memory.buffers,
             },
             &mut next_trb,
         );
@@ -530,7 +641,11 @@ unsafe fn control_in(
             let Some((status, control)) = ring.next_event() else {
                 return 0;
             };
-            if control >> 10 & 0x3f == TRB_TYPE_TRANSFER_EVENT {
+            // Only endpoint 0 of this slot; another device's report is dropped.
+            if control >> 10 & 0x3f == TRB_TYPE_TRANSFER_EVENT
+                && control >> 24 == slot
+                && control >> 16 & 0x1f == 1
+            {
                 return status >> 24;
             }
         }
@@ -548,6 +663,9 @@ struct Endpoint0 {
     transfers: usize,
     /// Scratch buffer of at least 256 bytes.
     buffer: usize,
+    /// Two interrupt transfer rings and their report buffers.
+    rings: usize,
+    buffers: usize,
 }
 
 /// A boot-protocol HID interface's interrupt IN endpoint.
@@ -657,7 +775,10 @@ unsafe fn control(
             let Some((status, control)) = ring.next_event() else {
                 return 0;
             };
-            if control >> 10 & 0x3f == TRB_TYPE_TRANSFER_EVENT {
+            if control >> 10 & 0x3f == TRB_TYPE_TRANSFER_EVENT
+                && control >> 24 == device.slot
+                && control >> 16 & 0x1f == 1
+            {
                 return status >> 24;
             }
         }
@@ -706,12 +827,17 @@ impl InterruptRing {
 }
 
 
-/// Configures the device's boot-protocol HID interfaces, then prints the
-/// reports they send for a bounded time.
+/// Configures the device's boot-protocol HID interfaces and queues their report
+/// buffers. Returns the running state, or `None` if the device has no such
+/// interface or a step failed.
 ///
 /// # Safety
 /// The device must be addressed with endpoint 0's ring at `device.transfers`.
-unsafe fn hid(ring: &mut CommandRing, device: &Endpoint0, next_trb: &mut usize) {
+unsafe fn hid(
+    ring: &mut CommandRing,
+    device: &Endpoint0,
+    next_trb: &mut usize,
+) -> Option<HidDevice> {
     // SAFETY: Per the function contract; offsets follow xHCI 1.1 section 6.
     unsafe {
         // Read the 9-byte configuration header, then the whole descriptor.
@@ -725,7 +851,7 @@ unsafe fn hid(ring: &mut CommandRing, device: &Endpoint0, next_trb: &mut usize) 
             true,
         );
         if got != 1 && got != 13 {
-            return;
+            return None;
         }
         let total = usize::from(read_volatile((device.buffer + 2) as *const u16)).min(250);
         let got = control(
@@ -738,7 +864,7 @@ unsafe fn hid(ring: &mut CommandRing, device: &Endpoint0, next_trb: &mut usize) 
             true,
         );
         if got != 1 && got != 13 {
-            return;
+            return None;
         }
         let mut config = [0u8; 250];
         for (index, byte) in config.iter_mut().enumerate().take(total) {
@@ -747,7 +873,7 @@ unsafe fn hid(ring: &mut CommandRing, device: &Endpoint0, next_trb: &mut usize) 
         let mut found = [HidEndpoint::default(); 2];
         let (value, count) = parse_hid(&config[..total], &mut found);
         if count == 0 {
-            return;
+            return None;
         }
         serial("hid endpoints=");
         serial_hex(count as u64);
@@ -759,28 +885,8 @@ unsafe fn hid(ring: &mut CommandRing, device: &Endpoint0, next_trb: &mut usize) 
         }
         serial("\r\n");
 
-        // SET_CONFIGURATION.
-        if control(
-            ring,
-            device,
-            next_trb,
-            u32::from(value) << 16 | 9 << 8,
-            0,
-            0,
-            false,
-        ) & !12
-            != 1
-        {
-            serial("hid set-configuration failed\r\n");
-            return;
-        }
-
         // Configure Endpoint: one interrupt IN endpoint context per interface.
-        let (Some(rings), Some(buffers)) =
-            (dma(2 * RING_TRBS * 16, 64), dma(2 * RING_TRBS * 64, 64))
-        else {
-            return;
-        };
+        let (rings, buffers) = (device.rings, device.buffers);
         let mut queues = [
             InterruptRing {
                 base: rings,
@@ -856,12 +962,28 @@ unsafe fn hid(ring: &mut CommandRing, device: &Endpoint0, next_trb: &mut usize) 
                 serial("hid configure-endpoint code=");
                 serial_hex(u64::from(code >> 24));
                 serial("\r\n");
-                return;
+                return None;
             }
             None => {
                 serial("hid configure-endpoint timeout\r\n");
-                return;
+                return None;
             }
+        }
+
+        // SET_CONFIGURATION.
+        if control(
+            ring,
+            device,
+            next_trb,
+            u32::from(value) << 16 | 9 << 8,
+            0,
+            0,
+            false,
+        ) & !12
+            != 1
+        {
+            serial("hid set-configuration failed\r\n");
+            return None;
         }
 
         // SET_PROTOCOL(boot) for each interface: class request, interface recipient.
@@ -880,6 +1002,20 @@ unsafe fn hid(ring: &mut CommandRing, device: &Endpoint0, next_trb: &mut usize) 
             }
         }
 
+        // SET_IDLE(0) for each interface, as Linux's usbhid sends; a device that
+        // does not implement it may stall, which is ignored.
+        for endpoint in &found[..count] {
+            let _ = control(
+                ring,
+                device,
+                next_trb,
+                0x21 | 0x0a << 8,
+                u32::from(endpoint.interface),
+                0,
+                false,
+            );
+        }
+
         // Queue every report buffer and start polling.
         for queue in &mut queues[..count] {
             for _ in 0..RING_TRBS - 2 {
@@ -891,28 +1027,85 @@ unsafe fn hid(ring: &mut CommandRing, device: &Endpoint0, next_trb: &mut usize) 
             );
         }
         serial("hid ready\r\n");
-        // HATOS: keep the controller running. `poll_hid` drains the reports from
-        // the kernel's input path instead of this boot probe waiting for them.
         let mut protocols = [0u8; 2];
         for (slot, endpoint) in protocols.iter_mut().zip(&found[..count]) {
             *slot = endpoint.protocol;
         }
-        *LIVE.0.get() = Some(LiveHid {
-            ring: *ring,
+        Some(HidDevice {
             slot: device.slot,
             queues,
             count,
             protocols,
-        });
+        })
     }
 }
 
 const TRB_TYPE_CONFIGURE_ENDPOINT: u32 = 12 << 10;
+const TRB_TYPE_DISABLE_SLOT: u32 = 10 << 10;
+/// PORTSC change bits (connect, enable, warm reset, over-current, reset, link
+/// state, config error): write 1 to clear.
+const PORT_CHANGES: u32 = 0x00fe_0000;
+const PORT_CONNECT_CHANGE: u32 = 1 << 17;
+const MAX_PORTS: usize = 16;
+/// Time a new connection must stay up before it is reset (USB 2.0 section 7.1.7.3).
+const DEBOUNCE_MS: i64 = 200;
+const SCAN_INTERVAL_MS: i64 = 50;
+/// Bring-up diagnostics on the console.
+const DIAGNOSE: bool = true;
 
-/// Running HID state of the one controller whose device reported boot-protocol
-/// keyboard or mouse interfaces. HATOS addition for the mini PC.
-struct LiveHid {
-    ring: CommandRing,
+/// Device contexts, endpoint 0 ring and HID rings of one root port, allocated
+/// once and reused each time a device connects there.
+#[derive(Clone, Copy)]
+struct Memory {
+    input: usize,
+    output: usize,
+    transfers: usize,
+    buffer: usize,
+    rings: usize,
+    buffers: usize,
+}
+
+impl Memory {
+    const SIZES: [usize; 6] = [
+        34 * 64,
+        32 * 64,
+        CONTROL_TRBS * 16,
+        256,
+        2 * RING_TRBS * 16,
+        2 * RING_TRBS * 64,
+    ];
+
+    fn new() -> Option<Self> {
+        Some(Self {
+            input: dma(Self::SIZES[0], 64)?,
+            output: dma(Self::SIZES[1], 64)?,
+            transfers: dma(Self::SIZES[2], 64)?,
+            buffer: dma(Self::SIZES[3], 64)?,
+            rings: dma(Self::SIZES[4], 64)?,
+            buffers: dma(Self::SIZES[5], 64)?,
+        })
+    }
+
+    fn clear(&self) {
+        let parts = [
+            self.input,
+            self.output,
+            self.transfers,
+            self.buffer,
+            self.rings,
+            self.buffers,
+        ];
+        for (start, size) in parts.into_iter().zip(Self::SIZES) {
+            // SAFETY: `new` allocated `size` bytes at `start`, and the slot that
+            // used them has been disabled.
+            unsafe { core::ptr::write_bytes(start as *mut u8, 0, size) };
+        }
+    }
+}
+
+/// A running boot-protocol HID device.
+#[derive(Clone, Copy)]
+struct HidDevice {
     slot: u32,
     queues: [InterruptRing; 2],
     count: usize,
@@ -920,74 +1113,270 @@ struct LiveHid {
     protocols: [u8; 2],
 }
 
-struct Live(core::cell::UnsafeCell<Option<LiveHid>>);
-
-// SAFETY: Boot and the synchronous syscall dispatcher use one vCPU.
-unsafe impl Sync for Live {}
-
-static LIVE: Live = Live(core::cell::UnsafeCell::new(None));
-
-/// Whether a running HID device provides boot-protocol `protocol` reports
-/// (1 keyboard, 2 mouse).
-pub(super) fn hid_has(protocol: u8) -> bool {
-    // SAFETY: One vCPU; probing finished before userspace runs.
-    unsafe { (*LIVE.0.get()).as_ref() }
-        .is_some_and(|live| live.protocols[..live.count].contains(&protocol))
+/// A running controller: its rings and the HID device on each root port.
+/// HATOS addition for the mini PC.
+struct Controller {
+    base: usize,
+    operational: usize,
+    dcbaa: usize,
+    ports: usize,
+    ring: CommandRing,
+    devices: [Option<HidDevice>; MAX_PORTS],
+    memory: [Option<Memory>; MAX_PORTS],
+    /// Monotonic millisecond time at which a newly connected port is enumerated
+    /// (0: nothing pending).
+    due: [i64; MAX_PORTS],
+    /// When the ports were last scanned for changes.
+    scanned: i64,
 }
 
-/// Drains completed HID reports without waiting, passing each report's boot
-/// protocol and bytes to `sink`, and queues the buffer again.
-pub(super) fn poll_hid(sink: &mut dyn FnMut(u8, &[u8])) {
-    // SAFETY: One vCPU owns the live state and the controller's rings.
-    let Some(live) = (unsafe { (*LIVE.0.get()).as_mut() }) else {
-        return;
-    };
-    for _ in 0..16 {
-        // SAFETY: The rings belong to the running controller probed above.
+impl Controller {
+    /// Enables a slot for the device on `port` and sets it up. A device without
+    /// a boot-protocol HID interface gets its slot disabled again.
+    ///
+    /// # Safety
+    /// The controller must be running.
+    unsafe fn enumerate(&mut self, port: usize) -> [u32; 3] {
+        // SAFETY: Per the function contract.
         unsafe {
-            let ring = &mut live.ring;
-            let trb = ring.events + ring.dequeue * 16;
-            if read_volatile((trb + 12) as *const u32) & TRB_CYCLE != ring.cycle {
-                return;
-            }
-            let parameter = read_volatile(trb as *const u64);
-            let status = read_volatile((trb + 8) as *const u32);
-            let control = read_volatile((trb + 12) as *const u32);
-            ring.dequeue += 1;
-            if ring.dequeue == RING_TRBS {
-                ring.dequeue = 0;
-                ring.cycle ^= 1;
-            }
-            write_volatile(
-                ring.erdp as *mut u64,
-                (ring.events + ring.dequeue * 16) as u64 | 8,
-            );
-            if control >> 10 & 0x3f != TRB_TYPE_TRANSFER_EVENT {
-                continue;
-            }
-            let dci = control >> 16 & 0x1f;
-            let count = live.count;
-            let Some(index) = live.queues[..count].iter().position(|queue| queue.dci == dci)
-            else {
-                continue;
+            let Some((status, control)) = self.ring.submit(0, TRB_TYPE_ENABLE_SLOT) else {
+                return [3, 0, 0];
             };
-            let queue = &mut live.queues[index];
-            // Completion code 1 is success and 13 a short packet.
-            if matches!(status >> 24, 1 | 13) {
-                let length = queue
-                    .max_packet
-                    .saturating_sub((status & 0xff_ffff) as usize)
-                    .min(8);
-                let slot = (parameter as usize).wrapping_sub(queue.base) / 16;
-                let buffer = queue.buffers + slot.min(RING_TRBS - 2) * 64;
-                let mut report = [0u8; 8];
-                for (offset, byte) in report[..length].iter_mut().enumerate() {
-                    *byte = read_volatile((buffer + offset) as *const u8);
-                }
-                sink(live.protocols[index], &report[..length]);
+            if status >> 24 != 1 {
+                return [4, status >> 24, 0];
             }
-            queue.queue();
-            write_volatile((ring.doorbells + live.slot as usize * 4) as *mut u32, queue.dci);
+            let slot = control >> 24;
+            let memory = match self.memory[port] {
+                Some(memory) => {
+                    memory.clear();
+                    memory
+                }
+                None => {
+                    let Some(memory) = Memory::new() else {
+                        return [12, 0, 0];
+                    };
+                    self.memory[port] = Some(memory);
+                    memory
+                }
+            };
+            let (result, hid_device) = describe_device(
+                self.base,
+                self.operational,
+                &mut self.ring,
+                self.dcbaa,
+                slot,
+                port,
+                &memory,
+            );
+            self.devices[port] = hid_device;
+            if hid_device.is_none() {
+                self.release(slot);
+            }
+            result
+        }
+    }
+
+    /// Disables `slot` and removes its device context.
+    ///
+    /// # Safety
+    /// The controller must be running.
+    unsafe fn release(&mut self, slot: u32) {
+        // SAFETY: Per the function contract; `slot` indexes the 256-entry DCBAA.
+        unsafe {
+            let _ = self.ring.submit(0, TRB_TYPE_DISABLE_SLOT | slot << 24);
+            write_volatile((self.dcbaa + slot as usize * 8) as *mut u64, 0);
+        }
+    }
+
+    /// Handles connects and disconnects on the root ports.
+    ///
+    /// # Safety
+    /// The controller must be running.
+    unsafe fn scan_ports(&mut self, now: i64) {
+        if now - self.scanned < SCAN_INTERVAL_MS {
+            return;
+        }
+        self.scanned = now;
+        // Bring-up diagnostic: controller, port and endpoint state every 5 s.
+        static DUMPED: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+        if DIAGNOSE
+            && now / 5000 != DUMPED.swap(now / 5000, core::sync::atomic::Ordering::Relaxed)
+        {
+            // SAFETY: Per the function contract.
+            unsafe { self.dump() };
+        }
+        for port in 0..self.ports {
+            // SAFETY: Per the function contract; the port index is in range.
+            unsafe {
+                let portsc = reg(self.operational, 0x400 + port * 16);
+                let value = read_volatile(portsc);
+                if value & PORT_CONNECT_CHANGE != 0 {
+                    write_volatile(portsc, value & PORT_PRESERVE | PORT_POWER | PORT_CHANGES);
+                    if let Some(device) = self.devices[port].take() {
+                        serial("xhci: HID device removed\r\n");
+                        self.release(device.slot);
+                    }
+                    self.due[port] = if value & PORT_CONNECTED != 0 {
+                        now + DEBOUNCE_MS
+                    } else {
+                        0
+                    };
+                } else if self.due[port] != 0 && now >= self.due[port] {
+                    self.due[port] = 0;
+                    if value & PORT_CONNECTED != 0 {
+                        let result = self.enumerate(port);
+                        serial("xhci: port ");
+                        serial_hex(port as u64);
+                        serial(" connected dev=");
+                        for word in result {
+                            serial_hex(u64::from(word));
+                            serial(" ");
+                        }
+                        serial("\r\n");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Prints USBSTS, each connected port's PORTSC and each HID endpoint's state
+    /// (1 running, 2 halted, 3 stopped, 4 error) and dequeue pointer.
+    ///
+    /// # Safety
+    /// The controller must be running.
+    unsafe fn dump(&self) {
+        // SAFETY: Per the function contract.
+        unsafe {
+            serial("xhci: sts=");
+            serial_hex(u64::from(read_volatile(reg(self.operational, 4))));
+            for port in 0..self.ports {
+                let value = read_volatile(reg(self.operational, 0x400 + port * 16));
+                if value & PORT_CONNECTED == 0 {
+                    continue;
+                }
+                serial(" p");
+                serial_hex(port as u64);
+                serial("=");
+                serial_hex(u64::from(value));
+                let (Some(device), Some(memory)) = (&self.devices[port], &self.memory[port])
+                else {
+                    continue;
+                };
+                let size = if read_volatile(reg(self.base, 0x10)) & 4 != 0 { 64 } else { 32 };
+                for queue in &device.queues[..device.count] {
+                    let context = memory.output + queue.dci as usize * size;
+                    serial(" ep");
+                    serial_hex(u64::from(read_volatile(context as *const u32) & 7));
+                    serial(":");
+                    serial_hex(read_volatile((context + 8) as *const u64));
+                }
+            }
+            serial("\r\n");
+        }
+    }
+
+    /// Drains completed HID reports without waiting.
+    ///
+    /// # Safety
+    /// The controller must be running.
+    unsafe fn drain(&mut self, sink: &mut dyn FnMut(u8, &[u8])) {
+        for _ in 0..16 {
+            // SAFETY: The rings belong to this running controller.
+            unsafe {
+                let ring = &mut self.ring;
+                let trb = ring.events + ring.dequeue * 16;
+                if read_volatile((trb + 12) as *const u32) & TRB_CYCLE != ring.cycle {
+                    return;
+                }
+                let parameter = read_volatile(trb as *const u64);
+                let status = read_volatile((trb + 8) as *const u32);
+                let control = read_volatile((trb + 12) as *const u32);
+                ring.dequeue += 1;
+                if ring.dequeue == RING_TRBS {
+                    ring.dequeue = 0;
+                    ring.cycle ^= 1;
+                }
+                write_volatile(
+                    ring.erdp as *mut u64,
+                    (ring.events + ring.dequeue * 16) as u64 | 8,
+                );
+                if control >> 10 & 0x3f != TRB_TYPE_TRANSFER_EVENT {
+                    continue;
+                }
+                let (slot, dci) = (control >> 24, control >> 16 & 0x1f);
+                let Some(device) = self
+                    .devices
+                    .iter_mut()
+                    .flatten()
+                    .find(|device| device.slot == slot)
+                else {
+                    continue;
+                };
+                let count = device.count;
+                let Some(index) = device.queues[..count]
+                    .iter()
+                    .position(|queue| queue.dci == dci)
+                else {
+                    continue;
+                };
+                let protocol = device.protocols[index];
+                let queue = &mut device.queues[index];
+                // Completion code 1 is success and 13 a short packet.
+                if matches!(status >> 24, 1 | 13) {
+                    let length = queue
+                        .max_packet
+                        .saturating_sub((status & 0xff_ffff) as usize)
+                        .min(8);
+                    let entry = (parameter as usize).wrapping_sub(queue.base) / 16;
+                    let buffer = queue.buffers + entry.min(RING_TRBS - 2) * 64;
+                    let mut report = [0u8; 8];
+                    for (offset, byte) in report[..length].iter_mut().enumerate() {
+                        *byte = read_volatile((buffer + offset) as *const u8);
+                    }
+                    sink(protocol, &report[..length]);
+                } else {
+                    // A failed transfer (the device went away, or the endpoint
+                    // halted) is not queued again; a reconnect starts over.
+                    serial("xhci: transfer failed code=");
+                    serial_hex(u64::from(status >> 24));
+                    serial(" dci=");
+                    serial_hex(u64::from(dci));
+                    serial("\r\n");
+                    continue;
+                }
+                queue.queue();
+                write_volatile((ring.doorbells + slot as usize * 4) as *mut u32, dci);
+            }
+        }
+    }
+}
+
+struct Controllers(core::cell::UnsafeCell<[Option<Controller>; 4]>);
+
+// SAFETY: Boot and the synchronous syscall dispatcher use one vCPU.
+unsafe impl Sync for Controllers {}
+
+static CONTROLLERS: Controllers =
+    Controllers(core::cell::UnsafeCell::new([None, None, None, None]));
+
+/// Whether any controller is running, so a USB keyboard or mouse can supply
+/// input now or after it connects.
+pub(super) fn live() -> bool {
+    // SAFETY: One vCPU; probing finished before userspace runs.
+    unsafe { (*CONTROLLERS.0.get()).iter().any(Option::is_some) }
+}
+
+/// Passes each completed HID report's boot protocol (1 keyboard, 2 mouse) and
+/// bytes to `sink`, and enumerates devices that connected since the last call.
+pub(super) fn poll_hid(sink: &mut dyn FnMut(u8, &[u8])) {
+    let now = super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC)
+        .map_or(0, |[seconds, nanoseconds]| seconds * 1000 + nanoseconds / 1_000_000);
+    // SAFETY: One vCPU owns the controllers and their rings.
+    for controller in unsafe { (*CONTROLLERS.0.get()).iter_mut().flatten() } {
+        // SAFETY: Stored controllers are running.
+        unsafe {
+            controller.drain(sink);
+            controller.scan_ports(now);
         }
     }
 }

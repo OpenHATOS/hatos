@@ -364,7 +364,26 @@ unsafe fn outb(port: u16, value: u8) {
     };
 }
 
+/// Whether a 16550 answers at COM1. The mini PC has none, and its floating bus
+/// reads as a UART that is always receiving and never ready to transmit.
+static COM1_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 fn serial_init() {
+    // SAFETY: A 16550's scratch register (offset 7) keeps what is written to it.
+    let present = unsafe {
+        let mut echoed = true;
+        for pattern in [0x5a_u8, 0xa5] {
+            outb(0x3ff, pattern);
+            let value: u8;
+            asm!("in al, dx", in("dx") 0x3ff_u16, out("al") value, options(nomem, nostack, preserves_flags));
+            echoed &= value == pattern;
+        }
+        echoed
+    };
+    COM1_PRESENT.store(present, core::sync::atomic::Ordering::Relaxed);
+    if !present {
+        return;
+    }
     // SAFETY: QEMU COM1 uses the standard 16550 I/O range.
     unsafe {
         outb(0x3f9, 0);
@@ -372,6 +391,22 @@ fn serial_init() {
         outb(0x3f8, 1);
         outb(0x3f9, 0);
         outb(0x3fb, 3);
+        // Drain stale receive bytes. The mini PC's COM1 reports data ready for
+        // ever, so a port that never empties is not a usable console.
+        let mut stuck = true;
+        for _ in 0..256 {
+            let status: u8;
+            asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
+            if status & 1 == 0 {
+                stuck = false;
+                break;
+            }
+            let _discard: u8;
+            asm!("in al, dx", in("dx") 0x3f8_u16, out("al") _discard, options(nomem, nostack, preserves_flags));
+        }
+        if stuck {
+            COM1_PRESENT.store(false, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -380,42 +415,51 @@ fn serial(value: &str) {
 }
 
 fn serial_bytes(value: &[u8]) {
+    let present = COM1_PRESENT.load(core::sync::atomic::Ordering::Relaxed);
     for &byte in value {
-        // SAFETY: QEMU COM1 line status and transmit registers.
-        unsafe {
-            let mut status: u8;
-            loop {
-                asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
-                if status & 0x20 != 0 {
-                    break;
+        if present {
+            // SAFETY: QEMU COM1 line status and transmit registers.
+            unsafe {
+                let mut status: u8;
+                loop {
+                    asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
+                    if status & 0x20 != 0 {
+                        break;
+                    }
                 }
+                outb(0x3f8, byte);
             }
-            outb(0x3f8, byte);
         }
         #[cfg(feature = "x86-hardware")]
         fb::put(byte);
     }
 }
 
-fn serial_input_ready() -> bool {
+/// COM1's line status, or 0 when there is no UART (see [`COM1_PRESENT`]).
+fn serial_line_status() -> u8 {
+    if !COM1_PRESENT.load(core::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
     let status: u8;
     // SAFETY: COM1 line status is safe to inspect without consuming input.
     unsafe {
         asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
     }
-    status & 1 != 0
+    status
+}
+
+fn serial_input_ready() -> bool {
+    serial_line_status() & 1 != 0
 }
 
 fn serial_read(output: &mut [u8]) -> usize {
     let mut count = 0;
     for slot in output {
-        let status: u8;
-        // SAFETY: These are the QEMU COM1 status and receive registers.
+        if !serial_input_ready() {
+            break;
+        }
+        // SAFETY: This is the QEMU COM1 receive register.
         unsafe {
-            asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
-            if status & 1 == 0 {
-                break;
-            }
             asm!("in al, dx", in("dx") 0x3f8_u16, out("al") *slot, options(nomem, nostack, preserves_flags));
         }
         count += 1;

@@ -19,7 +19,8 @@ OVMF = Path(os.environ.get("OVMF_DIR", "/usr/share/edk2/ovmf"))
 
 
 def run(*args, **kwargs):
-    subprocess.run(args, cwd=ROOT, check=True, **kwargs)
+    kwargs.setdefault("cwd", ROOT)
+    subprocess.run(args, check=True, **kwargs)
 
 
 def qemu_path(path):
@@ -113,6 +114,8 @@ def main():
             "-C", "panic=abort", "-C", "opt-level=2", "-D", "warnings", "-o", init,
             *(("--cfg", "hatos_desktop_memory") if desktop_memory else ()),
             *(("--cfg", "hatos_cosmic_memory") if cosmic_memory else ()),
+            # A real keyboard needs minutes, not seconds, to deliver the fixture's key.
+            *(("--cfg", "hatos_hardware_input") if os.environ.get("HATOS_X86_HARDWARE_INPUT_WAIT") == "1" else ()),
             "tests/x86-uefi-init.rs",
         )
         manifest = work / "initramfs.list"
@@ -145,11 +148,18 @@ def main():
             "HATOS_INITRAMFS_CPIO": str(archive),
         }
         run(
-            "cargo", "build", "--manifest-path", "kernel/Cargo.toml", "--locked",
+            "cargo", "build", "--manifest-path", str(ROOT / "kernel/Cargo.toml"), "--locked",
             "--release", "--target", "x86_64-unknown-uefi", "-p", "hatos-kernel",
             "--features", kernel_feature, "--bin", "hatos-kernel-x86", env=env,
+            # The mini PC's firmware loads images at their preferred base, which
+            # kernel/.cargo/config.toml sets; Cargo reads it from the working directory.
+            cwd=ROOT / ("kernel" if hardware else "."),
         )
         kernel = target / "x86_64-unknown-uefi/release/hatos-kernel-x86.efi"
+        export = os.environ.get("HATOS_X86_SMOKE_EFI_OUT")
+        if export:
+            # Keep the exact EFI the smoke test booted, e.g. to netboot it.
+            shutil.copyfile(kernel, export)
         disk = work / "esp.raw"
         with disk.open("wb") as handle:
             handle.truncate(64 << 20)
