@@ -74,6 +74,14 @@ def main():
         file(pcm_path, payload_file(pcm_plugin), "755")
         file("/usr/share/licenses/hatos-pcm/LICENSE", ROOT / "LICENSE-MIT")
 
+    notification_daemon = alpine / "usr/bin/hatos-cosmic-notifications"
+    if notification_daemon.is_file():
+        file("/usr/bin/hatos-cosmic-notifications", payload_file(notification_daemon), "755")
+        launcher = alpine / "usr/libexec/hatos-cosmic-notifications-launcher"
+        file("/usr/bin/cosmic-notifications", payload_file(launcher), "755")
+        file("/usr/share/licenses/hatos-cosmic-notifications/LICENSE",
+             ROOT / "config/licenses/hatos-cosmic-notifications.txt")
+
     for tree in (
         "/usr/share/X11/xkb", "/usr/share/X11/locale", "/usr/share/xkeyboard-config-2",
         "/usr/share/fonts", "/etc/fonts", "/usr/share/libinput",

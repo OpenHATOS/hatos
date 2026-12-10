@@ -26,6 +26,7 @@ class CosmicManifestTests(unittest.TestCase):
             license_file = root / "config/licenses/hatos-cosmic-store.txt"
             license_file.parent.mkdir()
             license_file.touch()
+            (license_file.parent / "hatos-cosmic-notifications.txt").touch()
             store_binary = root / "hatos-cosmic-store-probe"
             store_binary.touch()
             stage = root / "build/x86-cosmic/stage.test"
@@ -46,8 +47,11 @@ class CosmicManifestTests(unittest.TestCase):
             (alpine / "usr/bin/cosmic-applet-status-area").symlink_to("/usr/bin/cosmic-applets")
             files = {
                 "usr/share/cosmic/theme/v1/name": "example",
+                "usr/bin/hatos-cosmic-notifications": "adapted daemon",
+                "usr/libexec/hatos-cosmic-notifications-launcher": "launcher",
                 "usr/share/X11/locale/compose.dir": "en_US.UTF-8/Compose en_US.UTF-8\n",
                 "usr/share/X11/locale/en_US.UTF-8/Compose": "# fixture compose rules\n",
+                "usr/share/icons/hicolor/index.theme": "[Icon Theme]\n",
                 "usr/share/icons/example/index.theme": "[Icon Theme]\n",
                 "usr/share/applications/com.system76.CosmicSettings.desktop":
                     "[Desktop Entry]\nExec=cosmic-settings display\n",
@@ -96,6 +100,7 @@ class CosmicManifestTests(unittest.TestCase):
                     self.assertIn(f"file /{background} {source}", (stage / "guest.list").read_text())
                     self.assertEqual(f"/{wallpaper}" in entries, proof)
                     self.assertIn("/usr/share/icons/example/index.theme", entries)
+                    self.assertIn("/usr/share/icons/hicolor/index.theme", entries)
                     self.assertIn("/usr/share/X11/locale/compose.dir", entries)
                     self.assertIn("/usr/share/X11/locale/en_US.UTF-8/Compose", entries)
                     self.assertIn("/usr/bin/pop-launcher", entries)
@@ -105,6 +110,13 @@ class CosmicManifestTests(unittest.TestCase):
                     self.assertIn("/usr/bin/cosmic-files", entries)
                     self.assertIn("/usr/bin/git", entries)
                     self.assertIn("/usr/bin/notify-send", entries)
+                    self.assertIn("/usr/bin/hatos-cosmic-notifications", entries)
+                    self.assertIn("/usr/share/licenses/hatos-cosmic-notifications/LICENSE", entries)
+                    self.assertIn(
+                        f"file /usr/bin/cosmic-notifications {alpine}/usr/libexec/"
+                        "hatos-cosmic-notifications-launcher",
+                        (stage / "guest.list").read_text(),
+                    )
                     self.assertIn("/usr/lib/libnotify.so.4", entries)
                     self.assertIn("/usr/bin/cosmic-term", entries)
                     self.assertIn("/usr/bin/cosmic-player", entries)

@@ -372,7 +372,11 @@ used by Files to identify documents and select an application. COSMIC Text
 Editor’s Git management uses the Alpine Git executable for local operations.
 The image includes the main executable and its runtime libraries.
 In a COSMIC Terminal session, run `notify-send "HATOS notification"` to
-send a desktop notification over the session bus.
+send a desktop notification over the session bus. The image builds a
+HATOS adaptation of System76 COSMIC Notifications Epoch 1.0.15 with a
+longer panel handshake on the single-vCPU VM. The notification center
+retains messages after the popup closes. The payload includes the hicolor
+icon theme index for applet and desktop icon lookup.
 COSMIC startup provisions
 `/home/cosmic` with guest UID and GID 1001. The data-enabled image is
 `boot-data.efi`. Hat Rack’s CLI is included in the base guest payload.

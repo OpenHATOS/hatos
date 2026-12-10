@@ -185,7 +185,9 @@ payload, including Compose tables for the en_US.UTF-8 greeter and session.
 The image bundles COSMIC Files, Terminal, Text Editor, and Player, with the
 shared MIME database, COSMIC desktop associations, and Alpine Git for
 Text Editor’s local project tools. The guest includes `notify-send` for
-checking notifications from a COSMIC session.
+checking notifications from a COSMIC session. The image uses a HATOS
+adaptation of System76 COSMIC Notifications Epoch 1.0.15 for the
+notification center on the VM.
 The [optional HATOS COSMIC Store probe](docs/kernel-build.md#cosmic-login-and-editor-vm)
 is based on System76 COSMIC Store and uses signed offline Hat Rack catalogs.
 Native x86 userspace supports alternate signal stacks and can use
@@ -688,6 +690,10 @@ upstream.
   `hatos-russh` is based on russh 0.65.4 but modified (Apache-2.0)
 - [FFF](https://github.com/dmtrKovalenko/fff) by Dmitriy Kovalenko and contributors:
   `hatos-ff-search` is based on `fff-search` 0.11.1-nightly.f9760ac but modified (MIT)
+- [System76 COSMIC Notifications](https://github.com/pop-os/cosmic-notifications)
+  Epoch 1.0.15 (GPLv3), adapted as HATOS COSMIC Notifications. The
+  [downstream changes](config/cosmic-vm/notifications/HATOS-CHANGES.md)
+  describe the longer startup handshake.
 - [gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`) by Sebastian Thiel and contributors:
   pure Rust Git used by `hff` and `hgit` (MIT OR Apache-2.0), unmodified
 - [ureq](https://github.com/algesten/ureq), [rustls](https://github.com/rustls/rustls), and [rustls-rustcrypto](https://github.com/RustCrypto/rustls-rustcrypto): unmodified pure Rust HTTP and TLS dependencies (MIT OR Apache-2.0; rustls also ISC)
