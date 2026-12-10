@@ -4,11 +4,7 @@
     reason = "copies across validated userspace address ranges"
 )]
 
-use alloc::{
-    alloc::Layout,
-    collections::BTreeMap,
-    rc::Rc,
-};
+use alloc::{alloc::Layout, collections::BTreeMap, rc::Rc};
 use core::{
     ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -596,11 +592,7 @@ fn plane(address: u64) -> Result<(), i64> {
         write(u64_at(&args, 24), &formats)?;
     }
     let framebuffer = ACTIVE_FB.load(Ordering::Relaxed);
-    let crtc = if display::scanout_enabled() {
-        CRTC
-    } else {
-        0
-    };
+    let crtc = if display::scanout_enabled() { CRTC } else { 0 };
     fields(&mut args[4..24], &[crtc, framebuffer, 1, 0, 2]);
     write(address, &args)
 }

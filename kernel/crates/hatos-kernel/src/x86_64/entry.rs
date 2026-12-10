@@ -217,7 +217,9 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             }
             let stack: u64;
             // SAFETY: Reading RSP has no side effects.
-            unsafe { asm!("mov {}, rsp", out(reg) stack, options(nomem, nostack, preserves_flags)) };
+            unsafe {
+                asm!("mov {}, rsp", out(reg) stack, options(nomem, nostack, preserves_flags))
+            };
             // SAFETY: The map is final, the kernel's page tables are active and
             // the page-fault handler is installed. The pool leaves out the
             // range holding the firmware stack this function still runs on.

@@ -66,13 +66,7 @@ fn pool() -> &'static mut Pool {
 /// # Safety
 /// `map` must be the final UEFI memory map, boot services must have exited, and
 /// `root` must be the active PML4 whose identity map covers `limit`.
-pub(super) unsafe fn init(
-    map: &[u8],
-    entry_size: usize,
-    limit: u64,
-    stack: u64,
-    root: *mut u64,
-) {
+pub(super) unsafe fn init(map: &[u8], entry_size: usize, limit: u64, stack: u64, root: *mut u64) {
     let pool = pool();
     pool.root = root;
     for descriptor in map.chunks_exact(entry_size) {
@@ -85,7 +79,9 @@ pub(super) unsafe fn init(
             continue;
         }
         let start = field(8).max(1 << 20);
-        let end = field(8).saturating_add(field(24).saturating_mul(PAGE as u64)).min(limit);
+        let end = field(8)
+            .saturating_add(field(24).saturating_mul(PAGE as u64))
+            .min(limit);
         if start >= end || (start..end).contains(&stack) || pool.count == MAX_REGIONS {
             continue;
         }

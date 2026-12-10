@@ -50,7 +50,9 @@ pub(super) unsafe fn write_combine(framebuffer: Framebuffer, root: *mut u64) {
         let last = (framebuffer.base + u64::from(framebuffer.length) - 1) >> 21;
         for page in first..=last {
             let directory = root.add((2 + (page >> 9) as usize) * 512);
-            directory.add((page & 511) as usize).write(page << 21 | 0x83 | 0x08);
+            directory
+                .add((page & 511) as usize)
+                .write(page << 21 | 0x83 | 0x08);
         }
         core::arch::asm!("mov {scratch}, cr3", "mov cr3, {scratch}", scratch = out(reg) _, options(nostack));
     }

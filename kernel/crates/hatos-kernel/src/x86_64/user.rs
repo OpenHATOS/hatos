@@ -336,9 +336,11 @@ pub(super) unsafe fn map(root: *mut u64) {
         for page in 0..PAGE_COUNT {
             let flags = rights.add(page).read();
             if flags != 0 {
-                pages
-                    .add(page)
-                    .write(user_entry(&mut walker, backing.add(page * PAGE_SIZE), flags));
+                pages.add(page).write(user_entry(
+                    &mut walker,
+                    backing.add(page * PAGE_SIZE),
+                    flags,
+                ));
             }
         }
     }
@@ -1073,8 +1075,7 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
                 // child's once any stale frame is released.
                 match walker.lookup(source.add(offset)) {
                     // A shared file page stays shared with the child.
-                    Some((physical, true))
-                        if super::lazy::alias(target.add(offset), physical) => {}
+                    Some((physical, true)) if super::lazy::alias(target.add(offset), physical) => {}
                     Some(_) => {
                         copy_nonoverlapping(source.add(offset), target.add(offset), PAGE_SIZE);
                     }
@@ -1887,8 +1888,8 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
                 && file_offset.is_multiple_of(PAGE_SIZE)
                 && bytes.as_ptr().addr().is_multiple_of(PAGE_SIZE)
             {
-                let whole = bytes.len().saturating_sub(file_offset).min(size) / PAGE_SIZE
-                    * PAGE_SIZE;
+                let whole =
+                    bytes.len().saturating_sub(file_offset).min(size) / PAGE_SIZE * PAGE_SIZE;
                 while shared < whole
                     && super::lazy::alias(
                         start.add(shared),
@@ -1981,11 +1982,7 @@ fn brk(address: u64) -> i64 {
             if flags != 0 {
                 zero_backing(backing.add(offset), PAGE_SIZE);
             }
-            let entry = user_entry(
-                &mut super::lazy::Walker::new(),
-                backing.add(offset),
-                flags,
-            );
+            let entry = user_entry(&mut super::lazy::Walker::new(), backing.add(offset), flags);
             rights.add(page).write(flags);
             USER_PAGES.add(page).write(entry);
             asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
@@ -4730,7 +4727,9 @@ extern "sysv64" fn page_fault_handler(address: u64, code: u64, pc: u64) {
                 USER_PAGES.add(page).write(physical | flags);
                 return;
             }
-            if allowed && write && flags & WRITE != 0
+            if allowed
+                && write
+                && flags & WRITE != 0
                 && super::lazy::copy_on_write(backing as usize)
             {
                 USER_PAGES

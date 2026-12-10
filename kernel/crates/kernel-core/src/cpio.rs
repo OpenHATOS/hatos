@@ -161,6 +161,14 @@ fn parse_hex_u32(slice: &[u8]) -> Result<u32, CpioError> {
     Ok(value)
 }
 
+/// Returns the offset of the first nonzero word at or after `offset`.
+fn skip_padding(bytes: &[u8], mut offset: usize) -> usize {
+    while bytes.get(offset..offset + 4) == Some(&[0; 4]) {
+        offset += 4;
+    }
+    offset
+}
+
 impl<'a> Iterator for CpioIter<'a> {
     type Item = Result<CpioEntry<'a>, CpioError>;
 
@@ -170,13 +178,7 @@ impl<'a> Iterator for CpioIter<'a> {
         }
         // Zero words between entries are padding (Linux accepts them too). The
         // HATOS packer uses them to start file data on a page boundary.
-        while self.bytes.get(self.offset..self.offset + 4) == Some(&[0; 4]) {
-            self.offset += 4;
-        }
-        if self.offset >= self.bytes.len() {
-            self.done = true;
-            return Some(Err(CpioError::Truncated));
-        }
+        self.offset = skip_padding(self.bytes, self.offset);
         let Some(header) = self.bytes.get(self.offset..self.offset + HEADER_LEN) else {
             self.done = true;
             return Some(Err(CpioError::Truncated));
@@ -356,6 +358,25 @@ mod tests {
     }
 
     #[test]
+    fn zero_words_between_entries_are_padding() {
+        let mut bytes = Vec::new();
+        push_entry(&mut bytes, "init", 0o100_755, b"test");
+        bytes.extend_from_slice(&[0; 4096]);
+        push_entry(&mut bytes, "etc", 0o040_755, &[]);
+        push_entry(&mut bytes, TRAILER_NAME, 0, &[]);
+        assert_eq!(validate(&bytes), Ok(()));
+        let mut fs = crate::vfs::MemFs::new(1, 0, None);
+        crate::vfs::MemFs::unpack_cpio_strict(&mut fs, &bytes).unwrap();
+        assert!(fs.lookup("/init").is_ok() && fs.lookup("/etc").is_ok());
+
+        // Padding that runs to the end of the archive hides the trailer.
+        let mut cut = Vec::new();
+        push_entry(&mut cut, "init", 0o100_755, b"test");
+        cut.extend_from_slice(&[0; 64]);
+        assert_eq!(validate(&cut), Err(CpioError::Truncated));
+    }
+
+    #[test]
     fn validation_requires_complete_archive_and_trailer() {
         let mut bytes = Vec::new();
         push_entry(&mut bytes, "init", 0o100_755, b"test");
@@ -470,7 +491,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_magic() {
-        let bad = [0u8; HEADER_LEN];
+        let bad = [b'x'; HEADER_LEN];
         assert_eq!(iter(&bad).next(), Some(Err(CpioError::BadMagic)));
     }
 

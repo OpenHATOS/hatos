@@ -38,11 +38,11 @@ const EXTENDED_KEYS: [(u8, u16); 18] = [
 ];
 /// Linux key codes for USB HID keyboard usages 4 to 0x65 (HATOS: USB input).
 const USB_KEYS: [u8; 98] = [
-    30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17,
-    45, 21, 44, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 28, 1, 14, 15, 57, 12, 13, 26, 27, 43, 43, 39, 40,
-    41, 51, 52, 53, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 99, 70, 0, 110, 102, 104,
-    111, 107, 109, 106, 105, 108, 103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71, 72, 73,
-    82, 83, 86, 127,
+    30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45,
+    21, 44, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 28, 1, 14, 15, 57, 12, 13, 26, 27, 43, 43, 39, 40, 41,
+    51, 52, 53, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 99, 70, 0, 110, 102, 104, 111,
+    107, 109, 106, 105, 108, 103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71, 72, 73, 82,
+    83, 86, 127,
 ];
 /// Modifier bit to Linux key code in a boot keyboard report's first byte.
 const USB_MODIFIERS: [u8; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
@@ -399,7 +399,12 @@ impl Keyboard {
             if core::mem::replace(&mut self.down[usize::from(code)], down) != down {
                 enqueue(
                     &mut self.queue,
-                    &[InputEvent::new(timestamp, ev_type::EV_KEY, code, i32::from(down))],
+                    &[InputEvent::new(
+                        timestamp,
+                        ev_type::EV_KEY,
+                        code,
+                        i32::from(down),
+                    )],
                     timestamp,
                 );
             }
@@ -409,7 +414,10 @@ impl Keyboard {
 
 /// Whether the keyboard's capability bitmap advertises this key code.
 fn key_supported(code: u8) -> bool {
-    standard_key(code) || EXTENDED_KEYS.iter().any(|&(_, extended)| extended == u16::from(code))
+    standard_key(code)
+        || EXTENDED_KEYS
+            .iter()
+            .any(|&(_, extended)| extended == u16::from(code))
 }
 
 impl Pointer {
@@ -424,7 +432,10 @@ impl Pointer {
         let timestamp = timestamp();
         let mut events = [InputEvent::default(); 5];
         let mut count = 0;
-        for (axis, value) in [(0, i32::from(report[1] as i8)), (1, i32::from(report[2] as i8))] {
+        for (axis, value) in [
+            (0, i32::from(report[1] as i8)),
+            (1, i32::from(report[2] as i8)),
+        ] {
             if value != 0 {
                 events[count] = InputEvent::new(timestamp, ev_type::EV_REL, axis, value);
                 count += 1;
@@ -434,8 +445,12 @@ impl Pointer {
         for (bit, code) in BUTTON_CODES.into_iter().enumerate() {
             let mask = 1 << bit;
             if (self.buttons ^ buttons) & mask != 0 {
-                events[count] =
-                    InputEvent::new(timestamp, ev_type::EV_KEY, code, i32::from(buttons & mask != 0));
+                events[count] = InputEvent::new(
+                    timestamp,
+                    ev_type::EV_KEY,
+                    code,
+                    i32::from(buttons & mask != 0),
+                );
                 count += 1;
             }
         }

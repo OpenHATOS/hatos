@@ -444,7 +444,18 @@ unsafe fn describe_device(
 ) -> ([u32; 3], Option<HidDevice>) {
     let mut hid_device = None;
     // SAFETY: Per the function contract. Context layouts follow xHCI 1.1 section 6.
-    let result = unsafe { describe(base, operational, ring, dcbaa, slot, port, memory, &mut hid_device) };
+    let result = unsafe {
+        describe(
+            base,
+            operational,
+            ring,
+            dcbaa,
+            slot,
+            port,
+            memory,
+            &mut hid_device,
+        )
+    };
     (result, hid_device)
 }
 
@@ -824,7 +835,6 @@ impl InterruptRing {
     }
 }
 
-
 /// Configures the device's boot-protocol HID interfaces and queues their report
 /// buffers. Returns the running state, or `None` if the device has no such
 /// interface or a step failed.
@@ -1197,8 +1207,7 @@ impl Controller {
         self.scanned = now;
         // Bring-up diagnostic: controller, port and endpoint state every 5 s.
         static DUMPED: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
-        if DIAGNOSE
-            && now / 5000 != DUMPED.swap(now / 5000, core::sync::atomic::Ordering::Relaxed)
+        if DIAGNOSE && now / 5000 != DUMPED.swap(now / 5000, core::sync::atomic::Ordering::Relaxed)
         {
             // SAFETY: Per the function contract.
             unsafe { self.dump() };
@@ -1256,11 +1265,14 @@ impl Controller {
                 serial_hex(port as u64);
                 serial("=");
                 serial_hex(u64::from(value));
-                let (Some(device), Some(memory)) = (&self.devices[port], &self.memory[port])
-                else {
+                let (Some(device), Some(memory)) = (&self.devices[port], &self.memory[port]) else {
                     continue;
                 };
-                let size = if read_volatile(reg(self.base, 0x10)) & 4 != 0 { 64 } else { 32 };
+                let size = if read_volatile(reg(self.base, 0x10)) & 4 != 0 {
+                    64
+                } else {
+                    32
+                };
                 for queue in &device.queues[..device.count] {
                     let context = memory.output + queue.dci as usize * size;
                     serial(" ep");
@@ -1368,7 +1380,9 @@ pub(super) fn live() -> bool {
 /// bytes to `sink`, and enumerates devices that connected since the last call.
 pub(super) fn poll_hid(sink: &mut dyn FnMut(u8, &[u8])) {
     let now = super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC)
-        .map_or(0, |[seconds, nanoseconds]| seconds * 1000 + nanoseconds / 1_000_000);
+        .map_or(0, |[seconds, nanoseconds]| {
+            seconds * 1000 + nanoseconds / 1_000_000
+        });
     // SAFETY: One vCPU owns the controllers and their rings.
     for controller in unsafe { (*CONTROLLERS.0.get()).iter_mut().flatten() } {
         // SAFETY: Stored controllers are running.
