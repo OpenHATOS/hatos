@@ -25,7 +25,7 @@ def run(*args, **options):
     subprocess.run(args, check=True, **options)
 
 
-def seed_packages(directory, disk, ui):
+def seed_packages(directory, disk, ui, base_fallback):
     payload = directory / "payload"
     payload.mkdir()
     wayland = []
@@ -44,14 +44,14 @@ def seed_packages(directory, disk, ui):
             "not_before_unix": 1_000_000_000,
         }))
         packages = []
-        for revision in (1, 2):
+        for revision in range(1, 4 if base_fallback else 3):
             version = f"{revision}.0.0"
             run("rustc", "--target", TARGET, "--crate-name", "rack_fixture", "-O",
                 "-o", payload / "rack-fixture", "-", input=f'fn main() {{ println!("{version}"); }}',
                 text=True)
             package = directory / f"fixture-{revision}.tar.gz"
             run("python3", "scripts/rack-pack.py", "--id", "rack-fixture",
-                "--version", version, "--base-min", "1", "--base-max", "1",
+                "--version", version, "--base-min", "2" if revision == 3 else "1", "--base-max", "2",
                 "--licenses", "MIT", "--source-revision", "smoke",
                 "--cli", "rack-fixture", "rack-fixture", *wayland, "--payload", payload, "--output", package)
             packages.append(package)
@@ -63,7 +63,7 @@ def seed_packages(directory, disk, ui):
     run("debugfs", "-w", "-R", "write trust.json /trust.json", disk, cwd=directory)
 
 
-def build_guest(directory):
+def build_guest(directory, base_api):
     guest_target = OUTPUT / "guest-target"
     run("cargo", "build", "--locked", "--release", "--target", TARGET, "-p", "hatos-rack",
         env={**os.environ, "CARGO_TARGET_DIR": str(guest_target)})
@@ -80,7 +80,7 @@ def build_guest(directory):
         f"file /bin/rack {rack} 755 0 0\n"
         "dir /etc 755 0 0\n"
         "dir /etc/hatos 755 0 0\n"
-        f"file /etc/hatos/app-api {ROOT / 'config/app-api'} 644 0 0\n"
+        f"file /etc/hatos/app-api {base_api} 644 0 0\n"
         f"file /etc/hatos/x86-cmdline {cmdline} 644 0 0\n"
         "slink /root home/root 777 0 0\n"
     )
@@ -173,15 +173,29 @@ def check_full_disk(desktop, directory, kernel, disk):
     check_boot(desktop, directory, "full-disk-reboot", kernel, nearly_full, "RACK NATIVE REBOOT PASS")
 
 
+def check_base_fallback(desktop, directory, old_kernel, disk):
+    newer = directory / "newer-base"
+    newer.mkdir()
+    api = newer / "app-api"
+    api.write_text("2\n")
+    new_kernel = build_guest(newer, api)
+    shared_disk = newer / "shared.ext4"
+    shutil.copyfile(disk, shared_disk)
+    check_boot(desktop, directory, "base-new", new_kernel, shared_disk, "RACK NATIVE NEW BASE PASS")
+    check_boot(desktop, directory, "base-fallback", old_kernel, shared_disk, "RACK NATIVE BASE FALLBACK PASS")
+    check_boot(desktop, directory, "base-restored", new_kernel, shared_disk, "RACK NATIVE BASE RESTORED PASS")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gui", action="store_true", help="Also launch the fixture in the stock native desktop")
     parser.add_argument("--full-disk", action="store_true", help="Also verify refusal and retry on a nearly full clone")
+    parser.add_argument("--base-fallback", action="store_true", help="Boot with newer and older base API declarations")
     args = parser.parse_args()
     OUTPUT.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="run-", dir=OUTPUT))
     print(f"VM artifacts: {directory}", flush=True)
-    kernel = build_guest(directory)
+    kernel = build_guest(directory, ROOT / "config/app-api")
     disk = directory / "data.ext4"
     run("cargo", "run", "--locked", "--release", "-p", "hatos-image", "--", "build-volume",
         "--data-layout", "config/data-layout", "--out", disk)
@@ -199,11 +213,13 @@ def main():
         with (linux_build / "build.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
             shutil.copy2(linux_build / "guest-target" / TARGET / "release/hatos-ui", ui)
-    seed_packages(directory, disk, ui)
+    seed_packages(directory, disk, ui, args.base_fallback)
     check_boot(desktop, directory, "first", kernel, disk, "RACK NATIVE FIRST BOOT PASS")
     check_boot(desktop, directory, "reboot", kernel, disk, "RACK NATIVE REBOOT PASS")
     if args.full_disk:
         check_full_disk(desktop, directory, kernel, disk)
+    if args.base_fallback:
+        check_base_fallback(desktop, directory, kernel, disk)
     if args.gui:
         # The second CLI boot rolled back the removal and left v2 active.
         with (directory / "fixture-2.tar.gz").open("rb") as package:

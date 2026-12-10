@@ -440,6 +440,12 @@ logs and any captured frames under `build/rack-x86-native/`. Add
 `--full-disk` to check that Rack refuses a transaction on a nearly full copy,
 retains the active generation, and succeeds after reclaiming space. The
 recipe boots the copy again to verify the restored package and user data.
+Add `--base-fallback` to boot a separate copy under API 2, API 1, and API 2
+again. It checks that the older base runs the retained compatible release
+without rewriting the active generation or user data. The newer base then
+runs the newer release again. This fixture switches the base API by
+booting separate EFI images. Signed base-update rollback on x86-64 is
+still a separate acceptance check.
 Run `just smoke-rack-x86 --accel tcg` for the Linux fallback's graphical
 launcher and data schema rollback smoke.
 

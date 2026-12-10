@@ -47,9 +47,44 @@ fn verify_full_disk() {
     assert_eq!(fs::read("/root/keep.txt").unwrap(), b"retained data");
 }
 
+fn check_base_selection() {
+    let api = fs::read_to_string("/etc/hatos/app-api").unwrap();
+    let marker = "/root/new-base-active.txt";
+    let active = "/var/lib/hatos/rack/active.json";
+    assert_eq!(fs::read("/root/keep.txt").unwrap(), b"retained data");
+    match (api.trim(), fs::exists(marker).unwrap()) {
+        ("2", false) => {
+            installed("2.0.0");
+            rack(&["import", "/data/packages-v3.tar"]);
+            rack(&["upgrade", "rack-fixture"]);
+            installed("3.0.0");
+            fs::write(marker, fs::read(active).unwrap()).unwrap();
+            fs::File::open(marker).unwrap().sync_all().unwrap();
+            fs::File::open("/root").unwrap().sync_all().unwrap();
+            println!("RACK NATIVE NEW BASE PASS");
+        }
+        ("1", true) => {
+            installed("2.0.0");
+            assert!(rack(&["history"]).contains("incompatible"));
+            assert_eq!(fs::read(active).unwrap(), fs::read(marker).unwrap());
+            println!("RACK NATIVE BASE FALLBACK PASS");
+        }
+        ("2", true) => {
+            installed("3.0.0");
+            assert_eq!(fs::read(active).unwrap(), fs::read(marker).unwrap());
+            println!("RACK NATIVE BASE RESTORED PASS");
+        }
+        _ => unreachable!("base compatibility smoke called in the normal CLI boot"),
+    }
+}
+
 fn main() {
     let user_file = "/root/keep.txt";
-    if fs::exists("/data/fill").expect("check if the disk was filled") {
+    if fs::read_to_string("/etc/hatos/app-api").unwrap().trim() == "2"
+        || fs::exists("/root/new-base-active.txt").unwrap()
+    {
+        check_base_selection();
+    } else if fs::exists("/data/fill").expect("check if the disk was filled") {
         verify_full_disk();
         println!("RACK NATIVE LOW SPACE PASS");
     } else if fs::exists(user_file).expect("check retained user file") {
