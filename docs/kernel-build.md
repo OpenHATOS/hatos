@@ -48,9 +48,9 @@ support bind, listen, connect and accept with a bounded queue. Unnamed peers
 can send bytes before accept. `SO_PEERCRED` reports the PID recorded at
 connect or listen and the guest’s current root-only UID and GID. Connected Unix streams support vectored `sendmsg` and `recvmsg`.
 `SCM_RIGHTS` retains queued descriptors until receipt or discard. Supported descriptors
-include regular files, `/dev/null`, graphics and input devices, memfds, Unix listeners,
-and anonymous pipe ends. Connected Unix sockets are excluded. A transfer that would
-create a cycle through a listener’s pending connections returns `ETOOMANYREFS`.
+include regular files, `/dev/null`, graphics and input devices, memfds, Unix stream
+sockets and listeners, and anonymous pipe ends. A transfer that would create a
+cycle through queued descriptors or pending connections returns `ETOOMANYREFS`.
 An empty accept queue returns `EAGAIN`. Empty, zero-timeout `poll` and `ppoll`
 calls let queued tasks run before returning zero. The x86 epoll API exposes packed
 readiness events, level-triggered watches and one-shot rearming. The current

@@ -2125,16 +2125,17 @@ fn test_socket_messages() -> bool {
             && syscall(8, anonymous, 0_u64, 0_u64) == 0
             && syscall(72, anonymous, 1033_u64, 15_u64) == 0
             && test_socket_file(anonymous, 1)
-            && test_listener_and_pipe_rights()
+            && test_socket_and_pipe_rights()
     }
 }
 
-fn test_listener_and_pipe_rights() -> bool {
+fn test_socket_and_pipe_rights() -> bool {
     let address = b"\x01\0\0panel-rights";
     let mut channel = [-1_i32; 2];
     let mut pipe = [-1_i32; 2];
+    let mut endpoint = [-1_i32; 2];
     let mut byte = 0_u8;
-    let mut incoming = [0_i32; 6];
+    let mut incoming = [0_i32; 8];
     // SAFETY: The socket address, iovecs, control records and descriptor arrays
     // match the x86-64 syscall layouts and remain valid for each call.
     unsafe {
@@ -2145,39 +2146,42 @@ fn test_listener_and_pipe_rights() -> bool {
             || syscall(50, listener, 1_u64) != 0
             || syscall(42, client, address.as_ptr(), address.len()) != 0
             || syscall(53, 1_u64, 1_u64, 0_u64, channel.as_mut_ptr()) != 0
+            || syscall(53, 1_u64, 1_u64, 0_u64, endpoint.as_mut_ptr()) != 0
             || syscall(22, pipe.as_mut_ptr()) != 0
         {
             return false;
         }
 
         let data = [b"r".as_ptr().addr(), 1];
-        let rights = [24_i32, 0, 1, 1, listener, pipe[1]];
-        let send = [0, 0, data.as_ptr().addr(), 1, rights.as_ptr().addr(), 24, 0];
+        let rights = [28_i32, 0, 1, 1, listener, pipe[1], endpoint[1], 0];
+        let send = [0, 0, data.as_ptr().addr(), 1, rights.as_ptr().addr(), 32, 0];
         if syscall(46, client, send.as_ptr(), 0x4040_u64) != -1
             || *__errno_location() != 109
             || syscall(46, channel[0], send.as_ptr(), 0x4040_u64) != 1
-            || close(listener) != 0 || close(pipe[1]) != 0
+            || close(listener) != 0 || close(pipe[1]) != 0 || close(endpoint[1]) != 0
         {
             return false;
         }
 
         let data = [(&raw mut byte).addr(), 1];
-        let mut receive = [0, 0, data.as_ptr().addr(), 1, incoming.as_mut_ptr().addr(), 24, 0];
+        let mut receive = [0, 0, data.as_ptr().addr(), 1, incoming.as_mut_ptr().addr(), 32, 0];
         if syscall(47, channel[1], receive.as_mut_ptr(), 0x4000_0040_u64) != 1
-            || byte != b'r' || incoming[..4] != [24, 0, 1, 1]
+            || byte != b'r' || incoming[..4] != [28, 0, 1, 1]
         {
             return false;
         }
-        let [listener, writer] = [incoming[4], incoming[5]];
+        let [listener, writer, stream] = [incoming[4], incoming[5], incoming[6]];
         let accepted = syscall(43, listener, 0_u64, 0_u64) as i32;
         accepted >= 0
             && test_unix_socket_name(accepted.into(), address)
             && syscall(1, writer, b"p".as_ptr(), 1_usize) == 1
+            && syscall(1, stream, b"s".as_ptr(), 1_usize) == 1
+            && read(endpoint[0], &raw mut byte, 1) == 1 && byte == b's'
             && close(writer) == 0
             && read(pipe[0], &raw mut byte, 1) == 1
             && byte == b'p'
             && read(pipe[0], &raw mut byte, 1) == 0
-            && [listener, accepted, client, pipe[0], channel[0], channel[1]]
+            && [listener, accepted, client, pipe[0], channel[0], channel[1], stream, endpoint[0]]
                 .into_iter().all(|fd| close(fd) == 0)
     }
 }

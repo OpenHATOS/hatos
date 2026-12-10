@@ -187,7 +187,7 @@ process to accommodate the panel applets.
 Build with
 `HATOS_COSMIC_EDITOR_PROOF=1` to verify graphical login
 and a byte-for-byte save in COSMIC Text Editor. The x86 kernel supports passing
-Unix listeners and pipe descriptors for COSMIC panel applets. Empty, zero-timeout
+Unix listeners, connected streams, and pipe descriptors for COSMIC panel applets. Empty, zero-timeout
 polls let other runnable tasks make progress.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.

@@ -1548,10 +1548,7 @@ impl Namespace {
                         | File::DmaBuf { .. }
                         | File::Memfd(_)
                         | File::Listener { .. }
-                        | File::Stream {
-                            peer_cred: None,
-                            ..
-                        }
+                        | File::Stream { .. }
                 )
             ) {
                 return Err(-errno::EOPNOTSUPP);
@@ -1561,9 +1558,9 @@ impl Namespace {
         Ok(files)
     }
 
-    // Listeners own their pending connections, whose queues can hold other
-    // listeners. Reject cycles so closing a socket can reclaim queued rights.
-    fn listener_rights_reach(&self, files: &[u64], receiver: u64) -> bool {
+    // Listeners own their pending connections and streams own queued rights.
+    // Reject cycles so closing a socket can reclaim its queued descriptors.
+    fn queued_rights_reach(&self, files: &[u64], receiver: u64) -> bool {
         let mut pending = Vec::new();
         let mut visited = BTreeSet::new();
         let mut next = files.iter().copied();
@@ -1613,7 +1610,7 @@ impl Namespace {
         }
         let peer = peer.ok_or(-errno::EPIPE)?;
         let files = self.files_for_rights(descriptors)?;
-        if self.listener_rights_reach(&files, peer) {
+        if self.queued_rights_reach(&files, peer) {
             return Err(-errno::ETOOMANYREFS);
         }
         let Some(File::Stream {
@@ -1803,8 +1800,20 @@ impl Namespace {
     }
 
     fn release_if_unused(&mut self, id: u64) -> Result<(), i64> {
-        if self
-            .descriptors
+        let mut pending = Vec::new();
+        let mut first = Some((id, false));
+        while let Some((id, owned_pending_connection)) = first.take().or_else(|| pending.pop()) {
+            if owned_pending_connection
+                || (self.files.contains_key(&id) && !self.file_referenced(id))
+            {
+                self.release_file(id, &mut pending)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn file_referenced(&self, id: u64) -> bool {
+        self.descriptors
             .values()
             .chain(
                 self.suspended
@@ -1821,16 +1830,9 @@ impl Namespace {
                 }
                 _ => false,
             })
-        {
-            return Ok(());
-        }
-        if self.files.contains_key(&id) {
-            self.release_file(id)?;
-        }
-        Ok(())
     }
 
-    fn release_file(&mut self, id: u64) -> Result<(), i64> {
+    fn release_file(&mut self, id: u64, pending: &mut Vec<(u64, bool)>) -> Result<(), i64> {
         let file = self.files.remove(&id).ok_or(-errno::EBADF)?;
         self.locks.release_owner(LockOwner::Ofd(id));
         for open in self.files.values_mut() {
@@ -1857,20 +1859,27 @@ impl Namespace {
             }
             _ => {}
         }
-        if let File::Stream { rights, .. } = &file {
-            for id in rights.iter().flat_map(|message| message.files.iter()) {
-                self.release_if_unused(*id)?;
+        match &file {
+            File::Stream { rights, .. } => pending.extend(
+                rights
+                    .iter()
+                    .flat_map(|message| &message.files)
+                    .map(|&id| (id, false)),
+            ),
+            File::Datagram(socket) => pending.extend(
+                socket
+                    .queue
+                    .iter()
+                    .flat_map(|packet| &packet.files)
+                    .map(|&id| (id, false)),
+            ),
+            File::Listener {
+                pending: connections,
+                ..
+            } => {
+                pending.extend(connections.iter().map(|&id| (id, true)));
             }
-        }
-        if let File::Datagram(socket) = &file {
-            for id in socket.queue.iter().flat_map(|packet| packet.files.iter()) {
-                self.release_if_unused(*id)?;
-            }
-        }
-        if let File::Listener { pending, .. } = &file {
-            for id in pending {
-                self.release_file(*id)?;
-            }
+            _ => {}
         }
         if let File::Stream {
             peer: Some(peer), ..
