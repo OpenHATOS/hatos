@@ -128,7 +128,7 @@ function at boot. The result matched Linux: I225-V 8086:15f3 at 04:00.0, NVMe
 05:00.4. It also resets both xHCI controllers (version 1.1, 6 ports each) and powers
 their ports (`x86_64/xhci.rs`): 05:00.3 reports one connected device and 05:00.4
 two, matching Linux. It then sets up the device context array, command ring and an
-event ring, runs the controller, and completes a No-Op command on both. Port
+event ring, runs the controller, and completes a No-Op command and an Enable Slot command (slot ID 1) on both. Port
 status-change events arrive first and must be skipped. There is no USB device
 enumeration, NIC or GPU driver yet.
 
@@ -139,5 +139,5 @@ enumeration, NIC or GPU driver yet.
   images at their preferred base, which the kernel's 4 GiB identity map does not
   cover. `kernel/.cargo/config.toml` links the UEFI kernel at 0x10000000. Cargo
   reads that file from the working directory, so build from `kernel/`.
-- **Next.** Slot and device enumeration with HID boot keyboard and mouse input, the igc NIC and a
+- **Next.** Address Device, descriptor reads and HID boot keyboard and mouse input, the igc NIC and a
   display path are needed before HATOS userspace or COSMIC can run on it.

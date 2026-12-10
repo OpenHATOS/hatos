@@ -198,9 +198,9 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
                         " reset=FAILED"
                     });
                     serial(if report.noop_ok {
-                        " noop=ok"
+                        " noop+slot=ok"
                     } else {
-                        " noop=FAILED"
+                        " noop+slot=FAILED"
                     });
                     for word in report.detail {
                         serial(" ");

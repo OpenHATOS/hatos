@@ -120,6 +120,7 @@ pub fn probe(function: Function) -> Option<Report> {
 
 const TRB_TYPE_LINK: u32 = 6 << 10;
 const TRB_TYPE_NOOP: u32 = 23 << 10;
+const TRB_TYPE_ENABLE_SLOT: u32 = 9 << 10;
 const TRB_TYPE_COMMAND_COMPLETION: u32 = 33;
 const TRB_CYCLE: u32 = 1;
 const RING_TRBS: usize = 16;
@@ -191,24 +192,20 @@ unsafe fn start_and_noop(base: usize, operational: usize) -> [u32; 4] {
         if !wait(|| read_volatile(reg(operational, 4)) & USBSTS_HALTED == 0) {
             return [2, read_volatile(reg(operational, 4)), 0, 0];
         }
-        // No-Op command with the producer cycle bit set, then ring doorbell 0.
-        write_volatile((commands + 12) as *mut u32, TRB_TYPE_NOOP | TRB_CYCLE);
-        write_volatile(doorbells as *mut u32, 0);
-        // Skip other events (such as port status changes) until the command
-        // completion arrives. The ring has room for 15 events before it wraps.
-        let (mut done, mut control, mut status) = (false, 0, 0);
-        for index in 0..RING_TRBS - 1 {
-            let trb = events + index * 16;
-            if !wait(|| read_volatile((trb + 12) as *const u32) & TRB_CYCLE != 0) {
-                break;
-            }
-            control = read_volatile((trb + 12) as *const u32);
-            status = read_volatile((trb + 8) as *const u32);
-            if control >> 10 & 0x3f == TRB_TYPE_COMMAND_COMPLETION {
-                done = true;
-                break;
-            }
-        }
+        let mut ring = CommandRing {
+            commands,
+            events,
+            doorbells,
+            enqueue: 0,
+            dequeue: 0,
+        };
+        let noop = ring.submit(TRB_TYPE_NOOP);
+        let slot = noop.and_then(|_| ring.submit(TRB_TYPE_ENABLE_SLOT));
+        let (done, status, control) = match (noop, slot) {
+            (Some(_), Some(event)) => (true, event.0, event.1),
+            (Some(event), None) | (None, Some(event)) => (false, event.0, event.1),
+            (None, None) => (false, 0, 0),
+        };
         let usbsts = read_volatile(reg(operational, 4));
         // Stop again so later code starts from a halted controller.
         write_volatile(
@@ -217,11 +214,56 @@ unsafe fn start_and_noop(base: usize, operational: usize) -> [u32; 4] {
         );
         let stage = if !done {
             3
-        } else if control >> 10 & 0x3f != TRB_TYPE_COMMAND_COMPLETION || status >> 24 != 1 {
+        } else if status >> 24 != 1 {
             4
         } else {
             0
         };
-        [stage, usbsts, status, control]
+        // On success report the slot ID the controller assigned (control bits 24 to 31).
+        [
+            stage,
+            usbsts,
+            status,
+            if done { control >> 24 } else { control },
+        ]
+    }
+}
+
+/// Single-segment command ring and event ring state for polled command use.
+struct CommandRing {
+    commands: usize,
+    events: usize,
+    doorbells: usize,
+    enqueue: usize,
+    dequeue: usize,
+}
+
+impl CommandRing {
+    /// Queues one command TRB, rings doorbell 0, and returns the (status,
+    /// control) words of its Command Completion event. Other events are skipped.
+    ///
+    /// # Safety
+    /// The rings and doorbell array must belong to a running controller, and
+    /// fewer than `RING_TRBS - 1` commands may be submitted in total.
+    unsafe fn submit(&mut self, kind: u32) -> Option<(u32, u32)> {
+        // SAFETY: Per the function contract the ring memory is valid.
+        unsafe {
+            let slot = self.commands + self.enqueue * 16;
+            write_volatile((slot + 12) as *mut u32, kind | TRB_CYCLE);
+            self.enqueue += 1;
+            write_volatile(self.doorbells as *mut u32, 0);
+            while self.dequeue < RING_TRBS - 1 {
+                let trb = self.events + self.dequeue * 16;
+                if !wait(|| read_volatile((trb + 12) as *const u32) & TRB_CYCLE != 0) {
+                    return None;
+                }
+                self.dequeue += 1;
+                let control = read_volatile((trb + 12) as *const u32);
+                if control >> 10 & 0x3f == TRB_TYPE_COMMAND_COMPLETION {
+                    return Some((read_volatile((trb + 8) as *const u32), control));
+                }
+            }
+            None
+        }
     }
 }
