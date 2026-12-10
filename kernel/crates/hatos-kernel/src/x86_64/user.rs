@@ -254,7 +254,13 @@ fn refresh_user_pages() {
             };
             USER_PAGES.add(page).write(entry);
         }
-        // Reloading CR3 invalidates all non-global entries for the replaced image.
+    }
+    flush_user_translations();
+}
+
+fn flush_user_translations() {
+    // SAFETY: Reload the current CR3 on the sole CPU after changing user mappings.
+    unsafe {
         asm!("mov {root}, cr3", "mov cr3, {root}",
             root = out(reg) _, options(nostack, preserves_flags));
     }
@@ -620,11 +626,13 @@ pub(super) fn refresh_shared_pages() {
     // SAFETY: ftruncate runs exclusively on the CPU that owns these mappings.
     let mappings = unsafe { &*addr_of_mut!(SHARED_MAPPINGS) };
     update_shared_pages(mappings, true);
+    flush_user_translations();
 }
 
 fn update_shared_pages(mappings: &SharedMappings, install: bool) {
     for (&offset, mapping) in mappings {
-        super::gop::set_mapping(offset, mapping.length, install.then_some(mapping));
+        // SAFETY: The caller reloads CR3 before the task resumes or accesses a user mapping.
+        unsafe { super::gop::write_mapping(offset, mapping.length, install.then_some(mapping)) };
     }
 }
 
@@ -649,6 +657,7 @@ fn reset_exec_address_space() {
         &mut *addr_of_mut!(SHARED_MAPPINGS)
     };
     update_shared_pages(shared, false);
+    flush_user_translations();
     shared.clear();
 }
 

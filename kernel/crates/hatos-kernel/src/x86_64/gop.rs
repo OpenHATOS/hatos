@@ -183,6 +183,17 @@ pub(super) unsafe fn init_pages(directory: *mut u64) {
 }
 
 pub(super) fn set_mapping(offset: usize, length: usize, mapping: Option<&Mapping>) {
+    // SAFETY: Every rewritten page is invalidated before returning to the caller.
+    unsafe {
+        write_mapping(offset, length, mapping);
+        for page in (offset..offset + length).step_by(PAGE_BYTES) {
+            asm!("invlpg [{}]", in(reg) USER_FB_BASE + page, options(nostack, preserves_flags));
+        }
+    }
+}
+
+/// The caller must invalidate the rewritten translations before using them.
+pub(super) unsafe fn write_mapping(offset: usize, length: usize, mapping: Option<&Mapping>) {
     assert!(offset + length <= APERTURE_BYTES);
     let entries = (&raw mut FB_PAGES).cast::<u64>();
     // SAFETY: The caller reserves this page-aligned range and only the
@@ -199,7 +210,6 @@ pub(super) fn set_mapping(offset: usize, length: usize, mapping: Option<&Mapping
             };
             let page = offset + relative;
             entries.add(page / PAGE_BYTES).write(value);
-            asm!("invlpg [{}]", in(reg) USER_FB_BASE + page, options(nostack, preserves_flags));
         }
     }
 }

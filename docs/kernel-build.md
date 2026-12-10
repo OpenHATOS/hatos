@@ -257,6 +257,9 @@ This smoke uses 20 GiB of guest RAM and verifies the x86 Linux ABI fixture
 under the larger memory map. Set `HATOS_X86_SMOKE_VIRTIO_GPU=1` as well
 to verify the VirtIO scanout when the kernel can be loaded above 4 GiB.
 
+On a process switch, the x86 kernel rewrites both private and shared user
+page tables before reloading CR3 once to invalidate the old translations.
+
 Set `HATOS_X86_SMOKE_COSMIC_MEMORY=1` to run the same ABI fixture under the
 COSMIC VM memory profile.
 
