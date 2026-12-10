@@ -387,6 +387,12 @@ tracked in `supply-chain/config.toml` `exemptions` (baseline: 51 fully audited,
 upgraded dependencies must be covered by trusted imports, audited in
 `supply-chain/audits.toml`, or explicitly exempted during review.
 
+The lockfile uses `p521` 0.14.1 and its required `ecdsa` 0.17.1 patch
+for [RUSTSEC-2026-0662](https://rustsec.org/advisories/RUSTSEC-2026-0662.html).
+The configured audit sources do not cover these patch releases, so the
+existing exemptions move to those exact versions. `memchr` uses the existing
+exempt version 2.8.3.
+
 Run `just fuzz` (or `just fuzz <seconds>`, requires `nightly` toolchain and
 `cargo-fuzz`) to fuzz-test the standalone `fuzz/` crate (`hatos-fuzz`) across
 five untrusted-input parser targets: `pe_parse` (`hatos-pe` PE32+ & unwind
@@ -715,6 +721,11 @@ not a required check. The job summary records the outcomes, cache-hit hints, and
 exercise QEMU, not physical Raspberry Pi hardware. The forwarding step creates
 ephemeral development certificates and starts its own collector without a user
 systemd service.
+
+The `rack-x86-smoke` job runs on `ubuntu-24.04` with OVMF and the musl and
+UEFI targets installed for the repository's pinned Rust toolchain. It runs
+`just smoke-rack-x86-native --full-disk --base-fallback` and retains available
+guest serial logs for seven days on failure.
 
 On 2026-12-03, [cold](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/1)
 and [warm](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/2)

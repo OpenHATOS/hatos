@@ -4,7 +4,10 @@
     reason = "The sole CPU owns its boot namespace and file descriptors"
 )]
 
-use super::inotify;
+use super::{
+    inotify,
+    volume::{Volume, Volumes},
+};
 use alloc::{
     collections::{BTreeMap, VecDeque},
     string::String,
@@ -12,9 +15,12 @@ use alloc::{
 };
 use core::cell::UnsafeCell;
 use kernel_core::{
-    abi::{Stat, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags, open_flags, sock},
+    abi::{
+        Flock, Stat, StatFs, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags,
+        open_flags, sock,
+    },
     cred::Credentials,
-    lock::{FileKey, LockOwner, LockTable},
+    lock::{FileKey, LockKind, LockOwner, LockTable, resolve_byte_range},
     mount::{
         FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk_with_search,
     },
@@ -391,7 +397,7 @@ struct SuspendedFiles {
 
 struct Namespace {
     tree: MountTree,
-    volumes: BTreeMap<FsId, MemFs>,
+    volumes: Volumes,
     files: BTreeMap<u64, File>,
     locks: LockTable,
     descriptors: BTreeMap<u64, Descriptor>,
@@ -465,7 +471,7 @@ pub(super) fn init(root: MemFs, framebuffer: Option<super::gop::Framebuffer>) {
     unsafe {
         ROOT.0.get().write(Some(Namespace {
             tree,
-            volumes: BTreeMap::from([(RAM_ROOT, root)]),
+            volumes: Volumes(BTreeMap::from([(RAM_ROOT, Volume::Memory(root))])),
             locks: LockTable::new(),
             files: BTreeMap::from([
                 (
@@ -578,7 +584,7 @@ impl Namespace {
                 let VnodeKey::Ino(inode) = node else {
                     return Err(-errno::EINVAL);
                 };
-                let node_stat = volumes.get(&fs).ok_or(-errno::ENOENT)?.stat(*inode)?;
+                let node_stat = volumes.get(fs).ok_or(-errno::ENOENT)?.stat(*inode)?;
                 check_access(node_stat, &cred, false, false, true)
             },
         )
@@ -603,22 +609,31 @@ impl Namespace {
 
     fn chmod(&mut self, path: &str, mode: u32) -> Result<(), i64> {
         let location = self.lookup(path)?;
-        let mounted = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
-        if mounted.flags.bits() & mount_flags::MS_RDONLY != 0 {
-            return Err(-errno::EROFS);
-        }
+        let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::EINVAL);
         };
+        self.chmod_inode(filesystem, inode, mode)
+    }
+
+    fn chmod_inode(&mut self, filesystem: FsId, inode: u64, mode: u32) -> Result<(), i64> {
+        // Native mounts do not create read-only aliases for writable filesystems.
+        if self.tree.mounts_of(filesystem).into_iter().any(|mount| {
+            self.tree
+                .spec(mount)
+                .is_some_and(|spec| spec.flags.bits() & mount_flags::MS_RDONLY != 0)
+        }) {
+            return Err(-errno::EROFS);
+        }
         self.volumes
-            .get_mut(&mounted.fs)
+            .get_mut(filesystem)
             .ok_or(-errno::ENOENT)?
             .chmod(inode, mode, &super::user::current_credentials())
     }
 
     fn stat_inode(&self, filesystem: FsId, inode: u64) -> Result<Stat, i64> {
         self.volumes
-            .get(&filesystem)
+            .get(filesystem)
             .ok_or(-errno::ENOENT)?
             .stat(inode)
     }
@@ -807,7 +822,7 @@ impl Namespace {
         };
         self.tree
             .attach(location, spec(id, kind, MountFlags::from_bits(flags)))?;
-        self.volumes.insert(id, volume);
+        self.volumes.0.insert(id, Volume::Memory(volume));
         if let Some(mode) = pts_mode {
             self.devpts = Some((id, mode));
         }
@@ -826,7 +841,7 @@ impl Namespace {
         if mounted.flags.bits() & mount_flags::MS_RDONLY != 0 {
             return Err(-errno::EROFS);
         }
-        let volume = self.volumes.get(&mounted.fs).ok_or(-errno::ENOENT)?;
+        let volume = self.volumes.get(mounted.fs).ok_or(-errno::ENOENT)?;
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::EINVAL);
         };
@@ -845,7 +860,7 @@ impl Namespace {
     fn replaceable_entry(&mut self, fd: Option<u64>, path: &str) -> Result<(FsId, String), i64> {
         let (fs, entry) = self.writable_entry(fd, path)?;
         let (parent, _) = entry.rsplit_once('/').ok_or(-errno::EINVAL)?;
-        let volume = self.volumes.get(&fs).ok_or(-errno::ENOENT)?;
+        let volume = self.volumes.get(fs).ok_or(-errno::ENOENT)?;
         let stat = volume.stat(volume.lookup(if parent.is_empty() { "/" } else { parent })?)?;
         let cred = super::user::current_credentials();
         if stat.st_mode & 0o1000 != 0 && !cred.may_chmod(stat.st_uid) {
@@ -891,14 +906,14 @@ impl Namespace {
         let parent = if parent.is_empty() { "/" } else { parent };
         if let Some(inode) = self
             .volumes
-            .get(&filesystem)
+            .get(filesystem)
             .and_then(|volume| volume.lookup(parent).ok())
         {
             self.emit_watch((filesystem, inode), mask, name);
         }
     }
 
-    fn unlink(&mut self, fd: Option<u64>, path: &str) -> Result<(), i64> {
+    fn unlink(&mut self, fd: Option<u64>, path: &str, directory: bool) -> Result<(), i64> {
         if path.is_empty() {
             return Err(-errno::ENOENT);
         }
@@ -906,7 +921,7 @@ impl Namespace {
         if self.tree.root_loc(location.mount).as_ref() == Some(&location) {
             return Err(-errno::EBUSY);
         }
-        if path.ends_with('/') {
+        if !directory && path.ends_with('/') {
             return Err(
                 if self.stat_location(&location)?.st_mode & file_mode::S_IFMT == file_mode::S_IFDIR
                 {
@@ -916,18 +931,18 @@ impl Namespace {
                 },
             );
         }
-        let (filesystem, entry) = self.replaceable_entry(fd, path)?;
+        let (filesystem, entry) = self.replaceable_entry(fd, path.trim_end_matches('/'))?;
         self.volumes
-            .get_mut(&filesystem)
+            .get_mut(filesystem)
             .ok_or(-errno::ENOENT)?
-            .unlink(&entry, false)?;
+            .unlink(&entry, directory)?;
         self.emit_entry_watch(filesystem, &entry, inotify::DELETE);
         Ok(())
     }
 
     fn mkdir(&mut self, fd: Option<u64>, path: &str, mode: u32) -> Result<(), i64> {
         let (filesystem, path) = self.writable_entry(fd, path)?;
-        let volume = self.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
+        let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
         let inode = volume.mkdir(&path, mode & 0o777)?;
         let cred = super::user::current_credentials();
         volume.set_created_owner(inode, cred.fsuid, cred.fsgid);
@@ -1001,17 +1016,20 @@ impl Namespace {
             _ => return Err(-errno::ENOTSOCK),
         }
         let (filesystem, entry) = self.writable_entry(None, path)?;
-        let volume = self.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
-        let inode = volume.create_socket(&entry, 0o755).map_err(|error| {
-            if error == -errno::EEXIST {
-                -errno::EADDRINUSE
-            } else {
-                error
-            }
-        })?;
+        let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
+        let inode = volume
+            .memory_mut()?
+            .create_socket(&entry, 0o755)
+            .map_err(|error| {
+                if error == -errno::EEXIST {
+                    -errno::EADDRINUSE
+                } else {
+                    error
+                }
+            })?;
         let cred = super::user::current_credentials();
         volume.set_created_owner(inode, cred.fsuid, cred.fsgid);
-        volume.retain(inode);
+        volume.retain(inode)?;
         match self.file_mut(fd)? {
             File::Listener { bound, .. } => *bound = Some((filesystem, inode)),
             File::Datagram(socket) => socket.bound = Some((filesystem, inode, path.into())),
@@ -1181,7 +1199,7 @@ impl Namespace {
     }
 
     fn create_watched_file(&mut self, filesystem: FsId, path: &str, mode: u32) -> Result<u64, i64> {
-        let volume = self.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
+        let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
         let inode = volume.create_file(path, mode, false)?;
         let cred = super::user::current_credentials();
         volume.set_created_owner(inode, cred.fsuid, cred.fsgid);
@@ -1224,7 +1242,7 @@ impl Namespace {
                 }
                 Err(error) => return Err(error),
             };
-        let volume = self.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
+        let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
         let kind = volume.node_kind(inode)?;
         if location.is_some() && kind != NodeKind::Symlink {
             check_open_access(volume.stat(inode)?, flags)?;
@@ -1283,9 +1301,9 @@ impl Namespace {
         };
         if matches!(file, File::Regular { .. }) {
             self.volumes
-                .get_mut(&filesystem)
+                .get_mut(filesystem)
                 .ok_or(-errno::ENOENT)?
-                .retain(inode);
+                .retain(inode)?;
         }
         self.install(fd, file, flags & open_flags::O_CLOEXEC != 0);
         Ok(fd)
@@ -1299,8 +1317,8 @@ impl Namespace {
         let index = self.next_pty;
         let next = index.checked_add(1).ok_or(-errno::ENOSPC)?;
         let pair = PtyPair::try_new(index)?;
-        let volume = self.volumes.get_mut(&pts).ok_or(-errno::ENODEV)?;
-        volume.create_char_dev(
+        let volume = self.volumes.get_mut(pts).ok_or(-errno::ENODEV)?;
+        volume.memory_mut()?.create_char_dev(
             &alloc::format!("/{index}"),
             mode,
             136 + index / 256,
@@ -1333,7 +1351,7 @@ impl Namespace {
                 if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
                     return Err(-errno::EBADF);
                 }
-                let root = self.volumes.get(filesystem).ok_or(-errno::ENOENT)?;
+                let root = self.volumes.get(*filesystem).ok_or(-errno::ENOENT)?;
                 let count = root.read_at(*inode, *offset, output)?;
                 *offset += count;
                 Ok(count)
@@ -1655,7 +1673,7 @@ impl Namespace {
             if input.is_empty() {
                 return Ok(0);
             }
-            let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
+            let volume = self.volumes.get_mut(*filesystem).ok_or(-errno::ENOENT)?;
             let start = if *flags & open_flags::O_APPEND != 0 {
                 usize::try_from(volume.stat(*inode)?.st_size).map_err(|_| -errno::EOVERFLOW)?
             } else {
@@ -1707,6 +1725,18 @@ impl Namespace {
 
     fn close(&mut self, fd: u64) -> Result<(), i64> {
         let descriptor = self.descriptors.remove(&fd).ok_or(-errno::EBADF)?;
+        if let Some(File::Regular {
+            filesystem, inode, ..
+        }) = self.files.get(&descriptor.file)
+        {
+            self.locks.release_process_file(
+                FileKey {
+                    dev: u64::from(filesystem.0),
+                    ino: *inode,
+                },
+                super::user::current_pid().cast_unsigned(),
+            );
+        }
         self.release_if_unused(descriptor.file)
     }
 
@@ -1759,9 +1789,9 @@ impl Namespace {
                 ..
             }) => {
                 self.volumes
-                    .get_mut(filesystem)
+                    .get_mut(*filesystem)
                     .ok_or(-errno::ENOENT)?
-                    .release(*inode);
+                    .release(*inode)?;
             }
             _ => {}
         }
@@ -1793,7 +1823,7 @@ impl Namespace {
                 pair.master_open = false;
                 let (id, _) = self.devpts.ok_or(-errno::EIO)?;
                 self.volumes
-                    .get_mut(&id)
+                    .get_mut(id)
                     .ok_or(-errno::EIO)?
                     .unlink(&alloc::format!("/{index}"), false)?;
             } else {
@@ -1856,7 +1886,7 @@ pub(super) fn executable(path: &str, limit: usize) -> Result<Vec<u8>, i64> {
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::ENOEXEC);
         };
-        let volume = ns.volumes.get(&spec.fs).ok_or(-errno::ENOENT)?;
+        let volume = ns.volumes.get(spec.fs).ok_or(-errno::ENOENT)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(|_| -errno::ENOMEM)?;
         bytes.resize(size, 0);
@@ -1871,7 +1901,23 @@ pub(super) fn executable(path: &str, limit: usize) -> Result<Vec<u8>, i64> {
 pub(super) fn read_program(path: &str, limit: usize) -> Result<(Vec<u8>, String), i64> {
     let executable_path = with_root(|ns| {
         let location = ns.lookup(path)?;
-        ns.tree.path_of(&location, &mut ns.volumes)
+        match ns.tree.path_of(&location, &mut ns.volumes) {
+            Err(error)
+                if error == -errno::ENOTDIR
+                    && ns
+                        .tree
+                        .spec(location.mount)
+                        .is_some_and(|spec| spec.fstype == "ext4") =>
+            {
+                if path.starts_with('/') {
+                    Ok(String::from(path))
+                } else {
+                    let cwd = ns.tree.path_of(&ns.cwd, &mut ns.volumes)?;
+                    Ok(alloc::format!("{}/{path}", cwd.trim_end_matches('/')))
+                }
+            }
+            result => result,
+        }
     })?;
     Ok((executable(path, limit)?, executable_path))
 }
@@ -1953,6 +1999,40 @@ pub(super) fn mount(source: &str, target: &str, kind: &str, flags: u64, data: &s
     result.map_or_else(|error| error, |()| 0)
 }
 
+pub(super) fn mount_data(device: super::virtio_block::Device) -> Result<(), i64> {
+    with_root(|ns| {
+        if ns.lookup("/data") == Err(-errno::ENOENT) {
+            ns.mkdir(None, "/data", 0o755)?;
+        }
+        let at = ns.lookup("/data")?;
+        if ns.stat_location(&at)?.st_mode & file_mode::S_IFMT != file_mode::S_IFDIR {
+            return Err(-errno::ENOTDIR);
+        }
+        let id = FsId(ns.next_fs);
+        let next = ns.next_fs.checked_add(1).ok_or(-errno::ENOSPC)?;
+        let volume = Volume::ext4(device)?;
+        let flags = MountFlags::from_bits(volume.statfs().f_flags & mount_flags::MS_RDONLY);
+        let mut mount = spec(id, "ext4", flags);
+        mount.source = "virtio-block".into();
+        mount.root = VnodeKey::Ino(u64::from(kernel_core::ext4::ROOT_INO));
+        ns.tree.attach(at, mount)?;
+        ns.volumes.0.insert(id, volume);
+        ns.next_fs = next;
+        for (source, destination) in [("/data/home", "/home"), ("/data/var", "/var")] {
+            let source = ns.lookup(source)?;
+            if ns.stat_location(&source)?.st_mode & file_mode::S_IFMT != file_mode::S_IFDIR {
+                return Err(-errno::ENOTDIR);
+            }
+            if ns.lookup(destination) == Err(-errno::ENOENT) {
+                ns.mkdir(None, destination, 0o755)?;
+            }
+            let destination = ns.lookup(destination)?;
+            ns.tree.bind(&source, destination, false, &mut ns.volumes)?;
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn stat(path: &str, follow: bool) -> Result<Stat, i64> {
     stat_at(None, path, follow)
 }
@@ -1963,6 +2043,27 @@ pub(super) fn stat_at(dir: Option<u64>, path: &str, follow: bool) -> Result<Stat
 
 pub(super) fn fstat(fd: u64) -> Result<Stat, i64> {
     with_root(|ns| ns.stat_fd(fd))
+}
+
+pub(super) fn statfs(path: &str) -> Result<StatFs, i64> {
+    with_root(|ns| {
+        let location = ns.lookup(path)?;
+        let fs = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+        ns.volumes.get(fs).map(Volume::statfs).ok_or(-errno::ENOENT)
+    })
+}
+
+pub(super) fn fstatfs(fd: u64) -> Result<StatFs, i64> {
+    with_root(|ns| {
+        let fs = match ns.file(fd)? {
+            File::Regular { filesystem, .. } => *filesystem,
+            File::Directory { location, .. } => {
+                ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs
+            }
+            _ => return Err(-errno::ENODEV),
+        };
+        ns.volumes.get(fs).map(Volume::statfs).ok_or(-errno::ENOENT)
+    })
 }
 
 pub(super) fn chown(path: &str, uid: u32, gid: u32, follow: bool) -> Result<(), i64> {
@@ -1976,8 +2077,9 @@ pub(super) fn chown(path: &str, uid: u32, gid: u32, follow: bool) -> Result<(), 
             return Err(-errno::EINVAL);
         };
         ns.volumes
-            .get_mut(&mounted.fs)
+            .get_mut(mounted.fs)
             .ok_or(-errno::ENOENT)?
+            .memory_mut()?
             .chown(inode, uid, gid, &super::user::current_credentials())
     })
 }
@@ -1986,8 +2088,28 @@ pub(super) fn chmod(path: &str, mode: u32) -> i64 {
     with_root(|ns| ns.chmod(path, mode)).map_or_else(|error| error, |()| 0)
 }
 
-pub(super) fn unlink(fd: Option<u64>, path: &str) -> i64 {
-    with_root(|ns| ns.unlink(fd, path)).map_or_else(|error| error, |()| 0)
+pub(super) fn fchmod(fd: u64, mode: u32) -> i64 {
+    with_root(|ns| {
+        let (fs, inode) = match ns.file(fd)? {
+            File::Regular {
+                filesystem, inode, ..
+            } => (*filesystem, *inode),
+            File::Directory { location, .. } => {
+                let fs = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+                let VnodeKey::Ino(inode) = location.vnode else {
+                    return Err(-errno::EINVAL);
+                };
+                (fs, inode)
+            }
+            _ => return Err(-errno::EINVAL),
+        };
+        ns.chmod_inode(fs, inode, mode)
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn unlink(fd: Option<u64>, path: &str, directory: bool) -> i64 {
+    with_root(|ns| ns.unlink(fd, path, directory)).map_or_else(|error| error, |()| 0)
 }
 
 pub(super) fn rename(old_dir: Option<u64>, old: &str, new_dir: Option<u64>, new: &str) -> i64 {
@@ -2010,7 +2132,7 @@ pub(super) fn rename(old_dir: Option<u64>, old: &str, new_dir: Option<u64>, new:
             return Err(-errno::EXDEV);
         }
         ns.volumes
-            .get_mut(&old_fs)
+            .get_mut(old_fs)
             .ok_or(-errno::ENOENT)?
             .rename(&old, &new)
     })
@@ -2436,7 +2558,7 @@ pub(super) fn pread(fd: u64, output: &mut [u8], offset: usize) -> i64 {
         if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
             return Err(-errno::EBADF);
         }
-        let volume = ns.volumes.get(filesystem).ok_or(-errno::ENOENT)?;
+        let volume = ns.volumes.get(*filesystem).ok_or(-errno::ENOENT)?;
         volume.read_at(*inode, offset, output)
     })
     .map_or_else(
@@ -2465,7 +2587,7 @@ pub(super) fn pwrite(fd: u64, input: &[u8], offset: usize) -> i64 {
         if input.is_empty() {
             return Ok(0);
         }
-        let volume = ns.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
+        let volume = ns.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
         let start = if flags & open_flags::O_APPEND != 0 {
             usize::try_from(volume.stat(inode)?.st_size).map_err(|_| -errno::EOVERFLOW)?
         } else {
@@ -2497,7 +2619,7 @@ pub(super) fn ftruncate(fd: u64, length: usize) -> i64 {
             return Err(-errno::EINVAL);
         }
         ns.volumes
-            .get_mut(&filesystem)
+            .get_mut(filesystem)
             .ok_or(-errno::ENOENT)?
             .truncate(inode, length)
     })
@@ -2516,6 +2638,79 @@ pub(super) fn write(fd: u64, input: &[u8]) -> i64 {
         |error| error,
         |len| i64::try_from(len).unwrap_or(-errno::EINVAL),
     )
+}
+
+pub(super) fn record_lock(fd: u64, command: u64, lock: &mut Flock) -> Result<(), i64> {
+    with_root(|ns| {
+        let File::Regular {
+            filesystem,
+            inode,
+            offset,
+            flags,
+        } = *ns.file(fd)?
+        else {
+            return Err(-errno::EBADF);
+        };
+        let is_get = command == fd_cmd::F_GETLK;
+        let kind = match lock.l_type {
+            fd_cmd::F_RDLCK => {
+                if !is_get && flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+                    return Err(-errno::EBADF);
+                }
+                Some(LockKind::Read)
+            }
+            fd_cmd::F_WRLCK => {
+                if !is_get && flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
+                    return Err(-errno::EBADF);
+                }
+                Some(LockKind::Write)
+            }
+            fd_cmd::F_UNLCK if !is_get => None,
+            _ => return Err(-errno::EINVAL),
+        };
+        let size = ns
+            .volumes
+            .get(filesystem)
+            .ok_or(-errno::ENOENT)?
+            .stat(inode)?
+            .st_size;
+        let range = resolve_byte_range(
+            lock.l_whence,
+            lock.l_start,
+            lock.l_len,
+            offset as u64,
+            u64::try_from(size).map_err(|_| -errno::EIO)?,
+        )?;
+        let key = FileKey {
+            dev: u64::from(filesystem.0),
+            ino: inode,
+        };
+        let owner = LockOwner::Process(super::user::current_pid().cast_unsigned());
+        if is_get {
+            if let Some(conflict) = ns
+                .locks
+                .getlk(key, owner, kind.ok_or(-errno::EINVAL)?, range)
+            {
+                *lock = Flock {
+                    l_type: conflict.kind.to_fcntl_type(),
+                    l_whence: 0,
+                    l_start: i64::try_from(conflict.range.start).unwrap_or(i64::MAX),
+                    l_len: conflict.len_for_getlk(),
+                    l_pid: conflict.pid(),
+                };
+            } else {
+                lock.l_type = fd_cmd::F_UNLCK;
+            }
+            return Ok(());
+        }
+        ns.locks.setlk(key, owner, kind, range).map_err(|conflict| {
+            if conflict.is_some() {
+                -errno::EAGAIN
+            } else {
+                -errno::ENOMEM
+            }
+        })
+    })
 }
 
 pub(super) fn flock(fd: u64, operation: u32) -> Result<(), i64> {
@@ -2545,7 +2740,7 @@ pub(super) fn readlink(fd: Option<u64>, path: &str) -> Result<String, i64> {
                 && let VnodeKey::Ino(inode) = parent.vnode
                 && ns
                     .volumes
-                    .get(&spec.fs)
+                    .get(spec.fs)
                     .ok_or(-errno::ENOENT)?
                     .node_path(inode)?
                     == "/self"
@@ -2559,7 +2754,7 @@ pub(super) fn readlink(fd: Option<u64>, path: &str) -> Result<String, i64> {
             return Err(-errno::EINVAL);
         };
         ns.volumes
-            .get(&filesystem)
+            .get(filesystem)
             .ok_or(-errno::ENOENT)?
             .readlink_node(inode)
     })
@@ -2600,24 +2795,66 @@ pub(super) fn dma_buf(fd: u64, writable: bool) -> Result<alloc::rc::Rc<super::dr
 
 pub(super) fn sync_file(fd: u64) -> i64 {
     with_root(|ns| match ns.file(fd)? {
-        // The x86 namespace is backed by RAM. There is no deferred device write.
-        File::Regular { .. } | File::Directory { .. } | File::Memfd(_) => Ok(0),
+        File::Regular { filesystem, .. } => {
+            ns.volumes.get(*filesystem).ok_or(-errno::ENOENT)?.sync()
+        }
+        File::Directory { location, .. } => {
+            let fs = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+            ns.volumes.get(fs).ok_or(-errno::ENOENT)?.sync()
+        }
+        File::Memfd(_) => Ok(()),
         _ => Err(-errno::EINVAL),
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> i64 {
+    with_root(|ns| {
+        let length = match (ns.file(fd)?, whence) {
+            (
+                File::Regular {
+                    filesystem, inode, ..
+                },
+                2,
+            ) => usize::try_from(ns.stat_inode(*filesystem, *inode)?.st_size)
+                .map_err(|_| -errno::EOVERFLOW)?,
+            _ => 0,
+        };
+        let displacement = i64::from_ne_bytes(offset.to_ne_bytes());
+        match ns.file_mut(fd)? {
+            File::Regular {
+                offset: current, ..
+            } => seek_offset(current, length, displacement, whence),
+            File::DmaBuf { buffer, .. } => match (offset, whence) {
+                (0, 0) => Ok(0),
+                (0, 2) => i64::try_from(buffer.size()).map_err(|_| -errno::EOVERFLOW),
+                _ => Err(-errno::EINVAL),
+            },
+            File::Memfd(file) => file.seek(displacement, whence),
+            _ => Err(-errno::ENODEV),
+        }
     })
     .unwrap_or_else(|error| error)
 }
 
-pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> i64 {
-    with_root(|ns| match ns.file_mut(fd)? {
-        File::DmaBuf { buffer, .. } => match (offset, whence) {
-            (0, 0) => Ok(0),
-            (0, 2) => i64::try_from(buffer.size()).map_err(|_| -errno::EOVERFLOW),
-            _ => Err(-errno::EINVAL),
-        },
-        File::Memfd(file) => file.seek(i64::from_ne_bytes(offset.to_ne_bytes()), whence),
-        _ => Err(-errno::ENODEV),
-    })
-    .unwrap_or_else(|error| error)
+pub(super) fn seek_offset(
+    current: &mut usize,
+    length: usize,
+    displacement: i64,
+    whence: u64,
+) -> Result<i64, i64> {
+    let base = match whence {
+        0 => 0,
+        1 => *current,
+        2 => length,
+        _ => return Err(-errno::EINVAL),
+    };
+    let position = i64::try_from(base)
+        .map_err(|_| -errno::EOVERFLOW)?
+        .checked_add(displacement)
+        .ok_or(-errno::EOVERFLOW)?;
+    *current = usize::try_from(position).map_err(|_| -errno::EINVAL)?;
+    Ok(position)
 }
 
 pub(super) fn is_drm_card(fd: u64) -> bool {

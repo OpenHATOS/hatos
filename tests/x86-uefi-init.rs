@@ -99,8 +99,8 @@ extern "C" fn main(
     {
         return 4;
     }
-    let mut cmdline = [0; 64];
-    // SAFETY: fd is checked before the read and cmdline can receive 64 bytes.
+    let mut cmdline = [0; 128];
+    // SAFETY: fd is checked before the read and cmdline can receive the full input.
     let fd = unsafe { open(c"/proc/cmdline".as_ptr(), 0) };
     if fd < 0 {
         return 5;
@@ -114,6 +114,8 @@ extern "C" fn main(
         Some(
             b"hatos.target=console.target\n"
                 | b"hatos.target=console.target hatos.virtio-gpu-probe=1\n"
+                | b"hatos.target=console.target hatos.virtio-block-probe=1\n"
+                | b"hatos.target=console.target hatos.virtio-gpu-probe=1 hatos.virtio-block-probe=1\n"
         )
     ) || unsafe { close(fd) } != 0
     {
@@ -149,7 +151,7 @@ extern "C" fn main(
             return 9;
         }
     }
-    if !test_metadata() {
+    if !test_metadata() || !test_statfs() {
         return 11;
     }
     if !test_pty() {
@@ -158,7 +160,7 @@ extern "C" fn main(
     if !test_datagram() || !test_datagram_pair(2) || !test_datagram_pair(5) || !test_blocking_datagram() || !test_socket_shutdown() || !test_proc_exe() {
         return 12;
     }
-    if !test_directory() {
+    if !test_directory() || !test_remove_directory() || !test_record_locks() {
         return 13;
     }
     if !test_clock() {
@@ -229,7 +231,7 @@ extern "C" fn main(
     }
     const LARGE_MAP: usize = 20 * 1024 * 1024;
     // SAFETY: The length is page-aligned and no file or address hint is supplied.
-    let large = unsafe { mmap(ptr::null_mut(), LARGE_MAP, 3, 0x22, -1, 0) };
+    let large = unsafe { mmap(ptr::null_mut(), LARGE_MAP, 3, 0x20022, -1, 0) };
     if large.addr() == usize::MAX {
         return 31;
     }
@@ -266,6 +268,91 @@ extern "C" fn main(
         0
     } else {
         4
+    }
+}
+
+fn test_record_locks() -> bool {
+    let mut lock = [0_u8; 32];
+    lock[0..2].copy_from_slice(&1_i16.to_le_bytes());
+    lock[8..16].copy_from_slice(&32_i64.to_le_bytes());
+    lock[16..24].copy_from_slice(&8_i64.to_le_bytes());
+    // SAFETY: flock is a complete 32-byte x86-64 ABI buffer. The child
+    // terminates through exit_group and wait4 receives writable status.
+    unsafe {
+        let fd = open(c"/run/record-lock".as_ptr(), 0x42, 0o600_i32);
+        if fd < 0 || syscall(72, fd, 6_i32, lock.as_ptr()) != 0 {
+            return false;
+        }
+        for expect_conflict in [true, false] {
+            let child = syscall(57);
+            if child == 0 {
+                let query = syscall(72, fd, 5_i32, lock.as_mut_ptr());
+                let found = i16::from_le_bytes([lock[0], lock[1]]);
+                lock[0..2].copy_from_slice(&1_i16.to_le_bytes());
+                let set = syscall(72, fd, 6_i32, lock.as_ptr());
+                let passed = query == 0 && if expect_conflict {
+                    found == 1 && set == -1 && *__errno_location() == 11
+                } else {
+                    found == 2 && set == 0
+                };
+                syscall(231, i32::from(!passed));
+                return false;
+            }
+            let mut status = -1_i32;
+            if child < 0 || syscall(61, child, &raw mut status, 0_i32, 0_u64) != child || status != 0 {
+                return false;
+            }
+            if expect_conflict {
+                let second = open(c"/run/record-lock".as_ptr(), 0);
+                if second < 0 || close(second) != 0 {
+                    return false;
+                }
+            }
+        }
+        close(fd) == 0
+    }
+}
+
+fn test_remove_directory() -> bool {
+    // SAFETY: All paths are NUL-terminated; unlinkat uses AT_FDCWD.
+    unsafe {
+        mkdir(c"/run/prune".as_ptr(), 0o755) == 0
+            && mkdir(c"/run/prune/child".as_ptr(), 0o755) == 0
+            && syscall(84, c"/run/prune".as_ptr()) == -1
+            && *__errno_location() == 39
+            && syscall(263, -100_i32, c"/run/prune/child".as_ptr(), 0x400_i32) == -1
+            && *__errno_location() == 22
+            && syscall(263, -100_i32, c"/run/prune/child/".as_ptr(), 0x200_i32) == 0
+            && syscall(84, c"/run/prune".as_ptr()) == 0
+    }
+}
+
+fn test_statfs() -> bool {
+    let mut path_stats = [0_u64; 15];
+    let mut fd_stats = [0_u64; 15];
+    // SAFETY: Paths are NUL-terminated. The two arrays match the 120-byte
+    // Linux x86-64 statfs layout. Null is passed only to check EFAULT.
+    unsafe {
+        let fd = open(c"/run".as_ptr(), 0);
+        if fd < 0 {
+            return false;
+        }
+        let path_result = syscall(137, c"/run/test".as_ptr(), path_stats.as_mut_ptr());
+        let fd_result = syscall(138, fd, fd_stats.as_mut_ptr());
+        let closed = close(fd);
+        path_result == 0
+            && fd_result == 0
+            && closed == 0
+            && path_stats == fd_stats
+            && path_stats[1] == 4096
+            && path_stats[2] == 64 * 1024 * 1024 / 4096
+            && path_stats[4] > 0
+            && syscall(137, c"/run/missing".as_ptr(), path_stats.as_mut_ptr()) == -1
+            && *__errno_location() == 2
+            && syscall(137, c"/run".as_ptr(), ptr::null_mut::<u8>()) == -1
+            && *__errno_location() == 14
+            && syscall(138, -1_i32, fd_stats.as_mut_ptr()) == -1
+            && *__errno_location() == 9
     }
 }
 
@@ -719,6 +806,7 @@ fn test_file_write() -> bool {
     let stage = c"/run/status.tmp";
     let final_path = c"/run/status";
     let mut output = [0_u8; 4];
+    let mut metadata = [0_u64; 18];
     // SAFETY: C strings and data buffers remain live for their syscall lengths.
     unsafe {
         let fd = open(stage.as_ptr(), 0x241, 0o644_u32);
@@ -744,8 +832,21 @@ fn test_file_write() -> bool {
         }
         let fd = open(final_path.as_ptr(), 0);
         fd >= 0
+            && syscall(91, fd, 0o640_u32) == 0
+            && syscall(5, fd, metadata.as_mut_ptr()) == 0
+            && metadata[3] & 0o777 == 0o640
             && read(fd, output.as_mut_ptr(), output.len()) == 3
             && &output[..3] == b"ok!"
+            && syscall(8, fd, -1_i64, 2_u64) == 2
+            && syscall(8, fd, -3_i64, 1_u64) == -1
+            && *__errno_location() == 22
+            && read(fd, output.as_mut_ptr(), 1) == 1
+            && output[0] == b'!'
+            && syscall(8, fd, 7_i64, 0_u64) == 7
+            && read(fd, output.as_mut_ptr(), 1) == 0
+            && syscall(8, fd, 0_i64, 0_u64) == 0
+            && read(fd, output.as_mut_ptr(), 1) == 1
+            && output[0] == b'o'
             && close(fd) == 0
     }
 }
@@ -1783,7 +1884,7 @@ fn test_private_file_mapping() -> bool {
         {
             return false;
         }
-        let page = mmap(ptr::null_mut(), 4096, 1, 2, file, 0);
+        let page = mmap(ptr::null_mut(), 4096, 1, 0x1802, file, 0);
         if page.addr() == usize::MAX {
             return false;
         }
