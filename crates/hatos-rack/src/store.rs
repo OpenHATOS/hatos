@@ -109,7 +109,10 @@ fn read_state(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 fn read_optional<T: for<'a> Deserialize<'a>>(path: &Path) -> io::Result<Option<T>> {
     read_state(path)?
-        .map(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::other))
+        .map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
         .transpose()
 }
 
@@ -143,21 +146,89 @@ fn eligible(generation: &Generation, base_api: u32) -> bool {
         .all(|app| compatible(&app.release, base_api))
 }
 
+#[derive(Debug, Serialize)]
+pub struct GenerationStatus {
+    pub requested: Option<String>,
+    pub previous: Option<String>,
+    pub effective: Option<String>,
+    pub reason: Option<String>,
+}
+
+fn usable(store: &Path, id: Option<&str>, base_api: u32) -> io::Result<Generation> {
+    let record = generation(store, id)?;
+    if !eligible(&record, base_api) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("generation is incompatible with base app API {base_api}"),
+        ));
+    }
+    Ok(record)
+}
+
+fn effective(store: &Path, base_api: u32) -> io::Result<(GenerationStatus, Generation)> {
+    let active = match active(store) {
+        Ok(active) => active,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            return Ok((
+                GenerationStatus {
+                    requested: None,
+                    previous: None,
+                    effective: None,
+                    reason: Some(format!("active record is invalid: {error}")),
+                },
+                Generation::default(),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let mut status = GenerationStatus {
+        requested: active.current,
+        previous: active.previous,
+        effective: None,
+        reason: None,
+    };
+    match usable(store, status.requested.as_deref(), base_api) {
+        Ok(record) => {
+            status.effective.clone_from(&status.requested);
+            return Ok((status, record));
+        }
+        Err(error) => status.reason = Some(format!("active generation unavailable: {error}")),
+    }
+    if let Some(id) = status.previous.as_deref() {
+        match usable(store, Some(id), base_api) {
+            Ok(record) => {
+                status.effective.clone_from(&status.previous);
+                return Ok((status, record));
+            }
+            Err(error) => {
+                if let Some(reason) = &mut status.reason {
+                    use std::fmt::Write as _;
+                    let _ = write!(reason, "; previous generation unavailable: {error}");
+                }
+            }
+        }
+    }
+    Ok((status, Generation::default()))
+}
+
+/// Read the effective selection together with any fallback reason.
+///
+/// # Errors
+/// Returns an error when the active record cannot be opened or read.
+pub fn installed_with_status(
+    store: &Path,
+    base_api: u32,
+) -> io::Result<(GenerationStatus, Vec<Installed>)> {
+    let (status, generation) = effective(store, base_api)?;
+    Ok((status, generation.apps.into_values().collect()))
+}
+
 /// Return the effective app set for the current base API.
 ///
 /// # Errors
-/// Returns errors reading the active or retained generation records.
+/// Returns an error when the active record cannot be opened or read.
 pub fn installed(store: &Path, base_api: u32) -> io::Result<Vec<Installed>> {
-    let active = active(store)?;
-    let current = generation(store, active.current.as_deref())?;
-    if eligible(&current, base_api) {
-        return Ok(current.apps.into_values().collect());
-    }
-    let previous = generation(store, active.previous.as_deref())?;
-    if eligible(&previous, base_api) {
-        return Ok(previous.apps.into_values().collect());
-    }
-    Ok(Vec::new())
+    installed_with_status(store, base_api).map(|(_, apps)| apps)
 }
 
 /// Verify the effective generation against its retained package archives.
@@ -205,26 +276,42 @@ pub struct RetainedGeneration {
     id: String,
     active: bool,
     previous: bool,
-    compatible: bool,
+    compatible: Option<bool>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct History {
+    schema_version: u32,
+    selection: GenerationStatus,
+    generations: Vec<RetainedGeneration>,
 }
 
 /// List the generation IDs available for explicit rollback.
 ///
 /// # Errors
 /// Returns errors reading the generation directory or a generation record.
-pub fn history(store: &Path, base_api: u32) -> io::Result<Vec<RetainedGeneration>> {
-    let active = active(store)?;
+pub fn history(store: &Path, base_api: u32) -> io::Result<History> {
+    let (selection, _) = effective(store, base_api)?;
     let mut retained = Vec::new();
     for id in retained_generation_ids(store)? {
-        let generation = generation(store, Some(&id))?;
+        let (compatible, error) = match generation(store, Some(&id)) {
+            Ok(record) => (Some(eligible(&record, base_api)), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         retained.push(RetainedGeneration {
-            active: active.current.as_deref() == Some(&id),
-            previous: active.previous.as_deref() == Some(&id),
-            compatible: eligible(&generation, base_api),
+            active: selection.requested.as_deref() == Some(&id),
+            previous: selection.previous.as_deref() == Some(&id),
+            compatible,
+            error,
             id,
         });
     }
-    Ok(retained)
+    Ok(History {
+        schema_version: 1,
+        selection,
+        generations: retained,
+    })
 }
 
 pub(crate) fn rack_directory(path: &Path) -> io::Result<Option<fs::ReadDir>> {
@@ -460,8 +547,21 @@ fn make_plan(
     base: u32,
     change: Change<'_>,
 ) -> io::Result<Plan> {
-    let active = active(store)?;
-    let current = generation(store, active.current.as_deref())?;
+    let active = match active(store) {
+        Ok(active) => active,
+        Err(error)
+            if error.kind() == io::ErrorKind::InvalidData
+                && matches!(change, Change::Rollback(Some(_))) =>
+        {
+            Active::default()
+        }
+        Err(error) => return Err(error),
+    };
+    let (current, retained_generation) = match generation(store, active.current.as_deref()) {
+        Ok(current) => (current, active.current.clone()),
+        Err(_) if matches!(change, Change::Rollback(_)) => (Generation::default(), None),
+        Err(error) => return Err(error),
+    };
     let mut selected = selections(&current);
     let mut catalog = None;
     let mut rollback = None;
@@ -521,7 +621,7 @@ fn make_plan(
             let id = id
                 .or(active.previous.as_deref())
                 .ok_or_else(|| invalid("no retained generation"))?;
-            let target = generation(store, Some(id))?;
+            let target = usable(store, Some(id), base)?;
             selected = selections(&target);
             rollback = Some(id.to_owned());
         }
@@ -541,7 +641,7 @@ fn make_plan(
         active: active.current.clone(),
         catalog,
         changes,
-        retained_generation: active.current,
+        retained_generation,
         download_bytes: 0,
         estimated_additional_bytes: needed,
         selected,
@@ -680,7 +780,7 @@ pub fn apply_checked(
     };
     let active = Active {
         current: Some(next),
-        previous: plan.active.clone(),
+        previous: plan.retained_generation.clone(),
     };
     let bytes = serde_json::to_vec(&active).map_err(io::Error::other)?;
     store_file(store, &store.join("active.json"), &bytes)?;

@@ -314,9 +314,16 @@ rollback selects the previous generation and checks its base API. CLI launch
 uses the effective generation and leaves the caller’s working directory and
 environment intact.
 
-`rack history` lists retained snapshots as JSON with their generation IDs,
-base compatibility, and active or previous pointer status. Pass a compatible
-ID to `rack rollback <generation>` to select that snapshot explicitly.
+`rack history` emits a versioned JSON object with `selection` and
+`generations`. The selection reports the requested, previous, and effective
+generation IDs and a reason when Rack falls back. Each retained generation
+includes its base compatibility or an error if its record cannot be read.
+`rack list` lists effective apps and sends the fallback diagnostic to stderr.
+If the active generation is damaged or incompatible, Rack uses the previous
+generation when it is readable and compatible. Otherwise it exposes an empty
+app set. Reading the selection leaves the active record untouched.
+Pass a compatible ID to `rack rollback <generation>` to select that snapshot
+explicitly. This also recovers from an invalid active pointer.
 
 `rack verify` checks every app selected for the running base. Pass an app ID
 to check one app. It compares the retained archive digest with the generation

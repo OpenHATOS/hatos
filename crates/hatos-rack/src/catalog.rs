@@ -419,6 +419,16 @@ mod tests {
     }
 
     fn bundle(key: &SigningKey, revision: u64, version: &str, expires: u64) -> Vec<u8> {
+        bundle_with_base(key, revision, version, expires, 1)
+    }
+
+    fn bundle_with_base(
+        key: &SigningKey,
+        revision: u64,
+        version: &str,
+        expires: u64,
+        max_base: u32,
+    ) -> Vec<u8> {
         let mut tar = Vec::new();
         let mut app = [0; 120];
         app[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -432,7 +442,7 @@ mod tests {
         app[68] = 5;
         let manifest = serde_json::json!({
             "schema_version": 1, "id": "sample", "version": version, "revision": 0,
-            "target": TARGET, "base_api": {"min": 1, "max": 1},
+            "target": TARGET, "base_api": {"min": 1, "max": max_base},
             "files": [{"path": "sample", "sha256": digest(&app), "size": app.len(), "mode": "0755"}],
             "entry_points": {"cli": [{"name": "sample", "executable": "sample"}],
                 "wayland": {"name": "Sample", "executable": "sample"}},
@@ -456,7 +466,7 @@ mod tests {
             "schema_version": 1, "repository": "test", "revision": revision, "expires_unix": expires,
             "releases": [{
                 "id": "sample", "version": version, "revision": 0, "target": TARGET,
-                "base_api": {"min": 1, "max": 1}, "size": payload.len(), "sha256": package_digest
+                "base_api": {"min": 1, "max": max_base}, "size": payload.len(), "sha256": package_digest
             }]
         }).to_string();
         let signature = key.sign(&[SIGNATURE_PREFIX, catalog.as_bytes()].concat());
@@ -598,6 +608,82 @@ mod tests {
         assert_eq!(crate::installed(store, 1)?[0].release.version, "1.1.0");
         let error = apply_checked(store, Some(&source), 1, install, Some(&current)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        Ok(())
+    }
+
+    #[test]
+    fn falls_back_without_rewriting_the_requested_generation() -> io::Result<()> {
+        use crate::{Change, Source, apply, history, installed_with_status};
+        let temp = tempfile::tempdir()?;
+        let store = temp.path();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let source = Source {
+            repository: "test",
+            key: &key.verifying_key().to_bytes(),
+            now: Some(500),
+        };
+        for (revision, version, max_base) in [(1, "1.0.0", 2), (2, "1.1.0", 1)] {
+            import(
+                store,
+                source.repository,
+                source.key,
+                source.now,
+                Cursor::new(bundle_with_base(&key, revision, version, 1000, max_base)),
+            )?;
+            apply(store, Some(&source), 1, Change::Install("sample"))?;
+        }
+        let pointer = store.join("active.json");
+        let original = fs::read(&pointer)?;
+        let (status, apps) = installed_with_status(store, 3)?;
+        assert_eq!(apps.len(), 0);
+        assert_eq!(status.effective, None);
+        assert!(status.reason.unwrap().contains("incompatible"));
+        let requested = status.requested.unwrap();
+        let (compat, apps) = installed_with_status(store, 2)?;
+        assert_eq!(compat.effective, compat.previous);
+        assert_eq!(apps[0].release.version, "1.0.0");
+        assert_eq!(fs::read(&pointer)?, original);
+        fs::write(store.join("generations").join(&requested), b"{}")?;
+        let (fallback, apps) = installed_with_status(store, 1)?;
+        assert_eq!(apps[0].release.version, "1.0.0");
+        assert_eq!(fallback.effective, fallback.previous);
+        assert_eq!(fs::read(&pointer)?, original);
+        let history = serde_json::to_value(history(store, 1)?)?;
+        assert_eq!(
+            history["selection"]["effective"],
+            fallback.effective.as_deref().unwrap()
+        );
+        assert!(
+            history["generations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == requested && row["error"].is_string())
+        );
+        apply(store, None, 1, Change::Rollback(None))?;
+        let (repaired, apps) = installed_with_status(store, 1)?;
+        assert_eq!(repaired.effective, fallback.effective);
+        assert_eq!(repaired.previous, None);
+        assert_eq!(apps[0].release.version, "1.0.0");
+        fs::write(pointer, b"{")?;
+        let (disabled, apps) = installed_with_status(store, 1)?;
+        assert_eq!(apps.len(), 0);
+        assert!(
+            disabled
+                .reason
+                .unwrap()
+                .contains("active record is invalid")
+        );
+        apply(
+            store,
+            None,
+            1,
+            Change::Rollback(repaired.effective.as_deref()),
+        )?;
+        assert_eq!(
+            installed_with_status(store, 1)?.1[0].release.version,
+            "1.0.0"
+        );
         Ok(())
     }
 

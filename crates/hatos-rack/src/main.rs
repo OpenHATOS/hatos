@@ -214,7 +214,12 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
         .map_err(io::Error::other)?;
     if command == "list" && !plan_only {
         require_end(&mut args)?;
-        for app in hatos_rack::installed(&store, base)? {
+        let (status, apps) = hatos_rack::installed_with_status(&store, base)?;
+        if let Some(reason) = status.reason {
+            let effective = status.effective.as_deref().unwrap_or("no optional apps");
+            eprintln!("rack: {reason}; using {effective}");
+        }
+        for app in apps {
             writeln!(
                 output,
                 "{} {}-r{}",
