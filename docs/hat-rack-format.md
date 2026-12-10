@@ -229,7 +229,9 @@ just rack-catalog --repository hatos --revision 1 --expires-unix 1893456000 \
   build/notes-1.2.0.tar.gz
 ```
 
-The publisher writes an uncompressed tar bundle.
+The publisher writes an uncompressed tar bundle. Both host tools stage
+their output under the chosen directory and atomically replace the
+destination filename through an open directory descriptor.
 
 ## Offline import library
 

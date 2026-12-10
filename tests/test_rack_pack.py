@@ -46,7 +46,9 @@ class RackPackTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         first = self.output.read_bytes()
         self.executable.touch()
-        result = self.pack("--wayland", "Test App", "app")
+        output_alias = self.root / "output-alias"
+        output_alias.symlink_to(self.root, target_is_directory=True)
+        result = self.pack("--wayland", "Test App", "app", "--output", str(output_alias / self.output.name))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_bytes(), first)
         with tarfile.open(self.output, "r:gz") as archive:

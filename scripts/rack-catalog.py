@@ -12,6 +12,8 @@ import subprocess
 import tarfile
 import tempfile
 
+from rack_output import output_directory
+
 
 MIB = 1024 * 1024
 TARGET = "x86_64-unknown-linux-musl"
@@ -120,8 +122,10 @@ def build(args):
     tar_size = 1024 + sum(512 + ((size + 511) // 512) * 512 for size in entry_sizes)
     if ((tar_size + 10239) // 10240) * 10240 > 1024 * MIB:
         raise ValueError("bundle exceeds 1 GiB")
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.output.parent) as scratch:
+    with (
+        output_directory(args.output) as (parent, name, fd),
+        tempfile.TemporaryDirectory(dir=parent) as scratch,
+    ):
         directory = Path(scratch)
         signature = sign(args.key, catalog, directory)
         bundle = directory / "bundle.tar"
@@ -135,7 +139,7 @@ def build(args):
                         raise ValueError(f"{path}: package changed while publishing")
                     source.seek(0)
                     add(archive, f"packages/{digest}.tar.gz", sizes[digest], source)
-        os.replace(bundle, args.output)
+        os.replace(bundle, name, dst_dir_fd=fd)
 
 
 def main():
