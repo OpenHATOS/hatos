@@ -54,8 +54,16 @@ class CosmicManifestTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(contents)
 
+            background = "usr/share/cosmic/com.system76.CosmicBackground/v1/all"
+            wallpaper = "usr/share/backgrounds/cosmic/orion_nebula_nasa_heic0601a.jpg"
+            default = alpine / background
+            default.parent.mkdir(parents=True)
+            default.write_text(f'(source: Path("/{wallpaper}"))')
             for proof in (False, True):
                 with self.subTest(proof=proof):
+                    if proof:
+                        (alpine / wallpaper).parent.mkdir(parents=True)
+                        (alpine / wallpaper).touch()
                     args = ["stage-x86-cosmic.py", str(alpine), str(stage)]
                     if proof:
                         args.append("--editor-proof")
@@ -69,6 +77,9 @@ class CosmicManifestTests(unittest.TestCase):
                         line.split()[1] for line in (stage / "guest.list").read_text().splitlines()
                     }
                     self.assertIn("/usr/share/cosmic/theme/v1/name", entries)
+                    source = default if proof else config / "background.ron"
+                    self.assertIn(f"file /{background} {source}", (stage / "guest.list").read_text())
+                    self.assertEqual(f"/{wallpaper}" in entries, proof)
                     self.assertIn("/usr/share/icons/example/index.theme", entries)
                     self.assertIn("/usr/share/X11/locale/compose.dir", entries)
                     self.assertIn("/usr/share/X11/locale/en_US.UTF-8/Compose", entries)

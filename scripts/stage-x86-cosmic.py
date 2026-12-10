@@ -70,6 +70,7 @@ def main():
         "/usr/share/X11/xkb", "/usr/share/X11/locale", "/usr/share/xkeyboard-config-2",
         "/usr/share/fonts", "/etc/fonts", "/usr/share/libinput",
         "/usr/share/cosmic", "/usr/share/icons", "/usr/lib/pop-launcher",
+        "/usr/share/backgrounds/cosmic",
     ):
         root = alpine / tree.lstrip("/")
         items = [root] if root.is_symlink() else [root, *sorted(root.rglob("*"))]
@@ -81,6 +82,10 @@ def main():
                 directory(path)
             elif item.is_file():
                 file(path, payload_file(item))
+
+    default_wallpaper = "/usr/share/backgrounds/cosmic/orion_nebula_nasa_heic0601a.jpg"
+    if default_wallpaper not in entries:
+        file("/usr/share/cosmic/com.system76.CosmicBackground/v1/all", config / "background.ron")
 
     for path in ("/home/cosmic", "/home/cosmic/.config", "/home/cosmic/.local",
                  "/home/cosmic/.local/share"):

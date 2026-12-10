@@ -291,6 +291,8 @@ build time. The normal image starts the COSMIC session and uses the
 packaged theme defaults, icons, desktop entries, and Pop Launcher plugins.
 The greeter and session use the en_US.UTF-8 locale and include XKB Compose tables.
 The image stages the Files applet that COSMIC Session starts at login.
+The image uses a solid background when the Alpine payload omits the default
+wallpaper.
 The panel loads the packaged Wayland server library at runtime. The VM
 image includes Mesa’s software DRI drivers for EGL clients. To reproduce the editor
 test, rebuild with `HATOS_COSMIC_EDITOR_PROOF=1` alongside
