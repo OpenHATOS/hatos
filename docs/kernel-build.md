@@ -320,8 +320,18 @@ that sequence and PCM transmission with
 sets `hatos.virtio-sound-probe=1`, which sends eight periods of a 750 Hz
 test tone followed by two periods of silence to drain the host audio buffer.
 It validates the stereo samples in the host-side
-`virtio-sound.wav` recording after QEMU exits. The guest audio interface
-and COSMIC Player playback are tracked in [#376](https://github.com/OpenHATOS/hatos/issues/376).
+`virtio-sound.wav` recording after QEMU exits.
+
+On supported QEMU playback devices, devtmpfs exposes `/dev/hatos-pcm` as a
+write-only device available to unprivileged processes in the VM. It accepts interleaved stereo
+signed 16-bit little-endian PCM at 48 kHz. One open file description owns the
+stream at a time. Writes can return short counts and wait for one period of
+transfer. The final close pads any partial period with silence, drains the
+output, and releases the stream. Verify unprivileged write access, exclusive
+open, and reopen with `HATOS_X86_SMOKE_PCM_USERSPACE=1 just smoke-x86-rust-uefi`.
+The smoke test compares the full recording with the waveform sent from
+userspace. COSMIC Player sink integration is tracked in
+[#376](https://github.com/OpenHATOS/hatos/issues/376).
 The image uses a solid background when the Alpine payload omits the default
 wallpaper.
 The panel loads the packaged Wayland server library at runtime. The VM

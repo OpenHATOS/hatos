@@ -44,6 +44,46 @@ unsafe extern "C" {
     fn write(fd: i32, data: *const u8, length: usize) -> isize;
 }
 
+fn test_pcm() -> bool {
+    let mut tone = [0_u8; 4096];
+    for (index, frame) in tone.chunks_exact_mut(4).enumerate() {
+        let sample = if index % 64 < 32 { 4096_i16 } else { -4096_i16 };
+        frame[..2].copy_from_slice(&sample.to_le_bytes());
+        frame[2..].copy_from_slice(&sample.to_le_bytes());
+    }
+    // SAFETY: The paths and buffers are live. Use an unprivileged effective
+    // UID while retaining the saved root UID for the rest of the fixture.
+    unsafe {
+        if syscall(117, -1_i32, 1000_i32, -1_i32) != 0 {
+            return false;
+        }
+        let path = c"/dev/hatos-pcm";
+        let fd = open(path.as_ptr(), 1);
+        if fd < 0 || open(path.as_ptr(), 1) != -1 || *__errno_location() != 16 || close(fd) != 0 {
+            return false;
+        }
+        let fd = open(path.as_ptr(), 1);
+        if fd < 0 {
+            return false;
+        }
+        for _ in 0..8 {
+            let mut offset = 0;
+            while offset < tone.len() {
+                let remaining = (tone.len() - offset).min(1536);
+                let Ok(written) = usize::try_from(write(fd, tone.as_ptr().add(offset), remaining))
+                else {
+                    return false;
+                };
+                if written == 0 || written > remaining {
+                    return false;
+                }
+                offset += written;
+            }
+        }
+        close(fd) == 0 && syscall(117, -1_i32, 0_i32, -1_i32) == 0
+    }
+}
+
 static EXEC_BSS: AtomicI32 = AtomicI32::new(0);
 
 #[unsafe(no_mangle)]
@@ -116,6 +156,8 @@ extern "C" fn main(
                 | b"hatos.target=console.target hatos.virtio-gpu-probe=1\n"
                 | b"hatos.target=console.target hatos.virtio-sound-probe=1\n"
                 | b"hatos.target=console.target hatos.virtio-gpu-probe=1 hatos.virtio-sound-probe=1\n"
+                | b"hatos.target=console.target hatos.pcm-fixture=1\n"
+                | b"hatos.target=console.target hatos.virtio-gpu-probe=1 hatos.pcm-fixture=1\n"
         )
     ) || unsafe { close(fd) } != 0
     {
@@ -150,6 +192,14 @@ extern "C" fn main(
         {
             return 9;
         }
+    }
+    if command.is_some_and(|line| line.ends_with(b" hatos.pcm-fixture=1\n")) {
+        if !test_pcm() {
+            return 89;
+        }
+        let marker = b"HATOS PCM userspace: PASS\n";
+        // SAFETY: The static marker is readable for its complete length.
+        unsafe { write(1, marker.as_ptr(), marker.len()) };
     }
     if !test_metadata() {
         return 11;
@@ -211,7 +261,10 @@ extern "C" fn main(
     if !test_framebuffer() {
         return 27;
     }
-    if !test_drm(command.is_some_and(|line| line.ends_with(b"probe=1\n"))) {
+    if !test_drm(command.is_some_and(|line| {
+        line.split(u8::is_ascii_whitespace)
+            .any(|arg| arg == b"hatos.virtio-gpu-probe=1")
+    })) {
         return 43;
     }
     if !test_unix_listener() || !test_abstract_unix_listener() {

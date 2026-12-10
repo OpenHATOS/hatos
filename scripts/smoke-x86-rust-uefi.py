@@ -95,6 +95,8 @@ def verify_virtio_sound(recording):
 def main():
     virtio_gpu = os.environ.get("HATOS_X86_SMOKE_VIRTIO_GPU") == "1"
     virtio_sound = os.environ.get("HATOS_X86_SMOKE_VIRTIO_SOUND") == "1"
+    pcm_userspace = os.environ.get("HATOS_X86_SMOKE_PCM_USERSPACE") == "1"
+    virtio_sound = virtio_sound or pcm_userspace
     cosmic_memory = os.environ.get("HATOS_X86_SMOKE_COSMIC_MEMORY") == "1"
     desktop_memory = cosmic_memory or os.environ.get("HATOS_X86_SMOKE_DESKTOP_MEMORY") == "1"
     if cosmic_memory:
@@ -132,7 +134,9 @@ def main():
             options = ["hatos.target=console.target"]
             if virtio_gpu:
                 options.append("hatos.virtio-gpu-probe=1")
-            if virtio_sound:
+            if pcm_userspace:
+                options.append("hatos.pcm-fixture=1")
+            elif virtio_sound:
                 options.append("hatos.virtio-sound-probe=1")
             cmdline.write_text(" ".join(options) + "\n")
             with manifest.open("a") as entries:
@@ -202,6 +206,7 @@ def main():
                                     and "VirtIO sound PCM 0: direction=0000000000000000 channels min=0000000000000001 max=0000000000000002" in log
                                     and "VirtIO sound PCM 0: prepared and released stereo S16 at 48000 Hz" in log
                                 ))
+                                and (not pcm_userspace or "HATOS PCM userspace: PASS" in log)
                                 and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):

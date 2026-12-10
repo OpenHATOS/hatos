@@ -165,6 +165,7 @@ enum File {
         access: u32,
     },
     DrmCard(super::drm::Card),
+    Playback(super::virtio_sound::Playback),
     Memfd(super::memfd::MemFile),
     DmaBuf {
         buffer: alloc::rc::Rc<super::drm::Buffer>,
@@ -382,6 +383,10 @@ fn console_device(rdev: u64, flags: u32) -> Result<File, i64> {
         super::drm::CARD_RDEV if super::virtio_gpu::active() => {
             Ok(File::DrmCard(super::drm::Card::new(access)))
         }
+        super::virtio_sound::RDEV if access == open_flags::O_WRONLY => {
+            super::virtio_sound::Playback::open().map(File::Playback)
+        }
+        super::virtio_sound::RDEV => Err(-errno::EACCES),
         0x1d00 => Ok(File::Framebuffer { access }),
         0x0103 => Ok(File::Null { access }),
         _ => Err(-errno::ENODEV),
@@ -646,6 +651,12 @@ impl Namespace {
                 st_ino: buffer.inode,
                 ..Stat::default()
             }),
+            File::Playback(_) => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o222,
+                st_nlink: 1,
+                st_rdev: super::virtio_sound::RDEV,
+                ..Stat::default()
+            }),
             File::DrmCard(_) => Ok(Stat {
                 st_mode: file_mode::S_IFCHR | 0o600,
                 st_nlink: 1,
@@ -785,6 +796,9 @@ impl Namespace {
                 if super::virtio_gpu::active() {
                     volume.mkdir_all("/dri", 0o755)?;
                     volume.create_char_dev("/dri/card0", 0o600, 226, 0)?;
+                }
+                if super::virtio_sound::available() {
+                    volume.create_char_dev("/hatos-pcm", 0o222, super::virtio_sound::MAJOR, 0)?;
                 }
                 if self.framebuffer.is_some() {
                     volume.create_char_dev("/fb0", 0o600, 29, 0)?;
@@ -1437,6 +1451,7 @@ impl Namespace {
             {
                 Err(-errno::EBADF)
             }
+            File::Playback(_) => Err(-errno::EBADF),
             File::Null { .. } => Ok(0),
             File::Framebuffer { .. } | File::Epoll(_) | File::DmaBuf { .. } => Err(-errno::EINVAL),
             File::Console { .. } if output.is_empty() => Ok(0),
@@ -1762,6 +1777,9 @@ impl Namespace {
             }
             super::serial_bytes(input);
             return Ok(input.len());
+        }
+        if let Some(File::Playback(playback)) = self.files.get_mut(&id) {
+            return playback.write(input);
         }
         if let Some(File::Memfd(file)) = self.files.get_mut(&id) {
             return file.write(input);
@@ -2275,6 +2293,7 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
                 pair.poll_slave(events)
             }
         }
+        File::Playback(_) => POLLOUT,
         File::Directory { .. }
         | File::Regular { .. }
         | File::Memfd(_)
@@ -3489,6 +3508,9 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
                 if command == fd_cmd::F_GETFL =>
             {
                 return Ok(i64::from(*access));
+            }
+            File::Playback(_) if command == fd_cmd::F_GETFL => {
+                return Ok(i64::from(open_flags::O_WRONLY));
             }
             File::Directory { .. } if command == fd_cmd::F_GETFL => return Ok(0),
             _ => return Err(-errno::EINVAL),
