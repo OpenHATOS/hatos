@@ -368,10 +368,10 @@ unsafe fn describe_device(
         } else {
             32
         };
-        // Full speed devices may use 8, 16, 32 or 64 bytes. Start with 8 and
-        // correct it from the first 8 descriptor bytes.
+        // Full speed devices may use 8, 16, 32 or 64 bytes. Like Linux, start with 64
+        // and correct it from the first 8 descriptor bytes.
         let max_packet: u32 = match speed {
-            3 => 64,
+            1 | 3 => 64,
             4 => 512,
             _ => 8,
         };
@@ -416,7 +416,17 @@ unsafe fn describe_device(
         let mut next_trb = 0;
         let code = control_in(ring, slot, transfers, &mut next_trb, buffer, 8);
         if code != 1 && code != 13 {
-            return [14, code, origin];
+            // Endpoint 0 state (output context dword 0 of the EP0 context, bits 0
+            // to 2) and slot state (slot dword 3, bits 27 to 31), plus the TRB the
+            // controller stopped at.
+            let ep_state = read_volatile((output + context) as *const u32) & 7;
+            let slot_state = read_volatile((output + 12) as *const u32) >> 27;
+            let ep_dequeue = read_volatile((output + context + 8) as *const u64);
+            return [
+                14,
+                code | ep_state << 8 | slot_state << 16,
+                (ep_dequeue.wrapping_sub(transfers as u64) & 0xffff) as u32,
+            ];
         }
         let reported = u32::from(read_volatile((buffer + 7) as *const u8));
         let packet = if speed <= 2 && reported != 0 {

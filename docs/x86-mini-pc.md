@@ -137,7 +137,10 @@ HID injector (full speed) and the first control transfer fails (open problem). T
 SET_ADDRESS), reads 8 bytes from address 0, then sends the real Address Device.
 That made Address Device complete on 05:00.3, but the injector's first control
 transfer then times out (no transfer event), while the C-Media device passes
-through the same code. At the
+through the same code. At the timeout the endpoint-0 state is Running, the slot
+is Default and the dequeue pointer has not moved, so the controller is waiting
+on the device for the first Setup packet. Starting with a 64-byte endpoint 0,
+as Linux does for full speed, did not change this. At the
 hang PORTSC is 0x00020603 (connected, enabled, powered, full speed), USBSTS has
 only the port-change bit, and CRCR shows the command ring still running, so the
 controller is waiting on the device. Always resetting the port first, a longer
