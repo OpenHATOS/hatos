@@ -457,8 +457,9 @@ per app and sends input only to the foreground app. See the
 - Hat Rack has an x86-64 musl host package builder and offline catalog publisher.
   The x86-64 staging workflow includes `rack`. Signed import, installation,
   CLI launch, removal and generation rollback passed a two-boot Tuido test
-  in the x86-64 Linux QEMU guest. The native Rust kernel and packaged GUI
-  compatibility still require runtime verification.
+  in the x86-64 Linux QEMU guest. A packaged Iced fixture also rendered
+  after a normal launcher selection. The native Rust kernel and packaged
+  RustyWX still require runtime verification.
   See the [package format and builder](docs/hat-rack-format.md).
 - The opt-in Pi 3 B A/B updater supports signed releases, offline-root key delegation and operator-triggered HTTPS fetch, trial, confirmation and rollback. The client budgets download time from the signed release size. Physical Pi testing covered HTTPS fetch, confirmation and watchdog fallback ([system updates](docs/system-updates.md)).
 - Unicode-capable journal regex matching keeps the guest `hatosctl` at about

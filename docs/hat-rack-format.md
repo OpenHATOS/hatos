@@ -312,5 +312,9 @@ requests follow the active generation while an earlier instance can keep
 running. The compositor checks the digest again before spawning to catch an
 activation between lookup and launch.
 
-Packaged GUI rendering, app-data schema checks, installed verification,
-and garbage collection remain in development.
+In the x86-64 Linux QEMU guest, the launcher opened a signed, packaged Iced
+fixture with keyboard input. The compositor logged the package digest and
+process ID and focused the Wayland surface. The captured frame showed the
+fixture's Console prompt. RustyWX's static build still requires a compatible
+Wayland backend. Native Rust-kernel verification, app-data schema checks,
+installed verification, and garbage collection remain in development.
