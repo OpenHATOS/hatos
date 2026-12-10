@@ -1770,8 +1770,23 @@ fn mkdir(fd: Option<u64>, address: u64, mode: u64) -> i64 {
     )
 }
 
-fn unlink(fd: Option<u64>, address: u64) -> i64 {
-    read_path(address).map_or_else(|error| error, |path| super::fs::unlink(fd, &path))
+fn unlink_call(number: u64, args: [u64; 6]) -> i64 {
+    let (fd, address, directory) = match number {
+        84 => (None, args[0], true),
+        87 => (None, args[0], false),
+        _ => {
+            let flags = args[2] & u64::from(u32::MAX);
+            let removedir = u64::from(kernel_core::abi::open_flags::AT_REMOVEDIR);
+            if flags != 0 && flags != removedir {
+                return -22;
+            }
+            (dirfd(args[0]), args[1], flags == removedir)
+        }
+    };
+    read_path(address).map_or_else(
+        |error| error,
+        |path| super::fs::unlink(fd, &path, directory),
+    )
 }
 
 fn mount(args: &[u64; 6]) -> i64 {
@@ -3682,8 +3697,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         79 => getcwd(args[0], args[1]),
         80 => read_path(args[0]).map_or_else(|error| error, |path| super::fs::chdir(&path)),
         82 | 264 => rename_call(number, args),
-        87 => unlink(None, args[0]),
-        263 if args[2] & u64::from(u32::MAX) == 0 => unlink(dirfd(args[0]), args[1]),
+        84 | 87 | 263 => unlink_call(number, args),
         90 => read_path(args[0]).map_or_else(
             |error| error,
             |path| super::fs::chmod(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
@@ -3738,7 +3752,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
             unsafe { write_msr(0xc000_0100, args[1]) };
             0
         }
-        158 | 263 => -22,
+        158 => -22,
         218 => {
             // SAFETY: The single CPU stores this pointer for revalidation at exit.
             unsafe { CLEAR_CHILD_TID = args[0] };

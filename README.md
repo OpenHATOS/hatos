@@ -463,8 +463,10 @@ per app and sends input only to the foreground app. See the
   Rust kernel passed the Tuido CLI lifecycle in a temporary RAM store.
   The native VirtIO block smoke verified reads, writes, and flushes on a
   disposable image. Native x86 QEMU can also opt into journaled ext4 for
-  its Rack store and user data. The hosted Ubuntu workflow and native
-  RustyWX launch remain unverified.
+  its Rack store and user data. The native desktop smoke opened Notes
+  with that disk attached. Rack also cleaned an interrupted staging tree
+  on native ext4. The hosted Ubuntu workflow and native RustyWX launch
+  remain unverified.
   Use `rack verify` to check
   installed payloads against their retained package archives and
   `rack --plan gc` to preview cleanup of interrupted staging.

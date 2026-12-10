@@ -160,7 +160,7 @@ extern "C" fn main(
     if !test_datagram() || !test_datagram_pair(2) || !test_datagram_pair(5) || !test_blocking_datagram() || !test_socket_shutdown() || !test_proc_exe() {
         return 12;
     }
-    if !test_directory() {
+    if !test_directory() || !test_remove_directory() {
         return 13;
     }
     if !test_clock() {
@@ -268,6 +268,20 @@ extern "C" fn main(
         0
     } else {
         4
+    }
+}
+
+fn test_remove_directory() -> bool {
+    // SAFETY: All paths are NUL-terminated; unlinkat uses AT_FDCWD.
+    unsafe {
+        mkdir(c"/run/prune".as_ptr(), 0o755) == 0
+            && mkdir(c"/run/prune/child".as_ptr(), 0o755) == 0
+            && syscall(84, c"/run/prune".as_ptr()) == -1
+            && *__errno_location() == 39
+            && syscall(263, -100_i32, c"/run/prune/child".as_ptr(), 0x400_i32) == -1
+            && *__errno_location() == 22
+            && syscall(263, -100_i32, c"/run/prune/child/".as_ptr(), 0x200_i32) == 0
+            && syscall(84, c"/run/prune".as_ptr()) == 0
     }
 }
 

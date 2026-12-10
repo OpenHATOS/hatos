@@ -913,7 +913,7 @@ impl Namespace {
         }
     }
 
-    fn unlink(&mut self, fd: Option<u64>, path: &str) -> Result<(), i64> {
+    fn unlink(&mut self, fd: Option<u64>, path: &str, directory: bool) -> Result<(), i64> {
         if path.is_empty() {
             return Err(-errno::ENOENT);
         }
@@ -921,7 +921,7 @@ impl Namespace {
         if self.tree.root_loc(location.mount).as_ref() == Some(&location) {
             return Err(-errno::EBUSY);
         }
-        if path.ends_with('/') {
+        if !directory && path.ends_with('/') {
             return Err(
                 if self.stat_location(&location)?.st_mode & file_mode::S_IFMT == file_mode::S_IFDIR
                 {
@@ -931,11 +931,11 @@ impl Namespace {
                 },
             );
         }
-        let (filesystem, entry) = self.replaceable_entry(fd, path)?;
+        let (filesystem, entry) = self.replaceable_entry(fd, path.trim_end_matches('/'))?;
         self.volumes
             .get_mut(filesystem)
             .ok_or(-errno::ENOENT)?
-            .unlink(&entry, false)?;
+            .unlink(&entry, directory)?;
         self.emit_entry_watch(filesystem, &entry, inotify::DELETE);
         Ok(())
     }
@@ -2096,8 +2096,8 @@ pub(super) fn fchmod(fd: u64, mode: u32) -> i64 {
     .map_or_else(|error| error, |()| 0)
 }
 
-pub(super) fn unlink(fd: Option<u64>, path: &str) -> i64 {
-    with_root(|ns| ns.unlink(fd, path)).map_or_else(|error| error, |()| 0)
+pub(super) fn unlink(fd: Option<u64>, path: &str, directory: bool) -> i64 {
+    with_root(|ns| ns.unlink(fd, path, directory)).map_or_else(|error| error, |()| 0)
 }
 
 pub(super) fn rename(old_dir: Option<u64>, old: &str, new_dir: Option<u64>, new: &str) -> i64 {

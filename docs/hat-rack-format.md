@@ -417,10 +417,12 @@ single boot and keeps its store in memory. The native VirtIO block smoke
 verifies sector reads, writes, and flush against a disposable backing file.
 A separate native QEMU probe used a journaled VirtIO ext4 image to persist
 a signed Tuido installation and its configuration across a VM stop and
-reboot. See the
+reboot. After rollback, `rack --plan gc` listed an interrupted staging
+tree and `rack gc` removed it. The retained Tuido installation still passed
+verification. See the
 [native x86 build guide](kernel-build.md#experimental-x86-64-rust-kernel)
-for the opt-in disk recipe. Native generation cleanup and Tuido commands
-that need a Unix socket on ext4 remain unverified.
+for the opt-in disk recipe. Tuido commands that need a Unix socket on ext4
+remain unverified.
 
 Run `cargo test --locked -p hatos-rack` for the signed fixture tests and
 the CLI integration test. The integration test runs the shipped `rack`

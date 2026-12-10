@@ -36,7 +36,9 @@ directories on the device and runtime RAM filesystems. It also mounts
 and checks slave EOF after master close. The fixture verifies the x86-64
 `stat` layout for regular files, symbolic links, and open descriptors.
 It checks `statfs` and `fstatfs` on bounded tmpfs, regular-file `lseek`,
-and file permission changes through `fchmod`.
+and file permission changes through `fchmod`. It also checks empty-directory
+removal through `rmdir` and `unlinkat`, including refusal of nonempty
+directories and invalid flags.
 Set `HATOS_X86_SMOKE_VIRTIO_BLOCK=1` when running
 `just smoke-x86-rust-uefi` to include a disposable VirtIO block device.
 The kernel reads a fixture marker, writes it to a second sector, flushes
@@ -54,7 +56,8 @@ just run-x86-rust-persistent build/x86-data.ext4
 The kernel mounts the VirtIO disk at `/data` and uses its `home` and `var`
 directories at `/home` and `/var`. This places the default Rack store and
 application data on disk. The root filesystem still comes from the initramfs.
-The raw block probe and the ext4 mount use separate boots.
+The raw block probe and the ext4 mount use separate boots. The stock desktop
+smoke opened Notes with an ext4 disk attached.
 The fixture also sets and reads back runtime directory permissions and
 exercises pathname Unix datagrams with bounded queues and nonblocking
 receives. It checks directory iteration and directory-relative file
