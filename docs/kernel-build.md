@@ -313,10 +313,10 @@ probe displayed VP8 frames using Mesa llvmpipe. Guest audio output and
 Player controls are tracked in [#355](https://github.com/OpenHATOS/hatos/issues/355). The x86 kernel detects the QEMU
 VirtIO sound PCI transport, reads its stream count, and queries PCM stream 0
 through the control queue during boot. QEMU reports a playback stream with one
-or two channels. Playback
-support is tracked in
-[#376](https://github.com/OpenHATOS/hatos/issues/376). Verify PCI discovery and the PCM query
-with `HATOS_X86_SMOKE_VIRTIO_SOUND=1 just smoke-x86-rust-uefi`.
+or two channels. When the stream supports 48 kHz stereo signed 16-bit PCM,
+the probe sets those parameters, prepares the stream, and releases it. Verify
+that sequence with `HATOS_X86_SMOKE_VIRTIO_SOUND=1 just smoke-x86-rust-uefi`. Guest sample
+transfer and playback are tracked in [#376](https://github.com/OpenHATOS/hatos/issues/376).
 The image uses a solid background when the Alpine payload omits the default
 wallpaper.
 The panel loads the packaged Wayland server library at runtime. The VM
