@@ -134,7 +134,7 @@ const TRB_CYCLE: u32 = 1;
 const RING_TRBS: usize = 16;
 
 /// Allocates zeroed, aligned memory below 4 GiB (the heap lies below 3 GiB).
-fn dma(size: usize, align: usize) -> Option<usize> {
+pub(super) fn dma(size: usize, align: usize) -> Option<usize> {
     let layout = Layout::from_size_align(size, align).ok()?;
     // SAFETY: The layout has a non-zero size.
     let pointer = unsafe { alloc_zeroed(layout) } as usize;

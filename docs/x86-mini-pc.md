@@ -158,14 +158,27 @@ Linux earlier in the bring-up. Replug its native USB cable on the mini PC side
 status-change events arrive first and must be skipped. There is no USB device
 enumeration, GPU driver or NIC data path yet.
 
-### igc (I225-V) probe
+### igc (I225-V) driver
 
-`x86_64/igc.rs` reads the I225-V (`8086:15f3`, 04:00.0) through its BAR0
-(0xfca00000, below 4 GiB). It prints the device status register and the station
-address, and does not set up descriptor rings yet. On the mini PC it reports
-`status=0x40380683` (full duplex, link up, 1000 Mb/s) and station address
-`1C:83:41:32:15:0F`, the NIC the cable is plugged into. Packet transmit and
-receive, DMA rings, interrupts and DHCP are not written.
+`x86_64/igc.rs` drives the I225-V (`8086:15f3`, 04:00.0) through BAR0
+(0xfca00000, below 4 GiB). It resets the device, brings the link up, sets one
+receive and one transmit ring of eight advanced descriptors in heap memory,
+broadcasts a DHCPDISCOVER and waits for the reply. On the mini PC it printed
+`status=0x40380683` (link up, 1000 Mb/s, full duplex), station address
+`1C:83:41:32:15:0F`, and `dhcp=0 0x160 0xc0a80195`: the offer was a 352-byte
+frame carrying 192.168.1.149.
+
+Two things were needed that a datasheet read would not suggest:
+
+- The PCI bridge above the NIC had bus mastering off (command register 0x0003),
+  which silently blocked the NIC's DMA. The transmit queue then never fetched a
+  descriptor (head stayed 0, tail 1). The driver now sets bus mastering on every
+  bridge whose bus range covers the device.
+- A write-back threshold of 8 on an eight-entry ring would never report
+  completion; the queues use 1.
+
+Not written: a DHCP request/ACK, ARP, IP and UDP/TCP stacks, interrupts, more
+than one ring entry in flight, and a socket interface for userspace.
 
 - **Visibility.** The kernel mirrors its serial log to the UEFI GOP framebuffer
   (`x86_64/fb.rs`, 8x13 font from `font.rs`), because this machine has no COM1.
@@ -174,5 +187,5 @@ receive, DMA rings, interrupts and DHCP are not written.
   images at their preferred base, which the kernel's 4 GiB identity map does not
   cover. `kernel/.cargo/config.toml` links the UEFI kernel at 0x10000000. Cargo
   reads that file from the working directory, so build from `kernel/`.
-- **Next.** Fix addressing the injector on 05:00.3, then HID boot keyboard and mouse input, the igc NIC and a
-  display path are needed before HATOS userspace or COSMIC can run on it.
+- **Next.** HID boot keyboard and mouse input (blocked on the injector's USB
+  cable, see above), an IP stack on the igc driver, and a display path are needed before HATOS userspace or COSMIC can run on it.

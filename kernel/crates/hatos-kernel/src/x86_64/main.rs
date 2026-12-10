@@ -224,6 +224,11 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
                     serial(" mac=");
                     serial_hex(u64::from(report.mac[1]));
                     serial_hex(u64::from(report.mac[0]));
+                    serial(" dhcp=");
+                    for word in report.dhcp {
+                        serial_hex(u64::from(word));
+                        serial(" ");
+                    }
                     serial("\r\n");
                 }
             });
