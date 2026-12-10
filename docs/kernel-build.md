@@ -385,8 +385,9 @@ The image stages the Files applet that COSMIC Session starts at login. It also
 bundles COSMIC Files, Terminal, Text Editor, and Player with their desktop
 entries. The Player payload includes the GStreamer scanner and plugins for
 WebM with VP8 and Vorbis, WAV, text subtitles, deinterlacing, and
-pitch-preserving speed changes. The VM desktop entry starts Player with
-Iced’s OpenGL renderer and scans GStreamer plugins in-process. A native VM
+pitch-preserving speed changes. The VM desktop entry invokes the Player setup
+script through `/bin/sh`. The script selects Iced’s OpenGL renderer and makes
+GStreamer scan plugins in-process. A native VM
 probe displayed VP8 frames using Mesa llvmpipe. Guest audio output and
 Player controls are tracked in [#355](https://github.com/OpenHATOS/hatos/issues/355). The x86 kernel detects the QEMU
 VirtIO sound PCI transport, reads its stream count, and queries PCM stream 0
