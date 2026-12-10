@@ -134,7 +134,11 @@ size, runs Evaluate Context, and reads the 18-byte device descriptor. On 05:00.4
 this returned vendor and product 0d8c:0014 (the C-Media audio device), read by
 the Rust kernel from real hardware. On 05:00.3 the first connected port is the
 HID injector (full speed) and Address Device never completes (open problem: it
-succeeded once with an 8-byte first read and then failed with babble). Port
+succeeded once with an 8-byte first read and then failed with babble). At the
+hang PORTSC is 0x00020603 (connected, enabled, powered, full speed), USBSTS has
+only the port-change bit, and CRCR shows the command ring still running, so the
+controller is waiting on the device. Always resetting the port first, a longer
+wait, and a 64-byte endpoint 0 did not change this. Port
 status-change events arrive first and must be skipped. There is no USB device
 enumeration, NIC or GPU driver yet.
 

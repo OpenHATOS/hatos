@@ -342,7 +342,9 @@ unsafe fn describe_device(
             return [10, 0, 0];
         };
         let portsc = reg(operational, 0x400 + port * 16);
-        if read_volatile(portsc) & PORT_ENABLED == 0 {
+        // Always reset: firmware may already have addressed the device (boot
+        // keyboards), and a reset returns it to the default address.
+        {
             write_volatile(
                 portsc,
                 read_volatile(portsc) & PORT_PRESERVE | PORT_POWER | PORT_RESET,
@@ -396,7 +398,13 @@ unsafe fn describe_device(
 
         let address = ring.submit(input as u64, TRB_TYPE_ADDRESS_DEVICE | slot << 24);
         let Some((code, _)) = address else {
-            return [13, 0, origin];
+            // Report PORTSC, USBSTS and CRCR (low word) to show what is stuck.
+            let crcr = read_volatile(reg(operational, 0x18));
+            return [
+                13,
+                read_volatile(portsc),
+                read_volatile(reg(operational, 4)) << 16 | (crcr & 0xffff),
+            ];
         };
         if code >> 24 != 1 {
             return [13, code >> 24, origin];
