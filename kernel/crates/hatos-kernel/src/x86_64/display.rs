@@ -123,14 +123,15 @@ pub(super) fn disable_scanout() -> Option<()> {
     Some(())
 }
 
-/// Shows `buffer`, whose rows are `width() * 4` bytes.
+/// Shows the top-left `width()` by `height()` pixels of `buffer`.
 pub(super) fn display_buffer(buffer: &super::drm::Buffer) -> Option<()> {
     let Some(gop) = gop() else {
         return virtio_gpu::display_buffer(buffer);
     };
     let framebuffer = gop.framebuffer;
     let row = framebuffer.width as usize * 4;
-    if buffer.size() < row * framebuffer.height as usize {
+    let pitch = buffer.pitch();
+    if pitch < row || buffer.size() < pitch * framebuffer.height as usize {
         return None;
     }
     if !gop.enabled {
@@ -144,7 +145,7 @@ pub(super) fn display_buffer(buffer: &super::drm::Buffer) -> Option<()> {
     unsafe {
         for line in 0..framebuffer.height as usize {
             core::ptr::copy_nonoverlapping(
-                buffer.as_ptr().add(line * row),
+                buffer.as_ptr().add(line * pitch),
                 (framebuffer.base as *mut u8).add(line * framebuffer.pitch as usize),
                 row,
             );

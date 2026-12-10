@@ -39,8 +39,9 @@ fn max_buffer_height() -> usize {
     (display::height() + 256).max(1024)
 }
 
-fn row_bytes() -> usize {
-    display::width() * 4
+/// Widest dumb buffer. Allocators also pad the width (800 becomes 832).
+fn max_buffer_width() -> usize {
+    display::width() + 256
 }
 const PAGE_BYTES: usize = 4096;
 static NEXT_BUFFER_INODE: AtomicU64 = AtomicU64::new(1);
@@ -48,13 +49,14 @@ static NEXT_BUFFER_INODE: AtomicU64 = AtomicU64::new(1);
 pub(super) struct Buffer {
     pub(super) inode: u64,
     memory: NonNull<u8>,
+    width: usize,
     height: usize,
     layout: Layout,
 }
 
 impl Buffer {
-    fn new(height: usize) -> Result<Rc<Self>, i64> {
-        let size = (row_bytes() * height).next_multiple_of(PAGE_BYTES);
+    fn new(width: usize, height: usize) -> Result<Rc<Self>, i64> {
+        let size = (width * 4 * height).next_multiple_of(PAGE_BYTES);
         let layout = Layout::from_size_align(size, PAGE_BYTES).map_err(|_| -errno::EINVAL)?;
         let inode = NEXT_BUFFER_INODE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -65,6 +67,7 @@ impl Buffer {
         Ok(Rc::new(Self {
             inode,
             memory,
+            width,
             height,
             layout,
         }))
@@ -72,6 +75,11 @@ impl Buffer {
 
     pub(super) fn size(&self) -> usize {
         self.layout.size()
+    }
+
+    /// Bytes from one row to the next.
+    pub(super) fn pitch(&self) -> usize {
+        self.width * 4
     }
 
     pub(super) fn as_ptr(&self) -> *const u8 {
@@ -206,15 +214,16 @@ impl Card {
     fn create(&mut self, address: u64) -> Result<(), i64> {
         self.check_write()?;
         let mut args = read::<32>(address)?;
-        let width = u32::try_from(display::width()).unwrap();
         let height = u32_at(&args, 0) as usize;
+        let width = u32_at(&args, 4);
         if !(display::height()..=max_buffer_height()).contains(&height)
-            || [4, 8, 12].map(|offset| u32_at(&args, offset)) != [width, 32, 0]
+            || !(display::width()..=max_buffer_width()).contains(&(width as usize))
+            || [8, 12].map(|offset| u32_at(&args, offset)) != [32, 0]
         {
             return Err(-errno::EINVAL);
         }
         let (handle, next) = self.allocate_handle()?;
-        let buffer = Buffer::new(height)?;
+        let buffer = Buffer::new(width as usize, height)?;
         fields(&mut args[16..24], &[handle, width * 4]);
         args[24..].copy_from_slice(&(buffer.layout.size() as u64).to_le_bytes());
         write(address, &args)?;
@@ -269,8 +278,8 @@ impl Card {
     ) -> Result<(), i64> {
         self.check_write()?;
         let buffer = self.export(handle)?;
-        if width as usize != display::width()
-            || pitch as usize != row_bytes()
+        if !(display::width()..=buffer.width).contains(&(width as usize))
+            || pitch as usize != buffer.pitch()
             || !(display::height()..=buffer.height).contains(&(height as usize))
         {
             return Err(-errno::EINVAL);
