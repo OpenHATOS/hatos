@@ -2523,7 +2523,7 @@ fn test_uevent_monitor() -> bool {
 }
 
 fn test_inotify() -> bool {
-    let mut bytes = [0_u8; 32];
+    let mut bytes = [0_u8; 80];
     let mut trigger = [0_u8; 12];
     let mut ready = [0_u8; 12];
     trigger[..4].copy_from_slice(&0x8000_0001_u32.to_ne_bytes());
@@ -2535,9 +2535,11 @@ fn test_inotify() -> bool {
         {
             return false;
         }
-        let watch = syscall(254, watch_fd, c"/".as_ptr(), 0x100_u64);
+        let watch = syscall(254, watch_fd, c"/".as_ptr(), 0x1c0_u64);
         let file = syscall(2, c"/watch-proof".as_ptr(), 0x41_u64, 0o600_u64);
+        let moved = syscall(254, watch_fd, c"/watch-proof".as_ptr(), 0x800_u64);
         watch >= 0
+            && moved >= 0
             && file >= 0
             && syscall(232, epoll, ready.as_mut_ptr(), 1_i32, 0_i32) == 1
             && syscall(232, epoll, ready.as_mut_ptr(), 1_i32, 0_i32) == 0
@@ -2545,6 +2547,18 @@ fn test_inotify() -> bool {
             && bytes[..4] == i32::try_from(watch).unwrap_or(-1).to_ne_bytes()
             && bytes[4..8] == 0x100_u32.to_ne_bytes()
             && &bytes[16..28] == b"watch-proof\0"
+            && syscall(82, c"/watch-proof".as_ptr(), c"/watch-next".as_ptr()) == 0
+            && syscall(232, epoll, ready.as_mut_ptr(), 1_i32, 0_i32) == 1
+            && syscall(0, watch_fd, bytes.as_mut_ptr(), bytes.len()) == 72
+            && bytes[4..8] == 0x40_u32.to_ne_bytes()
+            && bytes[8..12] != [0; 4]
+            && &bytes[16..28] == b"watch-proof\0"
+            && bytes[32..36] == 0x80_u32.to_ne_bytes()
+            && bytes[36..40] == bytes[8..12]
+            && &bytes[44..56] == b"watch-next\0\0"
+            && bytes[56..60] == i32::try_from(moved).unwrap_or(-1).to_ne_bytes()
+            && bytes[60..64] == 0x800_u32.to_ne_bytes()
+            && bytes[64..72] == [0; 8]
             && syscall(255, watch_fd, watch) == 0
             && syscall(232, epoll, ready.as_mut_ptr(), 1_i32, 0_i32) == 1
             && syscall(0, watch_fd, bytes.as_mut_ptr(), bytes.len()) == 16
@@ -2552,7 +2566,7 @@ fn test_inotify() -> bool {
             && syscall(3, file) == 0
             && syscall(3, watch_fd) == 0
             && syscall(3, epoll) == 0
-            && syscall(87, c"/watch-proof".as_ptr()) == 0
+            && syscall(87, c"/watch-next".as_ptr()) == 0
     }
 }
 

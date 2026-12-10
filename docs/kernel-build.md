@@ -365,6 +365,8 @@ The native kernel mounts the disk at `/data` and binds its home and var
 directories at `/home` and `/var`. It checks for aged ext4 journal
 transactions about once a second at syscall entry. The default journal
 commit interval is five seconds. Use `fsync` for immediate durability.
+File renames emit paired inotify move records to watched directories and
+a move notification to watchers of the renamed file itself.
 The payload stages the shared MIME database and COSMIC desktop associations
 used by Files to identify documents and select an application. COSMIC Text
 Editor’s Git management uses the Alpine Git executable for local operations.

@@ -507,7 +507,8 @@ per app and sends input only to the foreground app. See the
   The native VirtIO block smoke verified reads, writes, and flushes on a
   disposable image. Native x86 QEMU can also opt into journaled ext4 for
   its Rack store and user data. The native kernel checks for aged journal
-  transactions during guest activity. Run `just smoke-rack-x86-native` to verify
+  transactions during guest activity and reports file renames to inotify
+  watchers. Run `just smoke-rack-x86-native` to verify
   the CLI lifecycle over two boots. The native desktop smoke opened Notes
   with that disk attached. Rack also cleaned an interrupted staging tree
   on native ext4. RustyWX verified on native ext4 after reboot.

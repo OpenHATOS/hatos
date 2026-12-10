@@ -424,6 +424,7 @@ struct Namespace {
     suspended: BTreeMap<i32, SuspendedFiles>,
     next_file: u64,
     next_fs: u32,
+    move_cookie: u32,
     devpts: Option<(FsId, u32)>,
     ptys: BTreeMap<u32, PtyPair>,
     next_pty: u32,
@@ -535,6 +536,7 @@ pub(super) fn init(root: MemFs, framebuffer: Option<super::gop::Framebuffer>) {
             suspended: BTreeMap::new(),
             next_file: 2,
             next_fs: FIRST_MOUNT,
+            move_cookie: 0,
             devpts: None,
             ptys: BTreeMap::new(),
             next_pty: 0,
@@ -921,15 +923,15 @@ impl Namespace {
         }
     }
 
-    fn emit_watch(&mut self, node: inotify::Node, mask: u32, name: &str) {
+    fn emit_watch(&mut self, node: inotify::Node, mask: u32, name: &str, cookie: u32) {
         for file in self.files.values_mut() {
             if let File::Inotify(watches, _) = file {
-                watches.notify(node, mask, name);
+                watches.notify(node, mask, name, cookie);
             }
         }
     }
 
-    fn emit_entry_watch(&mut self, filesystem: FsId, path: &str, mask: u32) {
+    fn emit_entry_watch(&mut self, filesystem: FsId, path: &str, mask: u32, cookie: u32) {
         let Some((parent, name)) = path.rsplit_once('/') else {
             return;
         };
@@ -939,7 +941,7 @@ impl Namespace {
             .get(filesystem)
             .and_then(|volume| volume.lookup(parent).ok())
         {
-            self.emit_watch((filesystem, inode), mask, name);
+            self.emit_watch((filesystem, inode), mask, name, cookie);
         }
     }
 
@@ -966,7 +968,7 @@ impl Namespace {
             .get_mut(filesystem)
             .ok_or(-errno::ENOENT)?
             .unlink(&entry, directory)?;
-        self.emit_entry_watch(filesystem, &entry, inotify::DELETE);
+        self.emit_entry_watch(filesystem, &entry, inotify::DELETE, 0);
         Ok(())
     }
 
@@ -985,7 +987,7 @@ impl Namespace {
         let inode = volume.mkdir(&path, mode & 0o777)?;
         let cred = super::user::current_credentials();
         volume.set_created_owner(inode, cred.fsuid, cred.fsgid);
-        self.emit_entry_watch(filesystem, &path, inotify::CREATE | inotify::ISDIR);
+        self.emit_entry_watch(filesystem, &path, inotify::CREATE | inotify::ISDIR, 0);
         Ok(())
     }
 
@@ -1291,7 +1293,7 @@ impl Namespace {
         let inode = volume.create_file(path, mode, false)?;
         let cred = super::user::current_credentials();
         volume.set_created_owner(inode, cred.fsuid, cred.fsgid);
-        self.emit_entry_watch(filesystem, path, inotify::CREATE);
+        self.emit_entry_watch(filesystem, path, inotify::CREATE, 0);
         Ok(inode)
     }
 
@@ -1884,9 +1886,9 @@ impl Namespace {
             let node = (*filesystem, *inode);
             let path = volume.node_path(*inode).ok();
             if count != 0 {
-                self.emit_watch(node, inotify::MODIFY, "");
+                self.emit_watch(node, inotify::MODIFY, "", 0);
                 if let Some(path) = path {
-                    self.emit_entry_watch(node.0, &path, inotify::MODIFY);
+                    self.emit_entry_watch(node.0, &path, inotify::MODIFY, 0);
                 }
             }
             return Ok(count);
@@ -2374,10 +2376,29 @@ pub(super) fn rename(old_dir: Option<u64>, old: &str, new_dir: Option<u64>, new:
         if old_fs != new_fs {
             return Err(-errno::EXDEV);
         }
-        ns.volumes
-            .get_mut(old_fs)
-            .ok_or(-errno::ENOENT)?
-            .rename(&old, &new)
+        let volume = ns.volumes.get_mut(old_fs).ok_or(-errno::ENOENT)?;
+        let moved = volume
+            .lookup_nofollow(&old)
+            .ok()
+            .filter(|&inode| volume.lookup_nofollow(&new) != Ok(inode));
+        let kind = moved
+            .and_then(|inode| volume.stat(inode).ok())
+            .map_or(0, |stat| {
+                if stat.st_mode & file_mode::S_IFMT == file_mode::S_IFDIR {
+                    inotify::ISDIR
+                } else {
+                    0
+                }
+            });
+        volume.rename(&old, &new)?;
+        if let Some(inode) = moved {
+            ns.move_cookie = ns.move_cookie.wrapping_add(1).max(1);
+            let cookie = ns.move_cookie;
+            ns.emit_entry_watch(old_fs, &old, inotify::MOVED_FROM | kind, cookie);
+            ns.emit_entry_watch(old_fs, &new, inotify::MOVED_TO | kind, cookie);
+            ns.emit_watch((old_fs, inode), inotify::MOVE_SELF, "", 0);
+        }
+        Ok(())
     })
     .map_or_else(|error| error, |()| 0)
 }
