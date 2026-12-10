@@ -1794,13 +1794,30 @@ pub extern "C" fn sched_after_switch() {
 }
 
 /// Per-CPU idle/scheduler loop entered by CPU 0 (after spawning PID 1) and CPUs 1..3.
+static LAST_WAKE_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub fn run_scheduler_loop(cpu_id: usize) -> ! {
     let slot = cpu_id.min(MAX_CPUS - 1);
     loop {
         let (sched_ptr, saved_daif) = SCHEDULER.lock_raw();
         // SAFETY: We hold `SCHEDULER` exclusively via `lock_raw()`.
         let sched = unsafe { &mut *sched_ptr };
-        sched.wake_sleepers(drivers::timer::uptime_ns());
+        let now_ns = drivers::timer::uptime_ns();
+        let last = LAST_WAKE_NS.load(core::sync::atomic::Ordering::Relaxed);
+        // Throttle to ~1 kHz. Sleeper and timer granularity is millisecond-scale;
+        // without this, the per-iteration scheduler loop on every CPU hammers the
+        // per-task signal and timer locks.
+        if now_ns.saturating_sub(last) >= 1_000_000
+            && LAST_WAKE_NS
+                .compare_exchange(
+                    last,
+                    now_ns,
+                    core::sync::atomic::Ordering::Relaxed,
+                    core::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            sched.wake_sleepers(now_ns);
+        }
 
         let mut picked: Option<(u32, u64, *const CpuContext)> = None;
         while let Some(pid) = sched.ready.pop_front() {
@@ -1847,7 +1864,7 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
             }
             drop(reaped);
         } else {
-            // SAFETY: No runnable task; release lock before polling net / idling in `wfi`.
+            // SAFETY: No runnable task; release lock before polling net / idling.
             unsafe {
                 SCHEDULER.unlock_raw(saved_daif);
             }
@@ -1857,8 +1874,17 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
                 crate::drivers::audio::poll_periodic();
                 crate::drivers::thermal::poll_periodic();
                 crate::vfs::poll_periodic();
+                // Keep CPU 0 executing while idle. Under QEMU TCG the virtual clock
+                // (CNTPCT) advances only while a vCPU runs, so once every CPU enters
+                // `wfi` the armed one-shot CNTP tick never fires. USB and network RX
+                // are poll-only, so nothing else can wake the system and it stalls
+                // until outside events happen to arrive. Spinning here keeps the tick
+                // chain and every timed sleep alive; on real hardware the counter runs
+                // regardless, so this only costs idle power on one core.
+                core::hint::spin_loop();
+            } else {
+                arch::wfi();
             }
-            arch::wfi();
         }
     }
 }
