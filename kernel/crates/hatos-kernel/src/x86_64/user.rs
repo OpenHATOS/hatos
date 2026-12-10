@@ -912,7 +912,8 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
     }
 }
 
-const PTHREAD_FLAGS: u64 = 0x007d_0f00;
+const PTHREAD_FLAGS: u64 = 0x003d_0f00;
+const CLONE_DETACHED: u64 = 0x0040_0000;
 
 fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
     let [_, stack, parent_tid, child_tid, tls, ..] = frame.args;
@@ -960,7 +961,7 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
 fn clone_child(frame: &mut SyscallFrame) -> i64 {
     use kernel_core::abi::{errno, proc};
     let [flags, stack, ..] = frame.args;
-    if flags == PTHREAD_FLAGS {
+    if flags & !CLONE_DETACHED == PTHREAD_FLAGS {
         return clone_thread(frame).unwrap_or_else(|error| error);
     }
     if flags != proc::CLONE_VM | proc::CLONE_VFORK | u64::from(proc::SIGCHLD) {
@@ -1496,6 +1497,10 @@ const MAP_SHARED: u64 = 1;
 const MAP_PRIVATE: u64 = 2;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
+// Linux ignores these legacy mapping hints. The glibc loader still uses them.
+const MAP_DENYWRITE: u64 = 0x0800;
+const MAP_EXECUTABLE: u64 = 0x1000;
+const MAP_STACK: u64 = 0x0002_0000;
 
 fn page_flags(protection: u64) -> Result<u64, i64> {
     if protection & !7 != 0 {
@@ -1580,7 +1585,14 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
     let [hint, length, protection, flags, fd, offset] = *arguments;
     if length == 0
         || flags & MAP_PRIVATE == 0
-        || flags & !(MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS) != 0
+        || flags
+            & !(MAP_PRIVATE
+                | MAP_FIXED
+                | MAP_ANONYMOUS
+                | MAP_DENYWRITE
+                | MAP_EXECUTABLE
+                | MAP_STACK)
+            != 0
     {
         return Err(-errno::EINVAL);
     }

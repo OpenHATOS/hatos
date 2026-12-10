@@ -38,7 +38,10 @@ and checks slave EOF after master close. The fixture verifies the x86-64
 It checks `statfs` and `fstatfs` on bounded tmpfs, regular-file `lseek`,
 and file permission changes through `fchmod`. It also checks empty-directory
 removal through `rmdir` and `unlinkat`, including refusal of nonempty
-directories and invalid flags.
+directories and invalid flags. The x86 mapping smoke exercises private ELF
+segments with the legacy loader flags and anonymous mappings with the stack
+hint used by glibc. The native thread entry point accepts the Linux pthread
+flags used by musl and glibc, including the optional legacy detached flag.
 Set `HATOS_X86_SMOKE_VIRTIO_BLOCK=1` when running
 `just smoke-x86-rust-uefi` to include a disposable VirtIO block device.
 The kernel reads a fixture marker, writes it to a second sector, flushes

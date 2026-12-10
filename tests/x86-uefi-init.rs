@@ -231,7 +231,7 @@ extern "C" fn main(
     }
     const LARGE_MAP: usize = 20 * 1024 * 1024;
     // SAFETY: The length is page-aligned and no file or address hint is supplied.
-    let large = unsafe { mmap(ptr::null_mut(), LARGE_MAP, 3, 0x22, -1, 0) };
+    let large = unsafe { mmap(ptr::null_mut(), LARGE_MAP, 3, 0x20022, -1, 0) };
     if large.addr() == usize::MAX {
         return 31;
     }
@@ -1842,7 +1842,7 @@ fn test_private_file_mapping() -> bool {
         {
             return false;
         }
-        let page = mmap(ptr::null_mut(), 4096, 1, 2, file, 0);
+        let page = mmap(ptr::null_mut(), 4096, 1, 0x1802, file, 0);
         if page.addr() == usize::MAX {
             return false;
         }
