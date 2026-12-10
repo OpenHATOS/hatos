@@ -31,6 +31,26 @@ pub const BOARD: &str = "rpi3b";
 pub const LAYOUT: &str = "ab1";
 /// A/B disk layout with paired firmware banks.
 pub const FIRMWARE_LAYOUT: &str = "ab2";
+/// The x86-64 UEFI board identifier.
+pub const X86_BOARD: &str = "x86_64";
+/// GPT layout with paired EFI and root partitions.
+pub const UEFI_LAYOUT: &str = "uefi-ab";
+
+/// Board associated with a supported release layout.
+#[must_use]
+pub fn layout_board(layout: &str) -> Option<&'static str> {
+    match layout {
+        LAYOUT | FIRMWARE_LAYOUT => Some(BOARD),
+        UEFI_LAYOUT => Some(X86_BOARD),
+        _ => None,
+    }
+}
+
+/// Whether the layout stages a complete FAT image alongside its root.
+#[must_use]
+pub fn has_firmware_banks(layout: &str) -> bool {
+    matches!(layout, FIRMWARE_LAYOUT | UEFI_LAYOUT)
+}
 /// Largest signed firmware bank.
 const MAX_FIRMWARE_BANK: u64 = 256 * 1024 * 1024;
 /// Largest accepted manifest.
@@ -50,9 +70,9 @@ fn default_encoding() -> String {
 /// Signed release metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
-    /// Target board (`rpi3b`).
+    /// Target board identifier.
     pub board: String,
-    /// Target disk layout (`ab1` or `ab2`).
+    /// Target disk layout identifier.
     pub layout: String,
     /// Human release version.
     pub version: String,
@@ -108,23 +128,24 @@ impl Manifest {
     }
 
     fn validate(&self) -> Result<(), BundleError> {
-        if self.board != BOARD {
+        let board = layout_board(&self.layout)
+            .ok_or_else(|| BundleError::WrongLayout(self.layout.clone()))?;
+        if self.board != board {
             return Err(BundleError::WrongBoard(self.board.clone()));
         }
         match (self.layout.as_str(), &self.firmware) {
             (LAYOUT, None) => {}
-            (FIRMWARE_LAYOUT, Some([a, b]))
+            (FIRMWARE_LAYOUT | UEFI_LAYOUT, Some([a, b]))
                 if (4096..=MAX_FIRMWARE_BANK).contains(&a.len)
                     && a.len.is_multiple_of(512)
                     && a.len == b.len
                     && a.digest().is_some()
                     && b.digest().is_some() => {}
-            (LAYOUT | FIRMWARE_LAYOUT, _) => {
+            _ => {
                 return Err(BundleError::ManifestInvalid(
                     "invalid firmware bank metadata".into(),
                 ));
             }
-            _ => return Err(BundleError::WrongLayout(self.layout.clone())),
         }
         if self.encoding != "raw" && self.encoding != "sparse1" {
             return Err(BundleError::UnsupportedEncoding(self.encoding.clone()));
@@ -454,7 +475,7 @@ pub fn build_bundle<I: Read + Seek, W: Write>(
     params: &BuildParams,
     image: &mut I,
 ) -> io::Result<Manifest> {
-    build(out, key, params, image, None)
+    build(out, key, params, image, None, LAYOUT)
 }
 
 /// Build a paired release containing the common root and both banks' FAT images.
@@ -467,7 +488,21 @@ pub fn build_firmware_bundle<I: Read + Seek, W: Write>(
     root: &mut I,
     firmware: &mut [I; 2],
 ) -> io::Result<Manifest> {
-    build(out, key, params, root, Some(firmware))
+    build(out, key, params, root, Some(firmware), FIRMWARE_LAYOUT)
+}
+
+/// Build a paired x86-64 UEFI release with both banks' FAT images.
+///
+/// # Errors
+/// Image sizes are invalid or reading, signing or writing fails.
+pub fn build_uefi_bundle<I: Read + Seek, W: Write>(
+    out: &mut W,
+    key: &SigningKey,
+    params: &BuildParams,
+    root: &mut I,
+    firmware: &mut [I; 2],
+) -> io::Result<Manifest> {
+    build(out, key, params, root, Some(firmware), UEFI_LAYOUT)
 }
 
 fn describe_image(image: &mut (impl Read + Seek)) -> io::Result<FirmwareImage> {
@@ -496,6 +531,7 @@ fn build<I: Read + Seek>(
     params: &BuildParams,
     image: &mut I,
     mut firmware: Option<&mut [I; 2]>,
+    layout: &str,
 ) -> io::Result<Manifest> {
     let root = describe_image(image)?;
     let firmware_info = if let Some([a, b]) = firmware.as_deref_mut() {
@@ -504,13 +540,10 @@ fn build<I: Read + Seek>(
         None
     };
     let manifest = Manifest {
-        board: BOARD.to_owned(),
-        layout: if firmware_info.is_some() {
-            FIRMWARE_LAYOUT
-        } else {
-            LAYOUT
-        }
-        .to_owned(),
+        board: layout_board(layout)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown release layout"))?
+            .to_owned(),
+        layout: layout.to_owned(),
         version: params.version.clone(),
         generation: params.generation,
         slot_image_len: root.len,
@@ -783,6 +816,16 @@ mod tests {
         assert_eq!(
             bundle_error(decode(&b)),
             BundleError::WrongLayout("single".into())
+        );
+        let b = signed_with(|m| m.layout = UEFI_LAYOUT.into(), &image);
+        assert_eq!(
+            bundle_error(decode(&b)),
+            BundleError::WrongBoard(BOARD.into())
+        );
+        let b = signed_with(|m| m.board = X86_BOARD.into(), &image);
+        assert_eq!(
+            bundle_error(decode(&b)),
+            BundleError::WrongBoard(X86_BOARD.into())
         );
         let b = signed_with(|m| m.encoding = "zstd".into(), &image);
         assert_eq!(

@@ -78,7 +78,7 @@ class CargoGeigerScriptTests(unittest.TestCase):
                 manifest = root / "crates" / crate / "Cargo.toml"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text(f"[package]\nname = '{crate}'\n", encoding="utf-8")
-            for kcrate in ("hatos-boot", "hatos-kernel"):
+            for kcrate in ("hatos-boot", "hatos-boot-uefi", "hatos-kernel"):
                 manifest = root / "kernel" / "crates" / kcrate / "Cargo.toml"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text(f"[package]\nname = '{kcrate}'\n", encoding="utf-8")
@@ -108,6 +108,7 @@ class CargoGeigerScriptTests(unittest.TestCase):
             calls,
             [
                 ("hatos-init", None, None),
+                ("hatos-boot-uefi", "x86_64-unknown-uefi", ["x86-uefi"]),
                 ("hatos-boot", "aarch64-unknown-none-softfloat", None),
                 ("hatos-kernel", "aarch64-unknown-none-softfloat", ["x86-uefi"]),
                 ("hatos-kernel", "x86_64-unknown-uefi", ["x86-uefi"]),
@@ -117,6 +118,7 @@ class CargoGeigerScriptTests(unittest.TestCase):
             [(scope, row["crate"]) for scope, row in reports],
             [
                 ("userspace", "hatos-init"),
+                ("kernel (x86_64-uefi)", "hatos-boot-uefi"),
                 ("kernel", "hatos-boot"),
                 ("kernel (aarch64)", "hatos-kernel"),
                 ("kernel (x86_64-uefi)", "hatos-kernel-x86"),

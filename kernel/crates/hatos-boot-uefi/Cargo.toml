@@ -1,0 +1,24 @@
+[package]
+name = "hatos-boot-uefi"
+description = "HATOS x86-64 UEFI A/B boot selector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hatos-boot-uefi"
+path = "src/main.rs"
+test = false
+bench = false
+required-features = ["x86-uefi"]
+
+[features]
+x86-uefi = []
+
+[target.'cfg(target_os = "uefi")'.dependencies]
+uefi = { version = "0.41", features = ["alloc", "global_allocator", "panic_handler"] }
+
+[lints]
+workspace = true

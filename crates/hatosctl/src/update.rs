@@ -9,7 +9,7 @@ mod network;
 use hatos_release::VerifyingKey;
 use hatos_release::{
     Error, Slot,
-    bundle::{FIRMWARE_LAYOUT, LAYOUT},
+    bundle::{FIRMWARE_LAYOUT, LAYOUT, UEFI_LAYOUT},
     device::RawDevice,
     system::Paths,
     update::{self, Host},
@@ -33,9 +33,20 @@ struct Live<'a> {
 }
 
 impl Live<'_> {
-    fn firmware_banks(&self) -> io::Result<bool> {
+    fn boot_layout(&self) -> io::Result<&'static str> {
         let args = std::fs::read_to_string(&self.paths.cmdline)?;
-        Ok(args.split_whitespace().any(|arg| arg == "hatos.layout=ab2"))
+        match args
+            .split_whitespace()
+            .find_map(|arg| arg.strip_prefix("hatos.layout="))
+        {
+            None | Some(LAYOUT) => Ok(LAYOUT),
+            Some(FIRMWARE_LAYOUT) => Ok(FIRMWARE_LAYOUT),
+            Some(UEFI_LAYOUT) if cfg!(target_arch = "x86_64") => Ok(UEFI_LAYOUT),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported update layout",
+            )),
+        }
     }
 
     fn query(&self, command: &str) -> Result<hatos_service::Response, Error> {
@@ -49,6 +60,39 @@ impl Live<'_> {
             })
             .map_err(|e| Error::Refused(format!("service manager: {e}")))
     }
+
+    fn root_device(&self, slot: Slot) -> io::Result<&Path> {
+        Ok(match (self.boot_layout()?, slot) {
+            (FIRMWARE_LAYOUT, Slot::A) => Path::new("/dev/mmcblk0p5"),
+            (FIRMWARE_LAYOUT, Slot::B) => Path::new("/dev/mmcblk0p6"),
+            (UEFI_LAYOUT, Slot::A) => Path::new("/dev/vda5"),
+            (UEFI_LAYOUT, Slot::B) => Path::new("/dev/vda6"),
+            _ => self.paths.slot(slot),
+        })
+    }
+
+    fn firmware_device(&self, slot: Slot) -> io::Result<&Path> {
+        let path = match (self.boot_layout()?, slot) {
+            (FIRMWARE_LAYOUT, _) => slot.device_path(),
+            (UEFI_LAYOUT, Slot::A) => "/dev/vda2",
+            (UEFI_LAYOUT, Slot::B) => "/dev/vda3",
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no firmware banks",
+                ));
+            }
+        };
+        Ok(Path::new(path))
+    }
+
+    fn bootenv_device(&self) -> io::Result<&Path> {
+        Ok(if self.boot_layout()? == UEFI_LAYOUT {
+            Path::new("/dev/vda4")
+        } else {
+            &self.paths.bootenv
+        })
+    }
 }
 
 impl Host for Live<'_> {
@@ -56,34 +100,16 @@ impl Host for Live<'_> {
         self.paths.running_slot()
     }
     fn layout(&mut self) -> Result<&'static str, Error> {
-        Ok(if self.firmware_banks()? {
-            FIRMWARE_LAYOUT
-        } else {
-            LAYOUT
-        })
+        Ok(self.boot_layout()?)
     }
     fn open_slot(&mut self, slot: Slot, write: bool) -> io::Result<Box<dyn RawDevice>> {
-        let path = if self.firmware_banks()? {
-            Path::new(match slot {
-                Slot::A => "/dev/mmcblk0p5",
-                Slot::B => "/dev/mmcblk0p6",
-            })
-        } else {
-            self.paths.slot(slot)
-        };
-        Paths::open_device(path, write)
+        Paths::open_device(self.root_device(slot)?, write)
     }
     fn open_firmware(&mut self, slot: Slot, write: bool) -> io::Result<Box<dyn RawDevice>> {
-        if !self.firmware_banks()? {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "no firmware banks",
-            ));
-        }
-        Paths::open_device(Path::new(slot.device_path()), write)
+        Paths::open_device(self.firmware_device(slot)?, write)
     }
     fn open_bootenv(&mut self) -> io::Result<Box<dyn RawDevice>> {
-        Paths::open_device(&self.paths.bootenv, true)
+        Paths::open_device(self.bootenv_device()?, true)
     }
     fn lock(&mut self) -> io::Result<Box<dyn Any>> {
         self.paths.lock()
@@ -247,6 +273,47 @@ mod tests {
     use std::{io::Cursor, os::unix::net::UnixDatagram, thread};
 
     const SLOT_LEN: usize = 128 * 1024;
+
+    #[test]
+    fn maps_each_update_layout_to_its_own_partitions() {
+        let card = card("a", "a");
+        let live = Live {
+            paths: &card.paths,
+            runtime: card.dir.path(),
+            timeout: Duration::ZERO,
+        };
+        assert_eq!(live.root_device(Slot::A).unwrap(), card.paths.slot_a);
+        assert_eq!(live.bootenv_device().unwrap(), card.paths.bootenv);
+        assert!(live.firmware_device(Slot::A).is_err());
+
+        for (layout, roots, firmware, bootenv) in [
+            (
+                FIRMWARE_LAYOUT,
+                ["/dev/mmcblk0p5", "/dev/mmcblk0p6"],
+                ["/dev/mmcblk0p2", "/dev/mmcblk0p3"],
+                card.paths.bootenv.as_path(),
+            ),
+            (
+                UEFI_LAYOUT,
+                ["/dev/vda5", "/dev/vda6"],
+                ["/dev/vda2", "/dev/vda3"],
+                Path::new("/dev/vda4"),
+            ),
+        ] {
+            std::fs::write(&card.paths.cmdline, format!("quiet hatos.layout={layout}")).unwrap();
+            if layout == UEFI_LAYOUT && !cfg!(target_arch = "x86_64") {
+                assert!(live.boot_layout().is_err());
+                continue;
+            }
+            assert_eq!(live.bootenv_device().unwrap(), bootenv);
+            for ((slot, root), bank) in [Slot::A, Slot::B].into_iter().zip(roots).zip(firmware) {
+                assert_eq!(live.root_device(slot).unwrap(), Path::new(root));
+                assert_eq!(live.firmware_device(slot).unwrap(), Path::new(bank));
+            }
+        }
+        std::fs::write(&card.paths.cmdline, "hatos.layout=unknown").unwrap();
+        assert!(live.bootenv_device().is_err());
+    }
 
     struct Card {
         dir: tempfile::TempDir,
