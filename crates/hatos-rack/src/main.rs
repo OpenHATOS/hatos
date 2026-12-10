@@ -18,6 +18,7 @@ const USAGE: &str = "usage: rack [--store PATH] [--trust FILE] [--base-api-file 
     [--json] [--plan | --expect-plan FILE]
     import <bundle> | list | install <id>[@<version>] | upgrade [<id>]
     remove <id> | rollback [<generation>] | run <command> [<args>...]
+    launch <id>
     search [<substring>] | info <id> | history | verify [<id>] | gc";
 const STORE: &str = "/var/lib/hatos/rack";
 const TRUST: &str = "/etc/local/rack/trust.json";
@@ -254,6 +255,25 @@ fn verify(
     Ok(())
 }
 
+fn launch(store: &Path, base: u32, id: &str) -> io::Result<()> {
+    let store = store.canonicalize()?;
+    let app = hatos_rack::wayland_apps(&store, base)?
+        .into_iter()
+        .find(|app| app.id == id)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no installed Wayland app with that ID",
+            )
+        })?;
+    let dirs = hatos_xdg::BaseDirs::from_env();
+    let data = hatos_rack::prepare_app_data(&dirs.data_home, &app.id, app.data_schema)?;
+    Err(Command::new(app.executable)
+        .current_dir(app.directory)
+        .env("HATOS_APP_DATA_DIR", data)
+        .exec())
+}
+
 fn run(args: impl IntoIterator<Item = OsString>, writer: impl io::Write) -> io::Result<()> {
     let mut args = args.into_iter();
     let (
@@ -293,7 +313,7 @@ fn run(args: impl IntoIterator<Item = OsString>, writer: impl io::Write) -> io::
             return import(&store, &trust_file, Path::new(&bundle), &mut output);
         }
         "install" | "upgrade" | "remove" | "rollback" => {}
-        "run" if !json && !plan_only => {}
+        "run" | "launch" if !json && !plan_only => {}
         "list" | "search" | "info" | "history" | "verify" if !plan_only => {}
         _ => return Err(usage()),
     }
@@ -324,6 +344,9 @@ fn run(args: impl IntoIterator<Item = OsString>, writer: impl io::Write) -> io::
             .exec());
     }
     require_end(&mut args)?;
+    if command == "launch" {
+        return launch(&store, base, operand.as_deref().ok_or_else(usage)?);
+    }
     if command == "verify" {
         return verify(&store, base, operand.as_deref(), &mut output);
     }

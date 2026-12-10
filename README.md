@@ -183,7 +183,8 @@ uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
 payload, including Compose tables for the en_US.UTF-8 greeter and session.
 The image bundles COSMIC Files, Terminal, Text Editor, and Player.
 Set `HATOS_X86_RUST_DATA=1` when building the COSMIC image and launch with
-`--data-disk` to persist home and Hat Rack data on an ext4 VM disk. The Player
+`--data-disk` to persist home and Hat Rack data on an ext4 VM disk. Use
+`rack launch <id>` to start an installed Hat Rack Wayland app from that session. The Player
 payload includes GStreamer deinterlacing and audio effects and runs Player
 with Mesa software OpenGL. The x86 kernel detects the QEMU VirtIO sound
 transport and verifies that QEMU can prepare and release a stereo PCM stream
