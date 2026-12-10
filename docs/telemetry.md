@@ -128,6 +128,12 @@ boot partition. On an A/B card, use the
 slot that will boot with telemetry enabled and repeat provisioning when
 replacing its root image.
 
+The A/B boot selector accepts up to 192 bytes for the full kernel command
+line. Count the built-in console, init, and slot arguments, any target and
+clock arguments, the `hatos.otel=` argument, and the separating spaces.
+An oversized line can leave the guest without the receiver setting. Use a
+shorter HTTPS receiver URL or use the single-root SD boot configuration.
+
 Guest processes running as root send OTLP/HTTP requests over the Unix socket
 `/run/hatos-otlp.sock`. The built-in compositor and UI use this socket in
 collector mode. Other apps can use an OTLP exporter with Unix socket transport,
