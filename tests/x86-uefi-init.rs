@@ -97,6 +97,19 @@ extern "C" fn main(
         // SAFETY: The CRT receives NUL-terminated strings from the process stack.
         return unsafe {
             let mode = core::ffi::CStr::from_ptr(*argv.add(1));
+            if mode == c"sgid-allowed" || mode == c"sgid-restricted" {
+                let restricted = mode == c"sgid-restricted";
+                let group = if restricted { 1001 } else { 42 };
+                return i32::from(
+                    getauxval(11) != 1001
+                        || getauxval(12) != 1001
+                        || getauxval(13) != 1001
+                        || getauxval(14) != group
+                        || getauxval(23) != usize::from(!restricted)
+                        || syscall(104) != 1001
+                        || syscall(108) != i64::try_from(group).unwrap(),
+                );
+            }
             if mode == c"auxv-regular" || mode == c"auxv-secure" {
                 return i32::from(
                     !verify_exec_auxv(mode == c"auxv-secure")
@@ -290,6 +303,9 @@ extern "C" fn main(
     if !test_random() || !test_threads() || !test_thread_credentials() || !test_futex_requeue(131)
         || !test_futex_requeue(132) || !test_spawn_with_threads() {
         return 30;
+    }
+    if !test_exec_group(false) || !test_exec_group(true) {
+        return 92;
     }
     if !test_exec_auxv(false) || !test_exec_auxv(true) {
         return 58;
@@ -1261,6 +1277,33 @@ fn test_exec_auxv(secure: bool) -> bool {
                 && *__errno_location() == 22
                 && syscall(119, real, 1001_u32, 1001_u32) == 0
                 && syscall(117, real, 1001_u32, 1001_u32) == 0
+            {
+                syscall(59, args[0], args.as_ptr(), env.as_ptr());
+            }
+            syscall(231, 1_i32);
+            return false;
+        }
+        let mut status = -1_i32;
+        pid > 0 && syscall(61, pid, &raw mut status, 0_i32, 0_u64) == pid && status == 0
+    }
+}
+
+fn test_exec_group(restricted: bool) -> bool {
+    let mode = if restricted {
+        c"sgid-restricted"
+    } else {
+        c"sgid-allowed"
+    };
+    let args = [c"/exec-sgid".as_ptr(), mode.as_ptr(), ptr::null()];
+    let env = [ptr::null::<core::ffi::c_char>()];
+    // SAFETY: Exec receives valid terminated argument vectors and wait4
+    // receives a pointer to a writable status word.
+    unsafe {
+        let pid = syscall(57);
+        if pid == 0 {
+            if syscall(119, 1001_u32, 1001_u32, 1001_u32) == 0
+                && syscall(117, 1001_u32, 1001_u32, 1001_u32) == 0
+                && (!restricted || syscall(157, 38_i32, 1_u64, 0_u64, 0_u64, 0_u64) == 0)
             {
                 syscall(59, args[0], args.as_ptr(), env.as_ptr());
             }

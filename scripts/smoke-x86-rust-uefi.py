@@ -116,6 +116,7 @@ def main():
             "".join(f"dir /{name} 755 0 0\n" for name in ("proc", "sys", "dev", "run"))
             + f"file /init {init.relative_to(ROOT)} 755 0 0\n"
             + f"file /exec-child {init.relative_to(ROOT)} 755 0 0\n"
+            + f"file /exec-sgid {init.relative_to(ROOT)} 2755 0 42\n"
             + "slink /init-link /init 777 0 0\n"
         )
         if virtio_gpu or virtio_sound or virtio_block:

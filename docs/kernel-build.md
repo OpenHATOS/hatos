@@ -323,7 +323,10 @@ and child-exit signals provided by the kernel. The regular
 updates, and edge-triggered epoll readiness for a blocked control signal.
 The smoke test also checks `getsid` before and after creating a session and
 verifies that the `no_new_privs` process flag is retained across exec.
-Screen locking still requires session registration and PAM verification.
+The x86 exec path honors set-group-ID on root-owned boot RAM filesystem
+programs with group execute permission and without group or other write
+permission. It also checks the interpreter and honors `no_new_privs` and
+`nosuid`. Screen locking still requires graphical and PAM verification.
 
 The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
 system bus, account daemon, and greetd. It uses Alpine x86-64 packages for

@@ -1151,6 +1151,28 @@ fn new_vfork_image() -> Result<Image, i64> {
     Ok(image)
 }
 
+fn load_interpreter(
+    image: &ElfImage,
+    elf: &[u8],
+) -> Result<Option<(super::fs::Executable, ElfImage)>, i64> {
+    let Some(path) = image.interpreter(elf) else {
+        return Ok(None);
+    };
+    let base = usize::try_from(image.highest_vaddr)
+        .map_err(|_| -errno::ENOEXEC)?
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(-errno::ENOEXEC)?;
+    let end = USER_BASE + BRK_BASE;
+    let room = end.checked_sub(base).ok_or(-errno::ENOEXEC)?;
+    let path = core::str::from_utf8(&path[..path.len() - 1]).map_err(|_| -errno::ENOEXEC)?;
+    let interpreter = super::fs::executable(path, room)?;
+    let loader = validate_image(&interpreter.bytes, base, end)?;
+    if loader.interpreter(&interpreter.bytes).is_some() {
+        return Err(-errno::ENOEXEC);
+    }
+    Ok(Some((interpreter, loader)))
+}
+
 fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     // SAFETY: Only this dispatcher changes the runnable queue and identities.
     let threaded = unsafe {
@@ -1172,28 +1194,20 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     let env: Vec<&str> = env.iter().map(String::as_str).collect();
-    let (elf, executable) = super::fs::read_program(&path, USER_SIZE)?;
+    let (program, executable) = super::fs::read_program(&path, USER_SIZE)?;
+    let elf = program.bytes;
     let image = validate_image(&elf, USER_BASE, USER_BASE + BRK_BASE)?;
-    let interpreter = if let Some(path) = image.interpreter(&elf) {
-        let base = usize::try_from(image.highest_vaddr)
-            .map_err(|_| -errno::ENOEXEC)?
-            .checked_next_multiple_of(PAGE_SIZE)
-            .ok_or(-errno::ENOEXEC)?;
-        let end = USER_BASE + BRK_BASE;
-        let room = end.checked_sub(base).ok_or(-errno::ENOEXEC)?;
-        let path = core::str::from_utf8(&path[..path.len() - 1]).map_err(|_| -errno::ENOEXEC)?;
-        let bytes = super::fs::executable(path, room)?;
-        let loader = validate_image(&bytes, base, end)?;
-        if loader.interpreter(&bytes).is_some() {
-            return Err(-errno::ENOEXEC);
-        }
-        Some((bytes, loader))
-    } else {
-        None
-    };
+    let interpreter = load_interpreter(&image, &elf)?;
+    let set_group = program.set_group.filter(|_| {
+        // SAFETY: Exec is the sole dispatcher operating on this identity.
+        !unsafe { ACTIVE.no_new_privileges }
+            && interpreter
+                .as_ref()
+                .is_none_or(|(loader, _)| loader.trusted)
+    });
     let interpreter = interpreter
         .as_ref()
-        .map(|(bytes, image)| (bytes.as_slice(), image));
+        .map(|(loader, image)| (loader.bytes.as_slice(), image));
 
     // Allocate a private image before changing the vfork shared mapping.
     // SAFETY: Only syscall dispatch on this CPU can change the parent context.
@@ -1210,6 +1224,13 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         reset_exec_address_space();
         install_image(&elf, &image, interpreter);
         refresh_user_pages();
+        if let Some(group) = set_group {
+            let mut credentials = ACTIVE.credentials;
+            credentials.egid = group;
+            credentials.sgid = group;
+            credentials.fsgid = group;
+            install_credentials(&credentials);
+        }
         let entry = initial_stack(
             &image,
             interpreter.map(|(_, image)| image),

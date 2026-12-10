@@ -2086,7 +2086,13 @@ pub(super) fn cwd() -> Result<String, i64> {
     with_root(|ns| ns.tree.path_of(&ns.cwd, &mut ns.volumes))
 }
 
-pub(super) fn executable(path: &str, limit: usize) -> Result<Vec<u8>, i64> {
+pub(super) struct Executable {
+    pub bytes: Vec<u8>,
+    pub trusted: bool,
+    pub set_group: Option<u32>,
+}
+
+pub(super) fn executable(path: &str, limit: usize) -> Result<Executable, i64> {
     with_root(|ns| {
         let location = ns.lookup(path)?;
         let stat = ns.stat_location(&location)?;
@@ -2119,11 +2125,20 @@ pub(super) fn executable(path: &str, limit: usize) -> Result<Vec<u8>, i64> {
         if count != size {
             return Err(-errno::EIO);
         }
-        Ok(bytes)
+        let trusted = spec.fs == RAM_ROOT && stat.st_uid == 0 && stat.st_mode & 0o022 == 0;
+        let set_group = (trusted
+            && spec.flags.bits() & mount_flags::MS_NOSUID == 0
+            && stat.st_mode & 0o2010 == 0o2010)
+            .then_some(stat.st_gid);
+        Ok(Executable {
+            bytes,
+            trusted,
+            set_group,
+        })
     })
 }
 
-pub(super) fn read_program(path: &str, limit: usize) -> Result<(Vec<u8>, String), i64> {
+pub(super) fn read_program(path: &str, limit: usize) -> Result<(Executable, String), i64> {
     let executable_path = with_root(|ns| {
         let location = ns.lookup(path)?;
         match ns.tree.path_of(&location, &mut ns.volumes) {
