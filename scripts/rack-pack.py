@@ -11,9 +11,8 @@ import re
 import stat
 import struct
 import tarfile
-import tempfile
 
-from rack_output import output_directory
+from rack_output import atomic_output
 
 
 TARGET = "x86_64-unknown-linux-musl"
@@ -145,11 +144,7 @@ def build(args):
     total += 512 + ((len(contents) + 511) // 512) * 512
     require(((total + 10239) // 10240) * 10240 <= 256 * MIB,
             "decoded archive exceeds 256 MiB")
-    with (
-        output_directory(args.output) as (parent, name, fd),
-        tempfile.TemporaryDirectory(dir=parent) as scratch,
-    ):
-        temporary = Path(scratch) / "package.tar.gz"
+    with atomic_output(args.output) as temporary:
         temporary.touch(mode=0o600, exist_ok=False)
         with temporary.open("wb") as output:
             with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0,
@@ -160,7 +155,6 @@ def build(args):
                         with (args.payload / path).open("rb") as source:
                             add(archive, f"payload/{path}", info["size"], int(info["mode"], 8), source)
             require(output.tell() <= 64 * MIB, "compressed archive exceeds 64 MiB")
-        os.replace(temporary, name, dst_dir_fd=fd)
 
 
 def main():

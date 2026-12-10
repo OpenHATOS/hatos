@@ -10,9 +10,8 @@ from pathlib import Path
 import re
 import subprocess
 import tarfile
-import tempfile
 
-from rack_output import output_directory
+from rack_output import atomic_output
 
 
 MIB = 1024 * 1024
@@ -122,13 +121,8 @@ def build(args):
     tar_size = 1024 + sum(512 + ((size + 511) // 512) * 512 for size in entry_sizes)
     if ((tar_size + 10239) // 10240) * 10240 > 1024 * MIB:
         raise ValueError("bundle exceeds 1 GiB")
-    with (
-        output_directory(args.output) as (parent, name, fd),
-        tempfile.TemporaryDirectory(dir=parent) as scratch,
-    ):
-        directory = Path(scratch)
-        signature = sign(args.key, catalog, directory)
-        bundle = directory / "bundle.tar"
+    with atomic_output(args.output) as bundle:
+        signature = sign(args.key, catalog, bundle.parent)
         with tarfile.open(bundle, mode="w|", format=tarfile.USTAR_FORMAT) as archive:
             add(archive, "catalog.json", len(catalog), io.BytesIO(catalog))
             add(archive, "catalog.sig", len(signature), io.BytesIO(signature))
@@ -139,7 +133,6 @@ def build(args):
                         raise ValueError(f"{path}: package changed while publishing")
                     source.seek(0)
                     add(archive, f"packages/{digest}.tar.gz", sizes[digest], source)
-        os.replace(bundle, name, dst_dir_fd=fd)
 
 
 def main():

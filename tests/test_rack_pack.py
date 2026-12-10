@@ -70,6 +70,19 @@ class RackPackTests(unittest.TestCase):
         self.assertIn(b"invalid CLI entries", rejected.stderr)
         self.assertEqual(self.output.read_bytes(), original)
 
+    def test_publication_replaces_output_symlink_without_writing_its_target(self):
+        existing = self.root / "existing"
+        existing.write_bytes(b"keep this file")
+        self.output.symlink_to(existing)
+
+        result = self.pack()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(existing.read_bytes(), b"keep this file")
+        self.assertFalse(self.output.is_symlink())
+        with tarfile.open(self.output, "r:gz") as archive:
+            self.assertEqual(archive.getnames(), ["manifest.json", "payload/app"])
+
     def test_refuses_wrong_elf_target(self):
         with self.executable.open("r+b") as executable:
             executable.seek(18)

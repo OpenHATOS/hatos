@@ -2,10 +2,13 @@
 
 from contextlib import contextmanager
 import os
+from pathlib import Path
+import tempfile
 
 
 @contextmanager
-def output_directory(output):
+def atomic_output(output):
+    """Yield a private staged path and publish it after a successful write."""
     name = output.name
     if name in ("", ".", ".."):
         raise ValueError("output must name a file")
@@ -13,6 +16,14 @@ def output_directory(output):
     parent = output.parent.resolve(strict=True)
     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        yield parent, name, fd
+        with tempfile.TemporaryDirectory(dir=parent) as scratch:
+            scratch = Path(scratch)
+            staged = scratch / "archive"
+            scratch_fd = os.open(scratch.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                yield staged
+                os.replace(staged.name, name, src_dir_fd=scratch_fd, dst_dir_fd=fd)
+            finally:
+                os.close(scratch_fd)
     finally:
         os.close(fd)

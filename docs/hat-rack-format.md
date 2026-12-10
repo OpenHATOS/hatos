@@ -231,8 +231,8 @@ just rack-catalog --repository hatos --revision 1 --expires-unix 1893456000 \
 
 The publisher writes an uncompressed tar bundle. Both host tools stage
 their output in a private temporary directory under the chosen directory.
-They atomically replace the destination filename through an open directory
-descriptor.
+They publish the archive with an atomic rename using open descriptors for
+the staging and destination directories.
 
 ## Offline import library
 
