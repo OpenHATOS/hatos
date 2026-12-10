@@ -421,7 +421,8 @@ fn check_user_pty() -> bool {
             && ioctl(slave, 0x5401_i32, termios.as_mut_ptr()) == 0
             && ioctl(master, 0x5402_i32, termios.as_ptr()) == 0
             && check_pty_blocking_read(master, slave)
-            && check_pty_interrupt(master, slave)
+            && check_pty_interrupt(master, slave, false)
+            && check_pty_interrupt(master, slave, true)
             && close(slave) == 0
             && close(master) == 0
     }
@@ -442,7 +443,7 @@ fn check_controlling_pty(master: i32) -> bool {
     }
 }
 
-fn check_pty_interrupt(master: i32, slave: i32) -> bool {
+fn check_pty_interrupt(master: i32, slave: i32, sleeping: bool) -> bool {
     // SAFETY: Both descriptors refer to the controlling PTY. The ioctl and
     // wait4 pointers refer to initialized, correctly sized integers.
     unsafe {
@@ -452,8 +453,13 @@ fn check_pty_interrupt(master: i32, slave: i32) -> bool {
                 syscall(231, 2_i32);
                 return false;
             }
-            let mut input = [0_u8; 1];
-            let _ = read(slave, input.as_mut_ptr(), input.len());
+            if sleeping {
+                let request = [60_i64, 0];
+                syscall(35, request.as_ptr(), 0_u64);
+            } else {
+                let mut input = [0_u8; 1];
+                let _ = read(slave, input.as_mut_ptr(), input.len());
+            }
             syscall(231, 1_i32);
             return false;
         }

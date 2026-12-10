@@ -3689,7 +3689,31 @@ fn sleep_task(
         let request = unsafe { input.cast::<[i64; 2]>().read_unaligned() };
         super::clock::sleep_deadline(clock, absolute, request)?
     };
-    while super::clock::time_ns(time_source)? < deadline {
+    loop {
+        let remaining = deadline - super::clock::time_ns(time_source)?;
+        if remaining <= 0 {
+            break;
+        }
+        if pending_control_signal().is_some() || alarm_due() || child_signal_due() {
+            // SAFETY: The deadline belongs to the active task.
+            unsafe { WAIT_DEADLINE = None };
+            let output = if number == 35 {
+                frame.args[1]
+            } else {
+                frame.args[3]
+            };
+            if !absolute && output != 0 {
+                let buffer =
+                    user_buffer(output, size_of::<[i64; 2]>(), true).ok_or(-errno::EFAULT)?;
+                let seconds =
+                    i64::try_from(remaining / 1_000_000_000).map_err(|_| -errno::EOVERFLOW)?;
+                let nanos =
+                    i64::try_from(remaining % 1_000_000_000).map_err(|_| -errno::EOVERFLOW)?;
+                // SAFETY: The validated output contains both timespec fields.
+                unsafe { buffer.cast::<[i64; 2]>().write_unaligned([seconds, nanos]) };
+            }
+            return Err(-errno::EINTR);
+        }
         // SAFETY: Only this CPU can alter the active task and scheduler queue.
         unsafe {
             if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
