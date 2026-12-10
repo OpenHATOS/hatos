@@ -458,8 +458,10 @@ per app and sends input only to the foreground app. See the
   The x86-64 staging workflow includes `rack`. Signed import, installation,
   CLI launch, removal and generation rollback passed a two-boot Tuido test
   in the x86-64 Linux QEMU guest. A packaged Iced fixture also rendered
-  after a normal launcher selection. The native Rust kernel and packaged
-  RustyWX still require runtime verification. Use `rack verify` to check
+  after a normal launcher selection. An experimental RustyWX package rendered
+  with a private runtime in the same guest. The standard static RustyWX
+  package and the native Rust kernel still require runtime verification.
+  Use `rack verify` to check
   installed payloads against their retained package archives and
   `rack --plan gc` to preview cleanup of interrupted staging.
   A saved transaction plan can be checked at apply time with `--expect-plan`.

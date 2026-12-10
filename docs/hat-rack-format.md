@@ -396,6 +396,16 @@ activation between lookup and launch.
 In the x86-64 Linux QEMU guest, the launcher opened a signed, packaged Iced
 fixture with keyboard input. The compositor logged the package digest and
 process ID and focused the Wayland surface. The captured frame showed the
-fixture's Console prompt. RustyWX's static build still requires a compatible
-Wayland backend. Native Rust-kernel verification and generation pruning
-remain in development.
+fixture's Console prompt.
+
+A disposable RustyWX compatibility probe also rendered its radar interface
+after a normal launcher selection in the x86-64 Linux QEMU guest. The probe
+used a static entry point that started the GNU RustyWX binary with private
+Wayland, XKB, and libc libraries. Without a private CA bundle, RustyWX
+panicked while initializing its HTTP clients. With the bundle, the compositor
+focused the RustyWX surface and the captured frame showed its radar controls.
+This was an experimental package. The standard RustyWX static build still
+requires a Wayland backend that works with static linking, and a distributable
+build still needs a defined CA trust source.
+
+Native Rust-kernel verification and generation pruning remain in development.
