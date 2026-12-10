@@ -2978,6 +2978,39 @@ pub(super) fn current_credentials() -> kernel_core::cred::Credentials {
     unsafe { ACTIVE.credentials }
 }
 
+pub(super) fn check_process_root_access(pid: i32) -> Result<(), i64> {
+    let leader = |identity: &Identity| identity.pid == pid && identity.tgid == pid;
+    // SAFETY: The synchronous dispatcher exclusively owns live task identities.
+    let target = unsafe {
+        let active = &*addr_of_mut!(ACTIVE);
+        if leader(active) {
+            Some(active)
+        } else {
+            (*addr_of_mut!(VFORK_PARENT))
+                .as_ref()
+                .map(|parent| &parent.id)
+                .filter(|identity| leader(identity))
+                .or_else(|| {
+                    (*addr_of_mut!(RUNNABLE))
+                        .iter()
+                        .find(|task| leader(&task.context.id))
+                        .map(|task| &task.context.id)
+                })
+        }
+    }
+    .ok_or(-errno::ENOENT)?
+    .credentials;
+    let caller = current_credentials();
+    if caller.euid == 0
+        || ([target.uid, target.euid, target.suid] == [caller.fsuid; 3]
+            && [target.gid, target.egid, target.sgid] == [caller.fsgid; 3])
+    {
+        Ok(())
+    } else {
+        Err(-errno::EACCES)
+    }
+}
+
 fn socket_credentials() -> kernel_core::abi::UCred {
     let credentials = current_credentials();
     kernel_core::abi::UCred {

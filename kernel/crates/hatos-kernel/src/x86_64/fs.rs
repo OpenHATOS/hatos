@@ -1292,41 +1292,78 @@ impl Namespace {
         Ok(inode)
     }
 
+    fn lookup_process_root(&mut self, path: &str, follow: bool) -> Result<Option<Loc>, i64> {
+        let Some(process) = path
+            .strip_prefix("/proc/")
+            .and_then(|suffix| suffix.strip_suffix("/root"))
+        else {
+            return Ok(None);
+        };
+        let pid = if process == "self" {
+            super::user::current_pid()
+        } else if let Ok(pid) = process.parse::<i32>()
+            && pid > 0
+            && process.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            pid
+        } else {
+            return Ok(None);
+        };
+        let proc = self.lookup("/proc")?;
+        if self
+            .tree
+            .spec(proc.mount)
+            .is_none_or(|spec| spec.fstype != "proc")
+        {
+            return Ok(None);
+        }
+        super::user::check_process_root_access(pid)?;
+        if !follow {
+            return Err(-errno::ELOOP);
+        }
+        // Every x86 process shares this mount namespace and filesystem root.
+        Ok(Some(self.tree.root()))
+    }
+
     fn open(&mut self, dir: Option<u64>, path: &str, flags: u32, mode: u32) -> Result<u64, i64> {
         let access = flags & open_flags::O_ACCMODE;
         let exclusive = flags & open_flags::O_CREAT != 0 && flags & open_flags::O_EXCL != 0;
         let fd = self.allocate_fd(0)?;
-        let (filesystem, inode, read_only, fstype, location) =
-            match self.lookup_at(dir, path, !exclusive && flags & O_NOFOLLOW == 0) {
-                Ok(location) => {
-                    if exclusive {
-                        return Err(-errno::EEXIST);
-                    }
-                    let spec = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
-                    let VnodeKey::Ino(inode) = location.vnode else {
-                        return Err(-errno::EINVAL);
-                    };
-                    (
-                        spec.fs,
-                        inode,
-                        spec.flags.bits() & mount_flags::MS_RDONLY != 0,
-                        spec.fstype.as_str(),
-                        Some(location),
-                    )
+        let follow = !exclusive && flags & O_NOFOLLOW == 0;
+        let location = match self.lookup_process_root(path, follow)? {
+            Some(root) => Ok(root),
+            None => self.lookup_at(dir, path, follow),
+        };
+        let (filesystem, inode, read_only, fstype, location) = match location {
+            Ok(location) => {
+                if exclusive {
+                    return Err(-errno::EEXIST);
                 }
-                Err(error)
-                    if error == -errno::ENOENT
-                        && flags & open_flags::O_CREAT != 0
-                        && !path.is_empty()
-                        && !path.ends_with('/')
-                        && flags & O_DIRECTORY == 0 =>
-                {
-                    let (filesystem, entry) = self.writable_entry(dir, path)?;
-                    let inode = self.create_watched_file(filesystem, &entry, mode)?;
-                    (filesystem, inode, false, "", None)
-                }
-                Err(error) => return Err(error),
-            };
+                let spec = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+                let VnodeKey::Ino(inode) = location.vnode else {
+                    return Err(-errno::EINVAL);
+                };
+                (
+                    spec.fs,
+                    inode,
+                    spec.flags.bits() & mount_flags::MS_RDONLY != 0,
+                    spec.fstype.as_str(),
+                    Some(location),
+                )
+            }
+            Err(error)
+                if error == -errno::ENOENT
+                    && flags & open_flags::O_CREAT != 0
+                    && !path.is_empty()
+                    && !path.ends_with('/')
+                    && flags & O_DIRECTORY == 0 =>
+            {
+                let (filesystem, entry) = self.writable_entry(dir, path)?;
+                let inode = self.create_watched_file(filesystem, &entry, mode)?;
+                (filesystem, inode, false, "", None)
+            }
+            Err(error) => return Err(error),
+        };
         let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
         let kind = volume.node_kind(inode)?;
         if location.is_some() && kind != NodeKind::Symlink {

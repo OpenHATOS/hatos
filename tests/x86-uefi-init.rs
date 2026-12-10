@@ -144,6 +144,9 @@ extern "C" fn main(
     {
         return 4;
     }
+    if !test_process_root() {
+        return 59;
+    }
     let mut cmdline = [0; 128];
     // SAFETY: fd is checked before the read and cmdline can receive the full input.
     let fd = unsafe { open(c"/proc/cmdline".as_ptr(), 0) };
@@ -2885,6 +2888,22 @@ fn test_positioned_file_io() -> bool {
     }
 }
 
+fn test_process_root() -> bool {
+    // SAFETY: Each path is a static C string and the descriptor is checked before use.
+    unsafe {
+        let root = open(c"/proc/1/root".as_ptr(), 0x10900);
+        if root < 0 {
+            return false;
+        }
+        let init = syscall(257, root, c"init".as_ptr(), 0_i32, 0_u32);
+        init >= 0
+            && syscall(3, init) == 0
+            && close(root) == 0
+            && open(c"/proc/2147483647/root".as_ptr(), 0x10000) == -1
+            && *__errno_location() == 2
+    }
+}
+
 fn test_credentials() -> bool {
     // SAFETY: The buffers each hold one complete u32 for the credential syscalls.
     unsafe {
@@ -3074,6 +3093,14 @@ fn test_parent_death() -> bool {
     }
 }
 
+fn test_own_process_root() -> bool {
+    // SAFETY: The pathname is static and the descriptor is checked before closing.
+    unsafe {
+        let root = open(c"/proc/self/root".as_ptr(), 0x10000);
+        root >= 0 && close(root) == 0
+    }
+}
+
 fn test_account_switch() -> bool {
     // SAFETY: All paths are NUL-terminated and wait4 and group buffers remain live.
     unsafe {
@@ -3105,6 +3132,9 @@ fn test_account_switch() -> bool {
                 && syscall(117, 1001_u32, 1001_u32, 1001_u32) == 0
                 && syscall(102) == 1001
                 && syscall(108) == 1001
+                && open(c"/proc/1/root".as_ptr(), 0x10000) == -1
+                && *__errno_location() == 13
+                && test_own_process_root()
                 && mkdir(c"/run/".as_ptr(), 0o755) == -1
                 && *__errno_location() == 17
                 && mkdir(c"/cosmic-denied-test".as_ptr(), 0o700) == -1

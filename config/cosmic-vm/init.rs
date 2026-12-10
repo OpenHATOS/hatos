@@ -8,10 +8,24 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn mount(
+        source: *const std::ffi::c_char,
+        target: *const std::ffi::c_char,
+        filesystem: *const std::ffi::c_char,
+        flags: usize,
+        data: *const std::ffi::c_void,
+    ) -> i32;
     fn chown(path: *const std::ffi::c_char, uid: u32, gid: u32) -> i32;
 }
 
 fn main() {
+    if !Path::new("/proc/cmdline").is_file() {
+        fs::create_dir_all("/proc").expect("create proc mount point");
+        // SAFETY: The mount arguments are static C strings and proc takes no options.
+        assert_eq!(unsafe {
+            mount(c"proc".as_ptr(), c"/proc".as_ptr(), c"proc".as_ptr(), 0, std::ptr::null())
+        }, 0, "mount procfs");
+    }
     fs::create_dir_all("/run/udev/data").expect("create udev database");
     for (minor, class) in [
         (64, "E:ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1"),

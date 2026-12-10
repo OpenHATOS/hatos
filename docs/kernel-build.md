@@ -461,7 +461,14 @@ auxiliary vector exposes real and effective user and group IDs. It sets
 For GDBus authentication, Unix socket sends accept `SCM_CREDENTIALS` for the
 caller’s own process and IDs. Receivers obtain the peer identity from
 `SO_PEERCRED`. Receiving per-message credentials with `SO_PASSCRED` is
-currently unsupported.
+currently unsupported. The COSMIC init mounts procfs if it is absent.
+The x86 kernel resolves read-only opens of `/proc/<pid>/root` and
+`/proc/self/root` for live processes in the shared mount namespace. Root can
+open these handles. For other callers, the target’s real, effective, and
+saved user and group IDs must match the caller’s filesystem credentials.
+Relative paths opened from the directory handle still use the caller’s
+filesystem permissions. The UEFI smoke covers a valid directory handle,
+a missing process, and denial across users.
 The kernel
 accepts the `MAP_NORESERVE` hint. The desktop profile reserves a 128 MiB
 virtual window for shared mappings, including audio and graphics buffers. XWayland is
