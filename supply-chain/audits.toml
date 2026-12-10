@@ -1,6 +1,12 @@
 
 # cargo-vet audits file
 
+[[audits.crypto-bigint]]
+who = "Codex (OpenHATOS dependency review)"
+criteria = "safe-to-deploy"
+delta = "0.7.11 -> 0.7.12"
+notes = "Reviewed the published source and manifests. The delta adds constant-time Montgomery selection and swapping with tests, uses conditional assignment in boxed Montgomery parameters and word-wise assignment for fixed-width integers, and corrects decoding documentation. The manifest adds no runtime dependency or build script."
+
 [[audits.ecdsa]]
 who = "Codex (OpenHATOS dependency review)"
 criteria = "safe-to-deploy"

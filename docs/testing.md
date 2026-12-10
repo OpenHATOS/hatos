@@ -409,9 +409,9 @@ upgraded dependencies must be covered by trusted imports, audited in
 
 The lockfile uses `p521` 0.14.1 and its required `ecdsa` 0.17.1 patch
 for [RUSTSEC-2026-0662](https://rustsec.org/advisories/RUSTSEC-2026-0662.html).
-The configured audit sources do not cover these patch releases, so the
-existing exemptions move to those exact versions. `memchr` uses the existing
-exempt version 2.8.3.
+The local audit file records the published source reviews for those patches
+and for `crypto-bigint` 0.7.12, which updates constant-time Montgomery
+operations. `memchr` uses the existing exempt version 2.8.3.
 
 Run `just fuzz` (or `just fuzz <seconds>`, requires `nightly` toolchain and
 `cargo-fuzz`) to fuzz-test the standalone `fuzz/` crate (`hatos-fuzz`) across
@@ -1112,13 +1112,6 @@ and verifying animated 1080p hardware decode + pixel-exact HDMI overlay teardown
 via Flint captures (`bench.sh hdmi`), audible non-static room audio via the C920
 microphone (`bench.sh audio` RMS delta and zero-crossing rate), and zero MMAL
 errors in `/proc/video`.
-
-## Cargo dependency audits
-
-The workspace lockfile uses the RustSec-patched P-521 and ECDSA releases.
-The review deltas are recorded in `supply-chain/audits.toml`.
-`cargo audit --file Cargo.lock` checks the resolved userspace dependencies.
-`cargo vet --locked` checks the recorded audits and exemptions.
 
 ## Snyk dependency and code scan
 
