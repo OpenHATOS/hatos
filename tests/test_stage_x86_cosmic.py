@@ -103,6 +103,7 @@ class CosmicManifestTests(unittest.TestCase):
                     self.assertIn("/usr/bin/cosmic-panel-button", entries)
                     self.assertIn("/usr/bin/cosmic-files-applet", entries)
                     self.assertIn("/usr/bin/cosmic-files", entries)
+                    self.assertIn("/usr/bin/git", entries)
                     self.assertIn("/usr/bin/cosmic-term", entries)
                     self.assertIn("/usr/bin/cosmic-player", entries)
                     self.assertIn("/usr/bin/hatos-cosmic-player", entries)

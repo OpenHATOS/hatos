@@ -5,6 +5,7 @@
 /usr/bin/cosmic-applets usr/bin/cosmic-applets 755
 /usr/bin/cosmic-bg usr/bin/cosmic-bg 755
 /usr/bin/cosmic-comp usr/bin/cosmic-comp 755
+/usr/bin/git usr/bin/git 755
 /usr/bin/cosmic-edit usr/bin/cosmic-edit 755
 /usr/bin/cosmic-files usr/bin/cosmic-files 755
 /usr/bin/cosmic-files-applet usr/bin/cosmic-files-applet 755
