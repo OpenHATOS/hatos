@@ -20,7 +20,7 @@ stated.
 | Ethernet | Two NICs: Intel I225-V `1C:83:41:32:15:0F` (driver `igc`) and a second NIC `1C:83:41:32:15:10` (type Not verified). |
 | Wi-Fi / Bluetooth | `wlan0` exists (not configured). Realtek Bluetooth radio `0bda:c821`. |
 | Audio | C-Media USB audio device `0d8c:0014`. |
-| USB | Four xHCI controllers. The HID injector (below) is on the front-side port that enumerates as `usb 1-4`. |
+| USB | Four xHCI controllers. The HID injector (below) is on a rear port of 05:00.3 (`usb 1-3` or `usb 1-4` depending on the port). |
 | Serial | No COM1 cable. Kernels that only print to the legacy serial port show nothing on screen. |
 
 The machine boots Linux 7.3.7 (Alpine netboot) to a root shell with working
@@ -133,30 +133,22 @@ port, runs Address Device, reads 8 descriptor bytes to learn endpoint 0's packet
 size, runs Evaluate Context, and reads the 18-byte device descriptor. On 05:00.4
 this returned vendor and product 0d8c:0014 (the C-Media audio device), read by
 the Rust kernel from real hardware. On 05:00.3 the first connected port is the
-HID injector (full speed) and the first control transfer fails (open problem). The kernel sends Address Device with BSR set first (no
-SET_ADDRESS), reads 8 bytes from address 0, then sends the real Address Device.
-That made Address Device complete on 05:00.3, but the injector's first control
-transfer then times out (no transfer event), while the C-Media device passes
-through the same code. At the timeout the endpoint-0 state is Running, the slot
-is Default and the dequeue pointer has not moved, so the controller is waiting
-on the device for the first Setup packet. Starting with a 64-byte endpoint 0,
-as Linux does for full speed, did not change this. At the
-hang PORTSC is 0x00020603 (connected, enabled, powered, full speed), USBSTS has
-only the port-change bit, and CRCR shows the command ring still running, so the
-controller is waiting on the device. Always resetting the port first, a longer
-wait, a 64-byte endpoint 0, and three attempts (a fresh port reset, ring and
-slot context each time, with a long delay between) did not change this: the
-third attempt reports the same result as the first. Port
+HID injector (full speed). It is read the same way: `dev=0 0x12090001 0x102ef`
+is vendor 1209, product 0001, class 0xef, full speed, on port 1 of 05:00.3
+(Verified on the Flint capture).
 
-The Linux fallback kernel cannot enumerate this device either, on a clean
-power cycle with the injector freshly reset: `usb 1-4: device descriptor
-read/64, error -110`, then `device not accepting address`, then `unable to
-enumerate USB device`. So the failure is not a Rust-kernel bug. The injector's
-USB side is not answering on the mini PC right now, although it worked under
-Linux earlier in the bring-up. Replug its native USB cable on the mini PC side
-(or try another cable or port) before debugging the kernel any further. Port
-status-change events arrive first and must be skipped. There is no USB device
-enumeration, GPU driver or NIC data path yet.
+**The injector's USB state is the catch.** For a while the injector timed out on
+every transfer, under both this kernel and the Linux fallback
+(`usb 1-4: device descriptor read/64, error -110`, then `device not accepting
+address`). Nothing in the kernel was wrong: retries, a 64-byte endpoint 0 and
+several port resets changed nothing. The cause was the ESP32's own USB state. If
+the ESP32 is reset (for example by opening its serial port) *before* the mini PC
+applies USB power, it comes up wedged and never answers at address 0. Resetting
+it *after* the mini PC is powered fixes it. So the working order is: power-cycle
+the mini PC, wait about 20 seconds (iPXE is running), then reset the ESP32 (restart
+the HID daemon), and only then let the kernel scan USB. Port status-change
+events arrive first and must be skipped. There is no GPU driver, HID report
+handling or NIC protocol stack yet.
 
 ### igc (I225-V) driver
 
@@ -187,5 +179,4 @@ than one ring entry in flight, and a socket interface for userspace.
   images at their preferred base, which the kernel's 4 GiB identity map does not
   cover. `kernel/.cargo/config.toml` links the UEFI kernel at 0x10000000. Cargo
   reads that file from the working directory, so build from `kernel/`.
-- **Next.** HID boot keyboard and mouse input (blocked on the injector's USB
-  cable, see above), an IP stack on the igc driver, and a display path are needed before HATOS userspace or COSMIC can run on it.
+- **Next.** HID boot keyboard and mouse input (the injector enumerates; configuring it and polling its interrupt endpoint is next), an IP stack on the igc driver, and a display path are needed before HATOS userspace or COSMIC can run on it.
