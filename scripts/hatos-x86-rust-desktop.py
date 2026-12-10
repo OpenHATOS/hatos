@@ -175,10 +175,10 @@ def main():
         parser.error("the COSMIC file test runs in an interactive guest")
     build = ROOT / "build/x86-cosmic" if args.cosmic else BUILD
     data_disk = args.data_disk.resolve() if args.data_disk else None
-    if data_disk is not None and (args.cosmic or not data_disk.is_file()):
-        parser.error("--data-disk requires a regular ext4 image and the stock desktop")
-    if args.desktop_memory and data_disk is None:
-        parser.error("--desktop-memory requires --data-disk")
+    if data_disk is not None and not data_disk.is_file():
+        parser.error("--data-disk requires a regular ext4 image")
+    if args.desktop_memory and (args.cosmic or data_disk is None):
+        parser.error("--desktop-memory requires a stock desktop with --data-disk")
     image = "boot-data.efi" if data_disk else "boot.efi"
     if args.desktop_memory:
         image = "boot-data-desktop-memory.efi"
@@ -188,7 +188,7 @@ def main():
         if args.desktop_memory:
             parser.error("run just run-x86-rust-persistent-large with the ext4 image")
         if data_disk:
-            parser.error("build the data-enabled guest with HATOS_X86_RUST_DATA=1 just build-x86-rust-desktop")
+            parser.error(f"build the data-enabled guest with HATOS_X86_RUST_DATA=1 just {recipe}")
         parser.error(f"run just {recipe} first")
     directory = Path(tempfile.mkdtemp(prefix="guest-", dir=build))
     print(f"VM artifacts: {directory}", flush=True)

@@ -88,6 +88,15 @@ impl Credentials {
         self.fsuid == owner || self.is_privileged(CAP_FOWNER)
     }
 
+    /// Check whether this process may change an inode's owner or group.
+    #[must_use]
+    pub fn may_chown(&self, owner: u32, group: u32, uid: u32, gid: u32) -> bool {
+        self.is_privileged(CAP_CHOWN)
+            || (self.fsuid == owner
+                && (uid == ID_UNCHANGED || uid == owner)
+                && (gid == ID_UNCHANGED || gid == group || self.in_group(gid)))
+    }
+
     /// Return the sorted slice of supplementary group IDs for this task.
     #[must_use]
     pub fn groups(&self) -> &[u32] {

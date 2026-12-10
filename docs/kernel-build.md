@@ -338,6 +338,23 @@ Log into the console window as `cosmic` with the password supplied at
 build time. The normal image starts the COSMIC session and uses the
 packaged theme defaults, icons, desktop entries, and Pop Launcher plugins.
 The greeter and session use the en_US.UTF-8 locale and include XKB Compose tables.
+For a COSMIC VM with a persistent home and Hat Rack data directory, build
+a data-enabled image and create a separate ext4 data volume. Reuse the same
+volume across boots:
+
+```sh
+HATOS_COSMIC_ROOT="$payload" HATOS_X86_RUST_DATA=1 just build-x86-cosmic
+cargo run --locked --release -p hatos-image -- build-volume --data-layout config/data-layout --out build/x86-cosmic/data.ext4
+python3 scripts/hatos-x86-rust-desktop.py --cosmic --data-disk build/x86-cosmic/data.ext4
+```
+
+The native kernel mounts the disk at `/data` and binds its home and var
+directories at `/home` and `/var`. COSMIC startup provisions
+`/home/cosmic` with guest UID and GID 1001. The data-enabled image is
+`boot-data.efi`. Hat Rack’s CLI is included in the base guest payload.
+Connecting its catalog and package operations to COSMIC Store is tracked in
+[#356](https://github.com/OpenHATOS/hatos/issues/356).
+
 The image stages the Files applet that COSMIC Session starts at login. It also
 bundles COSMIC Files, Terminal, Text Editor, and Player with their desktop
 entries. The Player payload includes the GStreamer scanner and plugins for

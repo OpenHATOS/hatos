@@ -2235,11 +2235,12 @@ pub(super) fn chown(path: &str, uid: u32, gid: u32, follow: bool) -> Result<(), 
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::EINVAL);
         };
-        ns.volumes
-            .get_mut(mounted.fs)
-            .ok_or(-errno::ENOENT)?
-            .memory_mut()?
-            .chown(inode, uid, gid, &super::user::current_credentials())
+        ns.volumes.get_mut(mounted.fs).ok_or(-errno::ENOENT)?.chown(
+            inode,
+            uid,
+            gid,
+            &super::user::current_credentials(),
+        )
     })
 }
 

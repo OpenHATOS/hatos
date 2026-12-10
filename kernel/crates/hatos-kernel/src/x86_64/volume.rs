@@ -5,7 +5,7 @@ use core::cell::RefCell;
 use kernel_core::{
     abi::{Stat, StatFs, errno, file_mode},
     block::BlockDevice,
-    cred::Credentials,
+    cred::{Credentials, ID_UNCHANGED},
     ext4::{Error, Ext4Fs, MountOptions, ROOT_INO, WriteTime},
     mount::{FsId, FsQuery, NodeKind, VnodeKey},
     vfs::{DirEntry, MemFs},
@@ -232,6 +232,38 @@ impl Volume {
                     mode & !0o2000
                 };
                 fs.set_mode(id, mode, write_time()).map_err(Error::errno)
+            }
+        }
+    }
+
+    pub(super) fn chown(
+        &mut self,
+        id: u64,
+        uid: u32,
+        gid: u32,
+        cred: &Credentials,
+    ) -> Result<(), i64> {
+        match self {
+            Self::Memory(fs) => fs.chown(id, uid, gid, cred),
+            Self::Ext4(fs) => {
+                let id = inode(id)?;
+                let fs = fs.get_mut();
+                let stat = fs.stat(id, 0xfe00).map_err(Error::errno)?;
+                if !cred.may_chown(stat.st_uid, stat.st_gid, uid, gid) {
+                    return Err(-errno::EPERM);
+                }
+                let uid = if uid == ID_UNCHANGED {
+                    stat.st_uid
+                } else {
+                    uid
+                };
+                let gid = if gid == ID_UNCHANGED {
+                    stat.st_gid
+                } else {
+                    gid
+                };
+                fs.set_owner(id, uid, gid, write_time())
+                    .map_err(Error::errno)
             }
         }
     }

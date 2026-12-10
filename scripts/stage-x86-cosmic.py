@@ -18,6 +18,7 @@ def main():
     parser.add_argument("alpine", type=Path)
     parser.add_argument("stage", type=Path)
     parser.add_argument("--editor-proof", action="store_true")
+    parser.add_argument("--persistent-data", action="store_true")
     args = parser.parse_args()
     alpine = args.alpine.resolve(strict=True)
     stage = args.stage.resolve(strict=True)
@@ -134,6 +135,10 @@ def main():
         "/usr/share/wayland-sessions/cosmic.desktop": "cosmic.desktop",
     }.items():
         file(path, config / name)
+    if args.persistent_data:
+        cmdline = stage / "x86-cmdline"
+        cmdline.write_text((config / "x86-cmdline").read_text().strip() + " hatos.virtio-data=1\n")
+        file("/etc/hatos/x86-cmdline", cmdline)
     for path, name in {
         "/etc/greetd/start-greeter.sh": "start-greeter.sh",
         "/usr/bin/hatos-cosmic-session": "session.sh",

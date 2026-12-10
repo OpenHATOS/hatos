@@ -1001,14 +1001,10 @@ impl MemFs {
         gid: u32,
         cred: &crate::cred::Credentials,
     ) -> Result<(), i64> {
-        use crate::cred::{CAP_CHOWN, ID_UNCHANGED};
+        use crate::cred::ID_UNCHANGED;
 
         let inode = self.inodes.get_mut(&id).ok_or(-errno::ENOENT)?;
-        if !cred.is_privileged(CAP_CHOWN)
-            && (cred.fsuid != inode.uid
-                || (uid != ID_UNCHANGED && uid != inode.uid)
-                || (gid != ID_UNCHANGED && gid != inode.gid && !cred.in_group(gid)))
-        {
+        if !cred.may_chown(inode.uid, inode.gid, uid, gid) {
             return Err(-errno::EPERM);
         }
         if uid != ID_UNCHANGED {

@@ -468,6 +468,36 @@ impl<D: BlockDevice> Ext4Fs<D> {
         })?;
         change.finish()
     }
+    /// Change an inode's owner and group and clear set-ID bits on regular files.
+    ///
+    /// # Errors
+    /// Returns an error if the inode cannot be updated.
+    pub fn set_owner(
+        &mut self,
+        number: u32,
+        uid: u32,
+        gid: u32,
+        time: WriteTime,
+    ) -> Result<(), Error> {
+        self.require_writer()?;
+        let regular = self.inode(number)?.mode & file_mode::S_IFMT == file_mode::S_IFREG;
+        let uid = uid.to_le_bytes();
+        let gid = gid.to_le_bytes();
+        let mut change = self.begin_step(1, time)?;
+        change.edit_inode(number, |raw| {
+            raw[2..4].copy_from_slice(&uid[..2]);
+            raw[120..122].copy_from_slice(&uid[2..]);
+            raw[24..26].copy_from_slice(&gid[..2]);
+            raw[122..124].copy_from_slice(&gid[2..]);
+            if regular {
+                let mode = le16(raw, 0);
+                put16(raw, 0, mode & !0o6000);
+            }
+            set_time(raw, 12, 132, time.unix_seconds);
+            Ok(())
+        })?;
+        change.finish()
+    }
 }
 
 impl<D: BlockDevice> Mutation<'_, D> {
