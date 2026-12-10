@@ -14,7 +14,8 @@ use std::{
 use hatos_rack::{Change, Source};
 use serde::Deserialize;
 
-const USAGE: &str = "usage: rack [--store PATH] [--trust FILE] [--base-api-file FILE] [--plan]
+const USAGE: &str = "usage: rack [--store PATH] [--trust FILE] [--base-api-file FILE]
+    [--plan | --expect-plan FILE]
     import <bundle> | list | install <id>[@<version>] | upgrade [<id>]
     remove <id> | rollback [<generation>] | run <command> [<args>...]
     search [<substring>] | info <id> | history | verify [<id>] | gc";
@@ -127,27 +128,71 @@ fn browse(
     Ok(())
 }
 
+enum TransactionMode {
+    Apply,
+    Plan,
+    Expect(PathBuf),
+}
+
+struct Options {
+    store: PathBuf,
+    trust_file: PathBuf,
+    base_api: PathBuf,
+    mode: TransactionMode,
+}
+
+impl Options {
+    fn parse(args: &mut impl Iterator<Item = OsString>) -> io::Result<(Self, String)> {
+        let mut options = Self {
+            store: STORE.into(),
+            trust_file: TRUST.into(),
+            base_api: BASE_API.into(),
+            mode: TransactionMode::Apply,
+        };
+        loop {
+            let argument = args
+                .next()
+                .and_then(|value| value.into_string().ok())
+                .ok_or_else(usage)?;
+            match argument.as_str() {
+                "--store" => options.store = args.next().ok_or_else(usage)?.into(),
+                "--trust" => options.trust_file = args.next().ok_or_else(usage)?.into(),
+                "--base-api-file" => options.base_api = args.next().ok_or_else(usage)?.into(),
+                "--plan" if matches!(options.mode, TransactionMode::Apply) => {
+                    options.mode = TransactionMode::Plan;
+                }
+                "--expect-plan" if matches!(options.mode, TransactionMode::Apply) => {
+                    options.mode = TransactionMode::Expect(args.next().ok_or_else(usage)?.into());
+                }
+                "--plan" | "--expect-plan" => return Err(usage()),
+                _ => return Ok((options, argument)),
+            }
+        }
+    }
+}
+
 fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> io::Result<()> {
     let mut args = args.into_iter();
-    let mut store = PathBuf::from(STORE);
-    let mut trust_file = PathBuf::from(TRUST);
-    let mut base_api = PathBuf::from(BASE_API);
-    let mut plan_only = false;
-    let command = loop {
-        let argument = args
-            .next()
-            .and_then(|value| value.into_string().ok())
-            .ok_or_else(usage)?;
-        match argument.as_str() {
-            "--store" => store = args.next().ok_or_else(usage)?.into(),
-            "--trust" => trust_file = args.next().ok_or_else(usage)?.into(),
-            "--base-api-file" => base_api = args.next().ok_or_else(usage)?.into(),
-            "--plan" => plan_only = true,
-            "--help" | "-h" => return writeln!(output, "{USAGE}"),
-            _ => break argument,
-        }
-    };
+    let (
+        Options {
+            store,
+            trust_file,
+            base_api,
+            mode,
+        },
+        command,
+    ) = Options::parse(&mut args)?;
+    let plan_only = matches!(mode, TransactionMode::Plan);
+    if matches!(mode, TransactionMode::Expect(_))
+        && !matches!(
+            command.as_str(),
+            "install" | "upgrade" | "remove" | "rollback"
+        )
+    {
+        return Err(usage());
+    }
     match command.as_str() {
+        "--help" | "-h" => return writeln!(output, "{USAGE}"),
         "gc" => {
             require_end(&mut args)?;
             let paths = hatos_rack::gc(&store, plan_only)?;
@@ -221,14 +266,14 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
         "rollback" => Change::Rollback(operand.as_deref()),
         _ => return Err(usage()),
     };
-    transact(&store, &trust_file, base, plan_only, change, output)
+    transact(&store, &trust_file, base, mode, change, output)
 }
 
 fn transact(
     store: &Path,
     trust_file: &Path,
     base: u32,
-    plan_only: bool,
+    mode: TransactionMode,
     change: Change<'_>,
     mut output: impl io::Write,
 ) -> io::Result<()> {
@@ -243,10 +288,22 @@ fn transact(
         key,
         now: trust.trusted_time(),
     });
-    let result = if plan_only {
-        hatos_rack::plan(store, source.as_ref(), base, change)?
-    } else {
-        hatos_rack::apply(store, source.as_ref(), base, change)?
+    let result = match mode {
+        TransactionMode::Plan => hatos_rack::plan(store, source.as_ref(), base, change)?,
+        TransactionMode::Apply => hatos_rack::apply(store, source.as_ref(), base, change)?,
+        TransactionMode::Expect(path) => {
+            let limit = 64 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "plan exceeds 64 MiB",
+                ));
+            }
+            let expected = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            hatos_rack::apply_checked(store, source.as_ref(), base, change, Some(&expected))?
+        }
     };
     serde_json::to_writer_pretty(&mut output, &result).map_err(io::Error::other)?;
     writeln!(output)
@@ -257,10 +314,10 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("rack: {error}");
-            if error.kind() == io::ErrorKind::InvalidInput {
-                ExitCode::from(2)
-            } else {
-                ExitCode::FAILURE
+            match error.kind() {
+                io::ErrorKind::InvalidInput => ExitCode::from(2),
+                io::ErrorKind::WouldBlock => ExitCode::from(3),
+                _ => ExitCode::FAILURE,
             }
         }
     }

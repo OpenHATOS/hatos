@@ -10,8 +10,8 @@ pub use catalog::{BaseApi, Catalog, Release, import};
 pub use package::{CliEntry, EntryPoints, WaylandEntry, extract};
 
 pub use store::{
-    Change, Installed, Plan, RetainedGeneration, Source, apply, gc, history, installed, plan,
-    resolve_command, verify,
+    Change, Installed, Plan, RetainedGeneration, Source, apply, apply_checked, gc, history,
+    installed, plan, resolve_command, verify,
 };
 
 pub use store::{WaylandApp, system_wayland_apps, wayland_apps};

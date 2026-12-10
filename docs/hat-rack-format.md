@@ -283,6 +283,22 @@ rack remove tuido
 rack rollback
 ```
 
+To review a plan before applying it, save the JSON and provide it back with
+the same command and arguments.
+
+```sh
+rack --plan install tuido > tuido-plan.json
+rack --expect-plan tuido-plan.json install tuido
+```
+
+`--expect-plan` supports install, upgrade, remove, and rollback. Rack resolves
+the transaction again under the writer lock and compares the plans before
+staging files. The JSON includes the running base API, active generation,
+catalog digest, changes, compatibility-checked rollback target, download bytes
+(zero for this offline workflow), and estimated additional bytes. A changed
+plan exits with status 3. Invalid command syntax
+exits with status 2, and other failures exit with status 1.
+
 `search` prints sorted app IDs with a release compatible with the running base.
 The optional substring filters by ID. `info` prints the signed release metadata
 for the exact ID, including the compatibility range for each release. Both

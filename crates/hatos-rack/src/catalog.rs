@@ -567,6 +567,41 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn rejects_saved_plan_after_the_accepted_catalog_changes() -> io::Result<()> {
+        use crate::{Change, Source, apply_checked, plan};
+        let temp = tempfile::tempdir()?;
+        let store = temp.path();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let source = Source {
+            repository: "test",
+            key: &key.verifying_key().to_bytes(),
+            now: Some(500),
+        };
+        let accept = |revision, version| {
+            import(
+                store,
+                source.repository,
+                source.key,
+                source.now,
+                Cursor::new(bundle(&key, revision, version, 1000)),
+            )
+        };
+        let install = Change::Install("sample");
+        accept(1, "1.0.0")?;
+        let expected = serde_json::to_value(plan(store, Some(&source), 1, install)?)?;
+        accept(2, "1.1.0")?;
+        let error = apply_checked(store, Some(&source), 1, install, Some(&expected)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!store.join("active.json").exists());
+        let current = serde_json::to_value(plan(store, Some(&source), 1, install)?)?;
+        apply_checked(store, Some(&source), 1, install, Some(&current))?;
+        assert_eq!(crate::installed(store, 1)?[0].release.version, "1.1.0");
+        let error = apply_checked(store, Some(&source), 1, install, Some(&current)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        Ok(())
+    }
+
+    #[test]
     fn activates_upgrades_removes_and_restores_generations() -> io::Result<()> {
         use crate::{
             Change, Source, apply, gc, installed, plan, resolve_command, verify, wayland_apps,

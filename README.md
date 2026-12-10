@@ -462,6 +462,7 @@ per app and sends input only to the foreground app. See the
   RustyWX still require runtime verification. Use `rack verify` to check
   installed payloads against their retained package archives and
   `rack --plan gc` to preview cleanup of interrupted staging.
+  A saved transaction plan can be checked at apply time with `--expect-plan`.
   See the [package format and builder](docs/hat-rack-format.md).
 - The opt-in Pi 3 B A/B updater supports signed releases, offline-root key delegation and operator-triggered HTTPS fetch, trial, confirmation and rollback. The client budgets download time from the signed release size. Physical Pi testing covered HTTPS fetch, confirmation and watchdog fallback ([system updates](docs/system-updates.md)).
 - Unicode-capable journal regex matching keeps the guest `hatosctl` at about

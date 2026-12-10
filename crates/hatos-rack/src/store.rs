@@ -74,14 +74,15 @@ impl Source<'_> {
 #[derive(Debug, Serialize)]
 pub struct Plan {
     schema_version: u32,
+    base_api: u32,
     active: Option<String>,
     catalog: Option<String>,
     changes: BTreeMap<String, Delta>,
     retained_generation: Option<String>,
+    download_bytes: u64,
     estimated_additional_bytes: u64,
     #[serde(skip)]
     selected: BTreeMap<String, Selection>,
-    #[serde(skip)]
     rollback: Option<String>,
 }
 
@@ -536,10 +537,12 @@ fn make_plan(
     let needed = preflight(store, &selected)?;
     Ok(Plan {
         schema_version: 1,
+        base_api: base,
         active: active.current.clone(),
         catalog,
         changes,
         retained_generation: active.current,
+        download_bytes: 0,
         estimated_additional_bytes: needed,
         selected,
         rollback,
@@ -619,9 +622,31 @@ pub fn apply(
     base: u32,
     change: Change<'_>,
 ) -> io::Result<Plan> {
+    apply_checked(store, source, base, change, None)
+}
+
+/// Apply a transaction only if its freshly resolved plan matches the expected JSON.
+///
+/// # Errors
+/// Returns `WouldBlock` if the expected plan is stale. Other errors are the same as for [apply].
+pub fn apply_checked(
+    store: &Path,
+    source: Option<&Source<'_>>,
+    base: u32,
+    change: Change<'_>,
+    expected: Option<&serde_json::Value>,
+) -> io::Result<Plan> {
     fs::create_dir_all(store)?;
     let _lock = writer_lock(store)?;
     let mut plan = make_plan(store, source, base, change)?;
+    if let Some(expected) = expected
+        && &serde_json::to_value(&plan).map_err(io::Error::other)? != expected
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "transaction plan changed; run rack --plan again",
+        ));
+    }
     if plan.changes.is_empty()
         && plan
             .rollback
