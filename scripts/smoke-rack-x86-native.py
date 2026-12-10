@@ -136,9 +136,47 @@ def launch_wayland_fixture(desktop, directory, kernel, disk, digest):
                 vm.wait(timeout=10)
 
 
+def check_boot(desktop, directory, name, kernel, disk, marker):
+    boot_dir = directory / name
+    boot_dir.mkdir()
+    with tempfile.TemporaryDirectory(prefix="rack-native-efi-") as scratch:
+        vm = desktop["boot"](boot_dir, Path(scratch), False, kernel=kernel, data_disk=disk)
+        try:
+            desktop["wait_serial"](vm, boot_dir / "serial.log", marker, timeout=150)
+            print(marker, flush=True)
+        finally:
+            if vm.poll() is None:
+                vm.kill()
+                vm.wait(timeout=10)
+
+
+def free_blocks(disk):
+    stats = subprocess.check_output(["debugfs", "-R", "stats", disk], text=True)
+    return next(int(line.partition(":")[2]) for line in stats.splitlines() if line.startswith("Free blocks:"))
+
+
+def check_full_disk(desktop, directory, kernel, disk):
+    nearly_full = directory / "nearly-full.ext4"
+    shutil.copyfile(disk, nearly_full)
+    # The first two boots tested guest journal replay. Prepare this separate
+    # copy offline before allocating nearly all of its remaining blocks.
+    run("e2fsck", "-E", "journal_only", "-y", nearly_full)
+    run("debugfs", "-w", "-R", "write /dev/null /fill", nearly_full)
+    blocks = free_blocks(nearly_full)
+    if blocks < 16:
+        raise RuntimeError(f"unexpected free block count before filling the fixture: {blocks}")
+    run("debugfs", "-w", "-R", f"fallocate /fill 0 {blocks - 12}", nearly_full)
+    remaining = free_blocks(nearly_full)
+    if remaining > 12:
+        raise RuntimeError(f"could not fill the fixture disk, {remaining} free blocks remain")
+    check_boot(desktop, directory, "full-disk", kernel, nearly_full, "RACK NATIVE LOW SPACE PASS")
+    check_boot(desktop, directory, "full-disk-reboot", kernel, nearly_full, "RACK NATIVE REBOOT PASS")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gui", action="store_true", help="Also launch the fixture in the stock native desktop")
+    parser.add_argument("--full-disk", action="store_true", help="Also verify refusal and retry on a nearly full clone")
     args = parser.parse_args()
     OUTPUT.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="run-", dir=OUTPUT))
@@ -162,19 +200,10 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_SH)
             shutil.copy2(linux_build / "guest-target" / TARGET / "release/hatos-ui", ui)
     seed_packages(directory, disk, ui)
-    for name, marker in (("first", "RACK NATIVE FIRST BOOT PASS"),
-                         ("reboot", "RACK NATIVE REBOOT PASS")):
-        boot_dir = directory / name
-        boot_dir.mkdir()
-        with tempfile.TemporaryDirectory(prefix="rack-native-efi-") as scratch:
-            vm = desktop["boot"](boot_dir, Path(scratch), False, kernel=kernel, data_disk=disk)
-            try:
-                desktop["wait_serial"](vm, boot_dir / "serial.log", marker, timeout=150)
-                print(marker, flush=True)
-            finally:
-                if vm.poll() is None:
-                    vm.kill()
-                    vm.wait(timeout=10)
+    check_boot(desktop, directory, "first", kernel, disk, "RACK NATIVE FIRST BOOT PASS")
+    check_boot(desktop, directory, "reboot", kernel, disk, "RACK NATIVE REBOOT PASS")
+    if args.full_disk:
+        check_full_disk(desktop, directory, kernel, disk)
     if args.gui:
         # The second CLI boot rolled back the removal and left v2 active.
         with (directory / "fixture-2.tar.gz").open("rb") as package:

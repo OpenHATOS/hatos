@@ -436,7 +436,10 @@ the same disposable ext4 disk to check the selected application and retained
 user data. Add `--gui` to boot the stock native desktop from that disk,
 select the signed fixture through the launcher, and check that the active
 release receives Wayland focus and renders a frame. The recipe saves serial
-logs and any captured frames under `build/rack-x86-native/`.
+logs and any captured frames under `build/rack-x86-native/`. Add
+`--full-disk` to check that Rack refuses a transaction on a nearly full copy,
+retains the active generation, and succeeds after reclaiming space. The
+recipe boots the copy again to verify the restored package and user data.
 Run `just smoke-rack-x86 --accel tcg` for the Linux fallback's graphical
 launcher and data schema rollback smoke.
 

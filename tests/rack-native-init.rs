@@ -28,9 +28,31 @@ fn installed(version: &str) {
     assert_eq!(rack(&["run", "rack-fixture"]).trim(), version);
 }
 
+fn verify_full_disk() {
+    installed("2.0.0");
+    let result = Command::new("/bin/rack")
+        .args(["remove", "rack-fixture"])
+        .stdin(process::Stdio::inherit())
+        .output()
+        .expect("start Rack with a full disk");
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("additional bytes"), "{error}");
+    installed("2.0.0");
+    fs::remove_file("/data/fill").unwrap();
+    fs::File::open("/data").unwrap().sync_all().unwrap();
+    rack(&["remove", "rack-fixture"]);
+    rack(&["rollback"]);
+    installed("2.0.0");
+    assert_eq!(fs::read("/root/keep.txt").unwrap(), b"retained data");
+}
+
 fn main() {
     let user_file = "/root/keep.txt";
-    if fs::exists(user_file).expect("check retained user file") {
+    if fs::exists("/data/fill").expect("check if the disk was filled") {
+        verify_full_disk();
+        println!("RACK NATIVE LOW SPACE PASS");
+    } else if fs::exists(user_file).expect("check retained user file") {
         assert_eq!(fs::read(user_file).unwrap(), b"retained data");
         installed("2.0.0");
         rack(&["remove", "rack-fixture"]);
