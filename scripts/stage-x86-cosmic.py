@@ -105,12 +105,17 @@ def main():
     applications = alpine / "usr/share/applications"
     for entry in sorted(applications.glob("com.system76.Cosmic*.desktop")):
         source = payload_file(entry)
+        desktop = source.read_text()
         command = next(
-            (line.removeprefix("Exec=").split() for line in source.read_text().splitlines()
+            (line.removeprefix("Exec=").split() for line in desktop.splitlines()
              if line.startswith("Exec=")),
             [],
         )
         if command and f"/usr/bin/{command[0]}" in entries:
+            if entry.name == "com.system76.CosmicPlayer.desktop" and command[0] == "cosmic-player":
+                source = stage / entry.name
+                source.write_text(desktop.replace("Exec=cosmic-player", "Exec=hatos-cosmic-player", 1))
+                file("/usr/bin/hatos-cosmic-player", config / "start-player.sh", "755")
             file(f"/usr/share/applications/{entry.name}", source)
 
     for path, name in {

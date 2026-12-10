@@ -97,6 +97,9 @@ class CosmicManifestTests(unittest.TestCase):
                     self.assertIn("/usr/bin/cosmic-files", entries)
                     self.assertIn("/usr/bin/cosmic-term", entries)
                     self.assertIn("/usr/bin/cosmic-player", entries)
+                    self.assertIn("/usr/bin/hatos-cosmic-player", entries)
+                    player_entry = stage / "com.system76.CosmicPlayer.desktop"
+                    self.assertIn("Exec=hatos-cosmic-player %U\n", player_entry.read_text())
                     self.assertIn("/usr/libexec/gstreamer-1.0/gst-plugin-scanner", entries)
                     for plugin in ("audiofx", "deinterlace", "matroska", "vpx"):
                         self.assertIn(f"/usr/lib/gstreamer-1.0/libgst{plugin}.so", entries)
