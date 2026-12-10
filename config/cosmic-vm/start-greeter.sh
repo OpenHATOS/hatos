@@ -1,4 +1,5 @@
 #!/bin/sh
+export LANG=en_US.UTF-8
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 export XDG_RUNTIME_DIR=/run/cosmic-greeter
 export LIBSEAT_BACKEND=seatd

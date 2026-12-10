@@ -75,6 +75,7 @@ class CosmicManifestTests(unittest.TestCase):
                     self.assertIn("/usr/bin/pop-launcher", entries)
                     self.assertIn("/usr/lib/pop-launcher/plugins/desktop_entries/plugin.ron", entries)
                     self.assertIn("/usr/bin/cosmic-panel-button", entries)
+                    self.assertIn("/usr/bin/cosmic-files-applet", entries)
                     self.assertIn("/usr/share/applications/com.system76.CosmicSettings.desktop", entries)
                     self.assertNotIn("/usr/share/applications/com.system76.CosmicMissing.desktop", entries)
                     self.assertEqual("/usr/bin/hatos-verify-cosmic-editor" in entries, proof)

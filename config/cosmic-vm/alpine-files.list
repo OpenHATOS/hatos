@@ -6,6 +6,7 @@
 /usr/bin/cosmic-bg usr/bin/cosmic-bg 755
 /usr/bin/cosmic-comp usr/bin/cosmic-comp 755
 /usr/bin/cosmic-edit usr/bin/cosmic-edit 755
+/usr/bin/cosmic-files-applet usr/bin/cosmic-files-applet 755
 /usr/bin/cosmic-greeter usr/bin/cosmic-greeter 755
 /usr/bin/cosmic-greeter-daemon usr/bin/cosmic-greeter-daemon 755
 /usr/bin/cosmic-idle usr/bin/cosmic-idle 755
