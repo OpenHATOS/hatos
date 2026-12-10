@@ -822,10 +822,18 @@ fn setpgid(pid: i32, group: i32) -> i64 {
 static mut CONSOLE_SESSION: Option<i32> = None;
 
 fn claim_console(fd: u64, force: u64) -> Result<i64, i64> {
-    super::fs::require_virtual_console(fd)?;
     // SAFETY: The synchronous dispatcher exclusively owns the console session.
     unsafe {
         let caller = ACTIVE;
+        let can_claim = caller.tgid == caller.session && CONSOLE_SESSION != Some(caller.session);
+        match super::fs::claim_pty(fd, caller.session, caller.group, can_claim) {
+            Err(error) if error == -errno::ENOTTY => {}
+            result => return result,
+        }
+        super::fs::require_virtual_console(fd)?;
+        if super::fs::session_has_pty(caller.session) {
+            return Err(-errno::EPERM);
+        }
         let owner = CONSOLE_SESSION;
         if owner == Some(caller.session) {
             return Ok(0);
@@ -1170,6 +1178,9 @@ fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
         let exiting = ACTIVE.tgid;
         if CONSOLE_SESSION == Some(exiting) {
             CONSOLE_SESSION = None;
+        }
+        if ACTIVE.session == exiting {
+            super::fs::release_pty_session(exiting);
         }
         let parent_pid = ACTIVE.parent;
         let notice = ChildNotification {
@@ -2568,6 +2579,28 @@ fn virtual_console_ioctl(fd: u64, request: u32, arg: u64) -> Result<i64, i64> {
     Ok(0)
 }
 
+fn pty_attributes(fd: u64, request: u32, address: u64) -> Result<i64, i64> {
+    use kernel_core::abi::{Termios, WinSize};
+    fn attributes<T: Copy>(value: &mut T, address: u64, query: bool) -> Result<i64, i64> {
+        let buffer = user_buffer(address, size_of::<T>(), query).ok_or(-errno::EFAULT)?;
+        // SAFETY: The user range contains the ABI value and is writable for queries.
+        unsafe {
+            if query {
+                buffer.cast::<T>().write_unaligned(*value);
+            } else {
+                *value = buffer.cast::<T>().read_unaligned();
+            }
+        }
+        Ok(0)
+    }
+
+    super::fs::pty_pair(fd, |pair| match request {
+        0x5401..=0x5404 => attributes::<Termios>(&mut pair.termios, address, request == 0x5401),
+        0x5413 | 0x5414 => attributes::<WinSize>(&mut pair.winsize, address, request == 0x5413),
+        _ => Err(-errno::ENOTTY),
+    })
+}
+
 fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
     let [a, b, c, d, ..] = request.to_le_bytes();
     let request = u32::from_le_bytes([a, b, c, d]);
@@ -2615,6 +2648,9 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
             // SAFETY: Four readable bytes were validated above.
             let value = unsafe { input.cast::<u32>().read_unaligned() };
             super::fs::pty_ioctl(fd, request, value).map_or_else(|error| error, |_| 0)
+        }
+        0x5401..=0x5404 | 0x5413 | 0x5414 => {
+            pty_attributes(fd, request, address).unwrap_or_else(|error| error)
         }
         0x540e => claim_console(fd, address).unwrap_or_else(|error| error),
         0x4b3a | 0x4b45 => super::fs::console_ioctl(fd, request, address),

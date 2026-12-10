@@ -152,7 +152,7 @@ extern "C" fn main(
     if !test_metadata() {
         return 11;
     }
-    if !test_pty() {
+    if !test_pty() || !test_user_pty() {
         return 10;
     }
     if !test_datagram() || !test_datagram_pair(2) || !test_datagram_pair(5) || !test_blocking_datagram() || !test_socket_shutdown() || !test_proc_exe() {
@@ -356,6 +356,56 @@ fn test_proc_exe() -> bool {
     unsafe {
         syscall(89, c"/proc/self/exe".as_ptr(), buffer.as_mut_ptr(), buffer.len()) == 5
             && &buffer[..5] == b"/init"
+    }
+}
+
+fn test_user_pty() -> bool {
+    // SAFETY: The child drops its own credentials and all ioctl buffers have
+    // the Linux ABI sizes.
+    unsafe {
+        let child = syscall(57);
+        if child == 0 {
+            let passed = syscall(106, 1001_u32) == 0
+                && syscall(105, 1001_u32) == 0
+                && check_user_pty();
+            syscall(231, i32::from(!passed));
+            return false;
+        }
+        let mut status = -1_i32;
+        child > 0 && syscall(61, child, &raw mut status, 0_u64, 0_u64) == child && status == 0
+    }
+}
+
+fn check_user_pty() -> bool {
+    let mut index = u32::MAX;
+    let mut actual_size = [0_u16; 4];
+    let mut termios = [0_u8; 36];
+    let unlocked = 0_u32;
+    let size = [40_u16, 120, 0, 0];
+    // SAFETY: The C strings are terminated and each request gets its matching
+    // fixed-size buffer.
+    unsafe {
+        let master = open(c"/dev/ptmx".as_ptr(), 2);
+        if master < 0
+            || ioctl(master, i32::from_ne_bytes(0x8004_5430_u32.to_ne_bytes()), &raw mut index) != 0
+            || index != 1
+            || ioctl(master, 0x4004_5431_i32, &raw const unlocked) != 0
+        {
+            return false;
+        }
+        let slave = open(c"/dev/pts/1".as_ptr(), 2);
+        slave >= 0
+            && ioctl(slave, 0x540e_i32, 0_u64) == -1
+            && *__errno_location() == 1
+            && syscall(112) == syscall(39)
+            && ioctl(slave, 0x540e_i32, 0_u64) == 0
+            && ioctl(slave, 0x5414_i32, size.as_ptr()) == 0
+            && ioctl(master, 0x5413_i32, actual_size.as_mut_ptr()) == 0
+            && actual_size == size
+            && ioctl(slave, 0x5401_i32, termios.as_mut_ptr()) == 0
+            && ioctl(master, 0x5402_i32, termios.as_ptr()) == 0
+            && close(slave) == 0
+            && close(master) == 0
     }
 }
 

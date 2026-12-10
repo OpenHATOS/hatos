@@ -1356,12 +1356,14 @@ impl Namespace {
         let next = index.checked_add(1).ok_or(-errno::ENOSPC)?;
         let pair = PtyPair::try_new(index)?;
         let volume = self.volumes.get_mut(&pts).ok_or(-errno::ENODEV)?;
-        volume.create_char_dev(
+        let slave = volume.create_char_dev(
             &alloc::format!("/{index}"),
             mode,
             136 + index / 256,
             index % 256,
         )?;
+        let creator = super::user::current_credentials();
+        volume.chown(slave, creator.fsuid, creator.fsgid, &Credentials::root())?;
         self.ptys.insert(index, pair);
         self.next_pty = next;
         Ok(File::Terminal {
@@ -2799,6 +2801,65 @@ pub(super) fn console_ioctl(fd: u64, request: u32, value: u64) -> i64 {
         }
     })
     .unwrap_or_else(|error| error)
+}
+
+pub(super) fn pty_pair<T>(
+    fd: u64,
+    operation: impl FnOnce(&mut PtyPair) -> Result<T, i64>,
+) -> Result<T, i64> {
+    with_root(|ns| {
+        let File::Terminal { index, .. } = ns.file(fd)? else {
+            return Err(-errno::ENOTTY);
+        };
+        let index = *index;
+        operation(ns.ptys.get_mut(&index).ok_or(-errno::EIO)?)
+    })
+}
+
+pub(super) fn claim_pty(fd: u64, session: i32, group: i32, can_claim: bool) -> Result<i64, i64> {
+    with_root(|ns| {
+        let File::Terminal {
+            index,
+            master: false,
+            ..
+        } = ns.file(fd)?
+        else {
+            return Err(-errno::ENOTTY);
+        };
+        let index = *index;
+        let pair = ns.ptys.get(&index).ok_or(-errno::EIO)?;
+        if pair.session == Some(session) {
+            return Ok(0);
+        }
+        if !can_claim
+            || pair.session.is_some()
+            || ns.ptys.values().any(|pair| pair.session == Some(session))
+        {
+            return Err(-errno::EPERM);
+        }
+        let pair = ns.ptys.get_mut(&index).ok_or(-errno::EIO)?;
+        pair.session = Some(session);
+        pair.fg_pgrp = group.cast_unsigned();
+        Ok(0)
+    })
+}
+
+pub(super) fn session_has_pty(session: i32) -> bool {
+    with_root(|ns| Ok(ns.ptys.values().any(|pair| pair.session == Some(session)))).unwrap_or(false)
+}
+
+pub(super) fn release_pty_session(session: i32) {
+    let _ = with_root(|ns| {
+        for pair in ns
+            .ptys
+            .values_mut()
+            .filter(|pair| pair.session == Some(session))
+        {
+            pair.session = None;
+            pair.fg_pgrp = 0;
+        }
+        Ok(())
+    });
 }
 
 pub(super) fn pty_ioctl(fd: u64, request: u32, value: u32) -> Result<u32, i64> {

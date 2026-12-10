@@ -31,6 +31,7 @@ pub struct PtyPair {
     pub termios: Termios,
     pub winsize: WinSize,
     pub fg_pgrp: u32,
+    pub session: Option<i32>,
     line_buf: Vec<u8>,
 }
 
@@ -57,6 +58,7 @@ impl PtyPair {
                 ws_ypixel: 0,
             },
             fg_pgrp: 0,
+            session: None,
             line_buf: Vec::new(),
         })
     }
