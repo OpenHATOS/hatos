@@ -10,7 +10,7 @@ use core::{
     mem::MaybeUninit,
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
-use kernel_core::abi::clock_id;
+use kernel_core::abi::{auxv, clock_id};
 use kernel_core::{
     abi::{CMsgHdr, IoVec, MsgHdr, StatFs, errno, sock},
     elf::ElfImage,
@@ -197,12 +197,13 @@ fn initial_stack(
         (USER_BASE + cursor) as u64
     };
     let filename = push(path);
-    let mut words = Vec::with_capacity(3 + argv.len() + env.len() + 16);
+    let mut words = Vec::with_capacity(3 + argv.len() + env.len() + 26);
     words.push(argv.len() as u64);
     words.extend(argv.iter().map(|arg| push(arg)));
     words.push(0);
     words.extend(env.iter().map(|arg| push(arg)));
     words.push(0);
+    let credentials = current_credentials();
     words.extend([
         3,
         image.phdr_vaddr,
@@ -216,8 +217,16 @@ fn initial_stack(
         interpreter.map_or(0, |loader| loader.load_bias),
         9,
         image.entry,
-        23,
-        0,
+        auxv::AT_UID,
+        u64::from(credentials.uid),
+        auxv::AT_EUID,
+        u64::from(credentials.euid),
+        auxv::AT_GID,
+        u64::from(credentials.gid),
+        auxv::AT_EGID,
+        u64::from(credentials.egid),
+        auxv::AT_SECURE,
+        u64::from(credentials.uid != credentials.euid || credentials.gid != credentials.egid),
         31,
         filename,
     ]);

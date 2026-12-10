@@ -455,7 +455,9 @@ operation so musl callers can fall back to ordinary mutexes. The x86 kernel
 supports `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` within a process. The UEFI
 smoke test verifies that a waiter moves to the destination futex and wakes there.
 Repeated `clock_gettime` calls yield periodically so another guest task can run.
-The same smoke test verifies this with a sibling thread.
+The same smoke test verifies this with a sibling thread. On x86, the ELF
+auxiliary vector exposes real and effective user and group IDs. It sets
+`AT_SECURE` when either pair differs. The smoke test covers both launch modes.
 The kernel
 accepts the `MAP_NORESERVE` hint. The desktop profile reserves a 128 MiB
 virtual window for shared mappings, including audio and graphics buffers. XWayland is

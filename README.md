@@ -214,7 +214,8 @@ Unix listeners, connected streams, and pipe descriptors for COSMIC panel applets
 polls let other runnable tasks make progress. The image includes the D-Bus
 activation file for the COSMIC system tray watcher. The x86 kernel supports
 futex requeue operations used by musl condition variables and lets other
-tasks run during repeated clock reads.
+tasks run during repeated clock reads. The ELF startup stack carries the
+process credentials that musl uses to determine secure-execution mode.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other

@@ -39,6 +39,7 @@ unsafe extern "C" {
     fn close(fd: i32) -> i32;
     fn mkdir(path: *const core::ffi::c_char, mode: u32) -> i32;
     fn getpid() -> i32;
+    fn getauxval(kind: usize) -> usize;
     fn setegid(gid: u32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     fn write(fd: i32, data: *const u8, length: usize) -> isize;
@@ -95,6 +96,10 @@ extern "C" fn main(
     if argc == 2 {
         // SAFETY: The CRT receives NUL-terminated strings from the process stack.
         return unsafe {
+            let mode = core::ffi::CStr::from_ptr(*argv.add(1));
+            if mode == c"auxv-regular" || mode == c"auxv-secure" {
+                return i32::from(!verify_exec_auxv(mode == c"auxv-secure"));
+            }
             if getpid() > 1
                 && EXEC_BSS.load(Ordering::Relaxed) == 0
                 && core::ffi::CStr::from_ptr(*argv.add(1)) == c"child-mode"
@@ -276,6 +281,9 @@ extern "C" fn main(
     if !test_random() || !test_threads() || !test_thread_credentials() || !test_futex_requeue(131)
         || !test_futex_requeue(132) || !test_spawn_with_threads() {
         return 30;
+    }
+    if !test_exec_auxv(false) || !test_exec_auxv(true) {
+        return 58;
     }
     if !test_clock_polling_yields() {
         return 57;
@@ -1217,6 +1225,37 @@ fn test_vfork() -> bool {
             && close(fds[1]) == 0
             && read(fds[0], byte.as_mut_ptr(), 1) == 0
             && close(fds[0]) == 0
+    }
+}
+
+fn verify_exec_auxv(secure: bool) -> bool {
+    let ids = if secure { [0, 1001, 0, 1001] } else { [1001; 4] };
+    // SAFETY: getauxval reads the process's own auxiliary vector.
+    unsafe {
+        (11..=14).zip(ids).all(|(kind, expected)| getauxval(kind) == expected)
+            && getauxval(23) == usize::from(secure)
+    }
+}
+
+fn test_exec_auxv(secure: bool) -> bool {
+    let mode = if secure { c"auxv-secure" } else { c"auxv-regular" };
+    let args = [c"/exec-child".as_ptr(), mode.as_ptr(), ptr::null()];
+    let env = [ptr::null::<core::ffi::c_char>()];
+    let real = if secure { 0_u32 } else { 1001 };
+    // SAFETY: Argument vectors and wait status remain live through the calls.
+    unsafe {
+        let pid = syscall(57);
+        if pid == 0 {
+            if syscall(119, real, 1001_u32, 1001_u32) == 0
+                && syscall(117, real, 1001_u32, 1001_u32) == 0
+            {
+                syscall(59, args[0], args.as_ptr(), env.as_ptr());
+            }
+            syscall(231, 1_i32);
+            return false;
+        }
+        let mut status = -1_i32;
+        pid > 0 && syscall(61, pid, &raw mut status, 0_i32, 0_u64) == pid && status == 0
     }
 }
 
