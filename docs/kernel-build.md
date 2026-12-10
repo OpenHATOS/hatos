@@ -94,8 +94,9 @@ sockets and listeners, and anonymous pipe ends. A transfer that would create a
 cycle through queued descriptors or pending connections returns `ETOOMANYREFS`.
 An empty accept queue returns `EAGAIN`. Empty, zero-timeout `poll` and `ppoll`
 calls let queued tasks run before returning zero. The x86 epoll API exposes packed
-readiness events, level-triggered watches and one-shot rearming. The current
-implementation accepts `epoll_pwait2` timeouts and has no edge-triggered watches. File unlink supports absolute and directory-relative paths and
+readiness events, level-triggered and edge-triggered watches, and one-shot
+rearming. It accepts `epoll_pwait2` timeouts. A successful event counter write
+can notify an edge-triggered watcher again while the counter stays readable. File unlink supports absolute and directory-relative paths and
 keeps open files readable after their names are removed. Reads and writes that would block return `EAGAIN`.
 RAM files support create, truncate, append, same-filesystem rename, and
 `lseek` relative to the start, current offset, and end of the file.
@@ -261,7 +262,8 @@ The smoke checks heap release and reuse, and vectored pipe reads and writes.
 Poll and ppoll check descriptor readiness and reschedule cooperatively while
 waiting. The x86 ppoll path accepts a timespec and a null temporary signal mask.
 The x86 UEFI smoke also checks nonblocking event counters and monotonic
-one-shot timers through epoll, including a nested epoll watch. The x86 RAM
+one-shot timers through epoll. The nested epoll fixture checks repeated writes
+to an unread event counter. The x86 RAM
 filesystem also supports advisory locks and reading symlink targets. The
 inotify smoke covers entry creation, watch removal, and edge-triggered epoll
 readiness after the first event is drained. The x86

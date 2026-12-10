@@ -905,10 +905,14 @@ impl Namespace {
         };
         let ready = poll_open(self, open, 0x7fff).unwrap_or(0);
         let ready = u32::try_from(ready).unwrap_or(0);
+        self.retain_delivered_edges(id, ready);
+    }
+
+    fn retain_delivered_edges(&mut self, id: u64, mask: u32) {
         for open in self.files.values_mut() {
             if let File::Epoll(watches) = open {
                 for watch in watches.iter_mut().filter(|watch| watch.file == id) {
-                    watch.delivered &= ready;
+                    watch.delivered &= mask;
                 }
             }
         }
@@ -1790,7 +1794,11 @@ impl Namespace {
             return self.send_paired_packet(fd, input, Vec::new());
         }
         if let Some(File::EventCounter { value, .. }) = self.files.get_mut(&id) {
-            return write_event_counter(value, input);
+            let written = write_event_counter(value, input)?;
+            // Linux notifies readable epoll watches on every successful eventfd
+            // write, including when the counter was already readable.
+            self.retain_delivered_edges(id, !epoll::EPOLLIN);
+            return Ok(written);
         }
         if let Some(File::Null { access }) = self.files.get(&id) {
             return if *access == open_flags::O_RDONLY {

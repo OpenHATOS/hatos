@@ -2025,15 +2025,19 @@ fn test_nested_epoll_edges() -> bool {
         {
             return false;
         }
+        // Writes separated by epoll waits each wake the watcher.
+        // Read the counter only after the second notification.
         for _ in 0..2 {
             if syscall(1, counter, 1_u64.to_ne_bytes().as_ptr(), 8_usize) != 8
                 || syscall(232, outer, output.as_mut_ptr(), 1_i32, 0_i32) != 1
                 || syscall(232, inner, output.as_mut_ptr(), 1_i32, 0_i32) != 1
-                || syscall(0, counter, &raw mut value, 8_usize) != 8
-                || value != 1
+                || syscall(232, inner, output.as_mut_ptr(), 1_i32, 0_i32) != 0
             {
                 return false;
             }
+        }
+        if syscall(0, counter, &raw mut value, 8_usize) != 8 || value != 2 {
+            return false;
         }
         syscall(3, outer) == 0 && syscall(3, inner) == 0 && syscall(3, counter) == 0
     }

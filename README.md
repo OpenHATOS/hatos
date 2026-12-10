@@ -163,7 +163,8 @@ on AArch64 and x86-64.
 `just smoke-x86-rust-uefi` boots the experimental x86-64 Rust kernel in a
 single-vCPU OVMF VM and runs a static musl fixture as PID 1. The fixture
 checks serial console and null-device I/O, anonymous memory mapping, heap growth, vectored reads and writes, descriptor polling and epoll, CPU random bytes, signal masks, the initial RAM-backed mounts,
-file metadata and permissions, a Unix98 pseudo-terminal round trip, and a
+file metadata and permissions, repeated edge-triggered epoll wakeups on an
+unread event counter, a Unix98 pseudo-terminal round trip, and a
 pathname Unix datagram exchange. It also covers Unix stream pairs and pathname listeners with peer credentials and file-descriptor passing, anonymous
 pipes, descriptor duplication and redirection, working directories, directory reads, RAM file writes, resizing, positioned reads and writes, rename and unlink, clock queries and
 timer waits, and the no-child wait result. A successful child exec releases its vfork parent and schedules the child cooperatively. Child exec can load a musl interpreter and map shared libraries. Services can spawn and reap their own children. The x86 scheduler supports
