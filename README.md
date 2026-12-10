@@ -166,13 +166,21 @@ checks serial console and null-device I/O, anonymous memory mapping, heap growth
 file metadata and permissions, a Unix98 pseudo-terminal round trip, and a
 pathname Unix datagram exchange. It also covers Unix stream pairs and pathname listeners with peer credentials and file-descriptor passing, anonymous
 pipes, descriptor duplication and redirection, working directories, directory reads, RAM file writes, resizing, positioned reads and writes, rename and unlink, clock queries and
-timer waits, and the no-child wait result. A successful child exec releases its vfork parent and schedules the child cooperatively. Services can spawn and reap their own children. See the
+timer waits, and the no-child wait result. A successful child exec releases its vfork parent and schedules the child cooperatively. Child exec can load a musl interpreter and map shared libraries. Services can spawn and reap their own children. The x86 scheduler supports
+32 child-process slots and a 64-task runnable limit, subject to available memory. See the
 [x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel). The x86 initramfs can
 select a boot target through `/etc/hatos/x86-cmdline`. The VM reserves a 64 MiB private window per process. The kernel logs supported
 OVMF framebuffer modes during boot and exposes a supported mode as `/dev/fb0`.
-The QEMU PS/2 keyboard and relative mouse are available through evdev.
+The QEMU PS/2 keyboard and relative mouse are available through evdev. An opt-in
+[x86 desktop memory profile](docs/kernel-build.md#x86-desktop-memory-profile)
+provides larger private process windows for experimental sessions and supports
+VirtIO GPU buffers above 4 GiB.
 `just run-x86-rust-desktop` opens the stock desktop.
 `just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
+The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
+uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
+payload. The VM test verifies graphical login and a byte-for-byte save in
+COSMIC Text Editor.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
@@ -198,6 +206,66 @@ decision logic, wrapper errors, and in-memory Console and Files behavior.
 
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
+
+The x86 VM provides one virtual terminal. Login services can query VT 1
+and request automatic activation through `/dev/tty0` or `/dev/tty1`.
+A session leader can claim the console with `TIOCSCTTY`. The kernel
+releases the claim when that leader exits. A worker can request
+a parent-death SIGTERM or SIGKILL. The kernel delivers the signal at
+a syscall boundary and reports signal termination through wait4.
+The x86 guest can arm an alarm, interrupt poll or epoll, and return
+from a SIGALRM handler. The alarm is checked cooperatively in kernel
+calls, and handler return restores the saved register state. A child exit
+can also interrupt poll or epoll with SIGCHLD. The exit status stays
+available through wait4. The x86 guest supports SIGHUP, SIGINT, SIGABRT, and
+SIGTERM handlers and delivery to an authorized positive PID. Thread-directed
+signals support musl synchronizing effective credential changes across pthreads,
+including when a receiving thread is waiting on a futex.
+
+The x86 kernel supports connected Unix datagram pairs for session
+workers. Blocking `recvfrom` yields to runnable tasks while waiting for a
+packet. Each receive consumes one packet and discards any truncated bytes.
+Connected Unix stream and datagram sockets support directional shutdown.
+Unix sequenced-packet pairs preserve message boundaries, report
+truncation in recvmsg, and can transfer file descriptors with SCM_RIGHTS.
+Socket clients can query SO_ERROR after a synchronous kernel connect.
+Draining a socket with recvmsg or recvfrom rearms edge-triggered reads
+when more data arrives.
+Service launchers can set their descriptor limit within the x86 ceiling
+of 128 and block on pipe reads while their child starts.
+A readlink of `/proc/self/exe` reports the calling process's executable
+path as resolved at its last successful exec.
+
+The x86 kernel reports the calling task's user and group IDs and uses its
+effective IDs for Unix socket peer credentials. The RAM filesystem checks
+credentials for directory traversal, opens, file creation, and execution.
+A privileged task can set user IDs, group IDs, and supplementary groups
+before launching a session. The RAM filesystem preserves initramfs UID
+and GID values for provisioned home directories. Privileged services
+can assign owners and groups to runtime paths with `chown` and `lchown`. The x86 UEFI fixture tests the change to a
+non-root account and verifies its RAM filesystem permissions. The
+COSMIC greeter and authenticated session are still experimental.
+The x86 RAM-backed kernel accepts `mlockall` and `munlockall`.
+User pages stay resident because the kernel has no swap.
+
+The x86 PS/2 keyboard and pointer expose evdev identity and capability
+queries, sysfs input class links, and device-number links. Seat managers
+can open the input devices read/write and pass their descriptors over Unix
+stream sockets.
+
+The experimental x86 VirtIO GPU diagnostic exposes DRM/KMS topology and
+presents a guest-written framebuffer using legacy modesetting. The card
+reports dumb-buffer support and one primary plane with XRGB8888 and ARGB8888 support. Backing buffers
+can include padded rows and be shared through PRIME DMA-BUF descriptors.
+A process can map multiple graphics buffers at once. Anonymous memfd files
+support shared mappings and seals for Wayland clients. Thread-heavy
+processes can start child processes while scheduler capacity remains. The
+x86 RAM filesystem supports file sync and directory-relative rename for
+application save paths.
+The driver reports page-flip completion after the VirtIO flush. Sysfs lists
+the card under its VirtIO PCI device when the diagnostic is enabled. See the
+[kernel build guide](docs/kernel-build.md) for the QEMU
+smoke command and current display limitations.
 
 ### x86-64 Linux VM
 

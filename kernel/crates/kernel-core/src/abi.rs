@@ -42,6 +42,8 @@ pub mod errno {
     pub const EOVERFLOW: i64 = 75;
     pub const ENOTSOCK: i64 = 88;
     pub const EOPNOTSUPP: i64 = 95;
+    pub const ENOPROTOOPT: i64 = 92;
+    pub const EPROTONOSUPPORT: i64 = 93;
     pub const EAFNOSUPPORT: i64 = 97;
     pub const EADDRINUSE: i64 = 98;
     pub const ENETUNREACH: i64 = 101;
@@ -494,6 +496,7 @@ pub mod epoll {
     pub const EPOLL_CTL_MOD: u64 = 3;
     pub const EPOLL_CLOEXEC: u64 = 0o200_0000;
     pub const EPOLLIN: u32 = 0x0000_0001;
+    pub const EPOLLPRI: u32 = 0x0000_0002;
     pub const EPOLLOUT: u32 = 0x0000_0004;
     pub const EPOLLERR: u32 = 0x0000_0008;
     pub const EPOLLHUP: u32 = 0x0000_0010;

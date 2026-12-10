@@ -118,6 +118,10 @@ backlog campaigns and one-issue-at-a-time work.
   affect.
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
+- Fetch `origin/main` regularly during active work, including between milestones
+  on long-running tasks. When upstream has advanced, merge or rebase it into the
+  topic branch, resolve any conflicts, and rerun the checks affected by the
+  upstream changes.
 - After committing locally, run `git fetch origin main` and check
   `git log HEAD..origin/main` for changes on remote `main`. If there are any,
   merge or rebase them into the topic branch and rerun the relevant checks

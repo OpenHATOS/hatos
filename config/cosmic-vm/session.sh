@@ -1,0 +1,17 @@
+#!/bin/sh
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+export XDG_RUNTIME_DIR=/run/user/1001
+export XDG_CURRENT_DESKTOP=COSMIC
+export XDG_SESSION_DESKTOP=COSMIC
+export XDG_SESSION_TYPE=wayland
+export LIBSEAT_BACKEND=seatd
+export LP_NUM_THREADS=1
+export RAYON_NUM_THREADS=1
+export ICED_BACKEND=tiny-skia
+uid=$(/bin/busybox id -u)
+if [ "$uid" != 1001 ]; then
+    printf 'HATOS COSMIC session proof received unexpected UID %s\n' "$uid" >&2
+    exit 1
+fi
+printf 'HATOS COSMIC authenticated session uid=%s\n' "$uid" >&2
+exec /usr/bin/dbus-run-session -- /bin/sh /usr/bin/hatos-cosmic-session-body

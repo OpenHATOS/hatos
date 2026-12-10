@@ -10,6 +10,7 @@ publish = false
 
 [features]
 x86-uefi = []
+x86-desktop-memory = ["x86-uefi"]
 
 [[bin]]
 name = "hatos-kernel-x86"
