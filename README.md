@@ -194,7 +194,8 @@ HATOS UI uses anonymous memory files for Wayland buffers where supported and
 falls back to files in the runtime directory on older kernels. Its Wayland
 client supports the standard XRGB8888 format and can redraw while the
 compositor holds the previous frame. The Player
-payload includes GStreamer deinterlacing and audio effects and runs Player
+payload includes GStreamer subtitle rendering, deinterlacing, and audio effects
+and runs Player
 with Mesa software OpenGL. Its desktop entry runs the setup script through
 `/bin/sh`. The x86 kernel detects the QEMU VirtIO sound
 transport and verifies that QEMU can prepare and release a stereo PCM stream

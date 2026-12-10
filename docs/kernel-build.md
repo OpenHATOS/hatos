@@ -384,7 +384,7 @@ qualification in [#356](https://github.com/OpenHATOS/hatos/issues/356).
 The image stages the Files applet that COSMIC Session starts at login. It also
 bundles COSMIC Files, Terminal, Text Editor, and Player with their desktop
 entries. The Player payload includes the GStreamer scanner and plugins for
-WebM with VP8 and Vorbis, WAV, text subtitles, deinterlacing, and
+WebM with VP8 and Vorbis, WAV, text subtitle parsing and rendering, deinterlacing, and
 pitch-preserving speed changes. The VM desktop entry invokes the Player setup
 script through `/bin/sh`. The script selects Iced’s OpenGL renderer and makes
 GStreamer scan plugins in-process. A native VM
@@ -471,7 +471,9 @@ filesystem permissions. The UEFI smoke covers a valid directory handle,
 a missing process, and denial across users. The image stages the Alpine
 desktop portal, COSMIC backend, and their D-Bus activation files. COSMIC
 Player opened a VP8/Vorbis WebM through the native file chooser and played it
-in the authenticated VM session.
+in the authenticated VM session. The VM also played a Matroska clip with an
+embedded SubRip track and displayed the subtitle through GStreamer’s Pango
+renderer.
 The document portal requires a FUSE mount, and PipeWire-based portal
 features require a PipeWire service. Both are unavailable in this VM.
 The kernel

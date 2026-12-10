@@ -123,7 +123,7 @@ class CosmicManifestTests(unittest.TestCase):
                     ):
                         self.assertIn(component, entries)
                     self.assertIn("/usr/libexec/gstreamer-1.0/gst-plugin-scanner", entries)
-                    for plugin in ("audiofx", "deinterlace", "matroska", "vpx"):
+                    for plugin in ("audiofx", "deinterlace", "matroska", "pango", "subparse", "vpx"):
                         self.assertIn(f"/usr/lib/gstreamer-1.0/libgst{plugin}.so", entries)
                     for application in ("CosmicFiles", "CosmicPlayer", "CosmicTerm"):
                         self.assertIn(
