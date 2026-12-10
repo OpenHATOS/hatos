@@ -1198,7 +1198,7 @@ fn test_console_devices() -> bool {
 
 fn test_heap_and_writev() -> bool {
     let mut fds = [-1_i32; 2];
-    let mut output = [0_u8; 2];
+    let mut output = [0_u8; 3];
     #[repr(C)]
     struct IoVec {
         base: *const u8,
@@ -1214,6 +1214,15 @@ fn test_heap_and_writev() -> bool {
             len: 1,
         },
     ];
+    let destination = output.as_mut_ptr();
+    let read_vectors = [
+        IoVec { base: destination, len: 1 },
+        IoVec { base: destination.wrapping_add(1), len: 2 },
+    ];
+    let invalid = [
+        IoVec { base: destination, len: 1 },
+        IoVec { base: ptr::null(), len: 1 },
+    ];
     // SAFETY: The kernel checks the requested heap range and all buffers live through I/O.
     unsafe {
         let base = syscall(12, 0_u64);
@@ -1228,8 +1237,10 @@ fn test_heap_and_writev() -> bool {
             && syscall(12, base) == base
             && syscall(22, fds.as_mut_ptr()) == 0
             && syscall(20, fds[1], vectors.as_ptr(), vectors.len()) == 2
-            && read(fds[0], output.as_mut_ptr(), output.len()) == 2
-            && &output == b"ab"
+            && syscall(19, fds[0], invalid.as_ptr(), invalid.len()) == -1
+            && *__errno_location() == 14
+            && syscall(19, fds[0], read_vectors.as_ptr(), read_vectors.len()) == 2
+            && &output == b"ab\0"
             && close(fds[0]) == 0
             && close(fds[1]) == 0
     }

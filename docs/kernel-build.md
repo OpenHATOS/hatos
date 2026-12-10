@@ -217,7 +217,7 @@ wake. The x86 scheduler reports its single CPU through the affinity ABI.
 The smoke joins a thread and checks its shared memory and pipe writes.
 Services can spawn and reap their own children. Exiting tasks leave
 orphaned children for PID 1 to reap. Each task has its own program break in the top portion of the user address range.
-The smoke checks heap release and reuse, and vectored pipe writes.
+The smoke checks heap release and reuse, and vectored pipe reads and writes.
 Poll and ppoll check descriptor readiness and reschedule cooperatively while
 waiting. The x86 ppoll path accepts a timespec and a null temporary signal mask.
 The x86 UEFI smoke also checks nonblocking event counters and monotonic

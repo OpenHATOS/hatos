@@ -2412,56 +2412,85 @@ fn epoll_wait_task(number: u64, frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
 }
 
-fn writev(fd: u64, address: u64, count: u64) -> i64 {
+struct IoVectors {
+    ranges: Vec<(*mut u8, usize)>,
+    length: usize,
+}
+
+fn io_vectors(address: u64, count: u64, writable: bool) -> Result<IoVectors, i64> {
     const IOV_MAX: u64 = 1024;
     if count > IOV_MAX {
-        return -errno::EINVAL;
+        return Err(-errno::EINVAL);
     }
-    let count = usize::try_from(count).unwrap_or(0);
-    if count == 0 {
-        return super::fs::write(fd, &[]);
-    }
-    let vector_bytes = size_of::<[u64; 2]>();
-    let Some(vectors) = user_buffer(address, count * vector_bytes, false) else {
-        return -errno::EFAULT;
-    };
-    let mut total = 0_usize;
-    // SAFETY: The validated iovec table remains unchanged during dispatch.
-    let vector = |index: usize| unsafe {
-        vectors
-            .add(index * vector_bytes)
-            .cast::<[u64; 2]>()
-            .read_unaligned()
-    };
-    for index in 0..count {
-        let [base, size] = vector(index);
-        let Ok(size) = usize::try_from(size) else {
-            return -errno::EINVAL;
-        };
-        if size != 0 && user_buffer(base, size, false).is_none() {
-            return -errno::EFAULT;
-        }
-        let Some(next) = total.checked_add(size).filter(|size| *size <= USER_SIZE) else {
-            return -errno::EINVAL;
-        };
-        total = next;
-    }
-    let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(total).is_err() {
-        return -errno::ENOMEM;
-    }
-    for index in 0..count {
-        let [base, size] = vector(index);
-        if size != 0 {
-            let size = usize::try_from(size).unwrap_or(0);
-            let Some(input) = user_buffer(base, size, false) else {
-                return -errno::EFAULT;
+    let mut ranges = Vec::new();
+    let mut length = 0_usize;
+    if count != 0 {
+        let count = usize::try_from(count).map_err(|_| -errno::EINVAL)?;
+        let vector_bytes = size_of::<[u64; 2]>();
+        let vectors = user_buffer(address, count * vector_bytes, false).ok_or(-errno::EFAULT)?;
+        ranges
+            .try_reserve_exact(count)
+            .map_err(|_| -errno::ENOMEM)?;
+        for index in 0..count {
+            // SAFETY: Each entry lies inside the validated iovec table.
+            let [base, size] = unsafe {
+                vectors
+                    .add(index * vector_bytes)
+                    .cast::<[u64; 2]>()
+                    .read_unaligned()
             };
-            // SAFETY: The checked iovec range is readable for size bytes.
-            bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(input, size) });
+            let size = usize::try_from(size).map_err(|_| -errno::EINVAL)?;
+            if size != 0 {
+                let data = user_buffer(base, size, writable).ok_or(-errno::EFAULT)?;
+                length = length
+                    .checked_add(size)
+                    .filter(|size| *size <= USER_SIZE)
+                    .ok_or(-errno::EINVAL)?;
+                ranges.push((data, size));
+            }
         }
     }
-    super::fs::write(fd, &bytes)
+    Ok(IoVectors { ranges, length })
+}
+
+fn writev(fd: u64, address: u64, count: u64) -> Result<i64, i64> {
+    let IoVectors { ranges, length } = io_vectors(address, count, false)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| -errno::ENOMEM)?;
+    for (data, size) in ranges {
+        // SAFETY: Each range was validated as readable for this dispatch.
+        bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(data, size) });
+    }
+    Ok(super::fs::write(fd, &bytes))
+}
+
+fn readv(fd: u64, address: u64, count: u64) -> Result<i64, i64> {
+    let IoVectors { ranges, length } = io_vectors(address, count, true)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| -errno::ENOMEM)?;
+    bytes.resize(length, 0);
+    // Read once so a datagram or other record is consumed only once.
+    let result = super::fs::read(fd, &mut bytes);
+    if result > 0 {
+        let received = usize::try_from(result).map_err(|_| -errno::EOVERFLOW)?;
+        let mut start = 0;
+        for (data, size) in ranges {
+            let end = start + size.min(received - start);
+            // SAFETY: The destination is a validated user range, distinct from the kernel buffer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes[start..end].as_ptr(), data, end - start);
+            };
+            start = end;
+            if start == received {
+                break;
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn file_offset(offset: u64) -> Result<usize, i64> {
@@ -2469,9 +2498,14 @@ fn file_offset(offset: u64) -> Result<usize, i64> {
     usize::try_from(signed).map_err(|_| -errno::EINVAL)
 }
 
-fn read_task(frame: &mut SyscallFrame) -> i64 {
+fn read_task(number: i64, frame: &mut SyscallFrame) -> i64 {
     loop {
-        let result = file_io(0, &frame.args);
+        let [fd, address, count, ..] = frame.args;
+        let result = if number == 19 {
+            readv(fd, address, count).unwrap_or_else(|error| error)
+        } else {
+            file_io(0, &frame.args)
+        };
         if result != -errno::EAGAIN || !super::fs::blocking_reader(frame.args[0]) {
             return result;
         }
@@ -2483,7 +2517,7 @@ fn read_task(frame: &mut SyscallFrame) -> i64 {
             if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
                 READINESS_RESTART = true;
                 frame.instruction -= 2;
-                return schedule(frame, 0);
+                return schedule(frame, number);
             }
         }
         core::hint::spin_loop();
@@ -3857,7 +3891,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
 fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
     let args = frame.args;
     match number {
-        0 => read_task(frame),
+        0 | 19 => read_task(i64::try_from(number).unwrap_or(0), frame),
         1 | 17 | 18 | 77 => file_io(number, &args),
         2 => read_path(args[0]).map_or_else(
             |error| error,
@@ -3924,7 +3958,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         14 => sigprocmask(&args),
         15 => return_from_signal(frame),
         37 => set_alarm(pid_arg(args[0]).cast_unsigned()).unwrap_or_else(|error| error),
-        20 => writev(args[0], args[1], args[2]),
+        20 => writev(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         21 | 269 | 439 => access(number, args).unwrap_or_else(|error| error),
         32 => super::fs::fcntl(args[0], kernel_core::abi::fcntl::F_DUPFD, 0),
         33 => super::fs::dup2(args[0], args[1]),
