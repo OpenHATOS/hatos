@@ -25,11 +25,12 @@ use kernel_core::{
     abi::{Stat, StatFs, errno},
     block::{
         BlockDevice, CardLayout, MbrPartition, PartitionDevice, R1_READ_ERRORS, R1_WRITE_ERRORS,
-        ReadCache, SECTOR_SIZE, SdDeadline, check_sd_status, classify, hatos_root_label, parse_mbr,
-        read_bytes, sd_transfer_ready, validate_partitions, write_bytes,
+        ReadCache, SECTOR_SIZE, SdDeadline, check_sd_status, classify, hatos_root_label,
+        is_ab2_layout, read_bytes, read_mbr_partitions, sd_transfer_ready, write_bytes,
     },
     ext2::{Ext2Fs, LegacyProbe, probe_legacy_partition},
     fat32::{Fat32Fs, Fat32MountInfo, FatDirEntry},
+    procfs::MMC_NAMES,
 };
 
 const SDHOST_PA: u64 = 0x3f20_2000;
@@ -167,12 +168,14 @@ pub fn geometry(minor: u8) -> Option<u64> {
 }
 
 /// Disk and partition sizes for one procfs/sysfs snapshot.
-pub fn geometries() -> [Option<u64>; 5] {
-    let mut sectors = [None; 5];
+pub fn geometries() -> [Option<u64>; MMC_NAMES.len()] {
+    let mut sectors = [None; MMC_NAMES.len()];
     if let Some(card) = CARD.lock().as_ref() {
         sectors[0] = Some(card.disk.sectors);
         for part in &card.parts {
-            sectors[usize::from(part.index)] = Some(u64::from(part.sector_count));
+            if let Some(size) = sectors.get_mut(usize::from(part.index)) {
+                *size = Some(u64::from(part.sector_count));
+            }
         }
     }
     sectors
@@ -276,7 +279,7 @@ pub fn claim_partition(minor: u8) -> Result<ClaimedPartition, i64> {
         }
     }
     let view = PartitionDevice::new(disk, part.start_lba, part.sector_count)?;
-    let bit = 1u8 << minor;
+    let bit = 1u8.checked_shl(u32::from(minor)).ok_or(-errno::ENODEV)?;
     let mut claims = PARTITION_CLAIMS.lock();
     if *claims & bit != 0 {
         return Err(-errno::EBUSY);
@@ -633,16 +636,10 @@ fn register(dev: SdHostDevice) -> (Disk, CardLayout) {
     };
     *DISK.lock() = Some(ReadCache::new(dev, READ_CACHE_SECTORS));
     let mut dev = disk;
-    let mut sector = [0; SECTOR_SIZE];
-    let (parts, layout) = match dev.read_sector(0, &mut sector) {
-        Ok(()) => {
-            let parts = parse_mbr(&sector);
-            if validate_partitions(disk.sectors, &parts).is_ok() {
-                let layout = classify(&parts, |root| hatos_root_label(&mut dev, root));
-                (parts, layout)
-            } else {
-                (Vec::new(), CardLayout::Invalid)
-            }
+    let (parts, layout) = match read_mbr_partitions(&mut dev) {
+        Ok(parts) => {
+            let layout = classify(&parts, |root| hatos_root_label(&mut dev, root));
+            (parts, layout)
         }
         Err(_) => (Vec::new(), CardLayout::Invalid),
     };
@@ -652,6 +649,13 @@ fn register(dev: SdHostDevice) -> (Disk, CardLayout) {
         layout,
     });
     (disk, layout)
+}
+
+/// Whether the validated MBR and EBRs describe separate A/B firmware banks.
+pub fn has_firmware_banks() -> bool {
+    CARD.lock()
+        .as_ref()
+        .is_some_and(|card| is_ab2_layout(&card.parts))
 }
 
 /// Register SD partitions and optionally mount a legacy volume at `/data`.

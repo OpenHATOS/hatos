@@ -88,6 +88,131 @@ pub fn parse_mbr(sector0: &[u8; SECTOR_SIZE]) -> Vec<MbrPartition> {
     parts
 }
 
+fn is_extended(part: MbrPartition) -> bool {
+    matches!(part.part_type, 0x05 | 0x0f | 0x85)
+}
+
+fn partition_end(part: MbrPartition) -> u64 {
+    u64::from(part.start_lba) + u64::from(part.sector_count)
+}
+
+/// Read primary and logical MBR partitions, omitting the extended container.
+///
+/// Logical partitions use Linux numbering starting at five. The EBR's data
+/// address is relative to that EBR, while its next link is relative to the
+/// extended container. Both must stay inside the container.
+///
+/// # Errors
+/// Returns the underlying I/O error or `-EINVAL` for an inconsistent layout.
+pub fn read_mbr_partitions<D: BlockDevice>(dev: &mut D) -> Result<Vec<MbrPartition>, i64> {
+    let mut sector = [0; SECTOR_SIZE];
+    dev.read_sector(0, &mut sector)?;
+    let mut parts = parse_mbr(&sector);
+    let sectors = dev.sector_count();
+    validate_partitions(sectors, &parts)?;
+    let Some(index) = parts.iter().position(|&part| is_extended(part)) else {
+        return Ok(parts);
+    };
+    let extended = parts.remove(index);
+    if parts.iter().copied().any(is_extended) {
+        return Err(-errno::EINVAL);
+    }
+    read_extended_partitions(dev, extended, &mut parts, &mut sector)?;
+    validate_partitions(sectors, &parts)?;
+    Ok(parts)
+}
+
+/// Pi 3 A/B media with a bootstrap FAT, two firmware banks and logical volumes.
+#[must_use]
+pub fn is_ab2_layout(parts: &[MbrPartition]) -> bool {
+    let [bootstrap, boot_a, boot_b, root_a, root_b, data] = parts else {
+        return false;
+    };
+    [
+        bootstrap.index,
+        boot_a.index,
+        boot_b.index,
+        root_a.index,
+        root_b.index,
+        data.index,
+    ] == [1, 2, 3, 5, 6, 7]
+        && parts[..3].iter().all(|part| part.part_type == 0x0c)
+        && parts[3..].iter().all(|part| part.part_type == 0x83)
+        && bootstrap.start_lba == 2048
+        && boot_a.sector_count == boot_b.sector_count
+        && root_a.sector_count == root_b.sector_count
+        && parts
+            .windows(2)
+            .all(|pair| partition_end(pair[0]) <= u64::from(pair[1].start_lba))
+}
+
+fn read_extended_partitions<D: BlockDevice>(
+    dev: &mut D,
+    extended: MbrPartition,
+    parts: &mut Vec<MbrPartition>,
+    sector: &mut [u8; SECTOR_SIZE],
+) -> Result<(), i64> {
+    let end = partition_end(extended);
+    let mut ebr = extended.start_lba;
+    let mut records = Vec::new();
+    loop {
+        let index = u8::try_from(5 + records.len()).map_err(|_| -errno::EINVAL)?;
+        if records.contains(&ebr) {
+            return Err(-errno::EINVAL);
+        }
+        records.push(ebr);
+        dev.read_sector(ebr, sector)?;
+        // An EBR may leave its next-link record empty. Reject any other
+        // incomplete entry instead of accepting a silently truncated chain.
+        let entries = parse_mbr(sector);
+        let nonempty = sector[446..510]
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .filter(|entry| entry.iter().any(|&byte| byte != 0))
+            .count();
+        if entries.len() != nonempty {
+            return Err(-errno::EINVAL);
+        }
+        let (mut logical, next) = match *entries.as_slice() {
+            [data] if data.index == 1 => (data, None),
+            [data, link] if data.index == 1 && link.index == 2 && is_extended(link) => {
+                (data, Some(link))
+            }
+            _ => return Err(-errno::EINVAL),
+        };
+        if is_extended(logical) {
+            return Err(-errno::EINVAL);
+        }
+        logical.index = index;
+        logical.start_lba = ebr.checked_add(logical.start_lba).ok_or(-errno::EINVAL)?;
+        if partition_end(logical) > end {
+            return Err(-errno::EINVAL);
+        }
+        parts.push(logical);
+        let Some(mut next) = next else {
+            break;
+        };
+        next.start_lba = extended
+            .start_lba
+            .checked_add(next.start_lba)
+            .ok_or(-errno::EINVAL)?;
+        if partition_end(next) > end {
+            return Err(-errno::EINVAL);
+        }
+        ebr = next.start_lba;
+    }
+
+    if records.iter().any(|&ebr| {
+        parts
+            .iter()
+            .any(|part| part.start_lba <= ebr && u64::from(ebr) < partition_end(*part))
+    }) {
+        return Err(-errno::EINVAL);
+    }
+    Ok(())
+}
+
 /// Read at most `dst.len()` bytes, ending at the device boundary.
 ///
 /// # Errors
@@ -291,7 +416,7 @@ pub fn has_explicit_root(cmdline: &str) -> bool {
         .any(|arg| arg.starts_with("hatos.root="))
 }
 
-/// Reject out-of-range and overlapping primary partitions before exposing devices.
+/// Reject out-of-range and overlapping partitions before exposing devices.
 ///
 /// # Errors
 /// Returns `-EINVAL` when the table is inconsistent with the device geometry.
@@ -449,6 +574,94 @@ mod tests {
 
         fn sector_count(&self) -> u64 {
             self.sectors.len() as u64
+        }
+    }
+
+    fn partition_record(
+        sector: &mut [u8; SECTOR_SIZE],
+        index: usize,
+        kind: u8,
+        start: u32,
+        count: u32,
+    ) {
+        let entry = 446 + 16 * index;
+        sector[entry + 4] = kind;
+        sector[entry + 8..entry + 12].copy_from_slice(&start.to_le_bytes());
+        sector[entry + 12..entry + 16].copy_from_slice(&count.to_le_bytes());
+        sector[510..].copy_from_slice(&[0x55, 0xaa]);
+    }
+
+    fn boot_bank_disk() -> Memory {
+        let mut disk = Memory::new(100);
+        for lba in [0, 15, 30, 60] {
+            disk.sectors[lba] = [0; SECTOR_SIZE];
+        }
+        for (index, start) in [1, 5, 10].into_iter().enumerate() {
+            partition_record(&mut disk.sectors[0], index, 0x0c, start, 4);
+        }
+        partition_record(&mut disk.sectors[0], 3, 0x0f, 15, 85);
+        partition_record(&mut disk.sectors[15], 0, 0x83, 1, 10);
+        partition_record(&mut disk.sectors[15], 1, 0x0f, 15, 70);
+        partition_record(&mut disk.sectors[30], 0, 0x83, 1, 20);
+        partition_record(&mut disk.sectors[30], 1, 0x0f, 45, 40);
+        partition_record(&mut disk.sectors[60], 0, 0x83, 2, 38);
+        disk
+    }
+
+    #[test]
+    fn reads_boot_fat_banks_and_logical_system_and_data_partitions() {
+        let mut disk = boot_bank_disk();
+        let found = read_mbr_partitions(&mut disk)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.index, p.part_type, p.start_lba, p.sector_count))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                (1, 0x0c, 1, 4),
+                (2, 0x0c, 5, 4),
+                (3, 0x0c, 10, 4),
+                (5, 0x83, 16, 10),
+                (6, 0x83, 31, 20),
+                (7, 0x83, 62, 38),
+            ]
+        );
+        assert_eq!(disk.reads, 4);
+        assert_eq!(disk.writes, 0);
+    }
+
+    #[test]
+    fn firmware_layout_requires_paired_fat_and_root_partitions() {
+        let mut disk = boot_bank_disk();
+        let mut parts = read_mbr_partitions(&mut disk).unwrap();
+        for part in &mut parts {
+            part.start_lba += 2047;
+        }
+        parts[3].sector_count = 10;
+        parts[4].sector_count = 10;
+        assert!(is_ab2_layout(&parts));
+        parts[4].sector_count -= 1;
+        assert!(!is_ab2_layout(&parts));
+        parts[4].sector_count += 1;
+        parts[2].part_type = 0x83;
+        assert!(!is_ab2_layout(&parts));
+    }
+
+    #[test]
+    fn rejects_extended_loops_overruns_and_overlapping_metadata() {
+        for (lba, entry, kind, start, count) in [
+            (30, 1, 0x0f, 15, 70), // link back to the same record
+            (60, 0, 0x83, 2, 39),  // logical extent leaves the container
+            (30, 1, 0x0f, 45, 41), // link extent leaves the container
+            (15, 0, 0x83, 1, 15),  // logical extent includes the next EBR
+            (0, 2, 0x05, 10, 4),   // second extended container
+            (15, 1, 0x0f, 15, 0),  // partial link cannot terminate the chain
+        ] {
+            let mut disk = boot_bank_disk();
+            partition_record(&mut disk.sectors[lba], entry, kind, start, count);
+            assert_eq!(read_mbr_partitions(&mut disk), Err(-errno::EINVAL));
+            assert_eq!(disk.writes, 0);
         }
     }
 

@@ -8,7 +8,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use kernel_core::{
     abi::file_mode,
-    block::{BlockDevice, MbrPartition, PartitionDevice, SECTOR_SIZE, parse_mbr},
+    block::{BlockDevice, MbrPartition, PartitionDevice, SECTOR_SIZE, read_mbr_partitions},
     ext4::{ErrorPolicy, Ext4Fs, MountOptions, ROOT_INO},
     fat32::Fat32Fs,
 };
@@ -23,7 +23,7 @@ use crate::{
 pub struct DevPart {
     /// 0-based MMC device number (`0` on Raspberry Pi 3 B).
     pub dev: u8,
-    /// 1-based MBR primary partition number (`1..=4`).
+    /// 1-based primary or logical MBR partition number.
     pub part: u8,
 }
 
@@ -86,12 +86,12 @@ impl<D: BlockDevice> BlockDevice for BorrowedBlock<'_, D> {
 ///
 /// # Errors
 ///
-/// Returns [`FsError::InvalidUsage`] if malformed or out of range (`dev == 0`, `part in 1..=4`).
+/// Returns [`FsError::InvalidUsage`] if malformed or out of range (`dev == 0`, `part != 0`).
 pub fn parse_dev_part(spec: &str) -> Result<DevPart, FsError> {
     let (dev_s, part_s) = spec.split_once(':').ok_or(FsError::InvalidUsage)?;
     let dev = dev_s.parse::<u8>().map_err(|_| FsError::InvalidUsage)?;
     let part = part_s.parse::<u8>().map_err(|_| FsError::InvalidUsage)?;
-    if dev != 0 || !(1..=4).contains(&part) {
+    if dev != 0 || part == 0 {
         return Err(FsError::InvalidUsage);
     }
     Ok(DevPart { dev, part })
@@ -122,18 +122,16 @@ pub fn parse_load_args<'a>(args: &[&'a str]) -> Result<LoadRequest<'a>, FsError>
     })
 }
 
-/// Read LBA 0 and return all valid primary MBR partitions.
+/// Read the validated primary and logical MBR partitions.
 ///
 /// # Errors
 ///
-/// Returns [`FsError::Io`] if LBA 0 cannot be read.
+/// Returns [`FsError::Io`] if the partition table cannot be read or is inconsistent.
 pub fn list_partitions<D: BlockDevice>(dev: &mut D) -> Result<Vec<MbrPartition>, FsError> {
-    let mut sector0 = [0u8; SECTOR_SIZE];
-    dev.read_sector(0, &mut sector0).map_err(FsError::Io)?;
-    Ok(parse_mbr(&sector0))
+    read_mbr_partitions(dev).map_err(FsError::Io)
 }
 
-/// Open MBR primary partition `part_num` (`1..=4`) as a bounded [`PartitionDevice`].
+/// Open primary or logical MBR partition `part_num` as a bounded [`PartitionDevice`].
 ///
 /// # Errors
 ///
@@ -264,7 +262,8 @@ mod tests {
         assert_eq!(parse_dev_part("0:2"), Ok(DevPart { dev: 0, part: 2 }));
         assert_eq!(parse_dev_part("0:1"), Ok(DevPart { dev: 0, part: 1 }));
         assert_eq!(parse_dev_part("1:1"), Err(FsError::InvalidUsage));
-        assert_eq!(parse_dev_part("0:5"), Err(FsError::InvalidUsage));
+        assert_eq!(parse_dev_part("0:5"), Ok(DevPart { dev: 0, part: 5 }));
+        assert_eq!(parse_dev_part("0:0"), Err(FsError::InvalidUsage));
         assert_eq!(parse_dev_part("0"), Err(FsError::InvalidUsage));
 
         let req = parse_load_args(&["mmc", "0:2", "0x00080000", "/boot/Image"]).expect("valid");

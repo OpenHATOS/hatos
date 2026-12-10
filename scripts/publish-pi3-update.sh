@@ -11,10 +11,15 @@ bundle=$1
 channel=$2
 origin=https://updates.openhatos.org
 bucket=hatos-updates
-channel_path=channels/demo/rpi3b/ab1.json
 
 # The metadata is signed offline. Check that these are the bytes it describes.
 payload=$(jq -er '.payload' -- "$channel")
+layout=$(jq -er '(.layout // "ab1") | strings' <<< "$payload")
+if [[ $layout != ab1 && $layout != ab2 ]]; then
+    echo 'Invalid channel layout' >&2
+    exit 1
+fi
+channel_path="channels/demo/rpi3b/$layout.json"
 generation=$(jq -er '.generation | numbers' <<< "$payload")
 digest=$(jq -er '.bundle_sha256 | strings' <<< "$payload")
 size=$(jq -er '.bundle_len | numbers' <<< "$payload")
@@ -34,7 +39,7 @@ if [[ ${actual%% *} != "$digest" || $(stat -c '%s' -- "$bundle") != "$size" ]]; 
     exit 1
 fi
 
-path="releases/rpi3b/ab1/$generation/$digest.hrel"
+path="releases/rpi3b/$layout/$generation/$digest.hrel"
 url="$origin/$path"
 probe=$(mktemp -d)
 trap 'rm -rf -- "$probe"' EXIT

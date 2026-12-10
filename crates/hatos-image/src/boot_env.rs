@@ -173,7 +173,17 @@ pub fn select(primary: Option<EnvCopy>, redundant: Option<EnvCopy>) -> Option<En
 /// # Errors
 /// An I/O error.
 pub fn write_initial(file: &File) -> io::Result<()> {
-    let block = encode(INITIAL_GENERATION, &initial_vars())?;
+    write_vars(file, &initial_vars())
+}
+
+pub(crate) fn write_initial_ab2(file: &File) -> io::Result<()> {
+    let mut vars = initial_vars();
+    vars.push(("hatos_layout".into(), "ab2".into()));
+    write_vars(file, &vars)
+}
+
+fn write_vars(file: &File, vars: &[(String, String)]) -> io::Result<()> {
+    let block = encode(INITIAL_GENERATION, vars)?;
     for offset in ENV_OFFSETS {
         file.write_all_at(&block, offset)?;
     }

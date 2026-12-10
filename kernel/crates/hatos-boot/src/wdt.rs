@@ -4,6 +4,20 @@
 pub const PM_PASSWORD: u32 = 0x5a00_0000;
 /// `PM_RSTC` register offset from `PM_BASE` (`0x3f10_0000`).
 pub const PM_RSTC: usize = 0x1c;
+/// `PM_RSTS` register offset from `PM_BASE` (`0x3f10_0000`).
+pub const PM_RSTS: usize = 0x20;
+/// Bits in `PM_RSTS` that the Pi firmware uses as a six-bit partition number.
+const PM_RSTS_BOOT_PARTITION: u32 = 0x0555;
+
+/// Encode the Pi firmware's next boot partition while preserving reset status.
+/// Partition zero requests the default firmware bootstrap.
+#[must_use]
+pub fn encode_boot_partition(current_rsts: u32, partition: u8) -> u32 {
+    let partition = u32::from(partition);
+    let encoded = (0..6).fold(0, |value, bit| value | ((partition & (1 << bit)) << bit));
+    PM_PASSWORD | (current_rsts & (0x00ff_ffff & !PM_RSTS_BOOT_PARTITION)) | encoded
+}
+
 /// `PM_WDOG` register offset from `PM_BASE` (`0x3f10_0000`).
 pub const PM_WDOG: usize = 0x24;
 /// Mask for the 20-bit watchdog tick counter.
@@ -98,6 +112,13 @@ pub fn parse_wdt_args(args: &[&str]) -> Result<WdtAction, WdtError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_only_boot_partition_bits_and_write_password() {
+        assert_eq!(encode_boot_partition(0xff00_0577, 0), PM_PASSWORD | 0x22);
+        assert_eq!(encode_boot_partition(0, 2), PM_PASSWORD | 4);
+        assert_eq!(encode_boot_partition(0, 3), PM_PASSWORD | 5);
+    }
 
     #[test]
     fn converts_milliseconds_to_65536hz_ticks_and_rejects_out_of_range() {

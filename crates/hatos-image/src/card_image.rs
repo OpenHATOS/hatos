@@ -12,9 +12,9 @@ use crate::{
     boot_env,
     card_fingerprint::{CardFingerprint, FsFingerprint},
     card_sys,
-    fat::read_fat_file,
+    fat::{check_firmware_role, read_fat_file},
     lock::{ImageLock, lock_image},
-    mbr::{self, IMAGE_BYTES, LayoutKind, Partition},
+    mbr::{self, IMAGE_BYTES, LayoutKind, PartKind, Partition},
     probe::{VolumeState, check_data_identity, probe_data, read_generation},
     sparse::data_extents,
 };
@@ -26,7 +26,7 @@ const DISK_ID: std::ops::Range<usize> = 0x1b8..0x1bc;
 pub(crate) struct CardImage {
     lock: ImageLock,
     mbr: [u8; 512],
-    parts: [Partition; 4],
+    parts: Vec<(usize, Partition)>,
     pub(crate) kind: LayoutKind,
     pub(crate) generation: String,
     fingerprint: CardFingerprint,
@@ -48,57 +48,50 @@ impl CardImage {
             crate::invalid("source image's partition table differs from the HATOS layouts")
         })?;
 
-        let boot = &parts[0];
-        let read_boot = |name: &str| {
-            let result = read_fat_file(file, boot.offset(), boot.len(), name);
-            result
-                .and_then(|bytes| {
-                    if bytes.is_empty() {
-                        return Err(crate::invalid("empty boot file"));
-                    }
-                    Ok(bytes)
-                })
-                .map_err(|error| {
-                    crate::invalid(format!(
-                        "source boot file {name}: {error}; run just sd-image-pi"
-                    ))
-                })
+        let volumes: Vec<_> = if kind == LayoutKind::Ab2 {
+            let logical = mbr::read_ab2_volumes(&mut &*file, &parts)?;
+            (1..=3)
+                .zip(parts[..3].iter().copied())
+                .chain((5..=7).zip(logical))
+                .collect()
+        } else {
+            (1..=4).zip(parts).collect()
         };
-        for name in [
-            "bootcode.bin",
-            "start.elf",
-            "fixup.dat",
-            "bcm2710-rpi-3-b.dtb",
-            "overlays/disable-bt.dtbo",
-            "config.txt",
-        ] {
-            read_boot(name)?;
-        }
-        let kernel8 = read_boot("kernel8.img")?;
+        let boot = &volumes[0].1;
         let generation = read_generation(file, boot)?;
         match kind {
             LayoutKind::Single => {
-                check_single_cmdline(&read_boot("cmdline.txt")?, &kernel8, &generation)?;
+                let kernel8 = read_boot(file, boot, "kernel8.img")?;
+                check_boot_assets(file, boot)?;
+                check_single_cmdline(
+                    &read_boot(file, boot, "cmdline.txt")?,
+                    &kernel8,
+                    &generation,
+                )?;
             }
             LayoutKind::Ab1 => {
-                // HATOS: the selector is kernel8.img; a card whose firmware loads
-                // anything else cannot choose a slot or roll back.
-                if !kernel8.windows(10).any(|bytes| bytes == b"hatos-boot") {
-                    return Err(crate::invalid(
-                        "the ab1 image's kernel8.img is not hatos-boot; run just sd-image-pi with HATOS_PI_LAYOUT=ab1",
-                    ));
-                }
+                check_boot_assets(file, boot)?;
+                check_selector(file, boot)?;
                 boot_env::check_usable(file)
                     .map_err(|error| crate::invalid(format!("source image: {error}")))?;
+            }
+            LayoutKind::Ab2 => {
+                for ((number, bank), marker) in volumes[..3].iter().zip(["bootstrap", "a", "b"]) {
+                    check_boot_assets(file, bank)?;
+                    check_selector(file, bank)?;
+                    check_firmware_role(file, bank.offset(), bank.len(), marker)
+                        .map_err(|error| crate::invalid(format!("p{number}: {error}")))?;
+                }
+                check_ab2_env(file)?;
             }
         }
         let fingerprint = CardFingerprint::read(&mut file.try_clone()?, IMAGE_BYTES, 512)?;
         check_labels(&fingerprint, kind)?;
-        check_volumes(file, &parts, kind)?;
+        check_volumes(file, &volumes, kind)?;
         Ok(Self {
             lock,
             mbr,
-            parts,
+            parts: volumes,
             kind,
             generation,
             fingerprint,
@@ -106,7 +99,7 @@ impl CardImage {
     }
 
     pub(crate) fn end(&self) -> u64 {
-        self.parts[3].end()
+        self.parts.last().map_or(0, |(_, part)| part.end())
     }
 
     pub(crate) fn check_tools() -> io::Result<()> {
@@ -187,7 +180,10 @@ impl CardImage {
             boot_env::check_usable(device)
                 .map_err(|error| crate::invalid(format!("card: {error}")))?;
         }
-        if read_generation(device, &self.parts[0])? != self.generation {
+        if self.kind == LayoutKind::Ab2 {
+            check_ab2_env(device)?;
+        }
+        if read_generation(device, &self.parts[0].1)? != self.generation {
             return Err(crate::invalid(
                 "card boot generation differs from the supplied image",
             ));
@@ -197,21 +193,67 @@ impl CardImage {
                 "card contents differ from the supplied image",
             ));
         }
-        let tools = match self.kind {
-            LayoutKind::Single => [Some("fsck.vfat"), Some("e2fsck"), None, Some("e2fsck")],
-            LayoutKind::Ab1 => [
-                Some("fsck.vfat"),
-                Some("e2fsck"),
-                Some("e2fsck"),
-                Some("e2fsck"),
-            ],
-        };
-        for (part, tool) in self.parts.iter().zip(tools) {
-            if let Some(tool) = tool {
-                check_partition(device, part, tool)?;
-            }
+        for (_, part) in &self.parts {
+            let tool = match part.kind {
+                PartKind::Fat32Lba => "fsck.vfat",
+                PartKind::Linux => "e2fsck",
+                PartKind::LinuxSwap | PartKind::ExtendedLba => continue,
+            };
+            check_partition(device, part, tool)?;
         }
         Ok(fingerprint)
+    }
+}
+
+fn read_boot(file: &File, partition: &Partition, name: &str) -> io::Result<Vec<u8>> {
+    read_fat_file(file, partition.offset(), partition.len(), name)
+        .and_then(|bytes| {
+            if bytes.is_empty() {
+                Err(crate::invalid("empty boot file"))
+            } else {
+                Ok(bytes)
+            }
+        })
+        .map_err(|error| {
+            crate::invalid(format!(
+                "source boot file {name}: {error}; run just sd-image-pi"
+            ))
+        })
+}
+
+fn check_boot_assets(file: &File, boot: &Partition) -> io::Result<()> {
+    for name in [
+        "bootcode.bin",
+        "start.elf",
+        "fixup.dat",
+        "bcm2710-rpi-3-b.dtb",
+        "overlays/disable-bt.dtbo",
+        "config.txt",
+    ] {
+        read_boot(file, boot, name)?;
+    }
+    Ok(())
+}
+
+fn check_selector(file: &File, boot: &Partition) -> io::Result<()> {
+    let kernel8 = read_boot(file, boot, "kernel8.img")?;
+    if kernel8.windows(10).any(|bytes| bytes == b"hatos-boot") {
+        Ok(())
+    } else {
+        Err(crate::invalid(
+            "the A/B image's kernel8.img is not hatos-boot; run just sd-image-pi",
+        ))
+    }
+}
+
+fn check_ab2_env(file: &File) -> io::Result<()> {
+    boot_env::check_usable(file)?;
+    if boot_env::read_selected(file)?.is_some_and(|copy| copy.get("hatos_layout") == Some("ab2")) {
+        Ok(())
+    } else {
+        Err(crate::invalid(
+            "ab2 boot environment lacks its layout marker",
+        ))
     }
 }
 
@@ -265,67 +307,65 @@ fn check_labels(fingerprint: &CardFingerprint, kind: LayoutKind) -> io::Result<(
     use FsFingerprint::{Ext4, Fat, Swap};
     let expected = kind.labels();
     if fingerprint.parts.len() != expected.len() {
-        return Err(crate::invalid("expected four HATOS partitions"));
+        return Err(crate::invalid(format!(
+            "expected {} HATOS volumes",
+            expected.len()
+        )));
     }
-    for (part, wanted) in fingerprint.parts.iter().zip(expected) {
-        let ((Some(Fat { label, .. }), 1)
-        | (Some(Ext4 { label, .. }), 2..=4)
-        | (Some(Swap { label, .. }), 3)) = (&part.filesystem, part.index)
+    for (part, &wanted) in fingerprint.parts.iter().zip(expected) {
+        let index = part.index;
+        let ((Some(Fat { label, .. }), LayoutKind::Ab2, 1..=3)
+        | (Some(Fat { label, .. }), _, 1)
+        | (Some(Ext4 { label, .. }), LayoutKind::Ab2, 5..=7)
+        | (Some(Ext4 { label, .. }), LayoutKind::Ab1, 2..=4)
+        | (Some(Ext4 { label, .. }), LayoutKind::Single, 2 | 4)
+        | (Some(Swap { label, .. }), LayoutKind::Single, 3)) = (&part.filesystem, kind, index)
         else {
             return Err(crate::invalid(format!(
-                "unexpected filesystem on partition {}",
-                part.index
+                "unexpected filesystem on partition {index}"
             )));
         };
-        let is_swap = matches!(part.filesystem, Some(Swap { .. }));
-        if is_swap != (kind == LayoutKind::Single && part.index == 3) {
-            return Err(crate::invalid(format!(
-                "unexpected filesystem on partition {}",
-                part.index
-            )));
-        }
         if label != wanted {
             return Err(crate::invalid(format!(
-                "partition {} label {label:?}, expected {wanted:?}",
-                part.index
+                "partition {index} label {label:?}, expected {wanted:?}"
             )));
         }
     }
     Ok(())
 }
 
-fn check_volumes(file: &File, parts: &[Partition; 4], kind: LayoutKind) -> io::Result<()> {
+fn check_volumes(file: &File, parts: &[(usize, Partition)], kind: LayoutKind) -> io::Result<()> {
     let labels = kind.labels();
-    let ext4_parts: &[usize] = match kind {
-        LayoutKind::Single => &[1, 3],
-        LayoutKind::Ab1 => &[1, 2, 3],
-    };
-    for &index in ext4_parts {
-        let data = probe_data(file, &parts[index])
-            .map_err(|error| crate::invalid(format!("partition {}: {error}", index + 1)))?;
-        if data.state != VolumeState::Clean {
-            return Err(crate::invalid(format!(
-                "partition {} is {:?}; check the image before flashing",
-                index + 1,
-                data.state
-            )));
-        }
-        if index == 3 {
-            check_data_identity(&data, &parts[index]).map_err(io::Error::other)?;
-        } else if data.label != labels[index]
-            || data.blocks.saturating_mul(u64::from(data.block_size)) > parts[index].len()
-        {
-            return Err(crate::invalid("invalid root partition label or geometry"));
-        }
-    }
-    if kind == LayoutKind::Single {
-        let mut page = [0; 4096];
-        file.read_exact_at(&mut page, parts[2].offset())?;
-        let swap = hatos_fsprobe::SwapHeader::parse(&page).map_err(io::Error::other)?;
-        if swap.length_bytes() != parts[2].len() {
-            return Err(crate::invalid(
-                "swap header length differs from the partition",
-            ));
+    for ((number, part), label) in parts.iter().zip(labels) {
+        match part.kind {
+            PartKind::Linux => {
+                let data = probe_data(file, part)
+                    .map_err(|error| crate::invalid(format!("partition {number}: {error}")))?;
+                if data.state != VolumeState::Clean {
+                    return Err(crate::invalid(format!(
+                        "partition {number} is {:?}; check the image before flashing",
+                        data.state
+                    )));
+                }
+                if *label == "hatos-data" {
+                    check_data_identity(&data, part).map_err(io::Error::other)?;
+                } else if data.label != *label
+                    || data.blocks.saturating_mul(u64::from(data.block_size)) > part.len()
+                {
+                    return Err(crate::invalid("invalid root partition label or geometry"));
+                }
+            }
+            PartKind::LinuxSwap => {
+                let mut page = [0; 4096];
+                file.read_exact_at(&mut page, part.offset())?;
+                let swap = hatos_fsprobe::SwapHeader::parse(&page).map_err(io::Error::other)?;
+                if swap.length_bytes() != part.len() {
+                    return Err(crate::invalid(
+                        "swap header length differs from the partition",
+                    ));
+                }
+            }
+            PartKind::Fat32Lba | PartKind::ExtendedLba => {}
         }
     }
     Ok(())
@@ -460,7 +500,7 @@ mod tests {
             std::fs::write(&path, data).unwrap();
             args.boot_files.push((file.into(), path));
         }
-        if kind == LayoutKind::Ab1 {
+        if kind != LayoutKind::Single {
             let kernel = dir.path().join("slot-Image");
             std::fs::write(&kernel, b"slot kernel").unwrap();
             args.layout = kind;
@@ -546,6 +586,31 @@ mod tests {
         }
         let lost = source.verify(&target, IMAGE_BYTES, id, false).unwrap_err();
         assert!(lost.to_string().contains("environment"), "{lost}");
+    }
+
+    #[test]
+    fn ab2_provisioning_verifies_all_volumes_and_detects_a_torn_extended_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = build_fixture(&dir, LayoutKind::Ab2, b"hatos-boot fixture");
+        let source = CardImage::open(&image).unwrap();
+        assert_eq!(source.kind, LayoutKind::Ab2);
+        let target = copy_to_target(&source);
+        let id = 0xab02_3705_u32;
+        target
+            .write_all_at(&id.to_le_bytes(), DISK_ID.start as u64)
+            .unwrap();
+        let fingerprint = source.verify(&target, IMAGE_BYTES, id, true).unwrap();
+        let indexes: Vec<_> = fingerprint.parts.iter().map(|part| part.index).collect();
+        assert_eq!(indexes, [1, 2, 3, 5, 6, 7]);
+        let extended = mbr::ab2_layout(IMAGE_BYTES).unwrap().primary[3];
+        target
+            .write_all_at(&[0, 0], extended.offset() + 510)
+            .unwrap();
+        let error = source.verify(&target, IMAGE_BYTES, id, false).unwrap_err();
+        assert!(
+            error.to_string().contains("extended partition record"),
+            "{error}"
+        );
     }
 
     #[test]

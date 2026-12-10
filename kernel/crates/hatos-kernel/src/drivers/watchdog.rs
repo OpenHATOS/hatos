@@ -24,6 +24,7 @@ const PM_RSTC_RESET: u32 = 0x0000_0102;
 static PM_BASE_VA: AtomicUsize = AtomicUsize::new(0);
 /// True while a confirmation window is open (selector armed the watchdog).
 static ARMED: AtomicBool = AtomicBool::new(false);
+static TRIAL_DISARMED: AtomicBool = AtomicBool::new(false);
 /// Test-only: track the window in software without touching `PM_WDOG`/`PM_RSTC`.
 static SIMULATED: AtomicBool = AtomicBool::new(false);
 static WINDOW_SECS: AtomicU32 = AtomicU32::new(update::DEFAULT_CONFIRM_WINDOW_SECS);
@@ -110,6 +111,11 @@ pub fn tick(cpu_id: usize) {
     }
 }
 
+/// Whether userspace completed the watchdog disarm in this boot.
+pub fn trial_disarmed() -> bool {
+    TRIAL_DISARMED.load(Ordering::Acquire)
+}
+
 /// Contents of `/dev/watchdog`: `armed=<0|1> remaining_ms=<N>`.
 #[must_use]
 pub fn status_text() -> String {
@@ -137,6 +143,7 @@ pub fn write(data: &[u8]) -> Result<usize, i64> {
         WatchdogWrite::Disarm => {
             ARMED.store(false, Ordering::Release);
             hw_disarm();
+            TRIAL_DISARMED.store(true, Ordering::Release);
             kprintln!("watchdog: disarmed by confirm");
         }
         WatchdogWrite::KeepAlive => {

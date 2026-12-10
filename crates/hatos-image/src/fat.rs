@@ -393,3 +393,20 @@ pub fn read_fat_file(file: &File, offset: u64, len: u64, name: &str) -> io::Resu
     }
     Ok(data)
 }
+
+/// Validate the selector role in a provisioning volume or a release bank.
+pub(crate) fn check_firmware_role(
+    file: &File,
+    offset: u64,
+    len: u64,
+    role: &str,
+) -> io::Result<()> {
+    let cmdline = read_fat_file(file, offset, len, "cmdline.txt")?;
+    let cmdline = std::str::from_utf8(&cmdline).map_err(io::Error::other)?;
+    if cmdline.trim() != format!("hatos.firmware={role}") {
+        return Err(crate::invalid(format!(
+            "expected firmware role {role} in cmdline.txt"
+        )));
+    }
+    Ok(())
+}

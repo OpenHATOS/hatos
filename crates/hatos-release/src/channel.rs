@@ -1,20 +1,51 @@
 //! Signed repository metadata for operator-triggered network updates.
 
-use crate::{Error, SigningKey, VerifyingKey, hex, signed_json};
+use crate::{
+    Error, SigningKey, VerifyingKey,
+    bundle::{FIRMWARE_LAYOUT, LAYOUT},
+    hex, signed_json,
+};
 use serde::{Deserialize, Serialize};
 
-/// Canonical board and layout path for the first OTA channel.
-pub const CHANNEL_PATH: &str = "/channels/demo/rpi3b/ab1.json";
 /// Limit on the complete signed metadata document.
 pub const MAX_METADATA: u64 = signed_json::MAX_METADATA;
 /// Upper bound on the encoded download, including framing, for a 4 GiB slot.
 pub const MAX_BUNDLE: u64 = 5 * 1024 * 1024 * 1024;
-const CONTEXT: &[u8] = b"HATOS-OTA-DEMO-RPI3B-AB1-v1\0";
+const AB1_CONTEXT: &[u8] = b"HATOS-OTA-DEMO-RPI3B-AB1-v1\0";
+const AB2_CONTEXT: &[u8] = b"HATOS-OTA-DEMO-RPI3B-AB2-v1\0";
+
+fn legacy_layout() -> String {
+    LAYOUT.to_owned()
+}
+
+fn is_legacy_layout(layout: &str) -> bool {
+    layout == LAYOUT
+}
+
+fn context(layout: &str) -> Result<&'static [u8], Error> {
+    match layout {
+        LAYOUT => Ok(AB1_CONTEXT),
+        FIRMWARE_LAYOUT => Ok(AB2_CONTEXT),
+        _ => Err(Error::Refused(format!(
+            "unsupported channel layout {layout}"
+        ))),
+    }
+}
+
+/// Canonical public channel path for a provisioned layout.
+/// # Errors
+/// The layout is unknown.
+pub fn channel_path(layout: &str) -> Result<String, Error> {
+    context(layout)?;
+    Ok(format!("/channels/demo/rpi3b/{layout}.json"))
+}
 
 /// The signed description of an immutable release object.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Channel {
+    #[serde(default = "legacy_layout", skip_serializing_if = "is_legacy_layout")]
+    pub layout: String,
     pub version: String,
     pub generation: u64,
     pub bundle_len: u64,
@@ -51,8 +82,8 @@ impl Channel {
     #[must_use]
     pub fn object_path(&self) -> String {
         format!(
-            "/releases/rpi3b/ab1/{}/{}.hrel",
-            self.generation, self.bundle_sha256
+            "/releases/rpi3b/{}/{}/{}.hrel",
+            self.layout, self.generation, self.bundle_sha256
         )
     }
 
@@ -62,15 +93,25 @@ impl Channel {
     /// The metadata is invalid or serialization fails.
     pub fn sign(&self, key: &SigningKey, now: u64) -> Result<Vec<u8>, Error> {
         self.validate(now)?;
-        signed_json::sign(CONTEXT, self, key)
+        signed_json::sign(context(&self.layout)?, self, key)
     }
 
     /// Verify the envelope with the provisioned release key before using the metadata.
     ///
     /// # Errors
     /// The metadata is oversized, invalid, expired, or has an invalid signature.
-    pub fn verify(document: &[u8], key: &VerifyingKey, now: u64) -> Result<Self, Error> {
-        let channel: Self = signed_json::verify(CONTEXT, document, key)?;
+    pub fn verify(
+        document: &[u8],
+        key: &VerifyingKey,
+        now: u64,
+        layout: &str,
+    ) -> Result<Self, Error> {
+        let channel: Self = signed_json::verify(context(layout)?, document, key)?;
+        if channel.layout != layout {
+            return Err(Error::Refused(
+                "signed channel is for another layout".into(),
+            ));
+        }
         channel.validate(now)?;
         Ok(channel)
     }
@@ -85,6 +126,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[1; 32]);
         let other = SigningKey::from_bytes(&[2; 32]);
         let channel = Channel {
+            layout: LAYOUT.into(),
             version: "demo-2".into(),
             generation: 2,
             bundle_len: 123,
@@ -93,16 +135,36 @@ mod tests {
         };
         let document = channel.sign(&key, 990).unwrap();
         assert_eq!(
-            Channel::verify(&document, &key.verifying_key(), 990)
+            Channel::verify(&document, &key.verifying_key(), 990, LAYOUT)
                 .unwrap()
                 .object_path(),
             channel.object_path()
         );
-        assert!(Channel::verify(&document, &other.verifying_key(), 990).is_err());
-        assert!(Channel::verify(&document, &key.verifying_key(), 1_000).is_err());
+        assert!(Channel::verify(&document, &other.verifying_key(), 990, LAYOUT).is_err());
+        assert!(Channel::verify(&document, &key.verifying_key(), 1_000, LAYOUT).is_err());
         let changed = String::from_utf8(document)
             .unwrap()
             .replace("demo-2", "demo-3");
-        assert!(Channel::verify(changed.as_bytes(), &key.verifying_key(), 990).is_err());
+        assert!(Channel::verify(changed.as_bytes(), &key.verifying_key(), 990, LAYOUT).is_err());
+    }
+    #[test]
+    fn each_layout_has_a_separate_signed_channel_and_object_path() {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let ab2 = Channel {
+            layout: FIRMWARE_LAYOUT.into(),
+            version: "demo-2".into(),
+            generation: 2,
+            bundle_len: 123,
+            bundle_sha256: hex::encode(&[3; 32]),
+            expires_unix: 1_000,
+        };
+        let document = ab2.sign(&key, 990).unwrap();
+        assert_eq!(
+            channel_path(FIRMWARE_LAYOUT).unwrap(),
+            "/channels/demo/rpi3b/ab2.json"
+        );
+        assert!(ab2.object_path().starts_with("/releases/rpi3b/ab2/2/"));
+        assert!(Channel::verify(&document, &key.verifying_key(), 990, LAYOUT).is_err());
+        assert!(Channel::verify(&document, &key.verifying_key(), 990, FIRMWARE_LAYOUT).is_ok());
     }
 }

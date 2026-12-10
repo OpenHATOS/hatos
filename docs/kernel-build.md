@@ -713,9 +713,10 @@ include:
   QEMU smoke test because QEMU's emulated watchdog resets at once instead of
   counting down. Real watchdog counting, expiry resets and takeover from the
   selector are not yet verified on hardware.
-- **SDHOST block devices:** `/dev/mmcblk0` and the valid MBR partition
-  nodes `/dev/mmcblk0p1` through `p4` expose bounded, root-only reads and
-  seeking. `/proc/partitions` reports sizes in KiB.
+- **SDHOST block devices:** `/dev/mmcblk0` and valid primary and logical MBR
+  partitions through `/dev/mmcblk0p7` expose bounded, root-only reads and
+  seeking. An extended container has no device node. `/proc/partitions`
+  reports sizes in KiB.
   `/sys/class/block/mmcblk0*` provides the device number, sector count,
   and partition index used for label discovery. A card with the
   FAT/Unix/swap/Unix partition order and the `hatos-root` ext4 label

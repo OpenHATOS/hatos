@@ -183,6 +183,33 @@ Any key stops autoboot and opens `hatos-boot>`. From there:
 (see [testing](testing.md)). A spare `ab1` card has passed full readback for
 the Pi 3 B bench. See the [hardware acceptance checks](system-updates.md#acceptance-checks).
 
+### The ab2 layout
+
+`HATOS_PI_LAYOUT=ab2 just sd-image-pi` builds a provisioning image for
+firmware and OS updates. Use a new image path. `--reset` erases and rebuilds
+an existing image. Use the guarded flash commands below on a spare card and
+verify it before the first boot.
+
+| Partition | Purpose | Size |
+| --- | --- | --- |
+| p1 | Recovery bootstrap, FAT32 | 64 MiB |
+| p2 and p3 | Firmware banks A and B, FAT32 | 64 MiB each |
+| p4 | Extended partition containing p5 through p7 | Ends at 29 GiB |
+| p5 and p6 | Paired ext4 system roots A and B | 4 GiB each |
+| p7 | Shared ext4 data | Ends at 29 GiB |
+
+There is no swap partition. Use `hatos-image extract --part 2` and
+`--part 3` for the two release firmware banks. The full card readback
+checks both roots, both banks, the recovery bootstrap, shared data and the
+redundant environment. `hatos-image probe` and `fsck` use p7 on this layout.
+If OTA has changed a volume's identity since the flash, follow the
+first-flash procedure with a current, owner-approved fingerprint for the
+next reimage. The extended container has no filesystem identity.
+
+To migrate from `single` or `ab1`, keep the old card and restore shared data
+by file after provisioning. For the update and recovery commands see
+[firmware bank updates](system-updates.md#firmware-bank-updates-on-ab2).
+
 ### Plan, flash and verify
 
 Use the whole-disk link under `/dev/disk/by-id/`. On the first flash of a new or
@@ -271,9 +298,8 @@ fallback was verified in QEMU.
 
 `just sd-flash-selftest` is the advisory CI test. It requires `sudo` and uses
 only disposable loop devices backed by files under `build/fixtures/`. It
-flashes and fully verifies a single-layout image, then an `ab1` image: the
-plan names the layout, the raw environment copies on the card equal the
-image's, verifying an `ab1` card against a single-layout image is refused, and
-a card with both environment copies destroyed fails verification. The `ab1`
-part has not run locally (it needs `sudo`); the host tests cover the same
-checks against image files.
+flashes and fully verifies single-slot, `ab1`, and `ab2` images. It checks
+that the A/B cards retain their boot environment and that verification
+rejects the wrong layout, damaged `ab1` environment copies, or a damaged
+`ab2` extended partition record. All three layouts passed this test in an
+isolated Linux VM and in GitHub Actions.

@@ -380,6 +380,10 @@ smoke-boot: build-boot
 smoke-ab1: build-boot
     python3 scripts/smoke-ab1-image.py
 
+# Verify both ab2 logical roots and the bootstrap's durable route selection in QEMU.
+smoke-ab2: build-boot
+    python3 scripts/smoke-ab1-image.py --layout ab2
+
 # Real kernel on an ab1 card in QEMU: signed update over SSH into slot B, bad bundles, trial fallback (needs HATOS_PI_LAYOUT=ab1 just sd-image-pi first).
 smoke-ab-update:
     python3 scripts/smoke-ab-update.py

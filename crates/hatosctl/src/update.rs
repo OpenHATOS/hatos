@@ -9,6 +9,7 @@ mod network;
 use hatos_release::VerifyingKey;
 use hatos_release::{
     Error, Slot,
+    bundle::{FIRMWARE_LAYOUT, LAYOUT},
     device::RawDevice,
     system::Paths,
     update::{self, Host},
@@ -32,6 +33,11 @@ struct Live<'a> {
 }
 
 impl Live<'_> {
+    fn firmware_banks(&self) -> io::Result<bool> {
+        let args = std::fs::read_to_string(&self.paths.cmdline)?;
+        Ok(args.split_whitespace().any(|arg| arg == "hatos.layout=ab2"))
+    }
+
     fn query(&self, command: &str) -> Result<hatos_service::Response, Error> {
         let control = Control::connect_with(self.runtime, self.timeout)
             .map_err(|e| Error::Refused(format!("service manager: {e}")))?;
@@ -49,8 +55,32 @@ impl Host for Live<'_> {
     fn running_slot(&mut self) -> Result<Slot, Error> {
         self.paths.running_slot()
     }
+    fn layout(&mut self) -> Result<&'static str, Error> {
+        Ok(if self.firmware_banks()? {
+            FIRMWARE_LAYOUT
+        } else {
+            LAYOUT
+        })
+    }
     fn open_slot(&mut self, slot: Slot, write: bool) -> io::Result<Box<dyn RawDevice>> {
-        Paths::open_device(self.paths.slot(slot), write)
+        let path = if self.firmware_banks()? {
+            Path::new(match slot {
+                Slot::A => "/dev/mmcblk0p5",
+                Slot::B => "/dev/mmcblk0p6",
+            })
+        } else {
+            self.paths.slot(slot)
+        };
+        Paths::open_device(path, write)
+    }
+    fn open_firmware(&mut self, slot: Slot, write: bool) -> io::Result<Box<dyn RawDevice>> {
+        if !self.firmware_banks()? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no firmware banks",
+            ));
+        }
+        Paths::open_device(Path::new(slot.device_path()), write)
     }
     fn open_bootenv(&mut self) -> io::Result<Box<dyn RawDevice>> {
         Paths::open_device(&self.paths.bootenv, true)

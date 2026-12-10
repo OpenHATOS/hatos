@@ -4,13 +4,18 @@ use super::{
     Arc, DirBacking, DirEntry, FileObject, OpenFile, Stat, String, Vec, d_type, errno, file_mode,
     open_flags, synthetic_stat,
 };
-use crate::{drivers::sdhost, sched};
-use core::sync::atomic::{AtomicU8, Ordering};
+use crate::{
+    drivers::{sdhost, watchdog},
+    sched,
+};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use kernel_core::mount::Loc;
 use kernel_core::procfs::{self, MMC_MAJOR, MMC_NAMES};
 use kernel_core::update::{self, Slot};
 
 static RUNNING_SLOT: AtomicU8 = AtomicU8::new(0);
+static AB2_BOOT: AtomicBool = AtomicBool::new(false);
+static AB2_TRIAL: AtomicBool = AtomicBool::new(false);
 
 /// Record the running slot from `hatos.root=LABEL=hatos-root-<a|b>`.
 pub(super) fn note_cmdline(cmdline: &str) {
@@ -20,6 +25,18 @@ pub(super) fn note_cmdline(cmdline: &str) {
         None => 0,
     };
     RUNNING_SLOT.store(value, Ordering::Release);
+    AB2_BOOT.store(
+        cmdline
+            .split_whitespace()
+            .any(|arg| arg == "hatos.layout=ab2"),
+        Ordering::Release,
+    );
+    AB2_TRIAL.store(
+        cmdline
+            .split_whitespace()
+            .any(|arg| arg == "hatos.firmware_trial=1"),
+        Ordering::Release,
+    );
 }
 
 fn running_slot() -> Option<Slot> {
@@ -72,10 +89,22 @@ pub(super) fn open_device(minor: u8, flags: u32) -> Result<Arc<OpenFile>, i64> {
     if flags & open_flags::O_DIRECTORY != 0 {
         return Err(-errno::ENOTDIR);
     }
-    // Only the inactive root slot may be opened for writing. The claim also makes
-    // the node exclusive: a mounted slot is EBUSY and a mount fails while it is open.
+    // A mounted partition is EBUSY and a mount fails while an updater owns it.
     let claim = if writable {
-        update::slot_write_decision(minor, euid, running_slot(), false)?;
+        if sdhost::has_firmware_banks() {
+            let confirmed = if AB2_BOOT.load(Ordering::Acquire)
+                && (!AB2_TRIAL.load(Ordering::Acquire) || watchdog::trial_disarmed())
+            {
+                running_slot()
+            } else {
+                None
+            };
+            update::ab2_slot_write_decision(minor, euid, confirmed, false)?;
+        } else if AB2_BOOT.load(Ordering::Acquire) {
+            return Err(-errno::EACCES);
+        } else {
+            update::slot_write_decision(minor, euid, running_slot(), false)?;
+        }
         Some(sdhost::claim_partition(minor)?)
     } else {
         None

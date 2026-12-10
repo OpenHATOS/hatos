@@ -105,7 +105,8 @@ fn layout_detection_tells_the_two_tables_apart() {
     assert_eq!(detect_layout(&encode_mbr(&odd, 7), size), None);
     assert_eq!(LayoutKind::parse("ab1").unwrap(), LayoutKind::Ab1);
     assert_eq!(LayoutKind::parse("single").unwrap(), LayoutKind::Single);
-    assert!(LayoutKind::parse("ab2").is_err());
+    assert_eq!(LayoutKind::parse("ab2").unwrap(), LayoutKind::Ab2);
+    assert!(LayoutKind::parse("ab3").is_err());
     assert_eq!(LayoutKind::Ab1.labels()[2], "hatos-root-b");
 }
 

@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     invalid,
     lock::{ImageLock, lock_image, lock_open_file, lock_open_file_readonly_retire, try_lock},
-    mbr::{Partition, decode_mbr},
+    mbr::{PartKind, Partition, decode_mbr, read_ab2_volumes},
     probe::{VolumeState, probe_data},
     sparse::{ZeroMode, clone_file, copy_range, ranges_equal},
 };
@@ -408,10 +408,14 @@ fn bad_table() -> io::Error {
     invalid("the image has no HATOS partition table; nothing to repair")
 }
 
-fn p4_of(file: &File) -> io::Result<Partition> {
+pub(crate) fn data_partition(file: &File) -> io::Result<Partition> {
     let mut sector = [0_u8; 512];
     std::os::unix::fs::FileExt::read_exact_at(file, &mut sector, 0)?;
-    Ok(decode_mbr(&sector).ok_or_else(bad_table)?[3])
+    let parts = decode_mbr(&sector).ok_or_else(bad_table)?;
+    if parts[3].kind == PartKind::ExtendedLba {
+        return Ok(read_ab2_volumes(&mut &*file, &parts)?[2]);
+    }
+    Ok(parts[3])
 }
 
 fn check_extract_bounds(image: &File, p: &Partition) -> io::Result<fs::Metadata> {
@@ -425,7 +429,7 @@ fn check_extract_bounds(image: &File, p: &Partition) -> io::Result<fs::Metadata>
     Ok(source)
 }
 
-/// Copy partition `part` (`1..=4`) of `image` to the plain file `out`
+/// Copy a filesystem or swap partition of `image` to the plain file `out`
 /// (sparse, bounded to the partition). An existing regular file is
 /// overwritten, but never the image itself (the same inode, through any name
 /// or hard link) and never anything that is not a regular file.
@@ -438,9 +442,18 @@ pub fn extract_partition(image: &File, part: usize, out: &Path) -> io::Result<()
     let mut sector = [0_u8; 512];
     std::os::unix::fs::FileExt::read_exact_at(image, &mut sector, 0)?;
     let parts = decode_mbr(&sector).ok_or_else(bad_table)?;
-    let p = *parts
-        .get(part.wrapping_sub(1))
-        .ok_or_else(|| invalid("partition must be 1 to 4"))?;
+    let p = if parts[3].kind == PartKind::ExtendedLba {
+        let logical = read_ab2_volumes(&mut &*image, &parts)?;
+        match part {
+            1..=3 => parts[part - 1],
+            5..=7 => logical[part - 5],
+            _ => return Err(invalid("ab2 volumes are p1 through p3 and p5 through p7")),
+        }
+    } else {
+        *parts
+            .get(part.wrapping_sub(1))
+            .ok_or_else(|| invalid("partition must be 1 to 4"))?
+    };
     let source = check_extract_bounds(image, &p)?;
     // No `truncate`: the alias check in `fill_extract` comes before any byte is destroyed.
     let target = OpenOptions::new()
@@ -1058,7 +1071,7 @@ fn fsck_locked(
     // geometry can reach outside p4.
     let extract_scope =
         fsck_extract_scope(image).ok_or_else(|| invalid("image path has no file name"))?;
-    let p4 = p4_of(clone)?;
+    let p4 = data_partition(clone)?;
     extract_fresh(clone, &p4, &staging.p4, &extract_scope)?;
     let checker_mode = if mode == RepairMode::Check {
         CheckerMode::Check

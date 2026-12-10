@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Boot a hatos-image `ab1` card through hatos-boot on QEMU raspi3b, slot A then slot B.
+"""Boot a hatos-image A/B card through hatos-boot on QEMU raspi3b.
 
 The card is built by the real `hatos-image build --layout ab1` (MBR, FAT boot,
 two ext4 slots, data partition, initial redundant boot environment). Both slots
 hold a 130-byte test kernel as /boot/Image that prints BOOTI-OK, so the smoke
-checks the image and the selector rather than the HATOS kernel:
+checks the image and the selector rather than the HATOS kernel. For ab1:
 
 1. Autoboot with the initial environment boots confirmed slot A.
 2. A serial trial of slot B (`setenv` + `saveenv`) loads slot B, consumes the
    trial and arms the watchdog; the unconfirmed reset returns to confirmed
    slot A. (In QEMU the reset follows the arming before the test kernel prints,
    as in `smoke-hatos-boot.py`, so BOOTI-OK of slot B is not observed.)
+
+For ab2, QEMU loads the same selector directly with the bank role in the
+emulated command line. This tests the logical roots and durable bootstrap
+decision. The VideoCore firmware partition switch requires the physical Pi.
 """
+import argparse
 import os
 import selectors
 import shutil
@@ -37,7 +42,7 @@ TEST_KERNEL_IMAGE = bytes.fromhex(
 )
 
 
-def build_image() -> None:
+def build_image(layout: str) -> None:
     if WORK.exists():
         shutil.rmtree(WORK)
     WORK.mkdir(parents=True)
@@ -50,7 +55,7 @@ def build_image() -> None:
         "cargo", "run", "--locked", "--quiet", "-p", "hatos-image", "--", "build",
         "--image", str(IMAGE), "--rootfs-list", str(WORK / "root.list"),
         "--data-layout", str(WORK / "data-layout"),
-        "--layout", "ab1", "--slot-kernel", str(WORK / "slot-Image"),
+        "--layout", layout, "--slot-kernel", str(WORK / "slot-Image"),
         "--update-key", str(WORK / "trusted.pub"),
         "--boot", f"generation={WORK / 'generation'}",
         "--boot", f"kernel8.img={BOOT_IMG}",
@@ -63,18 +68,21 @@ def build_image() -> None:
     subprocess.run(command, check=True)
 
 
-def qemu_args() -> list[str]:
-    return [
+def qemu_args(role=None) -> list[str]:
+    args = [
         "qemu-system-aarch64", "-M", "raspi3b", "-m", "1G", "-smp", "4",
         "-kernel", str(BOOT_IMG), "-dtb", str(DTB),
         "-drive", f"file={IMAGE},if=sd,format=raw",
         "-display", "none", "-serial", "stdio", "-monitor", "none",
     ]
+    if role:
+        args.extend(("-append", f"hatos.firmware={role}"))
+    return args
 
 
-def run(name, required, timeout, *, interrupt=None, banners=1):
+def run(name, required, timeout, *, interrupt=None, banners=1, role=None):
     """Start QEMU, optionally interrupt autoboot and send `interrupt`, wait for `required`."""
-    process = subprocess.Popen(qemu_args(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    process = subprocess.Popen(qemu_args(role), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT)
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ)
@@ -109,14 +117,49 @@ def run(name, required, timeout, *, interrupt=None, banners=1):
             process.kill()
             process.wait()
         Path("build").mkdir(exist_ok=True)
-        Path(f"build/smoke-ab1-{name}.log").write_bytes(log)
+        (WORK / f"{name}.log").write_bytes(log)
+
+
+def smoke_ab2():
+    run("bank-a", [
+        b"firmware bank a loaded paired root kernel",
+        b"BOOTI-OK",
+    ], 30, role="a")
+    run("bootstrap-fallback", [
+        b"boot: bootstrap routing to firmware bank b",
+        b"Env:   loaded Some(Primary) copy (flags=3)",
+        b"boot: bootstrap routing to firmware bank a",
+    ], 30, banners=2, role="bootstrap", interrupt=(
+        b"setenv hatos_trial_slot b\n"
+        b"setenv hatos_trial_left 1\n"
+        b"saveenv\n"
+        b"boot\n"
+    ))
+    run("bank-b", [
+        b"firmware bank b loaded paired root kernel",
+        b"BOOTI-OK",
+    ], 30, role="b", interrupt=(
+        b"setenv hatos_confirmed_slot b\n"
+        b"saveenv\n"
+        b"boot\n"
+    ))
+    print("PASS: ab2 boots both logical roots and returns to the confirmed routing after a consumed trial")
 
 
 def main() -> int:
+    global WORK, IMAGE
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--layout", choices=("ab1", "ab2"), default="ab1")
+    layout = parser.parse_args().layout
+    WORK = Path("build/fixtures") / f"smoke-{layout}"
+    IMAGE = WORK / f"{layout}.img"
     for needed in (BOOT_IMG, DTB):
         if not needed.is_file():
             raise SystemExit(f"Missing {needed}; run just build-boot")
-    build_image()
+    build_image(layout)
+    if layout == "ab2":
+        smoke_ab2()
+        return 0
 
     run("slot-a", [
         b"Env:   loaded Some(Primary) copy (flags=1)",

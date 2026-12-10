@@ -139,6 +139,7 @@ jobs:
         id: ab_update
         run: |
           time just smoke-ab1
+          time just smoke-ab2
           time just smoke-rust-update-nodes
           time just smoke-ab-update-fixture
       - name: Upload diagnostics
@@ -148,6 +149,8 @@ jobs:
           name: qemu-smoke-diagnostics
           path: |
             build/*.log
+            build/fixtures/smoke-ab1/*.log
+            build/fixtures/smoke-ab2/*.log
             build/fixtures/smoke-ab-update/serial.log
             build/fixtures/*-failure/*.log
             build/*-session.txt
