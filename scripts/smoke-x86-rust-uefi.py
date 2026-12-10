@@ -79,6 +79,7 @@ def main():
         run(
             "rustc", "--edition=2024", "--target=x86_64-unknown-linux-musl",
             "-C", "panic=abort", "-C", "opt-level=2", "-D", "warnings", "-o", init,
+            *(("--cfg", "hatos_desktop_memory") if desktop_memory else ()),
             "tests/x86-uefi-init.rs",
         )
         manifest = work / "initramfs.list"

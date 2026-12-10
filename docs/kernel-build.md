@@ -293,7 +293,8 @@ mappings used by fonts and keyboard layouts return snapshots of RAM files.
 Unix sockets report their local address to D-Bus for descriptor-passing
 negotiation. Priority-inheritance futex locking reports an unsupported
 operation so musl callers can fall back to ordinary mutexes. The kernel
-accepts the `MAP_NORESERVE` hint within the existing mapping limits. XWayland is
+accepts the `MAP_NORESERVE` hint. The desktop profile reserves a 128 MiB
+virtual window for shared mappings, including audio and graphics buffers. XWayland is
 unavailable. The panel and some desktop services may fail during
 initialization. Keep the COSMIC VM separate from physical hardware and the
 ordinary HATOS boot targets.

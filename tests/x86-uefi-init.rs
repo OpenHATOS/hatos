@@ -1852,6 +1852,26 @@ fn test_memfd() -> bool {
             && syscall(72, fd, 1034_u64) == 1
             && syscall(3, fd) == 0
             && test_memfd_seals()
+            && (!cfg!(hatos_desktop_memory) || test_desktop_shared_aperture())
+    }
+}
+
+fn test_desktop_shared_aperture() -> bool {
+    const AUDIO_POOL_BYTES: usize = 64 * 1024 * 1024;
+    // SAFETY: The file sizes cover both mappings. Neither address is accessed
+    // unless mmap returned a valid writable mapping.
+    unsafe {
+        let fd = syscall(319, c"audio-pool".as_ptr(), 0_u64);
+        if fd < 0 || syscall(77, fd, AUDIO_POOL_BYTES) != 0 {
+            return false;
+        }
+        let first = mmap(ptr::null_mut(), 4096, 1, 1, fd as i32, 0);
+        let audio = mmap(ptr::null_mut(), AUDIO_POOL_BYTES, 3, 0x4001, fd as i32, 0);
+        first.addr() != usize::MAX
+            && audio.addr() != usize::MAX
+            && syscall(11, audio, AUDIO_POOL_BYTES) == 0
+            && syscall(11, first, 4096_usize) == 0
+            && syscall(3, fd) == 0
     }
 }
 

@@ -122,8 +122,13 @@ impl Framebuffer {
 
 pub(super) const USER_FB_BASE: usize = super::user::USER_BASE + super::user::USER_SIZE;
 const PAGE_BYTES: usize = 4096;
-const TABLES: usize = 32;
+const TABLES: usize = if cfg!(feature = "x86-desktop-memory") {
+    64
+} else {
+    32
+};
 const PAGES_PER_TABLE: usize = 512;
+const _: () = assert!(super::user::USER_LEAF_TABLES + TABLES <= PAGES_PER_TABLE);
 
 #[repr(C, align(4096))]
 struct FbPages([u64; TABLES * PAGES_PER_TABLE]);
