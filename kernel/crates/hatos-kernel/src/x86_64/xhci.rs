@@ -409,7 +409,11 @@ impl CommandRing {
             write_volatile(self.doorbells as *mut u32, 0);
             loop {
                 let (status, event_control) = self.next_event()?;
-                if event_control >> 10 & 0x3f == TRB_TYPE_COMMAND_COMPLETION {
+                // The event names the command TRB it completes. A completion
+                // for an earlier command that timed out must not answer this one.
+                if event_control >> 10 & 0x3f == TRB_TYPE_COMMAND_COMPLETION
+                    && self.last_parameter == slot as u64
+                {
                     return Some((status, event_control));
                 }
             }

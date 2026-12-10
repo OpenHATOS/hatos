@@ -1306,13 +1306,16 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         reset_exec_address_space();
         install_image(&elf, &image, interpreter);
         refresh_user_pages();
+        // As on Linux, every exec copies the effective IDs to the saved IDs,
+        // so a program cannot regain an identity its caller dropped before exec.
+        let mut credentials = ACTIVE.credentials;
         if let Some(group) = set_group {
-            let mut credentials = ACTIVE.credentials;
             credentials.egid = group;
-            credentials.sgid = group;
             credentials.fsgid = group;
-            install_credentials(&credentials);
         }
+        credentials.suid = credentials.euid;
+        credentials.sgid = credentials.egid;
+        install_credentials(&credentials);
         let entry = initial_stack(
             &image,
             interpreter.map(|(_, image)| image),
@@ -1817,6 +1820,8 @@ fn munmap(address: u64, length: u64) -> Result<i64, i64> {
         if range.start < MAPPING_FLOOR || range.end > BRK_BASE {
             return Err(-errno::EINVAL);
         }
+        // Return the frames to the pool; a later mapping starts from zero.
+        zero_backing(active_backing().add(range.start), range.len());
         set_user_pages(range, 0);
     }
     Ok(0)
@@ -1978,10 +1983,10 @@ fn brk(address: u64) -> i64 {
             } else {
                 0
             };
-            // A released page has no frame; the first access gives it one.
-            if flags != 0 {
-                zero_backing(backing.add(offset), PAGE_SIZE);
-            }
+            // Growing: the new page reads as zero. Shrinking: the page's
+            // frame goes back to the pool. Either way the page has no frame
+            // afterwards, and the first access gives it one.
+            zero_backing(backing.add(offset), PAGE_SIZE);
             let entry = user_entry(&mut super::lazy::Walker::new(), backing.add(offset), flags);
             rights.add(page).write(flags);
             USER_PAGES.add(page).write(entry);

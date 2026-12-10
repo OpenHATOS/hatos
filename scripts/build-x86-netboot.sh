@@ -28,6 +28,7 @@ export CARGO_TARGET_DIR=$out/guest-target
 export HATOS_BUILD_COMMIT
 HATOS_BUILD_COMMIT=$(git describe --always --dirty --abbrev=12)
 build_linux_guest "$guest_target"
+cargo build --locked --release --target "$guest_target" -p hatos-rack
 bash scripts/linux-guest-manifest.sh x86_64 "$CARGO_TARGET_DIR/$guest_target/release" \
     "$guest_tools" "$ssh_dir" "$stage/guest.list"
 unset CARGO_TARGET_DIR

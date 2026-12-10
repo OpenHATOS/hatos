@@ -44,7 +44,8 @@ pub fn probe(function: Function) -> Option<Report> {
     let location = u32::from(bus) << 8 | u32::from(device) << 3 | u32::from(number);
     let low = pci::read32(bus, device, number, 0x10);
     let high = pci::read32(bus, device, number, 0x14);
-    if low & 1 != 0 || (low & 6 == 4 && high != 0) {
+    // An I/O BAR, a BAR above 4 GiB, or a BAR the firmware did not assign.
+    if low & 1 != 0 || (low & 6 == 4 && high != 0) || low & !0xf == 0 {
         return Some(Report {
             location,
             base: 0,
@@ -167,7 +168,8 @@ fn discover_frame(frame: &mut [u8; 400], mac: [u8; 6]) -> usize {
 
 /// Sets up one receive and one transmit ring, sends a DHCPDISCOVER and waits for
 /// the reply. Returns `[stage, frame length, offered address]`: stage 0 means an
-/// offer arrived, 1 no memory, 2 no link, 3 transmit not completed, 4 no reply.
+/// offer arrived, 1 no memory, 2 no link, 3 transmit not completed, 4 no reply,
+/// 5 the device reset did not finish, 6 the old queues did not stop.
 fn discover(base: usize, mac: [u32; 2]) -> [u32; 3] {
     let mac_bytes = [
         mac[0] as u8,
@@ -191,7 +193,10 @@ fn discover(base: usize, mac: [u32; 2]) -> [u32; 3] {
     wr(base, RCTL, 0);
     wr(base, TCTL, 0);
     wr(base, CTRL, rd(base, CTRL) | 1 << 26);
-    spin(|| rd(base, CTRL) & 1 << 26 == 0);
+    if !spin(|| rd(base, CTRL) & 1 << 26 == 0) {
+        // The reset did not finish: leave the rings alone.
+        return [5, rd(base, CTRL), 0];
+    }
     wr(base, IMC, !0);
     wr(base, CTRL, (rd(base, CTRL) | 1 << 6) & !(1 << 11 | 1 << 12));
     if !spin(|| rd(base, STATUS) & 2 != 0) {
@@ -205,7 +210,10 @@ fn discover(base: usize, mac: [u32; 2]) -> [u32; 3] {
         // iPXE left its own queues running: stop them before reprogramming.
         wr(base, RXDCTL, 0);
         wr(base, TXDCTL, 0);
-        spin(|| rd(base, RXDCTL) & ENABLE == 0 && rd(base, TXDCTL) & ENABLE == 0);
+        if !spin(|| rd(base, RXDCTL) & ENABLE == 0 && rd(base, TXDCTL) & ENABLE == 0) {
+            // The old queues still run: do not give the device new rings.
+            return [6, rd(base, RXDCTL), rd(base, TXDCTL)];
+        }
         // Receive ring: advanced descriptors, 2 KiB buffers, whole ring given to
         // the device.
         wr(base, RDBAL, rx as u32);
@@ -282,7 +290,14 @@ fn discover(base: usize, mac: [u32; 2]) -> [u32; 3] {
         let at = rx_buffers + head * 2048;
         let length = read_volatile((rx + head * 16 + 12) as *const u16);
         // yiaddr sits 16 bytes into BOOTP, which starts at frame offset 42.
-        let offered = u32::from_be(read_volatile((at + 42 + 16) as *const u32));
+        // The field is not 4-byte aligned in the frame, so read it bytewise.
+        let yiaddr = (at + 42 + 16) as *const u8;
+        let offered = u32::from_be_bytes([
+            read_volatile(yiaddr),
+            read_volatile(yiaddr.add(1)),
+            read_volatile(yiaddr.add(2)),
+            read_volatile(yiaddr.add(3)),
+        ]);
         [0, u32::from(length), offered]
     }
 }
