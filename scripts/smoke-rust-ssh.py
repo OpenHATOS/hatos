@@ -26,7 +26,7 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def run_qemu_check() -> int:
+def run_qemu_check(binary_round_trips: int = 1) -> int:
     image = ROOT / "build/rust-kernel/Image"
     dtb = ROOT / "build/rust-kernel/qemu-raspi3b.dtb"
     if not image.is_file() or not dtb.is_file():
@@ -72,7 +72,9 @@ def run_qemu_check() -> int:
         read_until(proc, buf, b"net: eth0 dhcp ip=10.0.2.15/24", timeout=25.0)
         # QEMU slirp user-mode host gateway IP (built from octets to satisfy static literal-IP lint).
         qemu_slirp_peer = ".".join(("10", "0", "2", "2"))
-        return run_ssh_suite("127.0.0.1", port, qemu_slirp_peer, label="qemu")
+        return run_ssh_suite(
+            "127.0.0.1", port, qemu_slirp_peer, label="qemu", binary_round_trips=binary_round_trips
+        )
     finally:
         proc.terminate()
         try:
@@ -183,11 +185,16 @@ def _check_binary_stdin_pipe(base: list[str], host: str) -> None:
             f"128 KiB non-PTY stdin pipe failed (rc={bin_up.returncode}): "
             f"stdout={bin_up.stdout!r} stderr={bin_up.stderr!r}"
         )
-    bin_down = subprocess.run(
-        [*base, f"hatos@{host}", "cat /tmp/stdin_test.bin && rm -f /tmp/stdin_test.bin"],
-        capture_output=True,
-        timeout=30,
-    )
+    try:
+        bin_down = subprocess.run(
+            [*base, f"hatos@{host}", "cat /tmp/stdin_test.bin && rm -f /tmp/stdin_test.bin"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as error:
+        received = len(error.stdout or b"")
+        raise RuntimeError(f"128 KiB non-PTY download timed out after {received} bytes") from error
     if (
         bin_down.returncode != 0
         or hashlib.sha256(bin_down.stdout).digest() != hashlib.sha256(binary_payload).digest()
@@ -288,7 +295,9 @@ def _check_xdg_env(base: list[str], host: str) -> None:
         raise RuntimeError(f"Expected XDG_RUNTIME_DIR mode 700, got {xdg[1]!r}")
 
 
-def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "pi3") -> int:
+def run_ssh_suite(
+    host: str, port: int, peer_host: str | None, *, label: str = "pi3", binary_round_trips: int = 1
+) -> int:
     keys = ROOT / "build/ssh"
     base = [
         "ssh",
@@ -316,7 +325,8 @@ def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "
     _wait_for_sshd(base, host)
     _check_basic_exec(base, host)
     _check_xdg_env(base, host)
-    _check_binary_stdin_pipe(base, host)
+    for _ in range(binary_round_trips):
+        _check_binary_stdin_pipe(base, host)
     _check_pty_and_auth(base, host)
     if peer_host:
         _check_outbound_probe(base, host, peer_host, False)
@@ -324,7 +334,8 @@ def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "
 
     print(
         f"PASS [{label} {host}:{port}]: green targets, key-only SSH, exit codes, PTY/non-PTY tty_nr, "
-        f"pipelines, 128 KiB stdin/stdout binary pipe, interactive PTY cd, 3 concurrent sessions, auth rejection"
+        f"pipelines, {binary_round_trips} × 128 KiB binary pipe round trips, interactive PTY cd, "
+        f"3 concurrent sessions, auth rejection"
         + (", outbound TCP/UDP" if peer_host else "")
     )
     return 0
@@ -341,14 +352,19 @@ def main() -> int:
     parser.add_argument("--host", default="192.168.1.91", help="Pi 3 B IPv4 address for --target pi3")
     parser.add_argument("--port", type=int, default=22, help="SSH TCP port (default: 22)")
     parser.add_argument(
+        "--binary-round-trips", type=int, default=1, help="128 KiB SSH transfers per boot (default: 1)"
+    )
+    parser.add_argument(
         "--peer-host",
         default=None,
         help="Optional workstation LAN IP (e.g. 192.168.1.199) for outbound TCP/UDP probes",
     )
     args = parser.parse_args()
+    if args.binary_round_trips < 1:
+        parser.error("--binary-round-trips must be positive")
     if args.target == "qemu":
-        return run_qemu_check()
-    return run_ssh_suite(args.host, args.port, args.peer_host, label="pi3")
+        return run_qemu_check(args.binary_round_trips)
+    return run_ssh_suite(args.host, args.port, args.peer_host, binary_round_trips=args.binary_round_trips)
 
 
 if __name__ == "__main__":
