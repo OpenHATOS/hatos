@@ -28,14 +28,20 @@ pub struct Report {
     pub noop_ok: bool,
     /// Failing stage, `USBSTS`, event status and event control (all zero on success).
     pub detail: [u32; 4],
+    /// First device: stage (0 on success), vendor and product IDs, device class.
+    pub device: [u32; 3],
 }
 
 fn reg(base: usize, offset: usize) -> *mut u32 {
     (base + offset) as *mut u32
 }
 
-fn wait(mut done: impl FnMut() -> bool) -> bool {
-    for _ in 0..5_000_000 {
+fn wait(done: impl FnMut() -> bool) -> bool {
+    wait_for(5_000_000, done)
+}
+
+fn wait_for(attempts: u32, mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..attempts {
         if done() {
             return true;
         }
@@ -93,8 +99,9 @@ pub fn probe(function: Function) -> Option<Report> {
         for _ in 0..30_000_000 {
             core::hint::spin_loop();
         }
+        let mut first_device = [0; 3];
         let detail = if reset_ok {
-            start_and_noop(base, operational)
+            start_and_noop(base, operational, &mut first_device)
         } else {
             [9, 0, 0, 0]
         };
@@ -114,6 +121,7 @@ pub fn probe(function: Function) -> Option<Report> {
             reset_ok,
             noop_ok,
             detail,
+            device: first_device,
         })
     }
 }
@@ -138,7 +146,7 @@ fn dma(size: usize, align: usize) -> Option<usize> {
 ///
 /// # Safety
 /// `base` and `operational` must address a reset xHCI controller's registers.
-unsafe fn start_and_noop(base: usize, operational: usize) -> [u32; 4] {
+unsafe fn start_and_noop(base: usize, operational: usize, device: &mut [u32; 3]) -> [u32; 4] {
     // SAFETY: Per the function contract. Register offsets follow xHCI 1.1:
     // HCSPARAMS2 at 8, DBOFF at 0x14, RTSOFF at 0x18; CRCR at 0x18, DCBAAP at
     // 0x30, CONFIG at 0x38; interrupter 0 at runtime + 0x20.
@@ -196,16 +204,22 @@ unsafe fn start_and_noop(base: usize, operational: usize) -> [u32; 4] {
             commands,
             events,
             doorbells,
+            erdp: interrupter + 0x18,
             enqueue: 0,
             dequeue: 0,
+            cycle: 1,
         };
-        let noop = ring.submit(TRB_TYPE_NOOP);
-        let slot = noop.and_then(|_| ring.submit(TRB_TYPE_ENABLE_SLOT));
+        let noop = ring.submit(0, TRB_TYPE_NOOP);
+        let slot = noop.and_then(|_| ring.submit(0, TRB_TYPE_ENABLE_SLOT));
         let (done, status, control) = match (noop, slot) {
             (Some(_), Some(event)) => (true, event.0, event.1),
             (Some(event), None) | (None, Some(event)) => (false, event.0, event.1),
             (None, None) => (false, 0, 0),
         };
+        if done && status >> 24 == 1 {
+            let slot_id = control >> 24;
+            *device = describe_device(base, operational, &mut ring, dcbaa, slot_id);
+        }
         let usbsts = read_volatile(reg(operational, 4));
         // Stop again so later code starts from a halted controller.
         write_volatile(
@@ -234,36 +248,234 @@ struct CommandRing {
     commands: usize,
     events: usize,
     doorbells: usize,
+    /// Address of the interrupter's event ring dequeue pointer register.
+    erdp: usize,
     enqueue: usize,
     dequeue: usize,
+    /// Consumer cycle state of the event ring.
+    cycle: u32,
 }
 
 impl CommandRing {
+    /// Waits for the next event and returns its (status, control) words.
+    ///
+    /// # Safety
+    /// The event ring must belong to a running controller.
+    unsafe fn next_event(&mut self) -> Option<(u32, u32)> {
+        // SAFETY: Per the function contract the ring memory and register are valid.
+        unsafe {
+            let trb = self.events + self.dequeue * 16;
+            if !wait_for(60_000_000, || {
+                read_volatile((trb + 12) as *const u32) & TRB_CYCLE == self.cycle
+            }) {
+                return None;
+            }
+            let event = (
+                read_volatile((trb + 8) as *const u32),
+                read_volatile((trb + 12) as *const u32),
+            );
+            self.dequeue += 1;
+            if self.dequeue == RING_TRBS {
+                self.dequeue = 0;
+                self.cycle ^= 1;
+            }
+            // Bit 3 clears the event handler busy flag.
+            let next = (self.events + self.dequeue * 16) as u64 | 8;
+            write_volatile(self.erdp as *mut u64, next);
+            Some(event)
+        }
+    }
+
     /// Queues one command TRB, rings doorbell 0, and returns the (status,
     /// control) words of its Command Completion event. Other events are skipped.
     ///
     /// # Safety
     /// The rings and doorbell array must belong to a running controller, and
     /// fewer than `RING_TRBS - 1` commands may be submitted in total.
-    unsafe fn submit(&mut self, kind: u32) -> Option<(u32, u32)> {
+    unsafe fn submit(&mut self, parameter: u64, control: u32) -> Option<(u32, u32)> {
         // SAFETY: Per the function contract the ring memory is valid.
         unsafe {
             let slot = self.commands + self.enqueue * 16;
-            write_volatile((slot + 12) as *mut u32, kind | TRB_CYCLE);
+            write_volatile(slot as *mut u64, parameter);
+            write_volatile((slot + 12) as *mut u32, control | TRB_CYCLE);
             self.enqueue += 1;
             write_volatile(self.doorbells as *mut u32, 0);
-            while self.dequeue < RING_TRBS - 1 {
-                let trb = self.events + self.dequeue * 16;
-                if !wait(|| read_volatile((trb + 12) as *const u32) & TRB_CYCLE != 0) {
-                    return None;
-                }
-                self.dequeue += 1;
-                let control = read_volatile((trb + 12) as *const u32);
-                if control >> 10 & 0x3f == TRB_TYPE_COMMAND_COMPLETION {
-                    return Some((read_volatile((trb + 8) as *const u32), control));
+            loop {
+                let (status, event_control) = self.next_event()?;
+                if event_control >> 10 & 0x3f == TRB_TYPE_COMMAND_COMPLETION {
+                    return Some((status, event_control));
                 }
             }
-            None
+        }
+    }
+}
+
+const TRB_TYPE_ADDRESS_DEVICE: u32 = 11 << 10;
+const TRB_TYPE_SETUP: u32 = 2 << 10;
+const TRB_TYPE_DATA: u32 = 3 << 10;
+const TRB_TYPE_STATUS: u32 = 4 << 10;
+const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
+const PORT_ENABLED: u32 = 1 << 1;
+const PORT_RESET: u32 = 1 << 4;
+const PORT_RESET_CHANGE: u32 = 1 << 21;
+
+/// Resets and addresses the first connected port's device, then reads its
+/// device descriptor. Returns `[stage, vendor << 16 | product, class]`, where
+/// stage 0 is success.
+///
+/// # Safety
+/// The controller must be running with `ring` and `dcbaa` registered, and the
+/// slot must have been enabled.
+unsafe fn describe_device(
+    base: usize,
+    operational: usize,
+    ring: &mut CommandRing,
+    dcbaa: usize,
+    slot: u32,
+) -> [u32; 3] {
+    // SAFETY: Per the function contract. Context layouts follow xHCI 1.1 section 6.
+    unsafe {
+        let ports = read_volatile(reg(base, 4)) >> 24;
+        let Some(port) = (0..ports as usize)
+            .find(|port| read_volatile(reg(operational, 0x400 + port * 16)) & PORT_CONNECTED != 0)
+        else {
+            return [10, 0, 0];
+        };
+        let portsc = reg(operational, 0x400 + port * 16);
+        if read_volatile(portsc) & PORT_ENABLED == 0 {
+            write_volatile(
+                portsc,
+                read_volatile(portsc) & PORT_PRESERVE | PORT_POWER | PORT_RESET,
+            );
+            if !wait(|| read_volatile(portsc) & PORT_RESET_CHANGE != 0) {
+                return [11, 0, 0];
+            }
+            write_volatile(
+                portsc,
+                read_volatile(portsc) & PORT_PRESERVE | PORT_POWER | PORT_RESET_CHANGE,
+            );
+        }
+        let status = read_volatile(portsc);
+        if status & PORT_ENABLED == 0 {
+            return [11, status, 0];
+        }
+        let speed = status >> 10 & 0xf;
+        let origin = (port as u32) << 8 | speed << 16 | (status & 0xffff) << 0 & 0;
+        let context = if read_volatile(reg(base, 0x10)) & 4 != 0 {
+            64
+        } else {
+            32
+        };
+        // Full speed devices may use 8, 16, 32 or 64 bytes. Start with 8 and
+        // correct it from the first 8 descriptor bytes.
+        let max_packet: u32 = match speed {
+            3 => 64,
+            4 => 512,
+            _ => 8,
+        };
+        let (Some(input), Some(output), Some(transfers), Some(buffer)) = (
+            dma(34 * 64, 64),
+            dma(32 * 64, 64),
+            dma(RING_TRBS * 16, 64),
+            dma(64, 64),
+        ) else {
+            return [12, 0, 0];
+        };
+        // Input control context: add the slot and endpoint 0 contexts.
+        write_volatile((input + 4) as *mut u32, 3);
+        write_volatile((input + context) as *mut u32, speed << 20 | 1 << 27);
+        write_volatile((input + context + 4) as *mut u32, (port as u32 + 1) << 16);
+        let endpoint = input + 2 * context;
+        write_volatile(
+            (endpoint + 4) as *mut u32,
+            3 << 1 | 4 << 3 | max_packet << 16,
+        );
+        write_volatile((endpoint + 8) as *mut u64, transfers as u64 | 1);
+        write_volatile((endpoint + 16) as *mut u32, 8);
+        write_volatile((dcbaa + slot as usize * 8) as *mut u64, output as u64);
+
+        let address = ring.submit(input as u64, TRB_TYPE_ADDRESS_DEVICE | slot << 24);
+        let Some((code, _)) = address else {
+            return [13, 0, origin];
+        };
+        if code >> 24 != 1 {
+            return [13, code >> 24, origin];
+        }
+        let mut next_trb = 0;
+        if !control_in(ring, slot, transfers, &mut next_trb, buffer, 8) {
+            return [14, 0, origin];
+        }
+        let reported = u32::from(read_volatile((buffer + 7) as *const u8));
+        if speed <= 2 && reported != 0 && reported != max_packet {
+            // Evaluate Context: update endpoint 0's maximum packet size.
+            write_volatile((input + 4) as *mut u32, 2);
+            write_volatile((endpoint + 4) as *mut u32, 3 << 1 | 4 << 3 | reported << 16);
+            match ring.submit(input as u64, TRB_TYPE_EVALUATE_CONTEXT | slot << 24) {
+                Some((code, _)) if code >> 24 == 1 => {}
+                _ => return [15, 0, origin],
+            }
+        }
+        if !control_in(ring, slot, transfers, &mut next_trb, buffer, 18) {
+            return [14, 1, origin];
+        }
+        let vendor = read_volatile((buffer + 8) as *const u16);
+        let product = read_volatile((buffer + 10) as *const u16);
+        [
+            0,
+            u32::from(vendor) << 16 | u32::from(product),
+            u32::from(read_volatile((buffer + 4) as *const u8)) | origin,
+        ]
+    }
+}
+
+const TRB_TYPE_EVALUATE_CONTEXT: u32 = 13 << 10;
+
+/// Reads the device descriptor's first `length` bytes through endpoint 0.
+/// `next_trb` is the next free TRB slot in the (link-less) transfer ring.
+///
+/// # Safety
+/// The slot must be addressed and `transfers` must be its endpoint 0 ring, with
+/// room for three more TRBs.
+unsafe fn control_in(
+    ring: &mut CommandRing,
+    slot: u32,
+    transfers: usize,
+    next_trb: &mut usize,
+    buffer: usize,
+    length: u32,
+) -> bool {
+    // SAFETY: Per the function contract. GET_DESCRIPTOR(device): setup, data
+    // (IN), status (OUT), with the interrupt-on-completion flag on the status.
+    unsafe {
+        let setup = transfers + *next_trb * 16;
+        write_volatile(setup as *mut u32, 0x80 | 6 << 8 | 0x0100 << 16);
+        write_volatile((setup + 4) as *mut u32, length << 16);
+        write_volatile((setup + 8) as *mut u32, 8);
+        write_volatile(
+            (setup + 12) as *mut u32,
+            TRB_TYPE_SETUP | 1 << 6 | 3 << 16 | TRB_CYCLE,
+        );
+        write_volatile((setup + 16) as *mut u64, buffer as u64);
+        write_volatile((setup + 24) as *mut u32, length);
+        write_volatile(
+            (setup + 28) as *mut u32,
+            TRB_TYPE_DATA | 1 << 16 | TRB_CYCLE,
+        );
+        write_volatile((setup + 40) as *mut u32, 0);
+        write_volatile(
+            (setup + 44) as *mut u32,
+            TRB_TYPE_STATUS | 1 << 5 | TRB_CYCLE,
+        );
+        *next_trb += 3;
+        write_volatile((ring.doorbells + slot as usize * 4) as *mut u32, 1);
+        loop {
+            let Some((status, control)) = ring.next_event() else {
+                return false;
+            };
+            if control >> 10 & 0x3f == TRB_TYPE_TRANSFER_EVENT {
+                let completion = status >> 24;
+                return completion == 1 || completion == 13;
+            }
         }
     }
 }

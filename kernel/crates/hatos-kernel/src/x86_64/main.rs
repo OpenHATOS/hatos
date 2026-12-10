@@ -206,6 +206,11 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
                         serial(" ");
                         serial_hex(u64::from(word));
                     }
+                    serial(" dev=");
+                    for word in report.device {
+                        serial_hex(u64::from(word));
+                        serial(" ");
+                    }
                     serial("\r\n");
                 }
             });
