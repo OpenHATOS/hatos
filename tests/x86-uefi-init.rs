@@ -215,7 +215,12 @@ extern "C" fn main(
     if !test_unix_listener() || !test_abstract_unix_listener() {
         return 28;
     }
-    if !test_epoll() || !test_notifications() || !test_inotify() || !test_uevent_monitor() {
+    if !test_epoll()
+        || !test_nested_epoll_edges()
+        || !test_notifications()
+        || !test_inotify()
+        || !test_uevent_monitor()
+    {
         return 29;
     }
     if !test_random() || !test_threads() || !test_thread_credentials() || !test_spawn_with_threads() {
@@ -1685,6 +1690,38 @@ fn test_epoll() -> bool {
             && syscall(232, epoll_fd, output.as_mut_ptr(), 1_i32, 0_i32) == 0
             && close(pipe[1]) == 0
             && syscall(3, epoll_fd) == 0
+    }
+}
+
+fn test_nested_epoll_edges() -> bool {
+    let mut event = [0_u8; 12];
+    event[..4].copy_from_slice(&0x8000_0001_u32.to_le_bytes());
+    let mut output = [0_u8; 12];
+    let mut value = 0_u64;
+    // SAFETY: The buffers have the x86-64 epoll and eventfd ABI sizes.
+    unsafe {
+        let inner = syscall(291, 0_u64);
+        let outer = syscall(291, 0_u64);
+        let counter = syscall(290, 0_u64, 0x800_u64);
+        if inner < 0
+            || outer < 0
+            || counter < 0
+            || syscall(233, outer, 1_u64, inner, event.as_ptr()) != 0
+            || syscall(233, inner, 1_u64, counter, event.as_ptr()) != 0
+        {
+            return false;
+        }
+        for _ in 0..2 {
+            if syscall(1, counter, 1_u64.to_ne_bytes().as_ptr(), 8_usize) != 8
+                || syscall(232, outer, output.as_mut_ptr(), 1_i32, 0_i32) != 1
+                || syscall(232, inner, output.as_mut_ptr(), 1_i32, 0_i32) != 1
+                || syscall(0, counter, &raw mut value, 8_usize) != 8
+                || value != 1
+            {
+                return false;
+            }
+        }
+        syscall(3, outer) == 0 && syscall(3, inner) == 0 && syscall(3, counter) == 0
     }
 }
 

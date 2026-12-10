@@ -2515,6 +2515,7 @@ pub(super) fn epoll_wait(fd: u64, output: &mut [u8]) -> i64 {
             return Err(-errno::EINVAL);
         };
         *slot = watches;
+        ns.clear_drained_edges(fd);
         i64::try_from(emitted).map_err(|_| -errno::EOVERFLOW)
     })
     .unwrap_or_else(|error| error)
