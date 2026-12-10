@@ -22,9 +22,19 @@ fn main() {
     if !Path::new("/proc/cmdline").is_file() {
         fs::create_dir_all("/proc").expect("create proc mount point");
         // SAFETY: The mount arguments are static C strings and proc takes no options.
-        assert_eq!(unsafe {
-            mount(c"proc".as_ptr(), c"/proc".as_ptr(), c"proc".as_ptr(), 0, std::ptr::null())
-        }, 0, "mount procfs");
+        assert_eq!(
+            unsafe {
+                mount(
+                    c"proc".as_ptr(),
+                    c"/proc".as_ptr(),
+                    c"proc".as_ptr(),
+                    0,
+                    std::ptr::null(),
+                )
+            },
+            0,
+            "mount procfs"
+        );
     }
     fs::create_dir_all("/run/udev/data").expect("create udev database");
     for (minor, class) in [
@@ -83,6 +93,7 @@ fn main() {
         )
         .expect("allow local clients to connect under the D-Bus policy");
     }
+    start_session_service();
     let mut greeter_daemon = Command::new("/usr/bin/cosmic-greeter-daemon")
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
@@ -138,4 +149,38 @@ fn main() {
         .env("PATH", "/usr/bin:/usr/sbin:/bin:/sbin")
         .exec();
     println!("HATOS greetd probe result: {error}");
+}
+
+fn start_session_service() {
+    const ADDRESS: &str = "unix:path=/run/dbus/system_bus_socket";
+    fs::create_dir_all("/run/hatos-cosmic").expect("create desktop session registry");
+    fs::set_permissions("/run/hatos-cosmic", fs::Permissions::from_mode(0o700))
+        .expect("protect desktop session registry");
+    let mut service = Command::new("/usr/bin/hatos-cosmic-session-service")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", ADDRESS)
+        .spawn()
+        .expect("launch COSMIC session service");
+    for _ in 0..10 {
+        assert!(service.try_wait().expect("poll session service").is_none());
+        let result = Command::new("/usr/bin/dbus-send")
+            .args([
+                "--system",
+                "--print-reply",
+                "--reply-timeout=5000",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                "string:org.freedesktop.login1",
+            ])
+            .env("DBUS_SYSTEM_BUS_ADDRESS", ADDRESS)
+            .output()
+            .expect("check ownership of the session service D-Bus name");
+        if result.status.success()
+            && String::from_utf8_lossy(&result.stdout).contains("boolean true")
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("COSMIC session service did not register with the system bus");
 }

@@ -326,10 +326,11 @@ verifies that the `no_new_privs` process flag is retained across exec.
 The x86 exec path honors set-group-ID on root-owned boot RAM filesystem
 programs with group execute permission and without group or other write
 permission. It also checks the interpreter and honors `no_new_privs` and
-`nosuid`. Screen locking still requires graphical and PAM verification.
+`nosuid`. The COSMIC image uses that support for Alpine’s `unix_chkpwd`
+helper. The desktop account retains its ordinary group membership.
 
 The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
-system bus, account daemon, and greetd. It uses Alpine x86-64 packages for
+system bus, session service, account daemon, and greetd. It uses Alpine x86-64 packages for
 COSMIC, Mesa, PAM, seatd, and D-Bus. QEMU runs with KVM, OVMF, a VirtIO GPU,
 48 GiB of guest RAM, and networking disabled. The `x86-cosmic-memory` build
 uses a 64 GiB supervisor identity map and 56 allocator arenas to accommodate
@@ -356,6 +357,14 @@ Log into the console window as `cosmic` with the password supplied at
 build time. The normal image starts the COSMIC session and uses the
 packaged theme defaults, icons, desktop entries, and Pop Launcher plugins.
 The greeter and session use the en_US.UTF-8 locale and include XKB Compose tables.
+The greetd PAM session hook records the COSMIC login’s POSIX session in a
+root-only directory and removes the record on logout. The root-owned D-Bus
+service allows COSMIC’s power-menu **Lock Screen** and **Super+Escape** actions
+to request a lock for that session. The stock COSMIC locker verifies the
+password with PAM. The standard image passed Super+Escape, password unlock,
+logout, seat release, and a second login. A native diagnostic image also
+passed power-menu lock. See [#351](https://github.com/OpenHATOS/hatos/issues/351).
+
 For a COSMIC VM with a persistent home and Hat Rack data directory, build
 a data-enabled image and create a separate ext4 data volume. Reuse the same
 volume across boots:

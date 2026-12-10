@@ -36,6 +36,7 @@ class CosmicManifestTests(unittest.TestCase):
             base.touch()
             (stage / "init").touch()
             (stage / "verify-editor").touch()
+            (stage / "session-service").touch()
             alpine = root / "alpine"
             for line in (config / "alpine-files.list").read_text().splitlines():
                 if line and not line.startswith("#"):
@@ -47,6 +48,10 @@ class CosmicManifestTests(unittest.TestCase):
             (alpine / "usr/bin/cosmic-applet-status-area").symlink_to("/usr/bin/cosmic-applets")
             files = {
                 "usr/share/cosmic/theme/v1/name": "example",
+                "usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/system_actions":
+                    '(LockScreen: "loginctl lock-session",)',
+                "usr/sbin/unix_chkpwd": "test password verifier",
+
                 "usr/bin/hatos-cosmic-notifications": "adapted daemon",
                 "usr/libexec/hatos-cosmic-notifications-launcher": "launcher",
                 "usr/share/X11/locale/compose.dir": "en_US.UTF-8/Compose en_US.UTF-8\n",
@@ -96,6 +101,13 @@ class CosmicManifestTests(unittest.TestCase):
                         line.split()[1] for line in (stage / "guest.list").read_text().splitlines()
                     }
                     self.assertIn("/usr/share/cosmic/theme/v1/name", entries)
+                    manifest = (stage / "guest.list").read_text()
+                    self.assertIn("/usr/bin/hatos-cosmic-session-service", entries)
+                    self.assertIn("/etc/pam.d/cosmic-greeter", entries)
+                    self.assertIn(f"file /etc/shadow {stage}/shadow 640 0 42", manifest)
+                    self.assertIn(f"file /usr/sbin/unix_chkpwd {alpine}/usr/sbin/unix_chkpwd 2755 0 42", manifest)
+                    self.assertIn('/bin/sh /usr/bin/hatos-cosmic-lock', (stage / "system_actions").read_text())
+
                     source = default if proof else config / "background.ron"
                     self.assertIn(f"file /{background} {source}", (stage / "guest.list").read_text())
                     self.assertEqual(f"/{wallpaper}" in entries, proof)

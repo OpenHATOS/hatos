@@ -29,6 +29,10 @@ for binary in "${binaries[@]}"; do
     rustc --edition 2024 --target x86_64-unknown-linux-musl -C panic=abort -C opt-level=2 \
         "$config/$binary.rs" -o "$stage/$binary"
 done
+CARGO_TARGET_DIR="$out/session-target" cargo build --locked --release \
+    --target x86_64-unknown-linux-musl --manifest-path "$config/session-service/Cargo.toml"
+cp "$out/session-target/x86_64-unknown-linux-musl/release/hatos-cosmic-session-service" \
+    "$stage/session-service"
 (
     flock 9
     bash scripts/stage-x86-guest.sh
