@@ -440,11 +440,16 @@ pub fn validate_partitions(sectors: u64, parts: &[MbrPartition]) -> Result<(), i
     Ok(())
 }
 
-/// Identify the HATOS partition order and root label before allowing legacy mounts.
+/// Recognize AB2 by its partition table and single-root cards by their root label
+/// before allowing legacy mounts.
 pub fn classify(
     parts: &[MbrPartition],
     root_label_matches: impl FnOnce(MbrPartition) -> bool,
 ) -> CardLayout {
+    if is_ab2_layout(parts) {
+        return CardLayout::Hatos;
+    }
+
     if let [boot, root, swap, data] = parts
         && [boot.index, root.index, swap.index, data.index] == [1, 2, 3, 4]
         && [
@@ -641,6 +646,10 @@ mod tests {
         parts[3].sector_count = 10;
         parts[4].sector_count = 10;
         assert!(is_ab2_layout(&parts));
+        assert_eq!(
+            classify(&parts, |_| panic!("AB2 uses the partition table")),
+            CardLayout::Hatos,
+        );
         parts[4].sector_count -= 1;
         assert!(!is_ab2_layout(&parts));
         parts[4].sector_count += 1;

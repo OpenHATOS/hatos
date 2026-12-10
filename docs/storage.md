@@ -202,6 +202,9 @@ There is no swap partition. Use `hatos-image extract --part 2` and
 `--part 3` for the two release firmware banks. The full card readback
 checks both roots, both banks, the recovery bootstrap, shared data and the
 redundant environment. `hatos-image probe` and `fsck` use p7 on this layout.
+The Rust kernel skips legacy `/data` automount on an AB2 card, including
+during recovery boots without an explicit root. Userspace mounts shared data
+from p7 after a normal system boot.
 If OTA has changed a volume's identity since the flash, follow the
 first-flash procedure with a current, owner-approved fingerprint for the
 next reimage. The extended container has no filesystem identity.
