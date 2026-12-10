@@ -111,6 +111,8 @@ struct DescriptorTable {
 static mut MEMORY_MAP: MemoryMap = MemoryMap([0; 65536]);
 static mut TABLES: PageTables = PageTables([[0; 512]; USER_TABLE_START + user::USER_LEAF_TABLES]);
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
+#[path = "display.rs"]
+mod display;
 #[path = "drm.rs"]
 mod drm;
 #[path = "memfd.rs"]
@@ -207,6 +209,12 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             serial_hex((size / entry_size) as u64);
             serial("\r\n");
             let root = early_paging();
+            #[cfg(feature = "x86-hardware")]
+            if let Some(framebuffer) = framebuffer {
+                // SAFETY: The kernel's tables are active and identity map the
+                // framebuffer, which `gop::discover` checked.
+                unsafe { display::write_combine(framebuffer, root) };
+            }
             let stack: u64;
             // SAFETY: Reading RSP has no side effects.
             unsafe { asm!("mov {}, rsp", out(reg) stack, options(nomem, nostack, preserves_flags)) };
@@ -346,6 +354,10 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
             device.0.enable_memory_dma();
             virtio_gpu::report_display(&registers, device.0.identity());
         }
+        #[cfg(feature = "x86-hardware")]
+        if let Some(framebuffer) = framebuffer {
+            display::use_gop(framebuffer);
+        }
     }
     let active: usize;
     // SAFETY: Reading CR3 at CPL0 leaves the page tables unchanged.
@@ -385,6 +397,10 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool,
             .is_ok_and(|line| line.split(u8::is_ascii_whitespace).any(|arg| arg == flag))
     };
     let gpu = probe(b"hatos.virtio-gpu-probe=1");
+    #[cfg(feature = "x86-hardware")]
+    if probe(b"hatos.firmware-display=1") {
+        display::request_gop();
+    }
     let block = probe(b"hatos.virtio-block-probe=1");
     let persistent = probe(b"hatos.virtio-data=1");
     if block && persistent {

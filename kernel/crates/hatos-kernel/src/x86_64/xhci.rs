@@ -1049,7 +1049,7 @@ const MAX_PORTS: usize = 16;
 const DEBOUNCE_MS: i64 = 200;
 const SCAN_INTERVAL_MS: i64 = 50;
 /// Bring-up diagnostics on the console.
-const DIAGNOSE: bool = true;
+const DIAGNOSE: bool = false;
 
 /// Device contexts, endpoint 0 ring and HID rings of one root port, allocated
 /// once and reused each time a device connects there.

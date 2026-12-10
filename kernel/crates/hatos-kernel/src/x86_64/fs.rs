@@ -320,7 +320,7 @@ fn populate_input_sysfs(volume: &mut MemFs) -> Result<(), i64> {
 }
 
 fn populate_drm_sysfs(volume: &mut MemFs) -> Result<(), i64> {
-    let identity = super::virtio_gpu::pci_identity().ok_or(-errno::ENODEV)?;
+    let identity = super::display::pci_identity().ok_or(-errno::ENODEV)?;
     let slot = alloc::format!("0000:00:{:02x}.{}", identity.device, identity.function);
     let pci = alloc::format!("/devices/pci0000:00/{slot}");
     let virtio = alloc::format!("{pci}/virtio0");
@@ -398,7 +398,7 @@ fn console_device(rdev: u64, flags: u32) -> Result<File, i64> {
             Ok(File::Input(super::ps2::Input::Pointer, flags))
         }
         0x0d40 | 0x0d41 => Err(-errno::EACCES),
-        super::drm::CARD_RDEV if super::virtio_gpu::active() => {
+        super::drm::CARD_RDEV if super::display::active() => {
             Ok(File::DrmCard(super::drm::Card::new(access)))
         }
         super::virtio_sound::RDEV if access == open_flags::O_WRONLY => {
@@ -805,7 +805,7 @@ impl Namespace {
                 volume.mkdir_all("/class/block", 0o755)?;
                 volume.mkdir_all("/class/net", 0o755)?;
                 populate_input_sysfs(&mut volume)?;
-                if super::virtio_gpu::active() {
+                if super::display::active() {
                     populate_drm_sysfs(&mut volume)?;
                 }
             }
@@ -826,7 +826,7 @@ impl Namespace {
                         volume.create_char_dev(path, 0o660, 13, input.minor())?;
                     }
                 }
-                if super::virtio_gpu::active() {
+                if super::display::active() {
                     volume.mkdir_all("/dri", 0o755)?;
                     volume.create_char_dev("/dri/card0", 0o600, 226, 0)?;
                 }

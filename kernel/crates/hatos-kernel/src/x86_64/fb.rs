@@ -79,6 +79,12 @@ pub unsafe fn init(boot_services: *const usize) {
     unsafe { *addr_of_mut!(CONSOLE) = Some(console) };
 }
 
+/// Stops drawing the log, once a display server owns the screen.
+pub fn disable() {
+    // SAFETY: Single CPU; the console is not in use during this call.
+    unsafe { *addr_of_mut!(CONSOLE) = None };
+}
+
 impl Console {
     fn clear(&self) {
         for y in 0..self.height {
@@ -89,20 +95,9 @@ impl Console {
         }
     }
 
-    fn scroll(&mut self) {
-        let lines = HEIGHT;
-        for y in lines..self.height {
-            for x in 0..self.width {
-                // SAFETY: Both rows are inside the framebuffer.
-                unsafe {
-                    let pixel = self.base.add(y * self.stride + x).read_volatile();
-                    self.base
-                        .add((y - lines) * self.stride + x)
-                        .write_volatile(pixel);
-                }
-            }
-        }
-        for y in self.height - lines..self.height {
+    /// Blanks one text row.
+    fn clear_row(&self, row: usize) {
+        for y in row * HEIGHT..((row + 1) * HEIGHT).min(self.height) {
             for x in 0..self.width {
                 // SAFETY: Inside the framebuffer.
                 unsafe { self.base.add(y * self.stride + x).write_volatile(0) };
@@ -110,12 +105,19 @@ impl Console {
         }
     }
 
+    /// Moves to the next row, wrapping to the top at the bottom of the screen.
+    /// The log does not scroll: reading video memory back is very slow on real
+    /// hardware (about a second per line at 1920x1080). The row after the
+    /// newest line is blank, which marks where the log currently ends.
     fn newline(&mut self) {
         self.column = 0;
-        if (self.row + 2) * HEIGHT > self.height {
-            self.scroll();
-        } else {
-            self.row += 1;
+        self.row += 1;
+        if (self.row + 1) * HEIGHT > self.height {
+            self.row = 0;
+        }
+        self.clear_row(self.row);
+        if (self.row + 2) * HEIGHT <= self.height {
+            self.clear_row(self.row + 1);
         }
     }
 

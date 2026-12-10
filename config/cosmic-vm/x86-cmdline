@@ -1,1 +1,1 @@
-hatos.target=cosmic-probe.target hatos.virtio-gpu-probe=1
+hatos.target=cosmic-probe.target hatos.virtio-gpu-probe=1 hatos.firmware-display=1

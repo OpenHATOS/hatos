@@ -15,7 +15,7 @@ use core::{
 };
 use kernel_core::abi::{errno, open_flags};
 
-use super::{user::user_buffer, virtio_gpu};
+use super::{display, user::user_buffer};
 
 pub(super) const CARD_RDEV: u64 = 226 << 8;
 const CRTC: u32 = 1;
@@ -33,8 +33,14 @@ static ACTIVE_FB: AtomicU32 = AtomicU32::new(0);
 static FLIP_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 const FLIP_EVENT_BYTES: usize = 32;
 const BUFFER_OFFSET: u64 = 4096;
-const PITCH: usize = virtio_gpu::WIDTH * 4;
-const MAX_BUFFER_HEIGHT: usize = 1024;
+/// Tallest dumb buffer: the display height, or 1024 rows on a smaller display.
+fn max_buffer_height() -> usize {
+    display::height().max(1024)
+}
+
+fn row_bytes() -> usize {
+    display::width() * 4
+}
 const PAGE_BYTES: usize = 4096;
 static NEXT_BUFFER_INODE: AtomicU64 = AtomicU64::new(1);
 
@@ -47,7 +53,7 @@ pub(super) struct Buffer {
 
 impl Buffer {
     fn new(height: usize) -> Result<Rc<Self>, i64> {
-        let size = (PITCH * height).next_multiple_of(PAGE_BYTES);
+        let size = (row_bytes() * height).next_multiple_of(PAGE_BYTES);
         let layout = Layout::from_size_align(size, PAGE_BYTES).map_err(|_| -errno::EINVAL)?;
         let inode = NEXT_BUFFER_INODE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -199,9 +205,9 @@ impl Card {
     fn create(&mut self, address: u64) -> Result<(), i64> {
         self.check_write()?;
         let mut args = read::<32>(address)?;
-        let width = u32::try_from(virtio_gpu::WIDTH).unwrap();
+        let width = u32::try_from(display::width()).unwrap();
         let height = u32_at(&args, 0) as usize;
-        if !(virtio_gpu::HEIGHT..=MAX_BUFFER_HEIGHT).contains(&height)
+        if !(display::height()..=max_buffer_height()).contains(&height)
             || [4, 8, 12].map(|offset| u32_at(&args, offset)) != [width, 32, 0]
         {
             return Err(-errno::EINVAL);
@@ -262,9 +268,9 @@ impl Card {
     ) -> Result<(), i64> {
         self.check_write()?;
         let buffer = self.export(handle)?;
-        if width as usize != virtio_gpu::WIDTH
-            || pitch as usize != PITCH
-            || !(virtio_gpu::HEIGHT..=buffer.height).contains(&(height as usize))
+        if width as usize != display::width()
+            || pitch as usize != row_bytes()
+            || !(display::height()..=buffer.height).contains(&(height as usize))
         {
             return Err(-errno::EINVAL);
         }
@@ -293,7 +299,7 @@ impl Card {
         }
         let args = read::<104>(address)?;
         if [8, 12, 16, 32].map(|offset| u32_at(&args, offset)) == [0, CRTC, 0, 0] {
-            virtio_gpu::disable_scanout().ok_or(-errno::EIO)?;
+            display::disable_scanout().ok_or(-errno::EIO)?;
             ACTIVE_FB.store(0, Ordering::Relaxed);
             return Ok(());
         }
@@ -305,7 +311,7 @@ impl Card {
         {
             return Err(-errno::EINVAL);
         }
-        virtio_gpu::display_buffer(buffer).ok_or(-errno::EIO)?;
+        display::display_buffer(buffer).ok_or(-errno::EIO)?;
         ACTIVE_FB.store(id, Ordering::Relaxed);
         Ok(())
     }
@@ -322,12 +328,12 @@ impl Card {
         if self.flip_event.is_some() {
             return Err(-errno::EBUSY);
         }
-        if !virtio_gpu::scanout_enabled() {
+        if !display::scanout_enabled() {
             return Err(-errno::EINVAL);
         }
         let id = u32_at(&args, 4);
         let buffer = self.framebuffers.get(&id).ok_or(-errno::ENOENT)?;
-        virtio_gpu::display_buffer(buffer).ok_or(-errno::EIO)?;
+        display::display_buffer(buffer).ok_or(-errno::EIO)?;
         ACTIVE_FB.store(id, Ordering::Relaxed);
         let sequence = FLIP_SEQUENCE
             .fetch_add(1, Ordering::Relaxed)
@@ -414,15 +420,53 @@ fn fields(bytes: &mut [u8], values: &[u32]) {
 }
 
 fn mode() -> [u8; 68] {
+    let (width, height) = (display::width() as u32, display::height() as u32);
+    // The display has one fixed mode. Blanking follows the 640x480 VGA timing,
+    // which gives that mode its standard 800x525 total.
+    let (total_width, total_height) = (width + 160, height + 45);
     let mut mode = [0; 68];
-    fields(&mut mode, &[25_175]);
-    let timings = [640_u16, 656, 752, 800, 0, 480, 490, 492, 525, 0];
+    fields(&mut mode, &[total_width * total_height * 60 / 1000]);
+    let timings = [
+        width,
+        width + 16,
+        width + 112,
+        total_width,
+        0,
+        height,
+        height + 10,
+        height + 12,
+        total_height,
+        0,
+    ];
     for (field, timing) in mode[4..24].as_chunks_mut::<2>().0.iter_mut().zip(timings) {
-        field.copy_from_slice(&timing.to_le_bytes());
+        field.copy_from_slice(&(timing as u16).to_le_bytes());
     }
     // Negative H/V sync, driver-provided preferred mode.
     fields(&mut mode[24..], &[60, 0xa, 0x48]);
-    mode[36..43].copy_from_slice(b"640x480");
+    let mut name = [0u8; 32];
+    let mut at = 0;
+    for (value, separator) in [(width, Some(b'x')), (height, None)] {
+        let mut digits = [0u8; 10];
+        let mut count = 0;
+        let mut rest = value;
+        loop {
+            digits[count] = b'0' + (rest % 10) as u8;
+            count += 1;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        for &digit in digits[..count].iter().rev() {
+            name[at] = digit;
+            at += 1;
+        }
+        if let Some(separator) = separator {
+            name[at] = separator;
+            at += 1;
+        }
+    }
+    mode[36..68].copy_from_slice(&name);
     mode
 }
 
@@ -445,8 +489,8 @@ fn resources(card: &Card, address: u64) -> Result<(), i64> {
         }
         write(u64_at(&args, 0), &ids[..card.framebuffers.len() * 4])?;
     }
-    let width = u32::try_from(virtio_gpu::WIDTH).unwrap();
-    let height = u32::try_from(virtio_gpu::HEIGHT).unwrap();
+    let width = u32::try_from(display::width()).unwrap();
+    let height = u32::try_from(display::height()).unwrap();
     fields(
         &mut args[32..],
         &[
@@ -468,7 +512,7 @@ fn connector(address: u64) -> Result<(), i64> {
     if u32_at(&args, 48) != CONNECTOR {
         return Err(-errno::ENOENT);
     }
-    let connected = virtio_gpu::connected().ok_or(-errno::EIO)?;
+    let connected = display::connected().ok_or(-errno::EIO)?;
     if connected && u32_at(&args, 32) != 0 {
         write(u64_at(&args, 8), &mode())?;
     }
@@ -542,7 +586,7 @@ fn plane(address: u64) -> Result<(), i64> {
         write(u64_at(&args, 24), &formats)?;
     }
     let framebuffer = ACTIVE_FB.load(Ordering::Relaxed);
-    let crtc = if virtio_gpu::scanout_enabled() {
+    let crtc = if display::scanout_enabled() {
         CRTC
     } else {
         0
@@ -655,10 +699,10 @@ pub(super) fn ioctl(card: &mut Card, request: u32, address: u64) -> Result<(), i
                     0,
                     0,
                     0,
-                    u32::from(virtio_gpu::scanout_enabled()),
+                    u32::from(display::scanout_enabled()),
                 ],
             );
-            args[36..].copy_from_slice(&if virtio_gpu::scanout_enabled() {
+            args[36..].copy_from_slice(&if display::scanout_enabled() {
                 mode()
             } else {
                 [0; 68]

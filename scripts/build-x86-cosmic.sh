@@ -41,8 +41,15 @@ cp "$out/session-target/x86_64-unknown-linux-musl/release/hatos-cosmic-session-s
 ) 9>"$shared/build.lock"
 export CARGO_TARGET_DIR=$out/kernel-target
 export HATOS_INITRAMFS_CPIO=$stage/root.cpio
+features=x86-cosmic-memory
+if [[ ${HATOS_X86_HARDWARE:-0} == 1 ]]; then
+    # Physical machines: USB input, the firmware framebuffer as the display,
+    # and the on-screen kernel log.
+    features+=,x86-hardware
+    image=${image%.efi}-hardware.efi
+fi
 cargo build --locked --manifest-path kernel/Cargo.toml --release --target x86_64-unknown-uefi \
-    -p hatos-kernel --features x86-cosmic-memory --bin hatos-kernel-x86
+    -p hatos-kernel --features "$features" --bin hatos-kernel-x86
 cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/hatos-kernel-x86.efi" "$stage/boot.efi"
 mv -f -- "$stage/boot.efi" "$out/$image"
 printf 'COSMIC VM image is available in %s\n' "$out/$image"

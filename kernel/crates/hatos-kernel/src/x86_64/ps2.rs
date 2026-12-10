@@ -380,16 +380,6 @@ impl Keyboard {
         if !core::mem::replace(&mut self.usb_seen, true) {
             super::serial("HATOS x86 USB keyboard: first report\r\n");
         }
-        // Bring-up diagnostic: show the first reports' bytes.
-        static SHOWN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-        if SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 6 {
-            super::serial("kbd report ");
-            for &byte in report {
-                super::serial_hex(u64::from(byte));
-                super::serial(" ");
-            }
-            super::serial("\r\n");
-        }
         let mut now = [false; 128];
         for (bit, &code) in USB_MODIFIERS.iter().enumerate() {
             now[usize::from(code)] = report[0] & (1 << bit) != 0;
