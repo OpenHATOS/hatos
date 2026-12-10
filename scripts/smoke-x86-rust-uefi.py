@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
+import wave
 
 from hatos_launch import qmp_request
 
@@ -62,6 +64,34 @@ def verify_virtio_scanout(qmp: Path, screenshot: Path) -> None:
             raise RuntimeError(f"Wrong VirtIO scanout color at x={x}. See {screenshot}")
 
 
+def verify_virtio_sound(recording):
+    # Some QEMU builds close the WAV backend without filling the RIFF
+    # and data chunk lengths. Repair only that exact PCM header.
+    raw = recording.read_bytes()
+    unfinished = struct.pack("<4sI4s4sIHHIIHH4sI",
+                             b"RIFF", 0, b"WAVE", b"fmt ", 16, 1, 2,
+                             48000, 192000, 4, 16, b"data", 0)
+    if raw.startswith(unfinished):
+        payload = raw[len(unfinished):]
+        if len(payload) % 4:
+            raise RuntimeError(f"Truncated stereo sample. See {recording}")
+        with wave.open(str(recording), "wb") as audio:
+            audio.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+            audio.writeframes(payload)
+    with wave.open(str(recording), "rb") as audio:
+        if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (2, 2, 48000):
+            raise RuntimeError(f"Unexpected VirtIO sound recording format. See {recording}")
+        frames = audio.readframes(audio.getnframes())
+    # QEMU may prepend or append silence. The guest sends 128 complete square
+    # wave cycles, each with 32 positive and 32 negative stereo frames.
+    positive = struct.pack("<hh", 4096, 4096)
+    negative = struct.pack("<hh", -4096, -4096)
+    expected = (positive * 32 + negative * 32) * 128
+    first_sample = frames.find(expected)
+    if first_sample < 0 or first_sample % 4:
+        raise RuntimeError(f"VirtIO sound recording lacks the complete test tone. See {recording}")
+
+
 def main():
     virtio_gpu = os.environ.get("HATOS_X86_SMOKE_VIRTIO_GPU") == "1"
     virtio_sound = os.environ.get("HATOS_X86_SMOKE_VIRTIO_SOUND") == "1"
@@ -97,9 +127,14 @@ def main():
             + f"file /exec-child {init.relative_to(ROOT)} 755 0 0\n"
             + "slink /init-link /init 777 0 0\n"
         )
-        if virtio_gpu:
+        if virtio_gpu or virtio_sound:
             cmdline = work / "cmdline"
-            cmdline.write_text("hatos.target=console.target hatos.virtio-gpu-probe=1\n")
+            options = ["hatos.target=console.target"]
+            if virtio_gpu:
+                options.append("hatos.virtio-gpu-probe=1")
+            if virtio_sound:
+                options.append("hatos.virtio-sound-probe=1")
+            cmdline.write_text(" ".join(options) + "\n")
             with manifest.open("a") as entries:
                 entries.write(f"file /etc/hatos/x86-cmdline {cmdline.relative_to(ROOT)} 644 0 0\n")
         run("python3", "scripts/pack-initramfs.py", manifest, archive)
@@ -136,8 +171,9 @@ def main():
         ]
         if virtio_gpu:
             args.extend(("-vga", "virtio"))
+        recording = results / "virtio-sound.wav"
         if virtio_sound:
-            args.extend(("-audiodev", "none,id=smoke-audio",
+            args.extend(("-audiodev", f"wav,id=smoke-audio,path={qemu_path(recording)},out.frequency=48000",
                          "-device", "virtio-sound-pci,audiodev=smoke-audio,streams=1"))
         # Fixed QEMU executable, no shell, and comma-escaped drive filenames.
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
@@ -171,11 +207,11 @@ def main():
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
                             if virtio_gpu:
                                 verify_virtio_scanout(qmp, results / "virtio-scanout.ppm")
-                            print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")
-                            return
+                            break
                     time.sleep(0.1)
-                details = f"See {serial}" if serial.is_file() else "QEMU did not create a serial log"
-                raise RuntimeError(f"x86 UEFI boot did not verify /init. {details}")
+                else:
+                    details = f"See {serial}" if serial.is_file() else "QEMU did not create a serial log"
+                    raise RuntimeError(f"x86 UEFI boot did not verify /init. {details}")
             finally:
                 if vm.poll() is None:
                     vm.terminate()
@@ -184,6 +220,9 @@ def main():
                     except subprocess.TimeoutExpired:
                         vm.kill()
                         vm.wait()
+        if virtio_sound:
+            verify_virtio_sound(recording)
+        print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")
 
 
 if __name__ == "__main__":

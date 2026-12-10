@@ -315,8 +315,13 @@ VirtIO sound PCI transport, reads its stream count, and queries PCM stream 0
 through the control queue during boot. QEMU reports a playback stream with one
 or two channels. When the stream supports 48 kHz stereo signed 16-bit PCM,
 the probe sets those parameters, prepares the stream, and releases it. Verify
-that sequence with `HATOS_X86_SMOKE_VIRTIO_SOUND=1 just smoke-x86-rust-uefi`. Guest sample
-transfer and playback are tracked in [#376](https://github.com/OpenHATOS/hatos/issues/376).
+that sequence and PCM transmission with
+`HATOS_X86_SMOKE_VIRTIO_SOUND=1 just smoke-x86-rust-uefi`. The smoke test
+sets `hatos.virtio-sound-probe=1`, which sends eight periods of a 750 Hz
+test tone followed by two periods of silence to drain the host audio buffer.
+It validates the stereo samples in the host-side
+`virtio-sound.wav` recording after QEMU exits. The guest audio interface
+and COSMIC Player playback are tracked in [#376](https://github.com/OpenHATOS/hatos/issues/376).
 The image uses a solid background when the Alpine payload omits the default
 wallpaper.
 The panel loads the packaged Wayland server library at runtime. The VM

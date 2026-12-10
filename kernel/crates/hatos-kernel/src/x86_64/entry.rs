@@ -199,7 +199,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
 
     let transport = pci::find_virtio_gpu();
     let sound = pci::find_virtio_sound();
-    let (program, probe_gpu) = load_init(framebuffer);
+    let (program, probe_gpu, probe_sound) = load_init(framebuffer);
     serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
     // EFI image. The identity page directories cover the range below userspace with 2 MiB
@@ -247,7 +247,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
             serial("\r\n");
             if let Some((common, notify)) = sound_control.filter(|_| streams != 0) {
                 function.enable_memory_dma();
-                virtio_sound::report_pcm(transport, common, notify);
+                virtio_sound::report_pcm(transport, common, notify, probe_sound);
             }
         }
 
@@ -268,7 +268,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     user::enter(program)
 }
 
-fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool) {
+fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool) {
     let (root, entries) = kernel_core::cpio::prepare_embedded_boot_archive(INITRAMFS)
         .unwrap_or_else(|_| fail("invalid executable initramfs"));
     let init = root
@@ -287,12 +287,15 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool) {
     serial_hex(entries as u64);
     serial("\r\n");
     let program = user::load(&elf);
-    let probe = fs::boot_cmdline(&root).is_ok_and(|line| {
-        line.split(u8::is_ascii_whitespace)
-            .any(|arg| arg == b"hatos.virtio-gpu-probe=1")
+    let (probe_gpu, probe_sound) = fs::boot_cmdline(&root).map_or((false, false), |line| {
+        let mut args = line.split(u8::is_ascii_whitespace);
+        (
+            args.clone().any(|arg| arg == b"hatos.virtio-gpu-probe=1"),
+            args.any(|arg| arg == b"hatos.virtio-sound-probe=1"),
+        )
     });
     fs::init(root, framebuffer);
-    (program, probe)
+    (program, probe_gpu, probe_sound)
 }
 
 unsafe fn outb(port: u16, value: u8) {

@@ -87,12 +87,16 @@ fn configure(registers: &Registers) -> Option<u64> {
             registers.notify,
             registers.notify_length,
             registers.notify_multiplier,
-            [
-                addr_of_mut!((*queue).descriptors) as u64,
-                addr_of_mut!((*queue).available) as u64,
-                addr_of_mut!((*queue).used) as u64,
-            ],
+            [(
+                0,
+                [
+                    addr_of_mut!((*queue).descriptors) as u64,
+                    addr_of_mut!((*queue).available) as u64,
+                    addr_of_mut!((*queue).used) as u64,
+                ],
+            )],
         )
+        .map(|[doorbell]| doorbell)
     }
 }
 

@@ -88,13 +88,13 @@ pub(super) fn wait(mut ready: impl FnMut() -> bool) -> bool {
     false
 }
 
-pub(super) unsafe fn configure(
+pub(super) unsafe fn configure<const N: usize>(
     common: u64,
     notify: u64,
     notify_length: u32,
     notify_multiplier: u32,
-    rings: [u64; 3],
-) -> Option<u64> {
+    queues: [(u16, [u64; 3]); N],
+) -> Option<[u64; N]> {
     let base = common;
     let status = (base + 20) as *mut u8;
     let get16 = |offset| {
@@ -135,20 +135,24 @@ pub(super) unsafe fn configure(
         if read_volatile(status) & 8 == 0 {
             return None;
         }
-        put16(22, 0);
-        if get16(24) < QUEUE_SIZE {
-            return None;
+        let mut doorbells = [0; N];
+        for ((index, rings), doorbell) in queues.into_iter().zip(&mut doorbells) {
+            put16(22, index);
+            if get16(24) < QUEUE_SIZE {
+                return None;
+            }
+            let offset = u32::from(get16(30)).checked_mul(notify_multiplier)?;
+            if !offset.is_multiple_of(2) || offset.checked_add(2)? > notify_length {
+                return None;
+            }
+            put16(24, QUEUE_SIZE);
+            for (offset, address) in [32, 40, 48].into_iter().zip(rings) {
+                dma_address(offset, address);
+            }
+            put16(28, 1);
+            *doorbell = notify + u64::from(offset);
         }
-        let offset = u32::from(get16(30)).checked_mul(notify_multiplier)?;
-        if !offset.is_multiple_of(2) || offset.checked_add(2)? > notify_length {
-            return None;
-        }
-        put16(24, QUEUE_SIZE);
-        for (offset, address) in [32, 40, 48].into_iter().zip(rings) {
-            dma_address(offset, address);
-        }
-        put16(28, 1);
         write_volatile(status, 15);
-        Some(notify + u64::from(offset))
+        Some(doorbells)
     }
 }
