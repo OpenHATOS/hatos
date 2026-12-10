@@ -427,6 +427,15 @@ before it opened a Wayland window. See the
 for the opt-in disk recipe. Tuido commands that need a Unix socket on ext4
 remain unverified.
 
+Run `just smoke-rack-x86-native` for the native CLI persistence smoke. It
+builds a minimal x86-64 guest, signs two catalog revisions with a temporary
+key, and checks install, upgrade, execution, removal, and rollback through
+the shipped CLI. It verifies installed payloads, then stops QEMU and boots
+the same disposable ext4 disk to check the selected application and retained
+user data. It saves both serial logs under `build/rack-x86-native/`.
+Run `just smoke-rack-x86 --accel tcg` for the Linux fallback's graphical
+launcher and data schema rollback smoke.
+
 Run `cargo test --locked -p hatos-rack` for the signed fixture tests and
 the CLI integration test. The integration test runs the shipped `rack`
 binary through catalog browsing, verified install, stale-plan rejection,

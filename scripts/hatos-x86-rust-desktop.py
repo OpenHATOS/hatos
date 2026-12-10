@@ -32,7 +32,8 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False, data_disk=
     name = "HATOS COSMIC VM" if cosmic else "HATOS Desktop"
     esp = scratch / "esp.raw"
     with esp.open("xb") as image:
-        image.truncate(((kernel.stat().st_size + MIB - 1) // MIB + 16) * MIB)
+        image_mib = (kernel.stat().st_size + MIB - 1) // MIB
+        image.truncate(max(64, image_mib + 16) * MIB)
     subprocess.run(["mkfs.fat", "-F", "32", esp], check=True)
     subprocess.run(["mmd", "-i", esp, "::/EFI", "::/EFI/BOOT"], check=True)
     subprocess.run(["mcopy", "-i", esp, kernel, "::/EFI/BOOT/BOOTX64.EFI"], check=True)
