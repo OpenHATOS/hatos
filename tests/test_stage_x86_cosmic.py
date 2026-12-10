@@ -1,0 +1,73 @@
+"""Check the COSMIC image manifest with a minimal Alpine payload."""
+import importlib.util
+from io import StringIO
+from pathlib import Path
+from shutil import copytree
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "stage_x86_cosmic", ROOT / "scripts/stage-x86-cosmic.py",
+)
+STAGER = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(STAGER)
+
+
+class CosmicManifestTests(unittest.TestCase):
+    def test_desktop_resources_and_opt_in_editor_proof(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            config = root / "config/cosmic-vm"
+            copytree(ROOT / "config/cosmic-vm", config)
+            stage = root / "build/x86-cosmic/stage.test"
+            stage.mkdir(mode=0o700, parents=True)
+            base = root / "build/x86-linux/stage/guest.list"
+            base.parent.mkdir(parents=True)
+            base.touch()
+            (stage / "init").touch()
+            (stage / "verify-editor").touch()
+            alpine = root / "alpine"
+            for line in (config / "alpine-files.list").read_text().splitlines():
+                if line and not line.startswith("#"):
+                    _, relative, _ = line.split()
+                    path = alpine / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+            (alpine / "usr/bin/cosmic-panel-button").symlink_to("/usr/bin/cosmic-applets")
+            files = {
+                "usr/share/cosmic/theme/v1/name": "example",
+                "usr/share/icons/example/index.theme": "[Icon Theme]\n",
+                "usr/share/applications/com.system76.CosmicSettings.desktop":
+                    "[Desktop Entry]\nExec=cosmic-settings display\n",
+                "usr/share/applications/com.system76.CosmicMissing.desktop":
+                    "[Desktop Entry]\nExec=cosmic-missing\n",
+                "usr/share/dbus-1/system.conf": "<user>messagebus</user>",
+            }
+            for relative, contents in files.items():
+                path = alpine / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(contents)
+
+            for proof in (False, True):
+                with self.subTest(proof=proof):
+                    args = ["stage-x86-cosmic.py", str(alpine), str(stage)]
+                    if proof:
+                        args.append("--editor-proof")
+                    with (
+                        patch.object(STAGER, "ROOT", root),
+                        patch("sys.argv", args),
+                        patch("sys.stdin", StringIO("test fixture password\n")),
+                    ):
+                        STAGER.main()
+                    entries = {
+                        line.split()[1] for line in (stage / "guest.list").read_text().splitlines()
+                    }
+                    self.assertIn("/usr/share/cosmic/theme/v1/name", entries)
+                    self.assertIn("/usr/share/icons/example/index.theme", entries)
+                    self.assertIn("/usr/bin/cosmic-panel-button", entries)
+                    self.assertIn("/usr/share/applications/com.system76.CosmicSettings.desktop", entries)
+                    self.assertNotIn("/usr/share/applications/com.system76.CosmicMissing.desktop", entries)
+                    self.assertEqual("/usr/bin/hatos-verify-cosmic-editor" in entries, proof)

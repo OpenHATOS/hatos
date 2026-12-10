@@ -2962,21 +2962,30 @@ fn uevent_bind(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
     super::fs::uevent_bind(fd, [pid, groups], u32::try_from(current_pid()).unwrap_or(0))
 }
 
-fn uevent_name(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
-    let [pid, groups] = super::fs::uevent_address(fd).ok_or(-errno::ENOTSOCK)?;
+fn socket_name(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
+    // A full pathname may require an extra byte for its trailing NUL.
+    let mut name = [0_u8; UNIX_ADDRESS_BYTES + 1];
+    let actual = if let Some([pid, groups]) = super::fs::uevent_address(fd) {
+        name[..4].copy_from_slice(&16_u32.to_ne_bytes());
+        name[4..8].copy_from_slice(&pid.to_ne_bytes());
+        name[8..12].copy_from_slice(&groups.to_ne_bytes());
+        12
+    } else {
+        super::fs::unix_socket_name(fd, &mut name)?
+    };
     let amount = user_buffer(length, 4, true)
         .ok_or(-errno::EFAULT)?
         .cast::<[u8; 4]>();
-    let words = [16_u32, pid, groups];
+    let actual = u32::try_from(actual).map_err(|_| -errno::EOVERFLOW)?;
     // SAFETY: The checked socklen_t may be unaligned.
-    let count = u32::from_ne_bytes(unsafe { amount.read() }).min(12) as usize;
+    let count = u32::from_ne_bytes(unsafe { amount.read() }).min(actual) as usize;
     if count != 0 {
         let output = user_buffer(address, count, true).ok_or(-errno::EFAULT)?;
-        // SAFETY: The initialized sockaddr and checked guest destination cover count bytes.
-        unsafe { copy_nonoverlapping(words.as_ptr().cast::<u8>(), output, count) };
+        // SAFETY: Both ranges cover the copied prefix of the socket address.
+        unsafe { copy_nonoverlapping(name.as_ptr(), output, count) };
     }
-    // SAFETY: The socklen_t was validated before copying.
-    unsafe { amount.write(12_u32.to_ne_bytes()) };
+    // SAFETY: The socklen_t was validated before copying the address.
+    unsafe { amount.write(actual.to_ne_bytes()) };
     Ok(0)
 }
 
@@ -3003,7 +3012,7 @@ fn unix_socket_call(number: u64, args: &[u64; 6]) -> i64 {
         49 if super::fs::uevent_address(fd).is_some() => {
             uevent_bind(fd, address, length).unwrap_or_else(|error| error)
         }
-        51 => uevent_name(fd, address, length).unwrap_or_else(|error| error),
+        51 => socket_name(fd, address, length).unwrap_or_else(|error| error),
         54 => uevent_option(args).unwrap_or_else(|error| error),
         49 => {
             unix_path(address, length).map_or_else(|error| error, |path| super::fs::bind(fd, &path))
@@ -3381,6 +3390,9 @@ fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
     match command {
         1 | 10 => return Ok(i64::from(wake_futex(address, value, bitset))),
         0 | 9 => {}
+        // musl probes FUTEX_LOCK_PI before enabling priority inheritance.
+        // Report the unsupported capability so callers can use ordinary mutexes.
+        6 => return Err(-errno::EOPNOTSUPP),
         _ => return Err(-errno::ENOSYS),
     }
     // SAFETY: The dispatcher exclusively owns the active wait record.

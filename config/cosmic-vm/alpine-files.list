@@ -15,7 +15,9 @@
 /usr/bin/cosmic-panel usr/bin/cosmic-panel 755
 /usr/bin/cosmic-randr usr/bin/cosmic-randr 755
 /usr/bin/cosmic-session usr/bin/cosmic-session 755
+/usr/bin/cosmic-settings usr/bin/cosmic-settings 755
 /usr/bin/cosmic-settings-daemon usr/bin/cosmic-settings-daemon 755
+/usr/bin/cosmic-workspaces usr/bin/cosmic-workspaces 755
 /usr/bin/dbus-daemon usr/bin/dbus-daemon 755
 /usr/bin/dbus-run-session usr/bin/dbus-run-session 755
 /usr/bin/dbus-send usr/bin/dbus-send 755

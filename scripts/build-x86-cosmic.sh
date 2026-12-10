@@ -11,14 +11,20 @@ exec 8>"$out/build.lock"
 flock 8
 stage=$(mktemp -d "$out/stage.XXXXXX")
 trap 'rm -r -- "$stage"' EXIT
-for binary in init verify-editor; do
+binaries=(init)
+proof_args=()
+if [[ ${HATOS_COSMIC_EDITOR_PROOF:-0} == 1 ]]; then
+    binaries+=(verify-editor)
+    proof_args+=(--editor-proof)
+fi
+for binary in "${binaries[@]}"; do
     rustc --edition 2024 --target x86_64-unknown-linux-musl -C panic=abort -C opt-level=2 \
         "$config/$binary.rs" -o "$stage/$binary"
 done
 (
     flock 9
     bash scripts/stage-x86-guest.sh
-    python3 scripts/stage-x86-cosmic.py "$alpine" "$stage"
+    python3 scripts/stage-x86-cosmic.py "$alpine" "$stage" "${proof_args[@]}"
     python3 scripts/pack-initramfs.py "$stage/guest.list" "$stage/root.cpio"
 ) 9>"$shared/build.lock"
 export CARGO_TARGET_DIR=$out/kernel-target

@@ -17,6 +17,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("alpine", type=Path)
     parser.add_argument("stage", type=Path)
+    parser.add_argument("--editor-proof", action="store_true")
     args = parser.parse_args()
     alpine = args.alpine.resolve(strict=True)
     stage = args.stage.resolve(strict=True)
@@ -68,6 +69,7 @@ def main():
     for tree in (
         "/usr/share/X11/xkb", "/usr/share/xkeyboard-config-2",
         "/usr/share/fonts", "/etc/fonts", "/usr/share/libinput",
+        "/usr/share/cosmic", "/usr/share/icons",
     ):
         root = alpine / tree.lstrip("/")
         items = [root] if root.is_symlink() else [root, *sorted(root.rglob("*"))]
@@ -87,9 +89,24 @@ def main():
         "/bin/sh": "/bin/busybox",
         "/usr/bin/env": "/bin/busybox",
         "/lib/libc.musl-x86_64.so.1": "/lib/ld-musl-x86_64.so.1",
-        "/usr/bin/cosmic-applet-time": "/usr/bin/cosmic-applets",
     }.items():
         symlink(path, target)
+
+    applets = alpine / "usr/bin"
+    for entry in sorted(applets.glob("cosmic-*")):
+        if entry.is_symlink() and os.readlink(entry) == "/usr/bin/cosmic-applets":
+            symlink(f"/usr/bin/{entry.name}", "/usr/bin/cosmic-applets")
+
+    applications = alpine / "usr/share/applications"
+    for entry in sorted(applications.glob("com.system76.Cosmic*.desktop")):
+        source = payload_file(entry)
+        command = next(
+            (line.removeprefix("Exec=").split() for line in source.read_text().splitlines()
+             if line.startswith("Exec=")),
+            [],
+        )
+        if command and f"/usr/bin/{command[0]}" in entries:
+            file(f"/usr/share/applications/{entry.name}", source)
 
     for path, name in {
         "/etc/hatos/units/cosmic-probe.target": "cosmic-probe.target",
@@ -108,7 +125,8 @@ def main():
     }.items():
         file(path, config / name, "755")
     file("/bin/hatos-cosmic-probe", stage / "init", "755")
-    file("/usr/bin/hatos-verify-cosmic-editor", stage / "verify-editor", "755")
+    if args.editor_proof:
+        file("/usr/bin/hatos-verify-cosmic-editor", stage / "verify-editor", "755")
 
     if sys.stdin.isatty():
         password = getpass("Password for the disposable COSMIC guest: ")

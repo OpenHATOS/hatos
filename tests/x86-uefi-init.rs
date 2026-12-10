@@ -1434,6 +1434,24 @@ extern "C" fn connect_probe(argument: *mut u8) -> i32 {
     }
 }
 
+fn test_unix_socket_name(fd: i64, expected: &[u8]) -> bool {
+    let mut address = [0_u8; 110];
+    let mut length = 1_u32;
+    // SAFETY: The writable buffer exceeds both requested address capacities.
+    unsafe {
+        if syscall(51, fd, address.as_mut_ptr(), &raw mut length) != 0
+            || length as usize != expected.len()
+            || address[0] != 1
+        {
+            return false;
+        }
+        length = address.len().try_into().unwrap();
+        syscall(51, fd, address.as_mut_ptr(), &raw mut length) == 0
+            && length as usize == expected.len()
+            && address[..expected.len()] == *expected
+    }
+}
+
 fn test_unix_listener() -> bool {
     let mut address = [0_u8; 110];
     address[0] = 1;
@@ -1456,6 +1474,7 @@ fn test_unix_listener() -> bool {
             || client < 0
             || queued < 0
             || syscall(49, listener, address.as_ptr(), len) != 0
+            || !test_unix_socket_name(listener, &address[..len])
             || syscall(50, listener, 1_i32) != 0
             || syscall(43, listener, 0_u64, 0_u64) != -1
             || *__errno_location() != 11
@@ -1490,6 +1509,8 @@ fn test_unix_listener() -> bool {
             0x80800_u64,
         );
         server >= 0
+            && test_unix_socket_name(server, &address[..len])
+            && test_unix_socket_name(client, &[1, 0])
             && peer_len == 2
             && peer[0] == 1
             && syscall(
@@ -1636,6 +1657,16 @@ extern "C" fn thread_proof(argument: *mut u8) -> *mut u8 {
 }
 
 fn test_threads() -> bool {
+    let mut mutex = 0_u32;
+    // SAFETY: The aligned futex word lives through the capability probe.
+    unsafe {
+        if syscall(202, &raw mut mutex, 6_u64, 0_u64, 0_u64, 0_u64, 0_u64) != -1
+            || *__errno_location() != 95
+            || mutex != 0
+        {
+            return false;
+        }
+    }
     let mut pipe = [-1_i32; 2];
     let mut mask = 0_u64;
     let mut thread = 0_usize;

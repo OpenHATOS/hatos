@@ -7,6 +7,7 @@
 use super::inotify;
 use alloc::{
     collections::{BTreeMap, VecDeque},
+    rc::Rc,
     string::String,
     vec::Vec,
 };
@@ -172,6 +173,7 @@ enum File {
         shutdown: u8,
         peer: Option<u64>,
         peer_cred: Option<UCred>,
+        local_name: Option<Rc<str>>,
         rights: VecDeque<RightsMessage>,
         incoming: VecDeque<u8>,
         flags: u32,
@@ -179,6 +181,7 @@ enum File {
     Datagram(DatagramSocket),
     Listener {
         bound: Option<(FsId, u64)>,
+        local_name: Option<Rc<str>>,
         listener_cred: Option<UCred>,
         backlog: Option<usize>,
         pending: VecDeque<u64>,
@@ -1013,7 +1016,12 @@ impl Namespace {
         volume.set_created_owner(inode, cred.fsuid, cred.fsgid);
         volume.retain(inode);
         match self.file_mut(fd)? {
-            File::Listener { bound, .. } => *bound = Some((filesystem, inode)),
+            File::Listener {
+                bound, local_name, ..
+            } => {
+                *bound = Some((filesystem, inode));
+                *local_name = Some(Rc::from(path));
+            }
             File::Datagram(socket) => socket.bound = Some((filesystem, inode, path.into())),
             _ => return Err(-errno::ENOTSOCK),
         }
@@ -1045,17 +1053,20 @@ impl Namespace {
         };
         let pending_id = self.next_file;
         let client_id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
-        let (pending, limit, server_cred) = self
+        let (pending, limit, server_cred, server_name) = self
             .files
             .values_mut()
             .find_map(|file| match file {
                 File::Listener {
                     bound: Some(bound),
+                    local_name,
                     backlog: Some(limit),
                     listener_cred: Some(credentials),
                     pending,
                     ..
-                } if *bound == (filesystem, inode) => Some((pending, *limit, *credentials)),
+                } if *bound == (filesystem, inode) => {
+                    Some((pending, *limit, *credentials, local_name.clone()))
+                }
                 _ => None,
             })
             .ok_or(-errno::ECONNREFUSED)?;
@@ -1070,6 +1081,7 @@ impl Namespace {
                 shutdown: 0,
                 peer: Some(client_id),
                 peer_cred: Some(credentials),
+                local_name: server_name,
                 rights: VecDeque::new(),
                 incoming: VecDeque::new(),
                 flags: open_flags::O_RDWR,
@@ -1081,6 +1093,7 @@ impl Namespace {
                 shutdown: 0,
                 peer: Some(pending_id),
                 peer_cred: Some(server_cred),
+                local_name: None,
                 rights: VecDeque::new(),
                 incoming: VecDeque::new(),
                 flags: flags | open_flags::O_RDWR,
@@ -2751,6 +2764,7 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
         }),
         sock::SOCK_STREAM => File::Listener {
             bound: None,
+            local_name: None,
             listener_cred: None,
             backlog: None,
             pending: VecDeque::new(),
@@ -2845,6 +2859,27 @@ pub(super) fn listen(fd: u64, backlog: i32, credentials: UCred) -> i64 {
         Ok(())
     })
     .map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn unix_socket_name(fd: u64, output: &mut [u8; 111]) -> Result<usize, i64> {
+    with_root(|ns| {
+        let path = match ns.file(fd)? {
+            File::Listener { local_name, .. }
+            | File::Stream {
+                local_name,
+                peer_cred: Some(_),
+                ..
+            } => local_name.as_deref(),
+            File::Datagram(socket) => socket.bound.as_ref().map(|(_, _, path)| path.as_str()),
+            _ => return Err(-errno::ENOTSOCK),
+        };
+        output[..2].copy_from_slice(&1_u16.to_ne_bytes());
+        let Some(path) = path else { return Ok(2) };
+        let end = 2 + path.len();
+        output[2..end].copy_from_slice(path.as_bytes());
+        output[end] = 0;
+        Ok(end + 1)
+    })
 }
 
 pub(super) fn socket_error(fd: u64) -> Result<i32, i64> {
@@ -3097,6 +3132,7 @@ fn stream_pair(
                     shutdown: 0,
                     peer: Some(peer),
                     peer_cred,
+                    local_name: None,
                     rights: VecDeque::new(),
                     incoming: VecDeque::new(),
                     flags: flags | access,

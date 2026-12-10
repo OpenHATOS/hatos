@@ -273,7 +273,11 @@ just run-x86-cosmic
 ```
 
 Log into the console window as `cosmic` with the password supplied at
-build time. The authenticated session opens an empty
+build time. The normal image starts the COSMIC session and uses the
+packaged theme defaults, icons, and desktop entries. To reproduce the editor
+test, rebuild with `HATOS_COSMIC_EDITOR_PROOF=1` alongside
+`HATOS_COSMIC_ROOT`, then launch the rebuilt image. In that test image,
+the authenticated session opens an empty
 `/home/cosmic/hatos-cosmic-proof.txt` in COSMIC Text Editor. Enter the text
 `Saved with COSMIC Text Editor on HATOS.`, press Enter, and save with
 Ctrl+S. The verifier reads the file as the logged-in user and reports an
@@ -286,9 +290,12 @@ The desktop kernel profile reserves 64 process slots and allows up to 256
 queued tasks for the compositor, desktop services, and their worker threads.
 Guest changes are stored in RAM for this test. Read-only shared file
 mappings used by fonts and keyboard layouts return snapshots of RAM files.
-XWayland is unavailable. The panel and some desktop services may fail
-during initialization. Keep the COSMIC VM separate
-from physical hardware and the ordinary HATOS boot targets.
+Unix sockets report their local address to D-Bus for descriptor-passing
+negotiation. Priority-inheritance futex locking reports an unsupported
+operation so musl callers can fall back to ordinary mutexes. XWayland is
+unavailable. The panel and some desktop services may fail during
+initialization. Keep the COSMIC VM separate from physical hardware and the
+ordinary HATOS boot targets.
 
 
 ## Linux fallback inputs and generated outputs
