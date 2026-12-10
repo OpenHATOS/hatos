@@ -420,7 +420,9 @@ A separate native QEMU probe used a journaled VirtIO ext4 image to persist
 a signed Tuido installation and its configuration across a VM stop and
 reboot. After rollback, `rack --plan gc` listed an interrupted staging
 tree and `rack gc` removed it. The retained Tuido installation still passed
-verification. See the
+verification. The packaged RustyWX also installed and verified after reboot
+on native ext4. The stock session launched it and recorded an abort
+before it opened a Wayland window. See the
 [native x86 build guide](kernel-build.md#experimental-x86-64-rust-kernel)
 for the opt-in disk recipe. Tuido commands that need a Unix socket on ext4
 remain unverified.
