@@ -60,6 +60,10 @@ executable path when dispatching it. CLI commands keep the caller’s working
 directory. The Wayland launcher uses the payload root. V1 entry points carry no interpreter, shell command or extra
 arguments.
 
+An app that needs shared libraries can supply a static entry point that
+starts its private runtime from the payload. The package must include that
+runtime's complete library set and any app-specific trust material it needs.
+
 ### Manifest example
 
 This example shows the shape of the manifest. Its sample length and digest
@@ -398,14 +402,12 @@ fixture with keyboard input. The compositor logged the package digest and
 process ID and focused the Wayland surface. The captured frame showed the
 fixture's Console prompt.
 
-A disposable RustyWX compatibility probe also rendered its radar interface
-after a normal launcher selection in the x86-64 Linux QEMU guest. The probe
-used a static entry point that started the GNU RustyWX binary with private
-Wayland, XKB, and libc libraries. Without a private CA bundle, RustyWX
-panicked while initializing its HTTP clients. With the bundle, the compositor
-focused the RustyWX surface and the captured frame showed its radar controls.
-This was an experimental package. The standard RustyWX static build still
-requires a Wayland backend that works with static linking, and a distributable
-build still needs a defined CA trust source.
+RustyWX's Fedora-built package passed signed import, installed-file
+verification, and normal launcher selection in the x86-64 Linux QEMU guest.
+The package uses a static entry point to start RustyWX with private Wayland,
+XKB, and libc libraries and software rendering. It carries a CA bundle for
+HTTPS initialization. The compositor focused the RustyWX window and the
+captured frame showed the radar controls. The manual Ubuntu packaging
+workflow still needs a run with a published HATOS builder revision.
 
 Native Rust-kernel verification and generation pruning remain in development.
