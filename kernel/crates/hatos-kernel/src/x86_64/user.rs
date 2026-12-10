@@ -4179,6 +4179,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     let frame = unsafe { &mut *frame };
     // SAFETY: This syscall has entered, so it no longer has a pending restart.
     unsafe { READINESS_RESTART = false };
+    super::fs::poll_periodic();
     let mut result = dispatch(frame, number);
     loop {
         let control = pending_control_signal();

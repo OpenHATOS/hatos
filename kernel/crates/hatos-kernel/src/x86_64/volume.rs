@@ -87,6 +87,13 @@ impl Volume {
         }
     }
 
+    pub(super) fn sync_if_due(&mut self) -> Result<(), i64> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            Self::Ext4(fs) => fs.get_mut().sync_if_due(write_time()).map_err(Error::errno),
+        }
+    }
+
     pub(super) fn lookup(&self, path: &str) -> Result<u64, i64> {
         match self {
             Self::Memory(fs) => fs.lookup(path),

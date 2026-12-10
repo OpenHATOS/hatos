@@ -362,7 +362,10 @@ existing directory reports `EEXIST` even when the caller cannot add entries
 to its parent, which lets ordinary `mkdir -p` traverse system directories.
 
 The native kernel mounts the disk at `/data` and binds its home and var
-directories at `/home` and `/var`. COSMIC startup provisions
+directories at `/home` and `/var`. It checks for aged ext4 journal
+transactions about once a second at syscall entry. The default journal
+commit interval is five seconds. Use `fsync` for immediate durability.
+COSMIC startup provisions
 `/home/cosmic` with guest UID and GID 1001. The data-enabled image is
 `boot-data.efi`. Hat Rack’s CLI is included in the base guest payload.
 The optional HATOS COSMIC Store probe is based on System76 COSMIC Store

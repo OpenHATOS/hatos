@@ -14,7 +14,10 @@ use alloc::{
     string::String,
     vec::Vec,
 };
-use core::cell::UnsafeCell;
+use core::{
+    cell::UnsafeCell,
+    sync::atomic::{AtomicI64, Ordering},
+};
 use kernel_core::{
     abi::{
         Flock, Stat, StatFs, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags,
@@ -2212,6 +2215,31 @@ pub(super) fn mount(source: &str, target: &str, kind: &str, flags: u64, data: &s
     result.map_or_else(|error| error, |()| 0)
 }
 
+// Disabled until the persistent namespace is mounted.
+static NEXT_SYNC_CHECK: AtomicI64 = AtomicI64::new(i64::MAX);
+
+pub(super) fn poll_periodic() {
+    let next = NEXT_SYNC_CHECK.load(Ordering::Relaxed);
+    if next == i64::MAX {
+        return;
+    }
+    let Ok([seconds, _]) = super::clock::gettime(1) else {
+        return;
+    };
+    if seconds < next {
+        return;
+    }
+    NEXT_SYNC_CHECK.store(seconds.saturating_add(1), Ordering::Relaxed);
+    let _ = with_root(|ns| {
+        for volume in ns.volumes.0.values_mut() {
+            if volume.sync_if_due().is_err() {
+                super::serial("HATOS x86 ext4 periodic sync failed\r\n");
+            }
+        }
+        Ok(())
+    });
+}
+
 pub(super) fn mount_data(device: super::virtio_block::Device) -> Result<(), i64> {
     with_root(|ns| {
         if ns.lookup("/data") == Err(-errno::ENOENT) {
@@ -2242,6 +2270,7 @@ pub(super) fn mount_data(device: super::virtio_block::Device) -> Result<(), i64>
             let destination = ns.lookup(destination)?;
             ns.tree.bind(&source, destination, false, &mut ns.volumes)?;
         }
+        NEXT_SYNC_CHECK.store(0, Ordering::Relaxed);
         Ok(())
     })
 }
