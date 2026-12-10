@@ -15,7 +15,7 @@ use hatos_rack::{Change, Source};
 use serde::Deserialize;
 
 const USAGE: &str = "usage: rack [--store PATH] [--trust FILE] [--base-api-file FILE]
-    [--plan | --expect-plan FILE]
+    [--json] [--plan | --expect-plan FILE]
     import <bundle> | list | install <id>[@<version>] | upgrade [<id>]
     remove <id> | rollback [<generation>] | run <command> [<args>...]
     search [<substring>] | info <id> | history | verify [<id>] | gc";
@@ -69,11 +69,40 @@ fn require_end(args: &mut impl Iterator) -> io::Result<()> {
     }
 }
 
+struct Output<W> {
+    writer: W,
+    json: bool,
+}
+
+#[derive(serde::Serialize)]
+struct JsonResult {
+    schema_version: u32,
+    result: serde_json::Value,
+}
+
+impl<W: io::Write> Output<W> {
+    fn value(&mut self, value: &impl serde::Serialize) -> io::Result<()> {
+        serde_json::to_writer_pretty(&mut self.writer, value).map_err(io::Error::other)?;
+        writeln!(self.writer)
+    }
+
+    fn result(&mut self, result: serde_json::Value) -> io::Result<()> {
+        self.value(&JsonResult {
+            schema_version: 1,
+            result,
+        })
+    }
+
+    fn line(&mut self, args: std::fmt::Arguments<'_>) -> io::Result<()> {
+        writeln!(self.writer, "{args}")
+    }
+}
+
 fn import(
     store: &Path,
     trust: &Path,
     bundle: &Path,
-    output: &mut impl io::Write,
+    output: &mut Output<impl io::Write>,
 ) -> io::Result<()> {
     let trust = Trust::read(trust)?;
     let catalog = hatos_rack::import(
@@ -83,13 +112,19 @@ fn import(
         trust.trusted_time(),
         File::open(bundle)?,
     )?;
-    writeln!(
-        output,
+    if output.json {
+        return output.result(serde_json::json!({
+            "repository": catalog.repository,
+            "revision": catalog.revision,
+            "release_count": catalog.releases.len(),
+        }));
+    }
+    output.line(format_args!(
         "Imported {} catalog revision {} ({} releases)",
         catalog.repository,
         catalog.revision,
         catalog.releases.len()
-    )
+    ))
 }
 
 fn browse(
@@ -98,7 +133,7 @@ fn browse(
     base: u32,
     command: &str,
     query: Option<&str>,
-    mut output: impl io::Write,
+    output: &mut Output<impl io::Write>,
 ) -> io::Result<()> {
     let trust = Trust::read(trust_file)?;
     let source = Source {
@@ -113,8 +148,16 @@ fn browse(
         if releases.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "unknown app ID"));
         }
-        serde_json::to_writer_pretty(&mut output, &releases).map_err(io::Error::other)?;
-        return writeln!(output);
+        if output.json {
+            let selected = hatos_rack::installed(store, base)?
+                .into_iter()
+                .find(|app| app.release.id == query);
+            return output.result(serde_json::json!({
+                "repository": catalog.repository, "base_api": base, "selected": selected,
+                "releases": releases,
+            }));
+        }
+        return output.value(&releases);
     }
     let ids: std::collections::BTreeSet<_> = catalog
         .releases
@@ -122,8 +165,11 @@ fn browse(
         .filter(|r| r.id.contains(query) && (r.base_api.min..=r.base_api.max).contains(&base))
         .map(|r| &r.id)
         .collect();
+    if output.json {
+        return output.result(serde_json::json!({"base_api": base, "ids": ids}));
+    }
     for id in ids {
-        writeln!(output, "{id}")?;
+        output.line(format_args!("{id}"))?;
     }
     Ok(())
 }
@@ -139,6 +185,7 @@ struct Options {
     trust_file: PathBuf,
     base_api: PathBuf,
     mode: TransactionMode,
+    json: bool,
 }
 
 impl Options {
@@ -148,6 +195,7 @@ impl Options {
             trust_file: TRUST.into(),
             base_api: BASE_API.into(),
             mode: TransactionMode::Apply,
+            json: false,
         };
         loop {
             let argument = args
@@ -158,6 +206,7 @@ impl Options {
                 "--store" => options.store = args.next().ok_or_else(usage)?.into(),
                 "--trust" => options.trust_file = args.next().ok_or_else(usage)?.into(),
                 "--base-api-file" => options.base_api = args.next().ok_or_else(usage)?.into(),
+                "--json" => options.json = true,
                 "--plan" if matches!(options.mode, TransactionMode::Apply) => {
                     options.mode = TransactionMode::Plan;
                 }
@@ -171,7 +220,41 @@ impl Options {
     }
 }
 
-fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> io::Result<()> {
+fn list(store: &Path, base: u32, output: &mut Output<impl io::Write>) -> io::Result<()> {
+    let (status, apps) = hatos_rack::installed_with_status(store, base)?;
+    if output.json {
+        return output.result(serde_json::json!({"selection": status, "apps": apps}));
+    }
+    if let Some(reason) = status.reason {
+        let effective = status.effective.as_deref().unwrap_or("no optional apps");
+        eprintln!("rack: {reason}. Using {effective}.");
+    }
+    for app in apps {
+        output.line(format_args!(
+            "{} {}-r{}",
+            app.release.id, app.release.version, app.release.revision
+        ))?;
+    }
+    Ok(())
+}
+
+fn verify(
+    store: &Path,
+    base: u32,
+    id: Option<&str>,
+    output: &mut Output<impl io::Write>,
+) -> io::Result<()> {
+    let verified = hatos_rack::verify(store, base, id)?;
+    if output.json {
+        return output.result(serde_json::json!({"verified": verified}));
+    }
+    for id in verified {
+        output.line(format_args!("Verified {id}"))?;
+    }
+    Ok(())
+}
+
+fn run(args: impl IntoIterator<Item = OsString>, writer: impl io::Write) -> io::Result<()> {
     let mut args = args.into_iter();
     let (
         Options {
@@ -179,9 +262,11 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
             trust_file,
             base_api,
             mode,
+            json,
         },
         command,
     ) = Options::parse(&mut args)?;
+    let mut output = Output { writer, json };
     let plan_only = matches!(mode, TransactionMode::Plan);
     if matches!(mode, TransactionMode::Expect(_))
         && !matches!(
@@ -192,53 +277,43 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
         return Err(usage());
     }
     match command.as_str() {
-        "--help" | "-h" => return writeln!(output, "{USAGE}"),
+        "--help" | "-h" => return output.line(format_args!("{USAGE}")),
         "gc" => {
             require_end(&mut args)?;
             let paths = hatos_rack::gc(&store, plan_only)?;
-            serde_json::to_writer_pretty(&mut output, &paths).map_err(io::Error::other)?;
-            return writeln!(output);
+            return if json {
+                output.result(serde_json::json!({"plan_only": plan_only, "paths": paths}))
+            } else {
+                output.value(&paths)
+            };
         }
         "import" if !plan_only => {
             let bundle = args.next().ok_or_else(usage)?;
             require_end(&mut args)?;
             return import(&store, &trust_file, Path::new(&bundle), &mut output);
         }
-        "list" | "run" | "install" | "upgrade" | "remove" | "rollback" => {}
-        "search" | "info" | "history" | "verify" if !plan_only => {}
+        "install" | "upgrade" | "remove" | "rollback" => {}
+        "run" if !json && !plan_only => {}
+        "list" | "search" | "info" | "history" | "verify" if !plan_only => {}
         _ => return Err(usage()),
     }
     let base = fs::read_to_string(base_api)?
         .trim()
         .parse::<u32>()
         .map_err(io::Error::other)?;
-    if command == "list" && !plan_only {
+    if command == "list" {
         require_end(&mut args)?;
-        let (status, apps) = hatos_rack::installed_with_status(&store, base)?;
-        if let Some(reason) = status.reason {
-            let effective = status.effective.as_deref().unwrap_or("no optional apps");
-            eprintln!("rack: {reason}; using {effective}");
-        }
-        for app in apps {
-            writeln!(
-                output,
-                "{} {}-r{}",
-                app.release.id, app.release.version, app.release.revision
-            )?;
-        }
-        return Ok(());
+        return list(&store, base, &mut output);
     }
     if command == "history" {
         require_end(&mut args)?;
-        let generations = hatos_rack::history(&store, base)?;
-        serde_json::to_writer_pretty(&mut output, &generations).map_err(io::Error::other)?;
-        return writeln!(output);
+        return output.value(&hatos_rack::history(&store, base)?);
     }
     let operand = args
         .next()
         .map(|arg| arg.into_string().map_err(|_| usage()))
         .transpose()?;
-    if command == "run" && !plan_only {
+    if command == "run" {
         let store = store.canonicalize()?;
         let (program, _) =
             hatos_rack::resolve_command(&store, base, operand.as_deref().ok_or_else(usage)?)?;
@@ -246,10 +321,7 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
     }
     require_end(&mut args)?;
     if command == "verify" {
-        for id in hatos_rack::verify(&store, base, operand.as_deref())? {
-            writeln!(output, "Verified {id}")?;
-        }
-        return Ok(());
+        return verify(&store, base, operand.as_deref(), &mut output);
     }
     if matches!(command.as_str(), "search" | "info") {
         if command == "info" && operand.is_none() {
@@ -261,7 +333,7 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
             base,
             &command,
             operand.as_deref(),
-            output,
+            &mut output,
         );
     }
     let change = match command.as_str() {
@@ -271,7 +343,7 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
         "rollback" => Change::Rollback(operand.as_deref()),
         _ => return Err(usage()),
     };
-    transact(&store, &trust_file, base, mode, change, output)
+    transact(&store, &trust_file, base, mode, change, &mut output)
 }
 
 fn transact(
@@ -280,7 +352,7 @@ fn transact(
     base: u32,
     mode: TransactionMode,
     change: Change<'_>,
-    mut output: impl io::Write,
+    output: &mut Output<impl io::Write>,
 ) -> io::Result<()> {
     let trust = if matches!(change, Change::Install(_) | Change::Upgrade(_)) {
         Some(Trust::read(trust_file)?)
@@ -310,8 +382,7 @@ fn transact(
             hatos_rack::apply_checked(store, source.as_ref(), base, change, Some(&expected))?
         }
     };
-    serde_json::to_writer_pretty(&mut output, &result).map_err(io::Error::other)?;
-    writeln!(output)
+    output.value(&result)
 }
 
 fn main() -> ExitCode {

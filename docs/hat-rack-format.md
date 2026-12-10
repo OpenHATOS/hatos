@@ -299,6 +299,25 @@ catalog digest, changes, compatibility-checked rollback target, download bytes
 plan exits with status 3. Invalid command syntax
 exits with status 2, and other failures exit with status 1.
 
+`--json` emits one JSON object on stdout for successful Rack commands.
+Plans, transaction results, and `history` already include `schema_version`
+and keep their existing fields. Other commands return `schema_version`
+and a `result` object.
+
+| Command | Fields in `result` |
+| --- | --- |
+| `search` | `base_api`, `ids` |
+| `info` | `repository`, `base_api`, `selected`, `releases` |
+| `list` | `selection`, `apps` |
+| `import` | `repository`, `revision`, `release_count` |
+| `verify` | `verified` |
+| `gc` | `plan_only`, `paths` |
+
+`info` reports the effective installed entry in `selected`, or `null`
+when the app is absent. `list` includes any fallback reason in the selection.
+Errors use stderr and the exit status. `rack run` hands control to the
+application and accepts the application's own output options after the command name.
+
 `search` prints sorted app IDs with a release compatible with the running base.
 The optional substring filters by ID. `info` prints the signed release metadata
 for the exact ID, including the compatibility range for each release. Both
