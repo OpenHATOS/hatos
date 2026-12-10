@@ -3881,6 +3881,15 @@ extern "sysv64" fn fault(vector: u64, code: u64, pc: u64) -> ! {
     serial_hex(code);
     serial(" pc=");
     serial_hex(pc);
+    if vector == 14 {
+        let address: u64;
+        // SAFETY: CR2 holds the linear address of this page fault.
+        unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+        serial(" address=");
+        serial_hex(address);
+    }
+    serial(" pid=");
+    serial_hex(u64::try_from(current_pid()).unwrap_or(0));
     serial("\r\n");
     super::halt()
 }

@@ -111,6 +111,9 @@ x86-64 Rust kernel. It requires a visible launcher frame, opens Notes using the
 QEMU mouse, and verifies typed characters change the editor pixels. It keeps
 the serial log and three QEMU screenshots in its artifact directory.
 
+The x86 Rust kernel serial exception report includes the current PID and, for a
+page fault, the faulting virtual address alongside the instruction address.
+
 | Change | Required evidence to consider |
 | --- | --- |
 | Rust parser or library logic | Format, Clippy, focused tests, workspace checks |
