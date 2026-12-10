@@ -233,6 +233,11 @@ run-x86-linux *args: build-x86-linux
 smoke-x86-linux *args: build-x86-linux
     python3 scripts/hatos-x86-linux.py --smoke "$@"
 
+# Exercise Hat Rack's signed Wayland launch and data schema rollback guard.
+[positional-arguments]
+smoke-rack-x86 *args: build-x86-linux
+    python3 scripts/hatos-x86-linux.py --rack-smoke "$@"
+
 # Build or boot the same persistent SD image with the Linux fallback.
 run-linux:
     HATOS_KERNEL=linux just run

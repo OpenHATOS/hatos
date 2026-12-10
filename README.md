@@ -466,7 +466,8 @@ per app and sends input only to the foreground app. See the
   `rack history` reports the effective generation and any fallback reason.
   Use `rack --json` for versioned output in scripts.
   Packaged apps can declare a data schema to block incompatible older
-  launches after rollback.
+  launches after rollback. Run `just smoke-rack-x86 --accel tcg` to exercise
+  the Wayland launch and rollback guard in QEMU.
   See the [package format and builder](docs/hat-rack-format.md).
 - The opt-in Pi 3 B A/B updater supports signed releases, offline-root key delegation and operator-triggered HTTPS fetch, trial, confirmation and rollback. The client budgets download time from the signed release size. Physical Pi testing covered HTTPS fetch, confirmation and watchdog fallback ([system updates](docs/system-updates.md)).
 - Unicode-capable journal regex matching keeps the guest `hatosctl` at about

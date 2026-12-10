@@ -377,6 +377,12 @@ processes can continue to run. Remove and rollback preserve the data and the
 marker. Recovery for older binaries requires restoring compatible app data
 and its matching marker through the app's recovery procedure.
 
+Run `just smoke-rack-x86 --accel tcg` to exercise this policy in a disposable
+x86-64 Linux QEMU guest. The smoke signs two versions of an Iced fixture
+with a temporary key, uses the normal Wayland launcher, and checks that
+the older version stays blocked after rollback and reboot. Logs and the
+guest disk are saved under `build/x86-linux/`.
+
 The static x86-64 build passed a two-boot QEMU test with the Linux kernel.
 The guest installed Tuido from a signed bundle with the base mounted read-only,
 added a todo, and read it back after reboot and again after removal and rollback.
