@@ -201,6 +201,8 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             hwprobe::run();
 
             ps2::init();
+            #[cfg(feature = "x86-hardware")]
+            ps2::attach_usb();
             enter_kernel(framebuffer);
         }
         if status != INVALID_PARAMETER {

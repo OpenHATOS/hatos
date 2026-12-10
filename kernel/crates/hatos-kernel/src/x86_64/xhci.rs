@@ -225,11 +225,14 @@ unsafe fn start_and_noop(base: usize, operational: usize, device: &mut [u32; 3])
             *device = describe_device(base, operational, &mut ring, dcbaa, slot_id);
         }
         let usbsts = read_volatile(reg(operational, 4));
-        // Stop again so later code starts from a halted controller.
-        write_volatile(
-            command_register,
-            read_volatile(command_register) & !USBCMD_RUN,
-        );
+        // Stop again so later code starts from a halted controller, unless HID
+        // devices are being polled through it.
+        if (*LIVE.0.get()).is_none() {
+            write_volatile(
+                command_register,
+                read_volatile(command_register) & !USBCMD_RUN,
+            );
+        }
         let stage = if !done {
             3
         } else if status >> 24 != 1 {
@@ -248,6 +251,7 @@ unsafe fn start_and_noop(base: usize, operational: usize, device: &mut [u32; 3])
 }
 
 /// Single-segment command ring and event ring state for polled command use.
+#[derive(Clone, Copy)]
 struct CommandRing {
     commands: usize,
     events: usize,
@@ -661,6 +665,7 @@ unsafe fn control(
 }
 
 /// One interrupt IN endpoint's transfer ring: 15 Normal TRBs and a Link TRB.
+#[derive(Clone, Copy)]
 struct InterruptRing {
     base: usize,
     buffers: usize,
@@ -700,16 +705,6 @@ impl InterruptRing {
     }
 }
 
-fn hex_byte(byte: u8) {
-    let digits = b"0123456789abcdef";
-    let pair = [
-        digits[usize::from(byte >> 4)],
-        digits[usize::from(byte & 15)],
-    ];
-    if let Ok(text) = core::str::from_utf8(&pair) {
-        serial(text);
-    }
-}
 
 /// Configures the device's boot-protocol HID interfaces, then prints the
 /// reports they send for a bounded time.
@@ -896,44 +891,103 @@ unsafe fn hid(ring: &mut CommandRing, device: &Endpoint0, next_trb: &mut usize) 
             );
         }
         serial("hid ready\r\n");
-        let (mut reports, mut idle) = (0u32, 0u32);
-        // Bounded wait: each timeout is a long spin, so this lasts a while.
-        while idle < 40 && reports < 200 {
-            let Some((status, control)) = ring.next_event() else {
-                idle += 1;
-                continue;
-            };
-            if control >> 10 & 0x3f != TRB_TYPE_TRANSFER_EVENT {
-                continue;
-            }
-            let dci = control >> 16 & 0x1f;
-            let Some(queue) = queues[..count].iter_mut().find(|queue| queue.dci == dci) else {
-                continue;
-            };
-            reports += 1;
-            let length = (queue.max_packet as u32).saturating_sub(status & 0xff_ffff);
-            serial("hid dci=");
-            hex_byte(dci as u8);
-            serial(" report=");
-            // The event's parameter holds the TRB address; its index selects the buffer.
-            let parameter = ring.last_parameter;
-            let index = (parameter as usize).wrapping_sub(queue.base) / 16;
-            let buffer = queue.buffers + index.min(RING_TRBS - 2) * 64;
-            for offset in 0..length.min(8) as usize {
-                hex_byte(read_volatile((buffer + offset) as *const u8));
-            }
-            serial("\r\n");
-            // Replace the consumed buffer and tell the controller.
-            queue.queue();
-            write_volatile(
-                (ring.doorbells + device.slot as usize * 4) as *mut u32,
-                queue.dci,
-            );
+        // HATOS: keep the controller running. `poll_hid` drains the reports from
+        // the kernel's input path instead of this boot probe waiting for them.
+        let mut protocols = [0u8; 2];
+        for (slot, endpoint) in protocols.iter_mut().zip(&found[..count]) {
+            *slot = endpoint.protocol;
         }
-        serial("hid reports=");
-        serial_hex(u64::from(reports));
-        serial("\r\n");
+        *LIVE.0.get() = Some(LiveHid {
+            ring: *ring,
+            slot: device.slot,
+            queues,
+            count,
+            protocols,
+        });
     }
 }
 
 const TRB_TYPE_CONFIGURE_ENDPOINT: u32 = 12 << 10;
+
+/// Running HID state of the one controller whose device reported boot-protocol
+/// keyboard or mouse interfaces. HATOS addition for the mini PC.
+struct LiveHid {
+    ring: CommandRing,
+    slot: u32,
+    queues: [InterruptRing; 2],
+    count: usize,
+    /// Boot protocol of each queue: 1 keyboard, 2 mouse.
+    protocols: [u8; 2],
+}
+
+struct Live(core::cell::UnsafeCell<Option<LiveHid>>);
+
+// SAFETY: Boot and the synchronous syscall dispatcher use one vCPU.
+unsafe impl Sync for Live {}
+
+static LIVE: Live = Live(core::cell::UnsafeCell::new(None));
+
+/// Whether a running HID device provides boot-protocol `protocol` reports
+/// (1 keyboard, 2 mouse).
+pub(super) fn hid_has(protocol: u8) -> bool {
+    // SAFETY: One vCPU; probing finished before userspace runs.
+    unsafe { (*LIVE.0.get()).as_ref() }
+        .is_some_and(|live| live.protocols[..live.count].contains(&protocol))
+}
+
+/// Drains completed HID reports without waiting, passing each report's boot
+/// protocol and bytes to `sink`, and queues the buffer again.
+pub(super) fn poll_hid(sink: &mut dyn FnMut(u8, &[u8])) {
+    // SAFETY: One vCPU owns the live state and the controller's rings.
+    let Some(live) = (unsafe { (*LIVE.0.get()).as_mut() }) else {
+        return;
+    };
+    for _ in 0..16 {
+        // SAFETY: The rings belong to the running controller probed above.
+        unsafe {
+            let ring = &mut live.ring;
+            let trb = ring.events + ring.dequeue * 16;
+            if read_volatile((trb + 12) as *const u32) & TRB_CYCLE != ring.cycle {
+                return;
+            }
+            let parameter = read_volatile(trb as *const u64);
+            let status = read_volatile((trb + 8) as *const u32);
+            let control = read_volatile((trb + 12) as *const u32);
+            ring.dequeue += 1;
+            if ring.dequeue == RING_TRBS {
+                ring.dequeue = 0;
+                ring.cycle ^= 1;
+            }
+            write_volatile(
+                ring.erdp as *mut u64,
+                (ring.events + ring.dequeue * 16) as u64 | 8,
+            );
+            if control >> 10 & 0x3f != TRB_TYPE_TRANSFER_EVENT {
+                continue;
+            }
+            let dci = control >> 16 & 0x1f;
+            let count = live.count;
+            let Some(index) = live.queues[..count].iter().position(|queue| queue.dci == dci)
+            else {
+                continue;
+            };
+            let queue = &mut live.queues[index];
+            // Completion code 1 is success and 13 a short packet.
+            if matches!(status >> 24, 1 | 13) {
+                let length = queue
+                    .max_packet
+                    .saturating_sub((status & 0xff_ffff) as usize)
+                    .min(8);
+                let slot = (parameter as usize).wrapping_sub(queue.base) / 16;
+                let buffer = queue.buffers + slot.min(RING_TRBS - 2) * 64;
+                let mut report = [0u8; 8];
+                for (offset, byte) in report[..length].iter_mut().enumerate() {
+                    *byte = read_volatile((buffer + offset) as *const u8);
+                }
+                sink(live.protocols[index], &report[..length]);
+            }
+            queue.queue();
+            write_volatile((ring.doorbells + live.slot as usize * 4) as *mut u32, queue.dci);
+        }
+    }
+}

@@ -94,6 +94,11 @@ def main():
         kernel_feature, memory = "x86-desktop-memory", "20480"
     else:
         kernel_feature, memory = "x86-uefi", "1536"
+    hardware = os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1"
+    if hardware:
+        # Build the mini PC's physical-hardware drivers (xHCI, igc, GOP console)
+        # and boot them under QEMU so a change is checked before a netboot.
+        kernel_feature += ",x86-hardware"
     machine = "q35,accel=tcg"
     if desktop_memory:
         machine += ",max-ram-below-4g=3328M"
@@ -167,6 +172,13 @@ def main():
         ]
         if virtio_gpu:
             args.extend(("-vga", "virtio"))
+        if hardware:
+            # The mini PC has USB xHCI controllers and an Intel NIC; QEMU's
+            # nearest emulations let the probe code run end to end.
+            # OVMF would put the xHCI's 64-bit BAR above 4 GiB, outside the
+            # kernel's identity map; keep it in the 32-bit window like the Ryzen.
+            args.extend(("-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
+                         "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0"))
         recording = results / "virtio-sound.wav"
         if virtio_sound:
             args.extend(("-audiodev", f"wav,id=smoke-audio,path={qemu_path(recording)},out.frequency=48000",

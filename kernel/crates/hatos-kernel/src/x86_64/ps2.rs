@@ -36,11 +36,22 @@ const EXTENDED_KEYS: [(u8, u16); 18] = [
     (0x5c, 126),
     (0x5d, 127),
 ];
+/// Linux key codes for USB HID keyboard usages 4 to 0x65 (HATOS: USB input).
+const USB_KEYS: [u8; 98] = [
+    30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17,
+    45, 21, 44, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 28, 1, 14, 15, 57, 12, 13, 26, 27, 43, 43, 39, 40,
+    41, 51, 52, 53, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 99, 70, 0, 110, 102, 104,
+    111, 107, 109, 106, 105, 108, 103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71, 72, 73,
+    82, 83, 86, 127,
+];
+/// Modifier bit to Linux key code in a boot keyboard report's first byte.
+const USB_MODIFIERS: [u8; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
 const BUTTON_CODES: [u16; 3] = [ev_code::BTN_LEFT, ev_code::BTN_RIGHT, ev_code::BTN_MIDDLE];
 
 struct Keyboard {
     enabled: bool,
     extended: bool,
+    usb_seen: bool,
     skip: u8,
     down: [bool; 128],
     queue: VecDeque<InputEvent>,
@@ -48,6 +59,7 @@ struct Keyboard {
 
 struct Pointer {
     enabled: bool,
+    usb_seen: bool,
     packet: [u8; 3],
     length: usize,
     buttons: u8,
@@ -74,12 +86,14 @@ static DEVICE: Device = Device(UnsafeCell::new(Controller {
     keyboard: Keyboard {
         enabled: false,
         extended: false,
+        usb_seen: false,
         skip: 0,
         down: [false; 128],
         queue: VecDeque::new(),
     },
     pointer: Pointer {
         enabled: false,
+        usb_seen: false,
         packet: [0; 3],
         length: 0,
         buttons: 0,
@@ -356,7 +370,81 @@ impl Keyboard {
     }
 }
 
+impl Keyboard {
+    /// Applies an 8-byte USB boot keyboard report: modifiers, reserved byte,
+    /// then up to six pressed usages.
+    fn usb_report(&mut self, report: &[u8]) {
+        if report.len() < 8 {
+            return;
+        }
+        if !core::mem::replace(&mut self.usb_seen, true) {
+            super::serial("HATOS x86 USB keyboard: first report\r\n");
+        }
+        let mut now = [false; 128];
+        for (bit, &code) in USB_MODIFIERS.iter().enumerate() {
+            now[usize::from(code)] = report[0] & (1 << bit) != 0;
+        }
+        for &usage in &report[2..8] {
+            if let Some(&code) = usage
+                .checked_sub(4)
+                .and_then(|index| USB_KEYS.get(usize::from(index)))
+                .filter(|&&code| code != 0 && key_supported(code))
+            {
+                now[usize::from(code)] = true;
+            }
+        }
+        let timestamp = timestamp();
+        for code in 1..128u16 {
+            let down = now[usize::from(code)];
+            if core::mem::replace(&mut self.down[usize::from(code)], down) != down {
+                enqueue(
+                    &mut self.queue,
+                    &[InputEvent::new(timestamp, ev_type::EV_KEY, code, i32::from(down))],
+                    timestamp,
+                );
+            }
+        }
+    }
+}
+
+/// Whether the keyboard's capability bitmap advertises this key code.
+fn key_supported(code: u8) -> bool {
+    standard_key(code) || EXTENDED_KEYS.iter().any(|&(_, extended)| extended == u16::from(code))
+}
+
 impl Pointer {
+    /// Applies a USB boot mouse report: buttons, then signed X and Y deltas.
+    fn usb_report(&mut self, report: &[u8]) {
+        if report.len() < 3 {
+            return;
+        }
+        if !core::mem::replace(&mut self.usb_seen, true) {
+            super::serial("HATOS x86 USB pointer: first report\r\n");
+        }
+        let timestamp = timestamp();
+        let mut events = [InputEvent::default(); 5];
+        let mut count = 0;
+        for (axis, value) in [(0, i32::from(report[1] as i8)), (1, i32::from(report[2] as i8))] {
+            if value != 0 {
+                events[count] = InputEvent::new(timestamp, ev_type::EV_REL, axis, value);
+                count += 1;
+            }
+        }
+        let buttons = report[0] & 7;
+        for (bit, code) in BUTTON_CODES.into_iter().enumerate() {
+            let mask = 1 << bit;
+            if (self.buttons ^ buttons) & mask != 0 {
+                events[count] =
+                    InputEvent::new(timestamp, ev_type::EV_KEY, code, i32::from(buttons & mask != 0));
+                count += 1;
+            }
+        }
+        self.buttons = buttons;
+        if count != 0 {
+            enqueue(&mut self.queue, &events[..count], timestamp);
+        }
+    }
+
     fn consume(&mut self, byte: u8) {
         if self.length == 0 && byte & 8 == 0 {
             return;
@@ -418,7 +506,30 @@ impl Pointer {
     }
 }
 
+/// Marks the keyboard and pointer present when a USB HID device provides them
+/// (HATOS: the mini PC has no i8042 controller).
+#[cfg(feature = "x86-hardware")]
+pub(super) fn attach_usb() {
+    let xhci_has = super::xhci::hid_has;
+    // SAFETY: Boot has exclusive access before entering userspace.
+    let controller = unsafe { &mut *DEVICE.0.get() };
+    if xhci_has(1) && !controller.keyboard.enabled {
+        controller.keyboard.enabled = true;
+        super::serial("HATOS x86 USB keyboard ready\r\n");
+    }
+    if xhci_has(2) && !controller.pointer.enabled {
+        controller.pointer.enabled = true;
+        super::serial("HATOS x86 USB pointer ready\r\n");
+    }
+}
+
 fn poll(controller: &mut Controller) {
+    #[cfg(feature = "x86-hardware")]
+    super::xhci::poll_hid(&mut |protocol, report| match protocol {
+        1 => controller.keyboard.usb_report(report),
+        2 => controller.pointer.usb_report(report),
+        _ => {}
+    });
     for _ in 0..32 {
         let status = read_port(STATUS);
         if status & OUTPUT_FULL == 0 {
