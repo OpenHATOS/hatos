@@ -365,7 +365,25 @@ transfer. The final close pads any partial period with silence, drains the
 output, and releases the stream. Verify unprivileged write access, exclusive
 open, and reopen with `HATOS_X86_SMOKE_PCM_USERSPACE=1 just smoke-x86-rust-uefi`.
 The smoke test compares the full recording with the waveform sent from
-userspace. COSMIC Player sink integration is tracked in
+userspace.
+
+The COSMIC container builds and packages `hatospcmsink`. On a VM
+with a supported audio device, GStreamer discovers the sink and converts
+decoded audio to the kernel format. Use the same COSMIC image and start
+QEMU with a recording or host playback backend:
+
+```sh
+python3 scripts/hatos-x86-rust-desktop.py --cosmic --audio wav
+python3 scripts/hatos-x86-rust-desktop.py --cosmic --audio pipewire
+```
+
+The WAV backend writes `virtio-sound.wav` in the printed VM artifact
+directory. The PipeWire backend uses the host’s default playback device.
+The audio device is optional. The sink reports a failed open when the
+device is absent, allowing GStreamer to try other sinks. A signed-in
+Player probe decoded a VP8/Vorbis sample and recorded its audio in QEMU.
+Player window responsiveness and reopen behavior are tracked in
+[#355](https://github.com/OpenHATOS/hatos/issues/355) and
 [#376](https://github.com/OpenHATOS/hatos/issues/376).
 The image uses a solid background when the Alpine payload omits the default
 wallpaper.

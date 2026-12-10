@@ -186,8 +186,8 @@ payload includes GStreamer deinterlacing and audio effects and runs Player
 with Mesa software OpenGL. The x86 kernel detects the QEMU VirtIO sound
 transport and verifies that QEMU can prepare and release a stereo PCM stream
 during boot. The opt-in sound smoke test sends a test tone and checks QEMU’s
-WAV recording. Guest processes can write raw PCM to `/dev/hatos-pcm`.
-COSMIC Player audio integration is tracked in [#376](https://github.com/OpenHATOS/hatos/issues/376). Interactive
+WAV recording. The COSMIC payload includes a GStreamer sink that sends Player
+audio to `/dev/hatos-pcm` when QEMU audio is enabled. Playback qualification is tracked in [#376](https://github.com/OpenHATOS/hatos/issues/376). Interactive
 shells can seek in x86 RAM files such as their command history. PTY seeks return
 `ESPIPE`. The x86 PTY sends Ctrl+C to the foreground process group when
 terminal signal processing is enabled, including when the foreground command

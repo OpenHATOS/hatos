@@ -11,7 +11,7 @@ import tempfile
 import time
 import wave
 
-from hatos_launch import qmp_request
+from hatos_launch import finalize_qemu_wav, qmp_request
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/x86-rust-kernel"
@@ -65,19 +65,7 @@ def verify_virtio_scanout(qmp: Path, screenshot: Path) -> None:
 
 
 def verify_virtio_sound(recording):
-    # Some QEMU builds close the WAV backend without filling the RIFF
-    # and data chunk lengths. Repair only that exact PCM header.
-    raw = recording.read_bytes()
-    unfinished = struct.pack("<4sI4s4sIHHIIHH4sI",
-                             b"RIFF", 0, b"WAVE", b"fmt ", 16, 1, 2,
-                             48000, 192000, 4, 16, b"data", 0)
-    if raw.startswith(unfinished):
-        payload = raw[len(unfinished):]
-        if len(payload) % 4:
-            raise RuntimeError(f"Truncated stereo sample. See {recording}")
-        with wave.open(str(recording), "wb") as audio:
-            audio.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
-            audio.writeframes(payload)
+    finalize_qemu_wav(recording)
     with wave.open(str(recording), "rb") as audio:
         if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (2, 2, 48000):
             raise RuntimeError(f"Unexpected VirtIO sound recording format. See {recording}")
