@@ -115,7 +115,9 @@ The x86 Rust kernel serial exception report includes the current PID and, for a
 page fault, the faulting virtual address alongside the instruction address.
 The x86 UEFI fixture checks that a child can run while its parent sleeps. It
 also checks that an outer edge-triggered epoll watch wakes again after the
-inner epoll queue is drained and receives a new event.
+inner epoll queue is drained and receives a new event. The SIGCHLD fixture
+installs a process-wide handler from a worker thread and checks child-exit
+notification after the worker exits.
 
 | Change | Required evidence to consider |
 | --- | --- |

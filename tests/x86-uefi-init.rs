@@ -2475,13 +2475,24 @@ fn test_alarm_handler() -> bool {
     }
 }
 
-fn test_child_handler() -> bool {
+extern "C" fn install_child_handler(_: *mut u8) -> *mut u8 {
     unsafe extern "C" {
         fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
     }
-    // SAFETY: The signal target has the C ABI and wait4 gets a writable status.
+    // SAFETY: The signal target has the C ABI and static lifetime.
+    let failed = unsafe { signal(17, record_alarm) == usize::MAX };
+    ptr::without_provenance_mut(usize::from(failed))
+}
+
+fn test_child_handler() -> bool {
+    let mut thread = 0;
+    let mut outcome = ptr::null_mut();
+    // SAFETY: The thread writes its result through join and wait4 gets a writable status.
     unsafe {
-        if signal(17, record_alarm) == usize::MAX {
+        if pthread_create(&raw mut thread, ptr::null(), install_child_handler, ptr::null_mut()) != 0
+            || pthread_join(thread, &raw mut outcome) != 0
+            || !outcome.is_null()
+        {
             return false;
         }
         let child = syscall(57);

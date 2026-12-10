@@ -1177,10 +1177,20 @@ fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
             uid: ACTIVE.credentials.uid,
             status,
         };
-        for task in &mut *addr_of_mut!(RUNNABLE) {
-            if task.context.id.pid == parent_pid && task.context.signals.child_action[0] > 1 {
-                task.context.signals.child_exit.get_or_insert(notice);
-            }
+        let runnable = &mut *addr_of_mut!(RUNNABLE);
+        let eligible = |task: &&mut Task| {
+            task.context.id.tgid == parent_pid && task.context.signals.child_action[0] > 1
+        };
+        let receiver = runnable
+            .iter_mut()
+            .filter(eligible)
+            .find(|task| task.context.signal_mask & CHILD_MASK == 0);
+        if let Some(task) = receiver {
+            task.context.signals.child_exit.get_or_insert(notice);
+        } else if let Some(task) = runnable.iter_mut().find(eligible) {
+            task.context.signals.child_exit.get_or_insert(notice);
+        }
+        for task in runnable {
             if task.context.id.parent == exiting {
                 task.context.id.parent = 1;
                 task.context.id.pending_control |=
@@ -1977,8 +1987,18 @@ fn sigaction(args: &[u64; 6]) -> i64 {
                     }
                 }
             }
-            if signal == u64::from(SIGCHLD) && action[0] <= 1 {
-                SIGNALS.child_exit = None;
+            if signal == u64::from(SIGCHLD) {
+                if action[0] <= 1 {
+                    SIGNALS.child_exit = None;
+                }
+                for task in &mut *addr_of_mut!(RUNNABLE) {
+                    if task.context.id.tgid == ACTIVE.tgid {
+                        task.context.signals.child_action = action;
+                        if action[0] <= 1 {
+                            task.context.signals.child_exit = None;
+                        }
+                    }
+                }
             }
         }
     }
@@ -3466,7 +3486,7 @@ fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
             });
         }
         loop {
-            if pending_control_signal().is_some() {
+            if pending_control_signal().is_some() || child_signal_due() {
                 FUTEX_WAIT = None;
                 return Err(-errno::EINTR);
             }
