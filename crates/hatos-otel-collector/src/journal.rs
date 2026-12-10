@@ -139,8 +139,14 @@ fn export(
         .header("content-type", "application/x-protobuf")
         .body(Bytes::from(request.encode_to_vec()))?;
     let response = futures_executor::block_on(client.send_bytes(request))?;
-    if !response.status().is_success() {
-        return Err(io::Error::other(format!("HTTP {}", response.status())).into());
+    let status = response.status();
+    if !status.is_success() {
+        // OTLP/HTTP permits retries for these four response codes.
+        if matches!(status.as_u16(), 429 | 502 | 503 | 504) {
+            return Err(io::Error::other(format!("HTTP {status}")).into());
+        }
+        eprintln!("HATOS OTLP collector: dropping journal page rejected with HTTP {status}");
+        return Ok(());
     }
     let result = ExportLogsServiceResponse::decode(response.into_body())?;
     if let Some(partial) = result.partial_success
@@ -235,8 +241,29 @@ mod tests {
             )
             .is_ok()
         );
-        let error = export(&config, "session", endpoint, &Receiver(503), vec![record]).unwrap_err();
-        assert!(error.to_string().contains("503"));
+        for status in [400, 401, 404, 413, 500] {
+            assert!(
+                export(
+                    &config,
+                    "session",
+                    endpoint,
+                    &Receiver(status),
+                    vec![record.clone()]
+                )
+                .is_ok()
+            );
+        }
+        for status in [429, 502, 503, 504] {
+            let error = export(
+                &config,
+                "session",
+                endpoint,
+                &Receiver(status),
+                vec![record.clone()],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(&status.to_string()));
+        }
     }
 
     #[test]

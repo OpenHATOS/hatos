@@ -114,10 +114,25 @@ root filesystem. If the receiver requires headers, provision a root-readable
 `otel-collector.service` after changing them. Keep credentials outside kernel
 arguments and shared images.
 
+`just install-pi3-sd` stages a standalone initramfs. For a disposable boot,
+copy the CA and optional header file into `/etc/hatos/otlp` after startup, then
+run `/bin/hatosctl restart otel-collector.service`. Repeat after each boot
+because those files are in RAM. For persistent provisioning, use a private
+[SD-root image](storage.md#prepare-a-pi-3-b-image).
+With the card offline, mount the system root partition on the host, install
+the files under its `etc/hatos/otlp` directory, and unmount it before booting.
+Set the same `hatos.otel=` argument in the SD card's boot configuration.
+For a single-root card, append it to the existing line in `cmdline.txt` on the
+boot partition. On an A/B card, use the
+[boot selector's extra arguments](storage.md#the-ab-ab1-layout). Provision each
+slot that will boot with telemetry enabled and repeat provisioning when
+replacing its root image.
+
 Guest processes running as root send OTLP/HTTP requests over the Unix socket
 `/run/hatos-otlp.sock`. The built-in compositor and UI use this socket in
 collector mode. Other apps can use an OTLP exporter with Unix socket transport,
-or send HTTP directly, for example:
+or send HTTP directly. The following example requires a guest-compatible
+`curl` supplied separately. The standard guest image has no `curl`.
 
 ```sh
 curl --unix-socket /run/hatos-otlp.sock \
@@ -134,7 +149,9 @@ Only the collector reads upstream credentials.
 The collector also reads the existing service journal by cursor and emits
 OTLP protobuf logs. Records retain their timestamp, unit, PID, stream, sequence
 and truncation status. The journal cursor is in memory. Entries can expire
-during an outage, and a collector restart can replay retained entries.
+during an outage, and a collector restart can replay retained entries. The
+collector advances past pages rejected with a permanent HTTP error. It retries
+connection failures and HTTP 429, 502, 503, and 504.
 Collector diagnostics are available locally through `hatosctl logs` and are
 excluded from journal export. Use a single journal export path per guest to
 avoid duplicate delivery alongside the legacy syslog forwarder.

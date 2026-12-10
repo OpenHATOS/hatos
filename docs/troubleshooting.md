@@ -242,7 +242,9 @@ PID 1 boot diagnostic and prevent partial startup. Rebuild/restart after editing
 In the guest, run `/bin/hatosctl status otel-collector.service` and
 `/bin/hatosctl logs otel-collector.service`. Check the local OTLP socket, guest
 clock, receiver URL and connectivity, and the provisioned CA and header files.
-Verify ingestion at the receiver using the guest instance name. See
+Verify built-in telemetry at the receiver using the guest instance name. For
+app payloads without `host.name`, query by application service name or remove
+the instance filter. See
 [guest OTLP collector setup](telemetry.md#guest-otlp-collector).
 
 ## Forwarded syslog is missing

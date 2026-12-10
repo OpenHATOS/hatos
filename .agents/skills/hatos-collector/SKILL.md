@@ -11,7 +11,9 @@ For guests configured with an HTTPS receiver, run `/bin/hatosctl status otel-col
 and `/bin/hatosctl logs otel-collector.service` inside the guest. Confirm that
 `/run/hatos-otlp.sock` exists. Check guest time, receiver reachability, and runtime
 TLS configuration from the [collector setup guide](../../../docs/telemetry.md#guest-otlp-collector).
-Query the configured receiver by guest instance to verify logs, metrics, and traces.
+Query the configured receiver by guest instance to verify built-in telemetry.
+For app payloads without `host.name`, query by application service name or
+remove the instance filter.
 The guest journal remains available through `hatosctl logs` during receiver outages.
 
 ## Host TLS syslog collector
