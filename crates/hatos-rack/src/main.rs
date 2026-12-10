@@ -16,7 +16,8 @@ use serde::Deserialize;
 
 const USAGE: &str = "usage: rack [--store PATH] [--trust FILE] [--base-api-file FILE] [--plan]
     import <bundle> | list | install <id>[@<version>] | upgrade [<id>]
-    remove <id> | rollback [<generation>] | run <command> [<args>...]";
+    remove <id> | rollback [<generation>] | run <command> [<args>...]
+    search [<substring>] | info <id> | history";
 const STORE: &str = "/var/lib/hatos/rack";
 const TRUST: &str = "/etc/local/rack/trust.json";
 const BASE_API: &str = "/etc/hatos/app-api";
@@ -90,6 +91,42 @@ fn import(
     )
 }
 
+fn browse(
+    store: &Path,
+    trust_file: &Path,
+    base: u32,
+    command: &str,
+    query: Option<&str>,
+    mut output: impl io::Write,
+) -> io::Result<()> {
+    let trust = Trust::read(trust_file)?;
+    let source = Source {
+        repository: &trust.repository,
+        key: &trust.key()?,
+        now: trust.trusted_time(),
+    };
+    let (catalog, _) = source.catalog(store)?;
+    let query = query.unwrap_or_default();
+    if command == "info" {
+        let releases: Vec<_> = catalog.releases.iter().filter(|r| r.id == query).collect();
+        if releases.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "unknown app ID"));
+        }
+        serde_json::to_writer_pretty(&mut output, &releases).map_err(io::Error::other)?;
+        return writeln!(output);
+    }
+    let ids: std::collections::BTreeSet<_> = catalog
+        .releases
+        .iter()
+        .filter(|r| r.id.contains(query) && (r.base_api.min..=r.base_api.max).contains(&base))
+        .map(|r| &r.id)
+        .collect();
+    for id in ids {
+        writeln!(output, "{id}")?;
+    }
+    Ok(())
+}
+
 fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> io::Result<()> {
     let mut args = args.into_iter();
     let mut store = PathBuf::from(STORE);
@@ -117,6 +154,7 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
             return import(&store, &trust_file, Path::new(&bundle), &mut output);
         }
         "list" | "run" | "install" | "upgrade" | "remove" | "rollback" => {}
+        "search" | "info" | "history" if !plan_only => {}
         _ => return Err(usage()),
     }
     let base = fs::read_to_string(base_api)?
@@ -134,6 +172,12 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
         }
         return Ok(());
     }
+    if command == "history" {
+        require_end(&mut args)?;
+        let generations = hatos_rack::history(&store, base)?;
+        serde_json::to_writer_pretty(&mut output, &generations).map_err(io::Error::other)?;
+        return writeln!(output);
+    }
     let operand = args
         .next()
         .map(|arg| arg.into_string().map_err(|_| usage()))
@@ -145,6 +189,19 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
         return Err(Command::new(program).args(args).exec());
     }
     require_end(&mut args)?;
+    if matches!(command.as_str(), "search" | "info") {
+        if command == "info" && operand.is_none() {
+            return Err(usage());
+        }
+        return browse(
+            &store,
+            &trust_file,
+            base,
+            &command,
+            operand.as_deref(),
+            output,
+        );
+    }
     let change = match command.as_str() {
         "install" => Change::Install(operand.as_deref().ok_or_else(usage)?),
         "upgrade" => Change::Upgrade(operand.as_deref()),

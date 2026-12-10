@@ -61,6 +61,16 @@ pub struct Source<'a> {
     pub now: Option<u64>,
 }
 
+impl Source<'_> {
+    /// Read the catalog accepted for this trust anchor.
+    ///
+    /// # Errors
+    /// Returns an error if no catalog is available for this key and time.
+    pub fn catalog(&self, store: &Path) -> io::Result<(crate::Catalog, String)> {
+        accepted_catalog(store, self.repository, self.key, self.now)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Plan {
     schema_version: u32,
@@ -138,6 +148,44 @@ pub fn installed(store: &Path, base_api: u32) -> io::Result<Vec<Installed>> {
         return Ok(previous.apps.into_values().collect());
     }
     Ok(Vec::new())
+}
+
+#[derive(Debug, Serialize)]
+pub struct RetainedGeneration {
+    id: String,
+    active: bool,
+    previous: bool,
+    compatible: bool,
+}
+
+/// List the generation IDs available for explicit rollback.
+///
+/// # Errors
+/// Returns errors reading the generation directory or a generation record.
+pub fn history(store: &Path, base_api: u32) -> io::Result<Vec<RetainedGeneration>> {
+    let active = active(store)?;
+    let entries = match fs::read_dir(store.join("generations")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut retained = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().filter(|id| is_digest(id)) else {
+            continue;
+        };
+        let generation = generation(store, Some(id))?;
+        retained.push(RetainedGeneration {
+            id: id.to_owned(),
+            active: active.current.as_deref() == Some(id),
+            previous: active.previous.as_deref() == Some(id),
+            compatible: eligible(&generation, base_api),
+        });
+    }
+    retained.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    Ok(retained)
 }
 
 fn resolve(releases: &[Release], id: &str, pin: Option<&str>, base: u32) -> io::Result<Release> {
@@ -271,8 +319,7 @@ fn make_plan(
         Change::Install(_) | Change::Upgrade(_) => {
             let source =
                 source.ok_or_else(|| invalid("install or upgrade requires an imported catalog"))?;
-            let (available, digest) =
-                accepted_catalog(store, source.repository, source.key, source.now)?;
+            let (available, digest) = source.catalog(store)?;
             catalog = Some(digest);
             match change {
                 Change::Install(spec) => {

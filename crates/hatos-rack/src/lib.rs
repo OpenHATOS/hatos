@@ -9,6 +9,9 @@ pub use catalog::{BaseApi, Catalog, Release, import};
 
 pub use package::{CliEntry, EntryPoints, WaylandEntry, extract};
 
-pub use store::{Change, Installed, Plan, Source, apply, installed, plan, resolve_command};
+pub use store::{
+    Change, Installed, Plan, RetainedGeneration, Source, apply, history, installed, plan,
+    resolve_command,
+};
 
 pub use store::{WaylandApp, system_wayland_apps, wayland_apps};

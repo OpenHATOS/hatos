@@ -267,17 +267,26 @@ and catalog unit tests with `cargo test --locked -p hatos-rack`.
 ## Application generation commands
 
 The initial command supports `import`, `list`, `install`, `upgrade`, `remove`,
-`rollback`, and explicit CLI dispatch through `run`. For a temporary host
+`rollback`, catalog browsing through `search` and `info`, retained generation
+listing through `history`, and explicit CLI
+dispatch through `run`. For a temporary host
 store, also pass `--base-api-file config/app-api`. The x86-64 guest reads the
 base app API level from the immutable `/etc/hatos/app-api` file.
 
 ```sh
+rack search tui
+rack info tuido
 rack --plan install tuido
 rack install tuido
 rack run tuido --help
 rack remove tuido
 rack rollback
 ```
+
+`search` prints sorted app IDs with a release compatible with the running base.
+The optional substring filters by ID. `info` prints the signed release metadata
+for the exact ID, including the compatibility range for each release. Both
+commands read the accepted catalog and require the configured trust and time.
 
 Install and upgrade use the accepted, unexpired catalog. An exact version
 request such as `tuido@0.1.0` keeps that version pinned during later upgrades.
@@ -289,8 +298,13 @@ rollback selects the previous generation and checks its base API. CLI launch
 uses the effective generation and leaves the caller’s working directory and
 environment intact.
 
-The static x86-64 build passed a host test that installed Tuido from a signed
-bundle, added a todo, removed the app, rolled back, and read back that todo.
+`rack history` lists retained snapshots as JSON with their generation IDs,
+base compatibility, and active or previous pointer status. Pass a compatible
+ID to `rack rollback <generation>` to select that snapshot explicitly.
+
+The static x86-64 build passed a two-boot QEMU test with the Linux kernel.
+The guest installed Tuido from a signed bundle with the base mounted read-only,
+added a todo, and read it back after reboot and again after removal and rollback.
 The launcher reads the same effective generation and presents its Wayland
 entries. The compositor resolves a requested package ID to the validated
 executable and tracks running instances by app ID and payload digest. New
@@ -298,5 +312,5 @@ requests follow the active generation while an earlier instance can keep
 running. The compositor checks the digest again before spawning to catch an
 activation between lookup and launch.
 
-The guest lifecycle, packaged GUI rendering, app-data schema checks, history,
-installed verification, and garbage collection remain in development.
+Packaged GUI rendering, app-data schema checks, installed verification,
+and garbage collection remain in development.
