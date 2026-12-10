@@ -672,9 +672,7 @@ pub fn init(explicit_root: bool) {
 
     let (mut dev, layout) = register(dev);
     if layout == CardLayout::Hatos {
-        kprintln!(
-            "sdhost: HATOS card (MBR 0C/83/82/83, p2 label hatos-root); /data auto-mount skipped"
-        );
+        kprintln!("sdhost: HATOS card; legacy /data auto-mount skipped");
         return;
     }
 
