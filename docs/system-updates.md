@@ -204,8 +204,15 @@ staged the healthy bundle, booted bank B and its paired root under the
 rollback restored A. A generation 2 bundle with no `kernel8.img` in bank B
 staged successfully, but the candidate selector did not start. Removing
 and restoring power selected A and the update status reported a failed B
-trial. These hardware runs used signed bundles stored on the card. The
-public `ab2` demo channel has yet to be activated.
+trial. These hardware runs used signed bundles stored on the card.
+
+The [public `ab2` demo channel](https://updates.openhatos.org/channels/demo/rpi3b/ab2.json)
+first published generation 9, `pi3-ab2-demo-9`. The release publisher
+verified the full SHA-256 and HTTP range support before publishing the
+signed channel pointer. Provision the demo release verification key on
+the card before running `hatosctl update check` and `hatosctl update fetch`.
+The Pi 3 B bench verified the signed public channel and the complete
+101,356,518-byte bundle over wired Ethernet.
 
 For release qualification, stage the same signed bundle in QEMU and on
 the Pi and record the bundle SHA-256 in both runs. Check the candidate FAT
