@@ -239,8 +239,9 @@ smoke-rack-x86 *args: build-x86-linux
     python3 scripts/hatos-x86-linux.py --rack-smoke "$@"
 
 # Exercise the signed CLI lifecycle on native x86-64 VirtIO ext4 over two boots.
-smoke-rack-x86-native:
-    python3 scripts/smoke-rack-x86-native.py
+[positional-arguments]
+smoke-rack-x86-native *args:
+    python3 scripts/smoke-rack-x86-native.py "$@"
 
 # Build or boot the same persistent SD image with the Linux fallback.
 run-linux:

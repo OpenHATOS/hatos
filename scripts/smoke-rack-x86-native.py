@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Build a native Rack guest and exercise two signed generations across a VM stop."""
 
+import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import runpy
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -22,9 +25,13 @@ def run(*args, **options):
     subprocess.run(args, check=True, **options)
 
 
-def seed_packages(directory, disk):
+def seed_packages(directory, disk, ui):
     payload = directory / "payload"
     payload.mkdir()
+    wayland = []
+    if ui is not None:
+        shutil.copy2(ui, payload / "hatos-ui")
+        wayland = ["--wayland", "Rack Fixture", "hatos-ui"]
     trust = directory / "trust.json"
     with tempfile.TemporaryDirectory(prefix="rack-native-key-") as scratch:
         key = Path(scratch) / "key.pem"
@@ -46,7 +53,7 @@ def seed_packages(directory, disk):
             run("python3", "scripts/rack-pack.py", "--id", "rack-fixture",
                 "--version", version, "--base-min", "1", "--base-max", "1",
                 "--licenses", "MIT", "--source-revision", "smoke",
-                "--cli", "rack-fixture", "rack-fixture", "--payload", payload, "--output", package)
+                "--cli", "rack-fixture", "rack-fixture", *wayland, "--payload", payload, "--output", package)
             packages.append(package)
             bundle = directory / f"packages-v{revision}.tar"
             run("python3", "scripts/rack-catalog.py", "--repository", "rack-native-smoke",
@@ -91,7 +98,48 @@ def build_guest(directory):
     return kernel
 
 
+def launch_wayland_fixture(desktop, directory, kernel, disk, digest):
+    boot_dir = directory / "desktop"
+    boot_dir.mkdir()
+    serial = boot_dir / "serial.log"
+    with tempfile.TemporaryDirectory(prefix="rack-native-desktop-") as scratch:
+        scratch = Path(scratch)
+        vm = desktop["boot"](boot_dir, scratch, False, kernel=kernel, data_disk=disk)
+        try:
+            desktop["wait_serial"](vm, serial, "APP FOCUS: launcher", timeout=90)
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.settimeout(5)
+                connection.connect(str(scratch / "qmp"))
+                with connection.makefile("rwb", buffering=0) as wire:
+                    if "QMP" not in json.loads(wire.readline()):
+                        raise RuntimeError("QEMU monitor did not identify itself")
+                    request = desktop["qmp_request"]
+                    request(wire, "qmp_capabilities")
+                    launcher = boot_dir / "launcher.ppm"
+                    request(wire, "screendump", {"filename": str(launcher)})
+                    for key in ("down", "down", "down", "ret"):
+                        request(wire, "human-monitor-command", {"command-line": f"sendkey {key} 60"})
+                        time.sleep(0.3)
+                    desktop["wait_serial"](vm, serial, f"APP FOCUS: rack-fixture@{digest}")
+                    frame = boot_dir / "rack-fixture.ppm"
+                    for _ in range(25):
+                        request(wire, "screendump", {"filename": str(frame)})
+                        if frame.read_bytes() != launcher.read_bytes():
+                            break
+                        time.sleep(0.2)
+                    else:
+                        raise RuntimeError("Rack fixture did not replace the launcher frame")
+            print("RACK NATIVE WAYLAND PASS", flush=True)
+        finally:
+            if vm.poll() is None:
+                vm.kill()
+                vm.wait(timeout=10)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gui", action="store_true", help="Also launch the fixture in the stock native desktop")
+    args = parser.parse_args()
     OUTPUT.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="run-", dir=OUTPUT))
     print(f"VM artifacts: {directory}", flush=True)
@@ -99,8 +147,21 @@ def main():
     disk = directory / "data.ext4"
     run("cargo", "run", "--locked", "--release", "-p", "hatos-image", "--", "build-volume",
         "--data-layout", "config/data-layout", "--out", disk)
-    seed_packages(directory, disk)
     desktop = runpy.run_path(str(ROOT / "scripts/hatos-x86-rust-desktop.py"))
+    ui = None
+    if args.gui:
+        run("just", "build-x86-rust-desktop", env={**os.environ, "HATOS_X86_RUST_DATA": "1"})
+        desktop_build = desktop["BUILD"]
+        desktop_kernel = directory / "boot-desktop.efi"
+        with (desktop_build / "build.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            shutil.copyfile(desktop_build / "boot-data.efi", desktop_kernel)
+        ui = directory / "hatos-ui"
+        linux_build = ROOT / "build/x86-linux"
+        with (linux_build / "build.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            shutil.copy2(linux_build / "guest-target" / TARGET / "release/hatos-ui", ui)
+    seed_packages(directory, disk, ui)
     for name, marker in (("first", "RACK NATIVE FIRST BOOT PASS"),
                          ("reboot", "RACK NATIVE REBOOT PASS")):
         boot_dir = directory / name
@@ -114,6 +175,11 @@ def main():
                 if vm.poll() is None:
                     vm.kill()
                     vm.wait(timeout=10)
+    if args.gui:
+        # The second CLI boot rolled back the removal and left v2 active.
+        with (directory / "fixture-2.tar.gz").open("rb") as package:
+            digest = hashlib.file_digest(package, "sha256").hexdigest()
+        launch_wayland_fixture(desktop, directory, desktop_kernel, disk, digest)
 
 
 if __name__ == "__main__":
