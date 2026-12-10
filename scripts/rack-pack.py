@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build one deterministic Hat Rack v1 package from an application payload."""
 import argparse
-from contextlib import suppress
 import gzip
 import hashlib
 import io
@@ -148,10 +147,11 @@ def build(args):
             "decoded archive exceeds 256 MiB")
     with (
         output_directory(args.output) as (parent, name, fd),
-        tempfile.NamedTemporaryFile(dir=parent, delete=False) as output,
+        tempfile.TemporaryDirectory(dir=parent) as scratch,
     ):
-        temporary = Path(output.name)
-        try:
+        temporary = Path(scratch) / "package.tar.gz"
+        temporary.touch(mode=0o600, exist_ok=False)
+        with temporary.open("wb") as output:
             with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0,
                                compresslevel=6) as compressed:
                 with tarfile.open(mode="w|", fileobj=compressed, format=tarfile.USTAR_FORMAT) as archive:
@@ -159,12 +159,8 @@ def build(args):
                     for path, info in files.items():
                         with (args.payload / path).open("rb") as source:
                             add(archive, f"payload/{path}", info["size"], int(info["mode"], 8), source)
-            output.flush()
             require(output.tell() <= 64 * MIB, "compressed archive exceeds 64 MiB")
-            os.replace(temporary.name, name, src_dir_fd=fd, dst_dir_fd=fd)
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temporary.name, dir_fd=fd)
+        os.replace(temporary, name, dst_dir_fd=fd)
 
 
 def main():
