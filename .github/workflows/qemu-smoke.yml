@@ -32,6 +32,35 @@ jobs:
       - name: Exercise the guarded flash CLI
         run: just sd-flash-selftest
 
+  rack-x86-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      OVMF_DIR: /usr/share/OVMF
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install x86 UEFI and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dosfstools e2fsprogs mtools musl-tools openssl ovmf qemu-system-x86
+      - name: Install x86 targets for the pinned Rust toolchain
+        run: rustup target add x86_64-unknown-linux-musl x86_64-unknown-uefi
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: just
+      - name: Verify Hat Rack on native x86 ext4
+        run: just smoke-rack-x86-native --full-disk --base-fallback
+      - name: Upload Rack serial logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qemu-rack-x86-serial
+          path: build/rack-x86-native/run-*/*/serial.log
+          if-no-files-found: ignore
+          retention-days: 7
+
   qemu-smoke:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120

@@ -6,6 +6,7 @@ use core::arch::asm;
 const CONFIG_ADDRESS: u16 = 0xcf8;
 const CONFIG_DATA: u16 = 0xcfc;
 const VIRTIO_GPU: u32 = 0x1050_1af4;
+const VIRTIO_BLOCK: u32 = 0x1042_1af4;
 
 #[derive(Clone, Copy)]
 pub(super) struct Region {
@@ -13,7 +14,7 @@ pub(super) struct Region {
     pub(super) length: u32,
 }
 
-pub(super) struct GpuTransport {
+pub(super) struct VirtioTransport {
     pub(super) common: Region,
     pub(super) notify: Region,
     pub(super) device: Region,
@@ -64,7 +65,7 @@ impl Function {
             0x8000_0004 | (u32::from(self.device) << 11) | (u32::from(self.function) << 8);
         let [a, b, ..] = self.read(4).to_le_bytes();
         let command = u16::from_le_bytes([a, b]) | 6;
-        // SAFETY: This is the selected VirtIO GPU. A word write preserves
+        // SAFETY: This is the selected VirtIO device. A word write preserves
         // the adjacent PCI status register and its write-one-to-clear bits.
         unsafe {
             asm!("out dx, eax", in("dx") CONFIG_ADDRESS, in("eax") selector, options(nomem, nostack, preserves_flags));
@@ -96,7 +97,7 @@ impl Function {
         (length != 0).then_some(Region { base, length })
     }
 
-    fn gpu_transport(&self) -> Option<GpuTransport> {
+    fn virtio_transport(&self, device_bytes: u32) -> Option<VirtioTransport> {
         const CAPABILITY_LIST: u32 = 1 << 20;
         const VENDOR_CAPABILITY: u8 = 9;
         if self.read(4) & CAPABILITY_LIST == 0 {
@@ -124,9 +125,9 @@ impl Function {
             offset = next & !3;
         }
         let common = common.filter(|region| region.length >= 56)?;
-        let device = device.filter(|region| region.length >= 16)?;
+        let device = device.filter(|region| region.length >= device_bytes)?;
         let (notify, notify_multiplier) = notify.filter(|(region, _)| region.length >= 2)?;
-        Some(GpuTransport {
+        Some(VirtioTransport {
             common,
             notify,
             device,
@@ -135,7 +136,29 @@ impl Function {
     }
 }
 
-pub(super) fn find_virtio_gpu() -> Option<(Function, GpuTransport)> {
+pub(super) fn find_virtio_gpu() -> Option<(Function, VirtioTransport)> {
+    let (slot, transport) = find_virtio(VIRTIO_GPU, 16)?;
+    super::serial("HATOS x86 PCI: VirtIO GPU transport bus=00 device=");
+    super::serial_hex(u64::from(slot.device));
+    super::serial(" function=");
+    super::serial_hex(u64::from(slot.function));
+    super::serial(" common=");
+    super::serial_hex(transport.common.base);
+    super::serial(" notify=");
+    super::serial_hex(transport.notify.base);
+    super::serial(" multiplier=");
+    super::serial_hex(u64::from(transport.notify_multiplier));
+    super::serial(" device config=");
+    super::serial_hex(transport.device.base);
+    super::serial("\r\n");
+    Some((slot, transport))
+}
+
+pub(super) fn find_virtio_block() -> Option<(Function, VirtioTransport)> {
+    find_virtio(VIRTIO_BLOCK, 8)
+}
+
+fn find_virtio(id: u32, device_bytes: u32) -> Option<(Function, VirtioTransport)> {
     for device in 0..32 {
         let first = Function {
             device,
@@ -151,26 +174,11 @@ pub(super) fn find_virtio_gpu() -> Option<(Function, GpuTransport)> {
         };
         for function in 0..functions {
             let slot = Function { device, function };
-            if slot.read(0) != VIRTIO_GPU {
-                continue;
+            if slot.read(0) == id
+                && let Some(transport) = slot.virtio_transport(device_bytes)
+            {
+                return Some((slot, transport));
             }
-            let Some(transport) = slot.gpu_transport() else {
-                continue;
-            };
-            super::serial("HATOS x86 PCI: VirtIO GPU transport bus=00 device=");
-            super::serial_hex(u64::from(device));
-            super::serial(" function=");
-            super::serial_hex(u64::from(function));
-            super::serial(" common=");
-            super::serial_hex(transport.common.base);
-            super::serial(" notify=");
-            super::serial_hex(transport.notify.base);
-            super::serial(" multiplier=");
-            super::serial_hex(u64::from(transport.notify_multiplier));
-            super::serial(" device config=");
-            super::serial_hex(transport.device.base);
-            super::serial("\r\n");
-            return Some((slot, transport));
         }
     }
     None

@@ -387,6 +387,12 @@ tracked in `supply-chain/config.toml` `exemptions` (baseline: 51 fully audited,
 upgraded dependencies must be covered by trusted imports, audited in
 `supply-chain/audits.toml`, or explicitly exempted during review.
 
+The lockfile uses `p521` 0.14.1 and its required `ecdsa` 0.17.1 patch
+for [RUSTSEC-2026-0662](https://rustsec.org/advisories/RUSTSEC-2026-0662.html).
+The configured audit sources do not cover these patch releases, so the
+existing exemptions move to those exact versions. `memchr` uses the existing
+exempt version 2.8.3.
+
 Run `just fuzz` (or `just fuzz <seconds>`, requires `nightly` toolchain and
 `cargo-fuzz`) to fuzz-test the standalone `fuzz/` crate (`hatos-fuzz`) across
 five untrusted-input parser targets: `pe_parse` (`hatos-pe` PE32+ & unwind
@@ -716,6 +722,11 @@ exercise QEMU, not physical Raspberry Pi hardware. The forwarding step creates
 ephemeral development certificates and starts its own collector without a user
 systemd service.
 
+The `rack-x86-smoke` job runs on `ubuntu-24.04` with OVMF and the musl and
+UEFI targets installed for the repository's pinned Rust toolchain. It runs
+`just smoke-rack-x86-native --full-disk --base-fallback` and retains available
+guest serial logs for seven days on failure.
+
 On 2026-12-03, [cold](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/1)
 and [warm](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/2)
 attempts of commit `e97a361` passed all six smokes. Times below are GitHub step
@@ -939,6 +950,22 @@ Ed25519 key-only OpenSSH, exit codes, PTY vs non-PTY `/proc/self/stat`
 `tty_nr`, interactive PTY `cd`, pipelines, 128 KiB non-PTY binary stdin/stdout
 SHA-256 round-trips, 3 concurrent SSH sessions, rejected user/key auth, and
 outbound TCP/UDP round trips.
+
+To check for the non-PTY send stall from #38, run repeated transfers on one
+boot. Each download uses closed stdin and checks the full digest and exit
+status. `sendto` and `sendmsg` rearm edge-triggered write readiness after a
+short send or `EAGAIN`, just as `write` does. Pipe and socket reads and writes
+likewise rearm readiness while the buffer still holds data or space, and an
+exhausted pipe polls as readable as well as hung up, matching Linux so
+edge-triggered consumers observe EOF. CPU 0 keeps executing while idle instead
+of entering `wfi`: under QEMU TCG the virtual clock advances only while a vCPU
+runs, so with every core halted the armed tick never fires and the poll-only
+USB and network paths have no other wake source.
+
+```sh
+just build-rust-kernel
+python3 scripts/smoke-rust-ssh.py --target qemu --binary-round-trips 15
+```
 
 `just smoke-rust-gui` runs [scripts/smoke-rust-gui.py](../scripts/smoke-rust-gui.py)
 against QEMU (`--target qemu`), booting `graphical.target`, asserting `/dev/fb0`

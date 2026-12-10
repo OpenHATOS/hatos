@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Fullscreen multi-app Wayland compositor and session supervisor"
 publish = false
 [dependencies]
+hatos-rack = { path = "../hatos-rack" }
 hatos-service = { path = "../hatos-service" }
 hatos-xdg = { path = "../hatos-xdg" }
 memmap2 = "0.9"
