@@ -37,6 +37,12 @@ and checks slave EOF after master close. The fixture verifies the x86-64
 `stat` layout for regular files, symbolic links, and open descriptors.
 It checks `statfs` and `fstatfs` on bounded tmpfs, regular-file `lseek`,
 and file permission changes through `fchmod`.
+Set `HATOS_X86_SMOKE_VIRTIO_BLOCK=1` when running
+`just smoke-x86-rust-uefi` to include a disposable VirtIO block device.
+The kernel reads a fixture marker, writes it to a second sector, flushes
+the device, and reads it back. The smoke also checks the backing file on
+the host. The block probe can run alongside the VirtIO GPU probe.
+The x86 filesystem namespace still uses RAM-backed volumes.
 The fixture also sets and reads back runtime directory permissions and
 exercises pathname Unix datagrams with bounded queues and nonblocking
 receives. It checks directory iteration and directory-relative file

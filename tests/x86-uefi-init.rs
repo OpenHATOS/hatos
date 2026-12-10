@@ -99,8 +99,8 @@ extern "C" fn main(
     {
         return 4;
     }
-    let mut cmdline = [0; 64];
-    // SAFETY: fd is checked before the read and cmdline can receive 64 bytes.
+    let mut cmdline = [0; 128];
+    // SAFETY: fd is checked before the read and cmdline can receive the full input.
     let fd = unsafe { open(c"/proc/cmdline".as_ptr(), 0) };
     if fd < 0 {
         return 5;
@@ -114,6 +114,8 @@ extern "C" fn main(
         Some(
             b"hatos.target=console.target\n"
                 | b"hatos.target=console.target hatos.virtio-gpu-probe=1\n"
+                | b"hatos.target=console.target hatos.virtio-block-probe=1\n"
+                | b"hatos.target=console.target hatos.virtio-gpu-probe=1 hatos.virtio-block-probe=1\n"
         )
     ) || unsafe { close(fd) } != 0
     {

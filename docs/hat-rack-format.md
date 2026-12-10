@@ -413,8 +413,10 @@ workflow still needs a run with a published HATOS builder revision.
 A native x86-64 Rust-kernel QEMU probe used a bounded tmpfs store to import
 the signed Tuido catalog, install and verify Tuido, run its help command,
 remove the app, and verify it again after rollback. This probe runs within a
-single boot and keeps its store in memory. Native persistent storage and
-generation pruning remain in development.
+single boot and keeps its store in memory. The native VirtIO block smoke
+verifies sector reads, writes, and flush against a disposable backing file.
+Mounting that device as native Rack storage and pruning generations remain
+in development.
 
 Run `cargo test --locked -p hatos-rack` for the signed fixture tests and
 the CLI integration test. The integration test runs the shipped `rack`
