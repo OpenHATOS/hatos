@@ -64,6 +64,7 @@ def verify_virtio_scanout(qmp: Path, screenshot: Path) -> None:
 
 def main():
     virtio_gpu = os.environ.get("HATOS_X86_SMOKE_VIRTIO_GPU") == "1"
+    virtio_sound = os.environ.get("HATOS_X86_SMOKE_VIRTIO_SOUND") == "1"
     cosmic_memory = os.environ.get("HATOS_X86_SMOKE_COSMIC_MEMORY") == "1"
     desktop_memory = cosmic_memory or os.environ.get("HATOS_X86_SMOKE_DESKTOP_MEMORY") == "1"
     if cosmic_memory:
@@ -135,6 +136,9 @@ def main():
         ]
         if virtio_gpu:
             args.extend(("-vga", "virtio"))
+        if virtio_sound:
+            args.extend(("-audiodev", "none,id=smoke-audio",
+                         "-device", "virtio-sound-pci,audiodev=smoke-audio"))
         # Fixed QEMU executable, no shell, and comma-escaped drive filenames.
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         with subprocess.Popen(args, cwd=ROOT) as vm:
@@ -157,6 +161,7 @@ def main():
                             ])
                             pointer_sent = True
                         if ((not virtio_gpu or "VirtIO GPU test scanout presented" in log)
+                                and (not virtio_sound or "VirtIO sound transport bus=00" in log)
                                 and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):

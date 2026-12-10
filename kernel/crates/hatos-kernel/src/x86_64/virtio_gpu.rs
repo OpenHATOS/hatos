@@ -10,7 +10,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering, fence},
 };
 
-use super::pci::{GpuTransport, Region};
+use super::pci::{Region, VirtioTransport};
 
 const PAGE_SIZE: u64 = 4096;
 const APERTURE: u64 = 510 << 30;
@@ -51,7 +51,7 @@ fn aperture_page(pages: *mut u64, region: Region, slot: usize) -> Option<u64> {
 }
 
 /// Map the three register regions before installing the kernel's page tables.
-pub(super) unsafe fn map(root: *mut u64, transport: &GpuTransport) -> Option<Registers> {
+pub(super) unsafe fn map(root: *mut u64, transport: &VirtioTransport) -> Option<Registers> {
     let tables = addr_of_mut!(TABLES).cast::<u64>();
     // The desktop profile identity-maps kernel memory above 4 GiB.
     if tables.addr() + size_of::<Tables>() > super::user::USER_BASE {

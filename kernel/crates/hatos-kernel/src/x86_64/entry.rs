@@ -194,6 +194,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     }
 
     let transport = pci::find_virtio_gpu();
+    pci::report_virtio_sound();
     let (program, probe_gpu) = load_init(framebuffer);
     serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
