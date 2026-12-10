@@ -24,6 +24,15 @@ shutdown. It opens Notes with virtual USB pointer input, sends USB keyboard
 input and checks rendered output. It boots again to verify data persistence.
 Serial logs and screenshots are saved under `build/x86-linux/`.
 
+`just smoke-x86-ota` exercises signed release download and staging over HTTPS,
+an unconfirmed watchdog reset, a confirmed trial and reboot, and explicit
+rollback. It takes the same `--accel tcg` option. Install the
+`x86_64-unknown-uefi` Rust target and the host `openssl`, `debugfs`, and
+`resize2fs` tools in addition to the Linux VM requirements. The smoke prints
+its run directory under `build/x86-linux/` and keeps the disk and per-boot
+serial logs there. See [x86-64 VM OTA](system-updates.md#x86-64-vm-ota) for its
+disk layout and repository settings.
+
 ## Raspberry Pi 3 B VM and hardware
 
 The ordinary `just boot` and `just boot-linux` commands use the minimal

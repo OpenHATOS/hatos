@@ -12,9 +12,14 @@ use std::{
 
 use hatos_release::{
     SigningKey,
-    bundle::{BuildParams, Manifest, build_bundle, build_firmware_bundle, parse_signing_key},
+    bootenv::initial_image,
+    bundle::{
+        BuildParams, Manifest, UEFI_LAYOUT, build_bundle, build_firmware_bundle, build_uefi_bundle,
+        parse_signing_key,
+    },
     channel::Channel,
-    hex,
+    env::EnvStore,
+    hex, state,
     trust::{Policy, now_unix},
     update::verify_bundle,
 };
@@ -32,12 +37,24 @@ pub(crate) fn run(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
         Some("keygen") => keygen(args, out),
         Some("build") => build(args, out),
         Some("channel") => channel(args, out),
+        Some("init-bootenv") => init_bootenv(args),
         Some("trust-policy") => trust_policy(args, out),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "release needs keygen, build, channel or trust-policy",
+            "release needs keygen, build, channel, init-bootenv or trust-policy",
         )),
     }
+}
+
+fn init_bootenv(mut args: Args) -> io::Result<()> {
+    let dest = args.required("--out")?;
+    args.finish()?;
+    let mut env = EnvStore::new();
+    env.set(state::KEY_CONFIRMED, "a")
+        .map_err(|_| io::Error::other("could not initialize the confirmed slot"))?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(dest)?;
+    file.write_all(&initial_image(&env).map_err(io::Error::other)?)?;
+    file.sync_all()
 }
 
 fn keygen(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
@@ -181,6 +198,11 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     let generation = number(&mut args, "--generation")?.unwrap_or(1);
     let min_slot_size = number(&mut args, "--min-slot-size")?;
     let raw = args.flag("--raw");
+    let uefi = match args.value("--layout")?.as_deref() {
+        None => false,
+        Some(UEFI_LAYOUT) => true,
+        Some(_) => return Err(crate::invalid("release --layout must be uefi-ab")),
+    };
     let firmware = match (args.value_os("--boot-a")?, args.value_os("--boot-b")?) {
         (Some(a), Some(b)) => Some([PathBuf::from(a), PathBuf::from(b)]),
         (None, None) => None,
@@ -191,6 +213,9 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
             ));
         }
     };
+    if uefi && firmware.is_none() {
+        return Err(crate::invalid("uefi-ab requires both EFI banks"));
+    }
     args.finish()?;
     let params = BuildParams {
         version,
@@ -201,7 +226,7 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     };
     let signing = parse_signing_key(&fs::read_to_string(&key)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let manifest = write_release(&image, firmware.as_ref(), &dest, &signing, &params)?;
+    let manifest = write_release(&image, firmware.as_ref(), &dest, &signing, &params, uefi)?;
     writeln!(
         out,
         "wrote {} (version {}, generation {}, {} image bytes, sha256 {})",
@@ -221,6 +246,7 @@ fn write_release(
     dest: &Path,
     key: &SigningKey,
     params: &BuildParams,
+    uefi: bool,
 ) -> io::Result<Manifest> {
     let mut partial = dest.as_os_str().to_owned();
     partial.push(".partial");
@@ -238,10 +264,19 @@ fn write_release(
                         "firmware bank {role} must be {BOOT_BANK_BYTES} bytes"
                     )));
                 }
-                check_firmware_role(bank, 0, size, role)
-                    .map_err(|error| crate::invalid(format!("firmware bank {role}: {error}")))?;
+                if uefi {
+                    crate::fat::check_uefi_bank(bank, size, &params.kernel_sha256)?;
+                } else {
+                    check_firmware_role(bank, 0, size, role).map_err(|error| {
+                        crate::invalid(format!("firmware bank {role}: {error}"))
+                    })?;
+                }
             }
-            build_firmware_bundle(&mut writer, key, params, &mut root, &mut banks)?
+            if uefi {
+                build_uefi_bundle(&mut writer, key, params, &mut root, &mut banks)?
+            } else {
+                build_firmware_bundle(&mut writer, key, params, &mut root, &mut banks)?
+            }
         } else {
             build_bundle(&mut writer, key, params, &mut root)?
         };

@@ -410,3 +410,14 @@ pub(crate) fn check_firmware_role(
     }
     Ok(())
 }
+
+/// Both banks boot the same Linux EFI image. The selector supplies the root.
+pub(crate) fn check_uefi_bank(file: &File, len: u64, expected: &[u8; 32]) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let image = read_fat_file(file, 0, len, "EFI/HATOS/KERNEL.EFI")?;
+    if !image.starts_with(b"MZ") || &Sha256::digest(&image)[..] != expected {
+        return Err(crate::invalid("EFI bank kernel does not match --kernel"));
+    }
+    Ok(())
+}

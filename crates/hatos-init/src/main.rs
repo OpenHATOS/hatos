@@ -433,6 +433,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         platform::mount_virtual_filesystems()?;
     }
     let cmdline = std::fs::read_to_string("/proc/cmdline")?;
+    if cfg!(target_arch = "x86_64")
+        && !switched
+        && boot_option(&cmdline, "hatos.layout=") == Some("uefi-ab")
+        && boot_option(&cmdline, "hatos.trial=") == Some("1")
+    {
+        // The Linux watchdog stays armed when closed without the magic
+        // character. The confirmed boot never opens it.
+        if let Err(error) = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/watchdog")
+        {
+            eprintln!("HATOS trial watchdog did not arm: {error}");
+            return process::reboot().map_err(Into::into);
+        }
+        eprintln!("HATOS UEFI trial watchdog armed");
+    }
     let full_system = std::path::Path::new("/etc/hatos/full-system").is_file();
     let mut saved_console = None;
     let (mode, requested) = choose_boot(&cmdline, switched, full_system, |spec, target| {

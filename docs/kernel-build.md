@@ -21,6 +21,10 @@ feeds the boot initramfs and the ext4 root volume. The script writes `boot.efi`,
 the EFI stub at `EFI/BOOT/BOOTX64.EFI` and attaches the root and data volumes
 on a separate GPT disk through virtio-blk.
 
+`just build-x86-ota` builds a separate EFI kernel payload with the QEMU
+watchdog driver and the HATOS A/B selector. `just smoke-x86-ota` provisions
+and exercises the [signed UEFI A/B VM layout](system-updates.md#x86-64-vm-ota).
+
 ## Experimental x86-64 Rust kernel
 
 The optional `hatos-kernel-x86` binary boots as an EFI application under

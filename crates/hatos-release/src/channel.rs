@@ -2,7 +2,7 @@
 
 use crate::{
     Error, SigningKey, VerifyingKey,
-    bundle::{FIRMWARE_LAYOUT, LAYOUT},
+    bundle::{BOARD, FIRMWARE_LAYOUT, LAYOUT, UEFI_LAYOUT, layout_board},
     hex, signed_json,
 };
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ pub const MAX_METADATA: u64 = signed_json::MAX_METADATA;
 pub const MAX_BUNDLE: u64 = 5 * 1024 * 1024 * 1024;
 const AB1_CONTEXT: &[u8] = b"HATOS-OTA-DEMO-RPI3B-AB1-v1\0";
 const AB2_CONTEXT: &[u8] = b"HATOS-OTA-DEMO-RPI3B-AB2-v1\0";
+const UEFI_CONTEXT: &[u8] = b"HATOS-OTA-DEMO-X86_64-UEFI-AB-v1\0";
 
 fn legacy_layout() -> String {
     LAYOUT.to_owned()
@@ -26,6 +27,7 @@ fn context(layout: &str) -> Result<&'static [u8], Error> {
     match layout {
         LAYOUT => Ok(AB1_CONTEXT),
         FIRMWARE_LAYOUT => Ok(AB2_CONTEXT),
+        UEFI_LAYOUT => Ok(UEFI_CONTEXT),
         _ => Err(Error::Refused(format!(
             "unsupported channel layout {layout}"
         ))),
@@ -36,8 +38,9 @@ fn context(layout: &str) -> Result<&'static [u8], Error> {
 /// # Errors
 /// The layout is unknown.
 pub fn channel_path(layout: &str) -> Result<String, Error> {
-    context(layout)?;
-    Ok(format!("/channels/demo/rpi3b/{layout}.json"))
+    let board = layout_board(layout)
+        .ok_or_else(|| Error::Refused(format!("unsupported channel layout {layout}")))?;
+    Ok(format!("/channels/demo/{board}/{layout}.json"))
 }
 
 /// The signed description of an immutable release object.
@@ -81,8 +84,9 @@ impl Channel {
     /// Object path derived from signed metadata and the fixed board and layout.
     #[must_use]
     pub fn object_path(&self) -> String {
+        let board = layout_board(&self.layout).unwrap_or(BOARD);
         format!(
-            "/releases/rpi3b/{}/{}/{}.hrel",
+            "/releases/{board}/{}/{}/{}.hrel",
             self.layout, self.generation, self.bundle_sha256
         )
     }
@@ -166,5 +170,30 @@ mod tests {
         assert!(ab2.object_path().starts_with("/releases/rpi3b/ab2/2/"));
         assert!(Channel::verify(&document, &key.verifying_key(), 990, LAYOUT).is_err());
         assert!(Channel::verify(&document, &key.verifying_key(), 990, FIRMWARE_LAYOUT).is_ok());
+    }
+
+    #[test]
+    fn uefi_channel_cannot_be_used_for_pi() {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let channel = Channel {
+            layout: UEFI_LAYOUT.into(),
+            version: "demo-x86".into(),
+            generation: 2,
+            bundle_len: 123,
+            bundle_sha256: hex::encode(&[3; 32]),
+            expires_unix: 1_000,
+        };
+        let document = channel.sign(&key, 990).unwrap();
+        assert_eq!(
+            channel_path(UEFI_LAYOUT).unwrap(),
+            "/channels/demo/x86_64/uefi-ab.json"
+        );
+        assert!(
+            channel
+                .object_path()
+                .starts_with("/releases/x86_64/uefi-ab/2/")
+        );
+        assert!(Channel::verify(&document, &key.verifying_key(), 990, UEFI_LAYOUT).is_ok());
+        assert!(Channel::verify(&document, &key.verifying_key(), 990, FIRMWARE_LAYOUT).is_err());
     }
 }

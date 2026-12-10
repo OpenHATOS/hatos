@@ -223,6 +223,16 @@ run-x86-linux *args: build-x86-linux
 smoke-x86-linux *args: build-x86-linux
     python3 scripts/hatos-x86-linux.py --smoke "$@"
 
+# Build the Linux-backed UEFI A/B guest and its fixed boot selector.
+build-x86-ota:
+    bash scripts/build-x86-linux.sh --ota
+    cargo build --locked --manifest-path kernel/Cargo.toml --release --target x86_64-unknown-uefi -p hatos-boot-uefi --features x86-uefi
+
+# Exercise signed HTTPS OTA on a disposable x86-64 QEMU disk.
+[positional-arguments]
+smoke-x86-ota *args: build-x86-ota
+    python3 scripts/smoke-x86-ota.py "$@"
+
 # Build or boot the same persistent SD image with the Linux fallback.
 run-linux:
     HATOS_KERNEL=linux just run

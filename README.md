@@ -282,6 +282,10 @@ just smoke-x86-linux --accel tcg
 The guest uses software-rendered graphics and virtual USB input. The Rust
 kernel and physical Ryzen hardware have separate bring-up work.
 
+`just smoke-x86-ota` provisions a disposable UEFI A/B disk on the Linux-backed
+x86-64 VM and exercises signed HTTPS system updates, trial boot, confirmation,
+and rollback. See [x86-64 VM OTA](docs/system-updates.md#x86-64-vm-ota).
+
 <details>
 <summary><b>Swap to the upstream Linux kernel fallback</b></summary>
 
