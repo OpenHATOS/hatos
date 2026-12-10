@@ -377,6 +377,11 @@ binaries). Four intentional Python smoke/bench findings are suppressed inline
 with `# nosemgrep` rationale (`scripts/deploy-pi3.py`, `scripts/smoke-ab-update.py`,
 `scripts/smoke-rust-ssh.py`).
 
+The OTLP HTTPS client has two inline Aikido SAST suppressions for reading the
+CA bundle and optional headers. The production collector passes a fixed
+directory, and neither the receiver URL nor an OTLP request controls the
+file paths.
+
 Run `just vet` (requires `cargo-vet`) to verify the userspace workspace
 dependency graph against `supply-chain/` (`config.toml`, `audits.toml`,
 `imports.lock`) using `cargo vet --locked`. The non-required `Cargo Vet`

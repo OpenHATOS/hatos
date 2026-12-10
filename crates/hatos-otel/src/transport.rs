@@ -66,6 +66,9 @@ impl MtlsClient {
                 "OTLP receiver must use HTTPS",
             ));
         }
+        // Production passes a fixed directory. The receiver URI only selects the destination.
+        // Tracking: OpenHATOS/hatos#378
+        // nosec
         let bundle = std::fs::read(directory.join("ca.pem"))?;
         let mut roots = Vec::new();
         for item in parse_pem(&bundle) {
@@ -79,6 +82,9 @@ impl MtlsClient {
                 "empty OTLP CA bundle",
             ));
         }
+        // The headers file uses the fixed production directory and a literal name.
+        // Tracking: OpenHATOS/hatos#379
+        // nosec
         let headers = match std::fs::read_to_string(directory.join("headers")) {
             Ok(contents) => parse_headers(&contents)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => HeaderMap::new(),
