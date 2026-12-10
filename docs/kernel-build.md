@@ -274,7 +274,9 @@ just run-x86-cosmic
 
 Log into the console window as `cosmic` with the password supplied at
 build time. The normal image starts the COSMIC session and uses the
-packaged theme defaults, icons, desktop entries, and Pop Launcher plugins. To reproduce the editor
+packaged theme defaults, icons, desktop entries, and Pop Launcher plugins.
+The panel loads the packaged Wayland server library at runtime. The VM
+image includes Mesa’s software DRI drivers for EGL clients. To reproduce the editor
 test, rebuild with `HATOS_COSMIC_EDITOR_PROOF=1` alongside
 `HATOS_COSMIC_ROOT`, then launch the rebuilt image. In that test image,
 the authenticated session opens an empty

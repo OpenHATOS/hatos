@@ -25,6 +25,8 @@
 /usr/bin/dbus-uuidgen usr/bin/dbus-uuidgen 755
 /usr/bin/pop-launcher usr/bin/pop-launcher 755
 /usr/bin/seatd usr/bin/seatd 755
+/usr/lib/dri/kms_swrast_dri.so usr/lib/dri/kms_swrast_dri.so 755
+/usr/lib/dri/swrast_dri.so usr/lib/dri/swrast_dri.so 755
 /usr/lib/gbm/dri_gbm.so usr/lib/gbm/dri_gbm.so 755
 /usr/lib/libEGL.so.1 usr/lib/libEGL.so.1 755
 /usr/lib/libFLAC.so.12 usr/lib/libFLAC.so.12 755
@@ -82,6 +84,7 @@
 /usr/lib/libvorbisenc.so.2 usr/lib/libvorbisenc.so.2 755
 /usr/lib/libwayland-client.so.0 usr/lib/libwayland-client.so.0 755
 /usr/lib/libwayland-egl.so.1 usr/lib/libwayland-egl.so.1 755
+/usr/lib/libwayland-server.so.0 usr/lib/libwayland-server.so.0 755
 /usr/lib/libxcb-dri3.so.0 usr/lib/libxcb-dri3.so.0 755
 /usr/lib/libxcb-present.so.0 usr/lib/libxcb-present.so.0 755
 /usr/lib/libxcb-randr.so.0 usr/lib/libxcb-randr.so.0 755
