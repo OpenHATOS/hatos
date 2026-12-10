@@ -468,7 +468,12 @@ open these handles. For other callers, the target’s real, effective, and
 saved user and group IDs must match the caller’s filesystem credentials.
 Relative paths opened from the directory handle still use the caller’s
 filesystem permissions. The UEFI smoke covers a valid directory handle,
-a missing process, and denial across users.
+a missing process, and denial across users. The image stages the Alpine
+desktop portal, COSMIC backend, and their D-Bus activation files. COSMIC
+Player opened a VP8/Vorbis WebM through the native file chooser and played it
+in the authenticated VM session.
+The document portal requires a FUSE mount, and PipeWire-based portal
+features require a PipeWire service. Both are unavailable in this VM.
 The kernel
 accepts the `MAP_NORESERVE` hint. The desktop profile reserves a 128 MiB
 virtual window for shared mappings, including audio and graphics buffers. XWayland is

@@ -111,6 +111,17 @@ class CosmicManifestTests(unittest.TestCase):
                         "Exec=/bin/sh /usr/bin/hatos-cosmic-player %U\n",
                         player_entry.read_text(),
                     )
+                    for component in (
+                        "/usr/libexec/xdg-desktop-portal",
+                        "/usr/libexec/xdg-desktop-portal-cosmic",
+                        "/usr/libexec/xdg-permission-store",
+                        "/usr/libexec/xdg-document-portal",
+                        "/usr/share/xdg-desktop-portal/cosmic-portals.conf",
+                        "/usr/share/xdg-desktop-portal/portals/cosmic.portal",
+                        "/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service",
+                        "/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.cosmic.service",
+                    ):
+                        self.assertIn(component, entries)
                     self.assertIn("/usr/libexec/gstreamer-1.0/gst-plugin-scanner", entries)
                     for plugin in ("audiofx", "deinterlace", "matroska", "vpx"):
                         self.assertIn(f"/usr/lib/gstreamer-1.0/libgst{plugin}.so", entries)

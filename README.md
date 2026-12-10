@@ -218,6 +218,7 @@ tasks run during repeated clock reads. The ELF startup stack carries the
 process credentials that musl uses to determine secure-execution mode. The x86
 Unix socket send path validates the sender credentials used by GDBus. The COSMIC
 VM mounts procfs so same-user services can open a live process’s root directory.
+The image includes the COSMIC desktop portal for native app file dialogs.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other

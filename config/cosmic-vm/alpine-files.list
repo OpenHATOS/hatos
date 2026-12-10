@@ -74,6 +74,7 @@
 /usr/lib/libevdev.so.2 usr/lib/libevdev.so.2 755
 /usr/lib/libexpat.so.1 usr/lib/libexpat.so.1 755
 /usr/lib/libffi.so.8 usr/lib/libffi.so.8 755
+/usr/lib/libfuse3.so.4 usr/lib/libfuse3.so.4 755
 /usr/lib/libgallium-26.1.6.so usr/lib/libgallium-26.1.6.so 755
 /usr/lib/libgbm.so.1 usr/lib/libgbm.so.1 755
 /usr/lib/libgcc_s.so.1 usr/lib/libgcc_s.so.1 755
@@ -93,6 +94,7 @@
 /usr/lib/libgstvideo-1.0.so.0 usr/lib/libgstvideo-1.0.so.0 755
 /usr/lib/libinput.so.10 usr/lib/libinput.so.10 755
 /usr/lib/libintl.so.8 usr/lib/libintl.so.8 755
+/usr/lib/libjson-glib-1.0.so.0 usr/lib/libjson-glib-1.0.so.0 755
 /usr/lib/liblzma.so.5 usr/lib/liblzma.so.5 755
 /usr/lib/libmd.so.0 usr/lib/libmd.so.0 755
 /usr/lib/libmount.so.1 usr/lib/libmount.so.1 755
@@ -134,9 +136,19 @@
 /usr/lib/pulseaudio/libpulsecommon-17.0.so usr/lib/pulseaudio/libpulsecommon-17.0.so 755
 /usr/lib/security/pam_unix.so usr/lib/security/pam_unix.so 755
 /usr/libexec/gstreamer-1.0/gst-plugin-scanner usr/libexec/gstreamer-1.0/gst-plugin-scanner 755
+/usr/libexec/xdg-desktop-portal usr/libexec/xdg-desktop-portal 755
+/usr/libexec/xdg-desktop-portal-cosmic usr/libexec/xdg-desktop-portal-cosmic 755
+/usr/libexec/xdg-document-portal usr/libexec/xdg-document-portal 755
+/usr/libexec/xdg-permission-store usr/libexec/xdg-permission-store 755
 /usr/sbin/greetd usr/sbin/greetd 755
 /usr/sbin/unix_chkpwd usr/sbin/unix_chkpwd 755
 /usr/share/applications/com.system76.CosmicEdit.desktop usr/share/applications/com.system76.CosmicEdit.desktop 644
 /usr/share/dbus-1/services/com.system76.CosmicStatusNotifierWatcher.service usr/share/dbus-1/services/com.system76.CosmicStatusNotifierWatcher.service 644
+/usr/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service usr/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service 644
+/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.cosmic.service usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.cosmic.service 644
+/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service 644
+/usr/share/dbus-1/services/org.freedesktop.portal.Documents.service usr/share/dbus-1/services/org.freedesktop.portal.Documents.service 644
 /usr/share/dbus-1/session.conf usr/share/dbus-1/session.conf 644
 /usr/share/dbus-1/system.d/com.system76.CosmicGreeter.conf usr/share/dbus-1/system.d/com.system76.CosmicGreeter.conf 644
+/usr/share/xdg-desktop-portal/cosmic-portals.conf usr/share/xdg-desktop-portal/cosmic-portals.conf 644
+/usr/share/xdg-desktop-portal/portals/cosmic.portal usr/share/xdg-desktop-portal/portals/cosmic.portal 644
