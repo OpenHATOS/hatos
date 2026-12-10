@@ -401,6 +401,8 @@ fn check_user_pty() -> bool {
         }
         let slave = ioctl(master, 0x5441_i32, 0x80102_u64);
         slave >= 0
+            && open(c"/dev/tty".as_ptr(), 2) == -1
+            && *__errno_location() == 6
             && syscall(72, slave, 1_u64) == 1
             && syscall(72, master, 4_u64, 0x800_u64) == 0
             && syscall(72, master, 3_u64) == 0x802
@@ -408,6 +410,7 @@ fn check_user_pty() -> bool {
             && *__errno_location() == 1
             && syscall(112) == syscall(39)
             && ioctl(slave, 0x540e_i32, 0_u64) == 0
+            && check_controlling_pty(master)
             && ioctl(slave, 0x5414_i32, size.as_ptr()) == 0
             && ioctl(master, 0x5413_i32, actual_size.as_mut_ptr()) == 0
             && actual_size == size
@@ -416,6 +419,21 @@ fn check_user_pty() -> bool {
             && check_pty_blocking_read(master, slave)
             && close(slave) == 0
             && close(master) == 0
+    }
+}
+
+fn check_controlling_pty(master: i32) -> bool {
+    let mut group = -1_i32;
+    // SAFETY: The path is terminated and both ioctls use an aligned process group ID.
+    unsafe {
+        let tty = open(c"/dev/tty".as_ptr(), 2);
+        tty >= 0
+            && ioctl(tty, 0x540f_i32, &raw mut group) == 0
+            && i64::from(group) == syscall(39)
+            && ioctl(tty, 0x5410_i32, &raw const group) == 0
+            && ioctl(master, 0x540f_i32, &raw mut group) == 0
+            && i64::from(group) == syscall(39)
+            && close(tty) == 0
     }
 }
 

@@ -821,6 +821,11 @@ fn setpgid(pid: i32, group: i32) -> i64 {
 // VT 1 is the only graphical console on the x86 guest.
 static mut CONSOLE_SESSION: Option<i32> = None;
 
+pub(super) fn current_terminal_session() -> (i32, bool) {
+    // SAFETY: Only the dispatcher updates the active identity and console owner.
+    unsafe { (ACTIVE.session, CONSOLE_SESSION == Some(ACTIVE.session)) }
+}
+
 fn claim_console(fd: u64, force: u64) -> Result<i64, i64> {
     // SAFETY: The synchronous dispatcher exclusively owns the console session.
     unsafe {
@@ -2580,6 +2585,39 @@ fn virtual_console_ioctl(fd: u64, request: u32, arg: u64) -> Result<i64, i64> {
     Ok(0)
 }
 
+fn pty_foreground(fd: u64, address: u64, query: bool) -> Result<i64, i64> {
+    let (session, _) = current_terminal_session();
+    let buffer = user_buffer(address, 4, query).ok_or(-errno::EFAULT)?;
+    if query {
+        let group = super::fs::pty_foreground(fd, session, None)?;
+        // SAFETY: The user range was checked for a writable process group ID.
+        unsafe { buffer.cast::<u32>().write_unaligned(group) };
+    } else {
+        // SAFETY: The checked input contains a single process group ID.
+        let group = unsafe { buffer.cast::<i32>().read_unaligned() };
+        if group <= 0 {
+            return Err(-errno::EINVAL);
+        }
+        // SAFETY: The synchronous dispatcher owns the current and queued identities.
+        let owner = unsafe {
+            if ACTIVE.group == group {
+                Some(ACTIVE.session)
+            } else {
+                (*addr_of_mut!(RUNNABLE))
+                    .iter()
+                    .find(|task| task.context.id.group == group)
+                    .map(|task| task.context.id.session)
+            }
+        }
+        .ok_or(-errno::ESRCH)?;
+        if owner != session {
+            return Err(-errno::EPERM);
+        }
+        super::fs::pty_foreground(fd, session, Some(group.cast_unsigned()))?;
+    }
+    Ok(0)
+}
+
 fn pty_attributes(fd: u64, request: u32, address: u64) -> Result<i64, i64> {
     use kernel_core::abi::{Termios, WinSize};
     fn attributes<T: Copy>(value: &mut T, address: u64, query: bool) -> Result<i64, i64> {
@@ -2654,6 +2692,9 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
             pty_attributes(fd, request, address).unwrap_or_else(|error| error)
         }
         0x5441 => super::fs::open_pty_peer(fd, address).unwrap_or_else(|error| error),
+        0x540f | 0x5410 => {
+            pty_foreground(fd, address, request == 0x540f).unwrap_or_else(|error| error)
+        }
         0x540e => claim_console(fd, address).unwrap_or_else(|error| error),
         0x4b3a | 0x4b45 => super::fs::console_ioctl(fd, request, address),
         0x5602 | 0x5603 | 0x5606 | 0x5607 | 0x560f => {

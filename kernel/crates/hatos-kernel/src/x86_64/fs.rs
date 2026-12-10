@@ -767,6 +767,7 @@ impl Namespace {
             }
             "devtmpfs" => {
                 volume.create_char_dev("/ptmx", 0o666, 5, 2)?;
+                volume.create_char_dev("/tty", 0o666, 5, 0)?;
                 volume.create_char_dev("/console", 0o600, 5, 1)?;
                 volume.create_char_dev("/tty0", 0o600, 4, 0)?;
                 volume.create_char_dev("/tty1", 0o600, 4, 1)?;
@@ -1310,7 +1311,12 @@ impl Namespace {
                 self.open_master(flags, stat)?
             }
             NodeKind::Device if fstype == "devtmpfs" => {
-                console_device(volume.stat(inode)?.st_rdev, flags)?
+                let rdev = volume.stat(inode)?.st_rdev;
+                if rdev == 0x0500 {
+                    self.open_controlling_terminal(flags)?
+                } else {
+                    console_device(rdev, flags)?
+                }
             }
             NodeKind::Device if fstype == "devpts" => {
                 let path = volume.node_path(inode)?;
@@ -1335,6 +1341,20 @@ impl Namespace {
         }
         self.install(fd, file, flags & open_flags::O_CLOEXEC != 0);
         Ok(fd)
+    }
+
+    fn open_controlling_terminal(&mut self, flags: u32) -> Result<File, i64> {
+        let (session, console) = super::user::current_terminal_session();
+        if console {
+            return console_device(0x0401, flags);
+        }
+        let index = self
+            .ptys
+            .values()
+            .find(|pair| pair.session == Some(session))
+            .map(|pair| pair.index)
+            .ok_or(-errno::ENXIO)?;
+        self.open_slave(index, flags, self.pty_slave_stat(index)?)
     }
 
     fn open_master(&mut self, flags: u32, stat: Stat) -> Result<File, i64> {
@@ -1363,6 +1383,12 @@ impl Namespace {
             status: flags & open_flags::O_NONBLOCK,
             stat,
         })
+    }
+
+    fn pty_slave_stat(&self, index: u32) -> Result<Stat, i64> {
+        let (pts, _) = self.devpts.ok_or(-errno::ENODEV)?;
+        let volume = self.volumes.get(&pts).ok_or(-errno::ENODEV)?;
+        volume.stat(volume.lookup(&alloc::format!("/{index}"))?)
     }
 
     fn open_slave(&mut self, index: u32, flags: u32, stat: Stat) -> Result<File, i64> {
@@ -2831,9 +2857,7 @@ pub(super) fn open_pty_peer(fd: u64, flags: u64) -> Result<i64, i64> {
             return Err(-errno::EIO);
         };
         let index = *index;
-        let (pts, _) = ns.devpts.ok_or(-errno::ENODEV)?;
-        let volume = ns.volumes.get(&pts).ok_or(-errno::ENODEV)?;
-        let stat = volume.stat(volume.lookup(&alloc::format!("/{index}"))?)?;
+        let stat = ns.pty_slave_stat(index)?;
         check_open_access(stat, flags)?;
         let peer = ns.allocate_fd(0)?;
         let file = ns.open_slave(index, flags, stat)?;
@@ -2852,6 +2876,22 @@ pub(super) fn pty_pair<T>(
         };
         let index = *index;
         operation(ns.ptys.get_mut(&index).ok_or(-errno::EIO)?)
+    })
+}
+
+pub(super) fn pty_foreground(fd: u64, session: i32, group: Option<u32>) -> Result<u32, i64> {
+    with_root(|ns| {
+        let File::Terminal { index, master, .. } = *ns.file(fd)? else {
+            return Err(-errno::ENOTTY);
+        };
+        let pair = ns.ptys.get_mut(&index).ok_or(-errno::EIO)?;
+        if (!master || group.is_some()) && pair.session != Some(session) {
+            return Err(-errno::ENOTTY);
+        }
+        if let Some(group) = group {
+            pair.fg_pgrp = group;
+        }
+        Ok(pair.fg_pgrp)
     })
 }
 

@@ -35,7 +35,8 @@ and checks slave EOF after master close. It also verifies that an unprivileged
 process can open its own slave by path or with `TIOCGPTPEER`, claim it as a
 controlling terminal after
 creating a session, and read and set terminal attributes and window size.
-The fixture also checks both blocking and nonblocking reads on the slave.
+The fixture also checks both blocking and nonblocking reads on the slave. It
+verifies the controlling terminal alias `/dev/tty` and foreground group ioctls.
 The fixture verifies the x86-64
 `stat` layout for regular files, symbolic links, and open descriptors.
 The fixture also sets and reads back runtime directory permissions and
