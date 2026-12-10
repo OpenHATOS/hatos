@@ -425,6 +425,23 @@ fn activate_boot_target<'a>(
     }
 }
 
+fn arm_uefi_trial_watchdog(
+    cmdline: &str,
+    switched: bool,
+    watchdog: &std::path::Path,
+) -> std::io::Result<()> {
+    if cfg!(target_arch = "x86_64")
+        && !switched
+        && boot_option(cmdline, "hatos.layout=") == Some("uefi-ab")
+        && boot_option(cmdline, "hatos.trial=") == Some("1")
+    {
+        // Close without the magic character so the timer stays armed.
+        std::fs::OpenOptions::new().write(true).open(watchdog)?;
+        eprintln!("HATOS UEFI trial watchdog armed");
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let switched = std::env::args_os()
         .nth(1)
@@ -433,21 +450,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         platform::mount_virtual_filesystems()?;
     }
     let cmdline = std::fs::read_to_string("/proc/cmdline")?;
-    if cfg!(target_arch = "x86_64")
-        && !switched
-        && boot_option(&cmdline, "hatos.layout=") == Some("uefi-ab")
-        && boot_option(&cmdline, "hatos.trial=") == Some("1")
+    if let Err(error) =
+        arm_uefi_trial_watchdog(&cmdline, switched, std::path::Path::new("/dev/watchdog"))
     {
-        // The Linux watchdog stays armed when closed without the magic
-        // character. The confirmed boot never opens it.
-        if let Err(error) = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/watchdog")
-        {
-            eprintln!("HATOS trial watchdog did not arm: {error}");
-            return process::reboot().map_err(Into::into);
-        }
-        eprintln!("HATOS UEFI trial watchdog armed");
+        eprintln!("HATOS trial watchdog did not arm: {error}");
+        return process::reboot().map_err(Into::into);
     }
     let full_system = std::path::Path::new("/etc/hatos/full-system").is_file();
     let mut saved_console = None;
@@ -510,6 +517,32 @@ fn main() {
         recovery_console(&format!("PID 1 could not start the manager: {error}"), None);
     }
 }
+#[cfg(test)]
+#[test]
+fn uefi_trial_requires_a_watchdog_before_switching_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let watchdog = dir.path().join("watchdog");
+    let trial = "hatos.layout=uefi-ab hatos.trial=1";
+    for (cmdline, switched) in [
+        (trial, true),
+        ("hatos.layout=uefi-ab", false),
+        ("hatos.layout=ab2 hatos.trial=1", false),
+    ] {
+        arm_uefi_trial_watchdog(cmdline, switched, &watchdog).unwrap();
+    }
+    if cfg!(target_arch = "x86_64") {
+        assert_eq!(
+            arm_uefi_trial_watchdog(trial, false, &watchdog)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+    std::fs::write(&watchdog, "").unwrap();
+    arm_uefi_trial_watchdog(trial, false, &watchdog).unwrap();
+    assert_eq!(std::fs::read(&watchdog).unwrap(), b"");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

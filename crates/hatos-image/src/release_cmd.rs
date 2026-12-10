@@ -450,6 +450,69 @@ mod tests {
     }
 
     #[test]
+    fn uefi_release_requires_both_banks_to_match_the_kernel() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write_keypair(d, "update", &[13; 32]).unwrap();
+        fs::write(d.join("root.ext4"), [0; 4096]).unwrap();
+        let kernel = d.join("Image");
+        fs::write(&kernel, b"MZ test kernel").unwrap();
+        for name in ["a.fat", "b.fat"] {
+            crate::fat::write_fat32(
+                &d.join(name),
+                BOOT_BANK_BYTES,
+                "HATOS-TEST",
+                &[("EFI/HATOS/KERNEL.EFI".into(), kernel.clone())],
+            )
+            .unwrap();
+        }
+        let a = d.join("a.fat");
+        let b = d.join("b.fat");
+        let paired = [
+            "--layout",
+            UEFI_LAYOUT,
+            "--boot-a",
+            a.to_str().unwrap(),
+            "--boot-b",
+            b.to_str().unwrap(),
+        ];
+        for layout in [UEFI_LAYOUT, "invalid"] {
+            assert!(run(build_args(d, &["--layout", layout]), &mut Vec::new()).is_err());
+        }
+        run(build_args(d, &paired), &mut Vec::new()).unwrap();
+        let key = parse_public_key(&fs::read_to_string(d.join("update.pub")).unwrap()).unwrap();
+        let manifest = verify_bundle(File::open(d.join("rel.hrel")).unwrap(), &key).unwrap();
+        assert_eq!(manifest.layout, UEFI_LAYOUT);
+        assert_eq!(manifest.board, hatos_release::bundle::X86_BOARD);
+        fs::write(&kernel, b"MZ different kernel").unwrap();
+        let error = run(build_args(d, &paired), &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("EFI bank kernel does not match"));
+    }
+
+    #[test]
+    fn init_bootenv_creates_redundant_state_and_preserves_existing_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("env");
+        let args = || args(&["init-bootenv", "--out", path.to_str().unwrap()]);
+        run(args(), &mut Vec::new()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let (primary, redundant) = bytes.split_at(hatos_release::bootenv::ENV_SIZE);
+        for copy in [primary, redundant] {
+            assert_eq!(
+                EnvStore::decode(copy, true)
+                    .unwrap()
+                    .get(state::KEY_CONFIRMED),
+                Some("a")
+            );
+        }
+        assert_eq!(
+            run(args(), &mut Vec::new()).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
     fn build_reports_bad_input_and_leaves_no_partial_file() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();

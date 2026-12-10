@@ -33,6 +33,10 @@ its run directory under `build/x86-linux/` and keeps the disk and per-boot
 serial logs there. See [x86-64 VM OTA](system-updates.md#x86-64-vm-ota) for its
 disk layout and repository settings.
 
+The unsafe-usage report scans the x86-64 EFI selector with its UEFI target
+and the `x86-uefi` feature. Release and CLI tests also verify which devices
+each layout uses, the EFI bundle's kernel digest, and boot state provisioning.
+
 ## Raspberry Pi 3 B VM and hardware
 
 The ordinary `just boot` and `just boot-linux` commands use the minimal
