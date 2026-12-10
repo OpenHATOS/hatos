@@ -348,6 +348,12 @@ cargo run --locked --release -p hatos-image -- build-volume --data-layout config
 python3 scripts/hatos-x86-rust-desktop.py --cosmic --data-disk build/x86-cosmic/data.ext4
 ```
 
+The x86 kernel supports alternate stacks for its userspace signal handlers.
+It preserves the active thread’s stack registration across signal return
+and clears it on exec or creation of a shared-VM thread. Creating an
+existing directory reports `EEXIST` even when the caller cannot add entries
+to its parent, which lets ordinary `mkdir -p` traverse system directories.
+
 The native kernel mounts the disk at `/data` and binds its home and var
 directories at `/home` and `/var`. COSMIC startup provisions
 `/home/cosmic` with guest UID and GID 1001. The data-enabled image is

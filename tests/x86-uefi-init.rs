@@ -314,6 +314,9 @@ extern "C" fn main(
     if !test_credentials() || !test_account_switch() || !test_parent_death() || !test_alarm_handler() || !test_child_handler() || !test_control_handler() || !test_abort_signal() {
         return 38;
     }
+    if !test_alternate_signal_stack() {
+        return 90;
+    }
     let message =
         b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
@@ -2786,6 +2789,59 @@ fn test_alarm_handler() -> bool {
     }
 }
 
+static ALT_HANDLER_RESULT: AtomicI32 = AtomicI32::new(0);
+static ALT_HANDLER_STACK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+extern "C" fn record_alternate_alarm(_: i32) {
+    let mut old = [0_u64; 3];
+    let disabled = [0_u64, 2, 0];
+    // SAFETY: The stack records are live. Linux must reject disabling an active stack.
+    let ok = unsafe {
+        syscall(131, 0_u64, old.as_mut_ptr()) == 0
+            && old[1] == 1
+            && syscall(131, disabled.as_ptr(), 0_u64) == -1
+            && *__errno_location() == 1
+    };
+    ALT_HANDLER_STACK.store(old.as_ptr().addr(), Ordering::Relaxed);
+    ALT_HANDLER_RESULT.store(i32::from(ok), Ordering::Relaxed);
+}
+
+fn test_alternate_signal_stack() -> bool {
+    const SIZE: usize = 16 * 1024;
+    let mut action = [0_u64; 4];
+    let mut old = [0_u64; 3];
+    let disabled = [0_u64, 2, 0];
+    // SAFETY: mmap supplies writable stack storage. The new and previous
+    // stack and signal action records use the x86-64 Linux layouts.
+    unsafe {
+        let base = mmap(ptr::null_mut(), SIZE, 3, 0x22, -1, 0).addr();
+        if base == usize::MAX {
+            return false;
+        }
+        let new = [base as u64, 0, SIZE as u64];
+        let valid = syscall(131, 0_u64, old.as_mut_ptr()) == 0
+            && old == disabled
+            && syscall(131, new.as_ptr(), old.as_mut_ptr()) == 0
+            && old == disabled
+            && syscall(13, 14_i32, 0_u64, action.as_mut_ptr(), 8_u64) == 0;
+        action[0] = record_alternate_alarm as *const () as u64;
+        action[1] |= 0x0800_0000;
+        valid
+            && syscall(13, 14_i32, action.as_ptr(), 0_u64, 8_u64) == 0
+            && syscall(37, 1_u32) == 0
+            && syscall(7, 0_u64, 0_u64, 3000_i32) == -1
+            && *__errno_location() == 4
+            && ALT_HANDLER_RESULT.load(Ordering::Relaxed) == 1
+            && (base..base + SIZE).contains(&ALT_HANDLER_STACK.load(Ordering::Relaxed))
+            && syscall(131, disabled.as_ptr(), old.as_mut_ptr()) == 0
+            && old == new
+            && syscall(131, 0_u64, old.as_mut_ptr()) == 0
+            && old == disabled
+            && syscall(11, base, SIZE) == 0
+    }
+}
+
 extern "C" fn install_child_handler(_: *mut u8) -> *mut u8 {
     unsafe extern "C" {
         fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
@@ -2916,6 +2972,10 @@ fn test_account_switch() -> bool {
                 && syscall(117, 1001_u32, 1001_u32, 1001_u32) == 0
                 && syscall(102) == 1001
                 && syscall(108) == 1001
+                && mkdir(c"/run/".as_ptr(), 0o755) == -1
+                && *__errno_location() == 17
+                && mkdir(c"/cosmic-denied-test".as_ptr(), 0o700) == -1
+                && *__errno_location() == 13
                 && syscall(115, 0_i32) == 1
                 && syscall(105, 0_u32) == -1
                 && *__errno_location() == 1

@@ -964,6 +964,15 @@ impl Namespace {
     }
 
     fn mkdir(&mut self, fd: Option<u64>, path: &str, mode: u32) -> Result<(), i64> {
+        if path.is_empty() {
+            return Err(-errno::ENOENT);
+        }
+        let name = path.trim_end_matches('/');
+        match self.lookup_at(fd, if name.is_empty() { "/" } else { name }, false) {
+            Ok(_) => return Err(-errno::EEXIST),
+            Err(error) if error == -errno::ENOENT => {}
+            Err(error) => return Err(error),
+        }
         let (filesystem, path) = self.writable_entry(fd, path)?;
         let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
         let inode = volume.mkdir(&path, mode & 0o777)?;

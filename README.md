@@ -182,6 +182,8 @@ The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
 uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
 payload, including Compose tables for the en_US.UTF-8 greeter and session.
 The image bundles COSMIC Files, Terminal, Text Editor, and Player.
+Native x86 userspace supports alternate signal stacks and can use
+`mkdir -p` through existing system directories.
 Set `HATOS_X86_RUST_DATA=1` when building the COSMIC image and launch with
 `--data-disk` to persist home and Hat Rack data on an ext4 VM disk. Use
 `rack launch <id>` to start an installed Hat Rack Wayland app from that session. The Player

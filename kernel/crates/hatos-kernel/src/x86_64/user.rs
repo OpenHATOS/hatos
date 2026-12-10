@@ -435,11 +435,61 @@ const CHILD_MASK: u64 = 1 << (SIGCHLD - 1);
 const ALARM_MASK: u64 = 1 << (SIGALRM - 1);
 const SECONDS_NS: i128 = 1_000_000_000;
 
+const SA_ONSTACK: u64 = 0x0800_0000;
+const SS_ONSTACK: u32 = 1;
+const SS_DISABLE: u32 = 2;
+const SS_AUTODISARM: u32 = 0x8000_0000;
+const MIN_SIGNAL_STACK: u64 = 2048;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SignalStack {
+    base: u64,
+    flags: u32,
+    padding: u32,
+    size: u64,
+}
+
+impl SignalStack {
+    const DISABLED: Self = Self {
+        base: 0,
+        flags: SS_DISABLE,
+        padding: 0,
+        size: 0,
+    };
+
+    fn contains(self, stack: u64) -> bool {
+        stack > self.base && stack - self.base <= self.size
+    }
+
+    fn status(mut self, stack: u64) -> Self {
+        if self.flags & SS_AUTODISARM == 0 && self.contains(stack) {
+            self.flags |= SS_ONSTACK;
+        }
+        self
+    }
+
+    fn frame_address(self, current: u64, flags: u64) -> Option<u64> {
+        let on_alternate = self.contains(current);
+        let switch = flags & SA_ONSTACK != 0 && self.size != 0 && !on_alternate;
+        let top = if switch {
+            self.base.checked_add(self.size)?
+        } else {
+            current.checked_sub(128)?
+        };
+        // Return address, 304-byte ucontext and 128-byte siginfo.
+        // Align for a userspace call and preserve the current stack's red zone.
+        let stack = (top.checked_sub(440)? & !15).checked_sub(8)?;
+        (!(switch || on_alternate) || self.contains(stack)).then_some(stack)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SignalReturn {
     frame: SyscallFrame,
     floating_point: FloatingPointState,
     mask: u64,
+    signal_stack: SignalStack,
     result: i64,
     stack: u64,
 }
@@ -452,6 +502,7 @@ struct UserSignals {
     child_exit: Option<ChildNotification>,
     deadline: Option<i128>,
     saved: Option<SignalReturn>,
+    stack: SignalStack,
 }
 
 #[derive(Clone, Copy)]
@@ -468,6 +519,7 @@ static mut SIGNALS: UserSignals = UserSignals {
     child_exit: None,
     deadline: None,
     saved: None,
+    stack: SignalStack::DISABLED,
 };
 
 #[derive(Clone, Copy)]
@@ -652,6 +704,7 @@ fn reset_exec_address_space() {
             }
         }
         SIGNALS.saved = None;
+        SIGNALS.stack = SignalStack::DISABLED;
         if SIGBUS_ACTION[0] > 1 {
             SIGBUS_ACTION = [0; 4];
         }
@@ -978,6 +1031,7 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
         context.id.parent_death_signal = 0;
         context.signals.deadline = None;
         context.signals.child_exit = None;
+        context.signals.stack = SignalStack::DISABLED;
         context.id.pending_control = 0;
         context.frame.stack = stack;
         context.fs_base = tls;
@@ -1994,6 +2048,44 @@ fn pending_control_signal() -> Option<u8> {
     })
 }
 
+fn sigaltstack(new: u64, old: u64, stack: u64) -> Result<i64, i64> {
+    // SAFETY: The dispatcher exclusively owns the active thread's signal state.
+    let current = unsafe { SIGNALS.stack }.status(stack);
+    let next = if new == 0 {
+        None
+    } else {
+        let input = user_buffer(new, size_of::<SignalStack>(), false).ok_or(-errno::EFAULT)?;
+        // SAFETY: The complete userspace record is readable.
+        let mut input = unsafe { input.cast::<SignalStack>().read_unaligned() };
+        if current.flags & SS_ONSTACK != 0 {
+            return Err(-errno::EPERM);
+        }
+        let flags = input.flags & !SS_AUTODISARM;
+        match flags {
+            SS_DISABLE => input = SignalStack::DISABLED,
+            0 | SS_ONSTACK => {
+                if input.size < MIN_SIGNAL_STACK {
+                    return Err(-errno::ENOMEM);
+                }
+                input.flags &= SS_AUTODISARM;
+                input.padding = 0;
+            }
+            _ => return Err(-errno::EINVAL),
+        }
+        Some(input)
+    };
+    if old != 0 {
+        let output = user_buffer(old, size_of::<SignalStack>(), true).ok_or(-errno::EFAULT)?;
+        // SAFETY: The complete userspace record is writable.
+        unsafe { output.cast::<SignalStack>().write_unaligned(current) };
+    }
+    if let Some(next) = next {
+        // SAFETY: The dispatcher owns the active thread's signal configuration.
+        unsafe { SIGNALS.stack = next };
+    }
+    Ok(0)
+}
+
 fn sigaction(args: &[u64; 6]) -> i64 {
     let [signal, new, old, mask_size, ..] = *args;
     let disposition = match (signal, mask_size) {
@@ -2154,16 +2246,18 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
     if user_buffer(handler, 1, false).is_none() || user_buffer(restorer, 1, false).is_none() {
         return Err(11);
     }
-    // Linux x86-64 rt_sigframe: return address, 304-byte ucontext and 128-byte siginfo.
-    // Leave the ABI red zone intact and align the stack as if called from userspace.
-    let stack = (frame.stack.checked_sub(128 + 440).ok_or(11)? & !15)
-        .checked_sub(8)
-        .ok_or(11)?;
+    // SAFETY: The dispatcher owns the active thread's signal configuration.
+    let alternate = unsafe { SIGNALS.stack };
+    let stack = alternate.frame_address(frame.stack, flags).ok_or(11)?;
     let output = user_buffer(stack, 440, true).ok_or(11)?;
     // SAFETY: The complete user frame is writable. Register and mask state is owned by this CPU.
     unsafe {
         output.write_bytes(0, 440);
         output.cast::<u64>().write_unaligned(restorer);
+        output
+            .add(24)
+            .cast::<SignalStack>()
+            .write_unaligned(alternate.status(frame.stack));
         let registers = [
             frame.args[4],
             frame.args[5],
@@ -2201,9 +2295,13 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             frame: *frame,
             floating_point: FLOATING_POINT_STATE,
             mask: SIGNAL_MASK,
+            signal_stack: alternate,
             result,
             stack,
         });
+        if alternate.flags & SS_AUTODISARM != 0 {
+            SIGNALS.stack = SignalStack::DISABLED;
+        }
         SIGNAL_MASK = (SIGNAL_MASK | mask | (1 << (signal - 1))) & !((1 << 8) | (1 << 18));
         if flags & 0x8000_0000 != 0 {
             if signal == SIGCHLD {
@@ -2234,6 +2332,7 @@ fn return_from_signal(frame: &mut SyscallFrame) -> i64 {
         *frame = saved.frame;
         FLOATING_POINT_STATE = saved.floating_point;
         SIGNAL_MASK = saved.mask;
+        SIGNALS.stack = saved.signal_stack;
         saved.result
     }
 }
@@ -4040,6 +4139,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         13 => sigaction(&args),
         14 => sigprocmask(&args),
         15 => return_from_signal(frame),
+        131 => sigaltstack(args[0], args[1], frame.stack).unwrap_or_else(|error| error),
         37 => set_alarm(pid_arg(args[0]).cast_unsigned()).unwrap_or_else(|error| error),
         20 => writev(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         21 | 269 | 439 => access(number, args).unwrap_or_else(|error| error),
