@@ -160,7 +160,7 @@ extern "C" fn main(
     if !test_datagram() || !test_datagram_pair(2) || !test_datagram_pair(5) || !test_blocking_datagram() || !test_socket_shutdown() || !test_proc_exe() {
         return 12;
     }
-    if !test_directory() || !test_remove_directory() {
+    if !test_directory() || !test_remove_directory() || !test_record_locks() {
         return 13;
     }
     if !test_clock() {
@@ -268,6 +268,48 @@ extern "C" fn main(
         0
     } else {
         4
+    }
+}
+
+fn test_record_locks() -> bool {
+    let mut lock = [0_u8; 32];
+    lock[0..2].copy_from_slice(&1_i16.to_le_bytes());
+    lock[8..16].copy_from_slice(&32_i64.to_le_bytes());
+    lock[16..24].copy_from_slice(&8_i64.to_le_bytes());
+    // SAFETY: flock is a complete 32-byte x86-64 ABI buffer. The child
+    // terminates through exit_group and wait4 receives writable status.
+    unsafe {
+        let fd = open(c"/run/record-lock".as_ptr(), 0x42, 0o600_i32);
+        if fd < 0 || syscall(72, fd, 6_i32, lock.as_ptr()) != 0 {
+            return false;
+        }
+        for expect_conflict in [true, false] {
+            let child = syscall(57);
+            if child == 0 {
+                let query = syscall(72, fd, 5_i32, lock.as_mut_ptr());
+                let found = i16::from_le_bytes([lock[0], lock[1]]);
+                lock[0..2].copy_from_slice(&1_i16.to_le_bytes());
+                let set = syscall(72, fd, 6_i32, lock.as_ptr());
+                let passed = query == 0 && if expect_conflict {
+                    found == 1 && set == -1 && *__errno_location() == 11
+                } else {
+                    found == 2 && set == 0
+                };
+                syscall(231, i32::from(!passed));
+                return false;
+            }
+            let mut status = -1_i32;
+            if child < 0 || syscall(61, child, &raw mut status, 0_i32, 0_u64) != child || status != 0 {
+                return false;
+            }
+            if expect_conflict {
+                let second = open(c"/run/record-lock".as_ptr(), 0);
+                if second < 0 || close(second) != 0 {
+                    return false;
+                }
+            }
+        }
+        close(fd) == 0
     }
 }
 

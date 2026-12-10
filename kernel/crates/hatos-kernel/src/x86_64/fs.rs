@@ -16,11 +16,11 @@ use alloc::{
 use core::cell::UnsafeCell;
 use kernel_core::{
     abi::{
-        Stat, StatFs, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags, open_flags,
-        sock,
+        Flock, Stat, StatFs, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags,
+        open_flags, sock,
     },
     cred::Credentials,
-    lock::{FileKey, LockOwner, LockTable},
+    lock::{FileKey, LockKind, LockOwner, LockTable, resolve_byte_range},
     mount::{
         FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk_with_search,
     },
@@ -1725,6 +1725,18 @@ impl Namespace {
 
     fn close(&mut self, fd: u64) -> Result<(), i64> {
         let descriptor = self.descriptors.remove(&fd).ok_or(-errno::EBADF)?;
+        if let Some(File::Regular {
+            filesystem, inode, ..
+        }) = self.files.get(&descriptor.file)
+        {
+            self.locks.release_process_file(
+                FileKey {
+                    dev: u64::from(filesystem.0),
+                    ino: *inode,
+                },
+                super::user::current_pid().cast_unsigned(),
+            );
+        }
         self.release_if_unused(descriptor.file)
     }
 
@@ -2626,6 +2638,79 @@ pub(super) fn write(fd: u64, input: &[u8]) -> i64 {
         |error| error,
         |len| i64::try_from(len).unwrap_or(-errno::EINVAL),
     )
+}
+
+pub(super) fn record_lock(fd: u64, command: u64, lock: &mut Flock) -> Result<(), i64> {
+    with_root(|ns| {
+        let File::Regular {
+            filesystem,
+            inode,
+            offset,
+            flags,
+        } = *ns.file(fd)?
+        else {
+            return Err(-errno::EBADF);
+        };
+        let is_get = command == fd_cmd::F_GETLK;
+        let kind = match lock.l_type {
+            fd_cmd::F_RDLCK => {
+                if !is_get && flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+                    return Err(-errno::EBADF);
+                }
+                Some(LockKind::Read)
+            }
+            fd_cmd::F_WRLCK => {
+                if !is_get && flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
+                    return Err(-errno::EBADF);
+                }
+                Some(LockKind::Write)
+            }
+            fd_cmd::F_UNLCK if !is_get => None,
+            _ => return Err(-errno::EINVAL),
+        };
+        let size = ns
+            .volumes
+            .get(filesystem)
+            .ok_or(-errno::ENOENT)?
+            .stat(inode)?
+            .st_size;
+        let range = resolve_byte_range(
+            lock.l_whence,
+            lock.l_start,
+            lock.l_len,
+            offset as u64,
+            u64::try_from(size).map_err(|_| -errno::EIO)?,
+        )?;
+        let key = FileKey {
+            dev: u64::from(filesystem.0),
+            ino: inode,
+        };
+        let owner = LockOwner::Process(super::user::current_pid().cast_unsigned());
+        if is_get {
+            if let Some(conflict) = ns
+                .locks
+                .getlk(key, owner, kind.ok_or(-errno::EINVAL)?, range)
+            {
+                *lock = Flock {
+                    l_type: conflict.kind.to_fcntl_type(),
+                    l_whence: 0,
+                    l_start: i64::try_from(conflict.range.start).unwrap_or(i64::MAX),
+                    l_len: conflict.len_for_getlk(),
+                    l_pid: conflict.pid(),
+                };
+            } else {
+                lock.l_type = fd_cmd::F_UNLCK;
+            }
+            return Ok(());
+        }
+        ns.locks.setlk(key, owner, kind, range).map_err(|conflict| {
+            if conflict.is_some() {
+                -errno::EAGAIN
+            } else {
+                -errno::ENOMEM
+            }
+        })
+    })
 }
 
 pub(super) fn flock(fd: u64, operation: u32) -> Result<(), i64> {

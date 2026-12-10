@@ -42,6 +42,10 @@ directories and invalid flags. The x86 mapping smoke exercises private ELF
 segments with the legacy loader flags and anonymous mappings with the stack
 hint used by glibc. The native thread entry point accepts the Linux pthread
 flags used by musl and glibc, including the optional legacy detached flag.
+The native x86 kernel supports nonblocking POSIX byte-range locks on
+regular files through `F_GETLK` and `F_SETLK`. Its UEFI smoke checks
+cross-process visibility, contention, and release when the owner closes
+another descriptor for the same file.
 Set `HATOS_X86_SMOKE_VIRTIO_BLOCK=1` when running
 `just smoke-x86-rust-uefi` to include a disposable VirtIO block device.
 The kernel reads a fixture marker, writes it to a second sector, flushes

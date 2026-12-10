@@ -736,7 +736,7 @@ fn current_tid() -> i32 {
     unsafe { ACTIVE.pid }
 }
 
-fn current_pid() -> i32 {
+pub(super) fn current_pid() -> i32 {
     // SAFETY: The single CPU dispatches syscalls synchronously.
     unsafe { ACTIVE.tgid }
 }
@@ -3635,6 +3635,43 @@ fn dirfd(fd: u64) -> Option<u64> {
     (fd & u64::from(u32::MAX) != 0xffff_ff9c).then_some(fd)
 }
 
+fn fcntl(fd: u64, command: u64, argument: u64) -> i64 {
+    use kernel_core::abi::{
+        Flock,
+        fcntl::{F_GETLK, F_SETLK},
+    };
+    if !matches!(command, F_GETLK | F_SETLK) {
+        return super::fs::fcntl(fd, command, argument);
+    }
+    let Some(pointer) = user_buffer(argument, 32, command == F_GETLK) else {
+        return -errno::EFAULT;
+    };
+    // SAFETY: The user buffer contains 32 readable bytes and, for GETLK,
+    // is writable. The x86-64 flock layout is little endian with padding.
+    let input = unsafe { pointer.cast::<[u8; 32]>().read_unaligned() };
+    let mut lock = Flock {
+        l_type: i16::from_le_bytes([input[0], input[1]]),
+        l_whence: i16::from_le_bytes([input[2], input[3]]),
+        l_start: i64::from_le_bytes(input[8..16].try_into().unwrap()),
+        l_len: i64::from_le_bytes(input[16..24].try_into().unwrap()),
+        l_pid: i32::from_le_bytes(input[24..28].try_into().unwrap()),
+    };
+    if let Err(error) = super::fs::record_lock(fd, command, &mut lock) {
+        return error;
+    }
+    if command == F_GETLK {
+        let mut output = [0_u8; 32];
+        output[0..2].copy_from_slice(&lock.l_type.to_le_bytes());
+        output[2..4].copy_from_slice(&lock.l_whence.to_le_bytes());
+        output[8..16].copy_from_slice(&lock.l_start.to_le_bytes());
+        output[16..24].copy_from_slice(&lock.l_len.to_le_bytes());
+        output[24..28].copy_from_slice(&lock.l_pid.to_le_bytes());
+        // SAFETY: The GETLK user buffer was validated for a 32-byte write.
+        unsafe { pointer.cast::<[u8; 32]>().write_unaligned(output) };
+    }
+    0
+}
+
 fn openat([directory, address, flags, mode, ..]: [u64; 6]) -> Result<i64, i64> {
     let path = read_path(address)?;
     Ok(super::fs::open(dirfd(directory), &path, flags, mode))
@@ -3701,7 +3738,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         53 => descriptor_pair(args[3], || {
             super::fs::socketpair(args[0], args[1], args[2], socket_credentials())
         }),
-        72 => super::fs::fcntl(args[0], args[1], args[2]),
+        72 => fcntl(args[0], args[1], args[2]),
         73 => flock(frame).unwrap_or_else(|error| error),
         74 | 75 => super::fs::sync_file(args[0]),
         89 | 267 => readlink_call(number, args),
