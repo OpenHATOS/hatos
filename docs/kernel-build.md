@@ -32,7 +32,8 @@ procfs and reads `/proc/cmdline`, exercises read-only sysfs, and creates
 directories on the device and runtime RAM filesystems. It also mounts
 `devpts`, unlocks a pseudo-terminal, exchanges bytes in both directions,
 and checks slave EOF after master close. It also verifies that an unprivileged
-process can open its own slave, claim it as a controlling terminal after
+process can open its own slave by path or with `TIOCGPTPEER`, claim it as a
+controlling terminal after
 creating a session, and read and set terminal attributes and window size.
 The fixture verifies the x86-64
 `stat` layout for regular files, symbolic links, and open descriptors.

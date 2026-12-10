@@ -206,6 +206,7 @@ enum File {
         index: u32,
         master: bool,
         access: u32,
+        status: u32,
         stat: Stat,
     },
 }
@@ -1306,7 +1307,7 @@ impl Namespace {
             }
             NodeKind::Device if fstype == "devtmpfs" && volume.node_path(inode)? == "/ptmx" => {
                 let stat = volume.stat(inode)?;
-                self.open_master(access, stat)?
+                self.open_master(flags, stat)?
             }
             NodeKind::Device if fstype == "devtmpfs" => {
                 console_device(volume.stat(inode)?.st_rdev, flags)?
@@ -1315,18 +1316,7 @@ impl Namespace {
                 let path = volume.node_path(inode)?;
                 let index = path[1..].parse::<u32>().map_err(|_| -errno::ENODEV)?;
                 let stat = volume.stat(inode)?;
-                let pair = self.ptys.get_mut(&index).ok_or(-errno::ENOENT)?;
-                if pair.locked || !pair.master_open {
-                    return Err(-errno::EIO);
-                }
-                pair.slave_opens += 1;
-                pair.slave_ever_opened = true;
-                File::Terminal {
-                    index,
-                    master: false,
-                    access,
-                    stat,
-                }
+                self.open_slave(index, flags, stat)?
             }
             NodeKind::Directory if access == open_flags::O_RDONLY => File::Directory {
                 location: location.ok_or(-errno::ENOENT)?,
@@ -1347,7 +1337,7 @@ impl Namespace {
         Ok(fd)
     }
 
-    fn open_master(&mut self, access: u32, stat: Stat) -> Result<File, i64> {
+    fn open_master(&mut self, flags: u32, stat: Stat) -> Result<File, i64> {
         let (pts, mode) = self.devpts.ok_or(-errno::ENODEV)?;
         if self.ptys.len() >= PTY_COUNT_MAX {
             return Err(-errno::ENOSPC);
@@ -1369,7 +1359,24 @@ impl Namespace {
         Ok(File::Terminal {
             index,
             master: true,
-            access,
+            access: flags & open_flags::O_ACCMODE,
+            status: flags & open_flags::O_NONBLOCK,
+            stat,
+        })
+    }
+
+    fn open_slave(&mut self, index: u32, flags: u32, stat: Stat) -> Result<File, i64> {
+        let pair = self.ptys.get_mut(&index).ok_or(-errno::ENOENT)?;
+        if pair.locked || !pair.master_open {
+            return Err(-errno::EIO);
+        }
+        pair.slave_opens += 1;
+        pair.slave_ever_opened = true;
+        Ok(File::Terminal {
+            index,
+            master: false,
+            access: flags & open_flags::O_ACCMODE,
+            status: flags & open_flags::O_NONBLOCK,
             stat,
         })
     }
@@ -2803,6 +2810,34 @@ pub(super) fn console_ioctl(fd: u64, request: u32, value: u64) -> i64 {
     .unwrap_or_else(|error| error)
 }
 
+pub(super) fn open_pty_peer(fd: u64, flags: u64) -> Result<i64, i64> {
+    const O_NOCTTY: u32 = 0x100;
+    let flags = u32::try_from(flags).map_err(|_| -errno::EINVAL)?;
+    let allowed = open_flags::O_ACCMODE | open_flags::O_CLOEXEC | open_flags::O_NONBLOCK | O_NOCTTY;
+    if flags & !allowed != 0 || flags & open_flags::O_ACCMODE == open_flags::O_ACCMODE {
+        return Err(-errno::EINVAL);
+    }
+    with_root(|ns| {
+        let File::Terminal {
+            index,
+            master: true,
+            ..
+        } = ns.file(fd)?
+        else {
+            return Err(-errno::EIO);
+        };
+        let index = *index;
+        let (pts, _) = ns.devpts.ok_or(-errno::ENODEV)?;
+        let volume = ns.volumes.get(&pts).ok_or(-errno::ENODEV)?;
+        let stat = volume.stat(volume.lookup(&alloc::format!("/{index}"))?)?;
+        check_open_access(stat, flags)?;
+        let peer = ns.allocate_fd(0)?;
+        let file = ns.open_slave(index, flags, stat)?;
+        ns.install(peer, file, flags & open_flags::O_CLOEXEC != 0);
+        i64::try_from(peer).map_err(|_| -errno::EMFILE)
+    })
+}
+
 pub(super) fn pty_pair<T>(
     fd: u64,
     operation: impl FnOnce(&mut PtyPair) -> Result<T, i64>,
@@ -3362,10 +3397,8 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
                 1034 => return Ok(i64::from(file.seals())),
                 _ => (&mut file.flags, 0),
             },
-            File::Console { access, .. }
-            | File::DmaBuf { access, .. }
-            | File::Null { access }
-            | File::Terminal { access, .. }
+            File::Terminal { access, status, .. } => (status, *access),
+            File::Console { access, .. } | File::DmaBuf { access, .. } | File::Null { access }
                 if command == fd_cmd::F_GETFL =>
             {
                 return Ok(i64::from(*access));

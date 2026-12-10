@@ -2652,6 +2652,7 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
         0x5401..=0x5404 | 0x5413 | 0x5414 => {
             pty_attributes(fd, request, address).unwrap_or_else(|error| error)
         }
+        0x5441 => super::fs::open_pty_peer(fd, address).unwrap_or_else(|error| error),
         0x540e => claim_console(fd, address).unwrap_or_else(|error| error),
         0x4b3a | 0x4b45 => super::fs::console_ioctl(fd, request, address),
         0x5602 | 0x5603 | 0x5606 | 0x5607 | 0x560f => {

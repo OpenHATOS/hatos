@@ -389,12 +389,21 @@ fn check_user_pty() -> bool {
         if master < 0
             || ioctl(master, i32::from_ne_bytes(0x8004_5430_u32.to_ne_bytes()), &raw mut index) != 0
             || index != 1
+            || ioctl(master, 0x5441_i32, 0x80102_u64) != -1
+            || *__errno_location() != 5
             || ioctl(master, 0x4004_5431_i32, &raw const unlocked) != 0
         {
             return false;
         }
-        let slave = open(c"/dev/pts/1".as_ptr(), 2);
+        let by_path = open(c"/dev/pts/1".as_ptr(), 2);
+        if by_path < 0 || close(by_path) != 0 {
+            return false;
+        }
+        let slave = ioctl(master, 0x5441_i32, 0x80102_u64);
         slave >= 0
+            && syscall(72, slave, 1_u64) == 1
+            && syscall(72, master, 4_u64, 0x800_u64) == 0
+            && syscall(72, master, 3_u64) == 0x802
             && ioctl(slave, 0x540e_i32, 0_u64) == -1
             && *__errno_location() == 1
             && syscall(112) == syscall(39)
