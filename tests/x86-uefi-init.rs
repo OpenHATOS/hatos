@@ -335,6 +335,10 @@ fn test_pty() -> bool {
         let slave = open(c"/dev/pts/0".as_ptr(), 2);
         let mut buffer = [0_u8; 8];
         slave >= 0
+            && syscall(8, master, 0_i64, 2_i32) == -1
+            && *__errno_location() == 29
+            && syscall(8, slave, 0_i64, 2_i32) == -1
+            && *__errno_location() == 29
             && write(master, b"in\n".as_ptr(), 3) == 3
             && read(slave, buffer.as_mut_ptr(), buffer.len()) == 3
             && &buffer[..3] == b"in\n"

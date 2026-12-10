@@ -2765,6 +2765,7 @@ pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> i64 {
             _ => Err(-errno::EINVAL),
         },
         File::Memfd(file) => file.seek(i64::from_ne_bytes(offset.to_ne_bytes()), whence),
+        File::Terminal { .. } => Err(-errno::ESPIPE),
         _ => Err(-errno::ENODEV),
     })
     .unwrap_or_else(|error| error)

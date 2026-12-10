@@ -70,8 +70,8 @@ The x86 devtmpfs exposes `/dev/tty1` and `/dev/console` over COM1, plus
 `/dev/null`. The serial tty accepts text mode and translated keyboard mode.
 Reads return `EAGAIN` when COM1 has no byte ready.
 PTY reads use nonblocking
-semantics on the single-task x86 path. The namespace has no discovered
-block or network devices.
+semantics on the single-task x86 path. Both PTY endpoints return `ESPIPE`
+from `lseek`. The namespace has no discovered block or network devices.
 
 ```sh
 rustup target add x86_64-unknown-uefi x86_64-unknown-linux-musl

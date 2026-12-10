@@ -181,8 +181,9 @@ maps them into each process.
 The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
 uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
 payload, including Compose tables for the en_US.UTF-8 greeter and session.
-The image bundles COSMIC Files, Terminal, and Text Editor. It supplies a solid
-background when the upstream wallpaper is missing.
+The image bundles COSMIC Files, Terminal, and Text Editor. Interactive shells
+receive `ESPIPE` when they probe an x86 PTY for seek support. The image uses a
+solid background when the upstream wallpaper is missing.
 The COSMIC VM reserves 44 GiB of guest RAM and allows 512 descriptors per
 process to accommodate the panel applets.
 Build with
