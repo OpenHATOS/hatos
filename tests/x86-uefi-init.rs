@@ -273,7 +273,8 @@ extern "C" fn main(
     {
         return 29;
     }
-    if !test_random() || !test_threads() || !test_thread_credentials() || !test_spawn_with_threads() {
+    if !test_random() || !test_threads() || !test_thread_credentials() || !test_futex_requeue(131)
+        || !test_futex_requeue(132) || !test_spawn_with_threads() {
         return 30;
     }
     if !test_private_file_mapping() {
@@ -2193,6 +2194,43 @@ fn test_thread_credentials() -> bool {
         let joined = pthread_join(thread, ptr::null_mut()) == 0;
         let restored = setegid(0) == 0;
         changed && joined && restored && group.load(Ordering::Acquire) == 1001
+    }
+}
+
+extern "C" fn requeue_waiter(argument: *mut u8) -> *mut u8 {
+    // SAFETY: The caller holds the aligned source word through the join.
+    let source = unsafe { &*argument.cast::<AtomicI32>() };
+    let timeout = [2_i64, 0];
+    // SAFETY: The futex word and relative timeout are live through the wait.
+    let result = unsafe { syscall(202, source.as_ptr(), 128_u64, 0_u64, &raw const timeout, 0_u64, 0_u64) };
+    source.store(if result == 0 { 1 } else { -1 }, Ordering::Release);
+    ptr::null_mut()
+}
+
+fn test_futex_requeue(operation: u64) -> bool {
+    let mut source = AtomicI32::new(0);
+    let destination = AtomicI32::new(0);
+    let mut thread = 0_usize;
+    // SAFETY: Both aligned words and the thread handle remain live through the join.
+    unsafe {
+        if pthread_create(&raw mut thread, ptr::null(), requeue_waiter, (&raw mut source).cast()) != 0 {
+            return false;
+        }
+        let mut moved;
+        loop {
+            syscall(24);
+            moved = syscall(202, source.as_ptr(), operation, 0_u64, 1_u64, destination.as_ptr(), 0_u64);
+            if moved != 0 || source.load(Ordering::Acquire) != 0 {
+                break;
+            }
+        }
+        let old_wake = syscall(202, source.as_ptr(), 129_u64, 1_u64, 0_u64, 0_u64, 0_u64);
+        let new_wake = syscall(202, destination.as_ptr(), 129_u64, 1_u64, 0_u64, 0_u64, 0_u64);
+        pthread_join(thread, ptr::null_mut()) == 0
+            && moved == 1
+            && old_wake == 0
+            && new_wake == 1
+            && source.load(Ordering::Acquire) == 1
     }
 }
 

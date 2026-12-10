@@ -3693,13 +3693,58 @@ fn wake_futex(address: u64, limit: u32, bitset: u32) -> u32 {
     count
 }
 
+fn requeue_futex(
+    source: u64,
+    destination: u64,
+    wake_limit: i32,
+    move_limit: i32,
+    comparison: Option<(*const u8, u32)>,
+) -> Result<i64, i64> {
+    if !destination.is_multiple_of(4) || wake_limit < 0 || move_limit < 0 {
+        return Err(-errno::EINVAL);
+    }
+    user_buffer(destination, 4, false).ok_or(-errno::EFAULT)?;
+    if let Some((word, expected)) = comparison {
+        // SAFETY: The caller validated the source word and the CPU owns dispatch.
+        if unsafe { word.cast::<u32>().read_unaligned() } != expected {
+            return Err(-errno::EAGAIN);
+        }
+    }
+    let woken = wake_futex(source, wake_limit.unsigned_abs(), u32::MAX);
+    let mut moved = 0;
+    // SAFETY: The sole dispatcher owns the run queue throughout wake and requeue.
+    unsafe {
+        for task in &mut *addr_of_mut!(RUNNABLE) {
+            if moved == move_limit {
+                break;
+            }
+            if task.context.id.tgid == ACTIVE.tgid
+                && let Some(wait) = &mut task.context.futex
+                && wait.address == source
+                && !wait.woken
+            {
+                wait.address = destination;
+                moved += 1;
+            }
+        }
+    }
+    Ok(i64::from(woken) + i64::from(moved))
+}
+
 fn futex_clock(clock: u64) -> Result<i128, i64> {
     let [seconds, nanos] = super::clock::gettime(clock)?;
     Ok(i128::from(seconds) * 1_000_000_000 + i128::from(nanos))
 }
 
 fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
-    let [address, operation, value, timeout, _, requested_mask] = frame.args;
+    let [
+        address,
+        operation,
+        value,
+        timeout,
+        destination,
+        requested_mask,
+    ] = frame.args;
     if !address.is_multiple_of(4) {
         return Err(-errno::EINVAL);
     }
@@ -3726,6 +3771,15 @@ fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
     };
     match command {
         1 | 10 => return Ok(i64::from(wake_futex(address, value, bitset))),
+        3 | 4 => {
+            return requeue_futex(
+                address,
+                destination,
+                i32::from_ne_bytes(value.to_ne_bytes()),
+                pid_arg(timeout),
+                (command == 4).then_some((word, low_word(requested_mask))),
+            );
+        }
         0 | 9 => {}
         // musl probes FUTEX_LOCK_PI before enabling priority inheritance.
         // Report the unsupported capability so callers can use ordinary mutexes.

@@ -451,7 +451,10 @@ mappings used by fonts and keyboard layouts return snapshots of RAM files.
 Unix sockets report their local address to D-Bus for descriptor-passing
 negotiation. Abstract Unix stream sockets let COSMIC applets connect to
 the compositor through their Wayland listeners. Priority-inheritance futex locking reports an unsupported
-operation so musl callers can fall back to ordinary mutexes. The kernel
+operation so musl callers can fall back to ordinary mutexes. The x86 kernel
+supports `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` within a process. The UEFI
+smoke test verifies that a waiter moves to the destination futex and wakes there.
+The kernel
 accepts the `MAP_NORESERVE` hint. The desktop profile reserves a 128 MiB
 virtual window for shared mappings, including audio and graphics buffers. XWayland is
 unavailable. The panel and some desktop services may fail during

@@ -212,7 +212,8 @@ Build with
 and a byte-for-byte save in COSMIC Text Editor. The x86 kernel supports passing
 Unix listeners, connected streams, and pipe descriptors for COSMIC panel applets. Empty, zero-timeout
 polls let other runnable tasks make progress. The image includes the D-Bus
-activation file for the COSMIC system tray watcher.
+activation file for the COSMIC system tray watcher. The x86 kernel supports
+futex requeue operations used by musl condition variables.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
