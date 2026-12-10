@@ -2578,7 +2578,7 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
 
 const UNIX_ADDRESS_BYTES: usize = 110;
 
-fn unix_path(address: u64, length: u64) -> Result<alloc::string::String, i64> {
+fn unix_name(address: u64, length: u64) -> Result<Vec<u8>, i64> {
     let length = usize::try_from(length).map_err(|_| -22)?;
     if !(3..=UNIX_ADDRESS_BYTES).contains(&length) {
         return Err(-22);
@@ -2589,16 +2589,23 @@ fn unix_path(address: u64, length: u64) -> Result<alloc::string::String, i64> {
     if bytes[..2] != 1_u16.to_le_bytes() {
         return Err(-97);
     }
-    let path = bytes[2..]
-        .split(|byte| *byte == 0)
-        .next()
-        .unwrap_or_default();
-    if path.is_empty() {
-        return Err(-95); // Abstract addresses are outside this pathname implementation.
+    let name = &bytes[2..];
+    if name[0] == 0 {
+        return Ok(name.to_vec());
     }
-    core::str::from_utf8(path)
-        .map(alloc::string::String::from)
-        .map_err(|_| -22)
+    let end = name
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(name.len());
+    Ok(name[..end].to_vec())
+}
+
+fn unix_path(address: u64, length: u64) -> Result<String, i64> {
+    let name = unix_name(address, length)?;
+    if name.first() == Some(&0) {
+        return Err(-errno::EOPNOTSUPP);
+    }
+    String::from_utf8(name).map_err(|_| -errno::EINVAL)
 }
 
 fn accept_socket(fd: u64, address: u64, address_len: u64, flags: u64) -> i64 {
@@ -3008,7 +3015,7 @@ fn unix_socket_call(number: u64, args: &[u64; 6]) -> i64 {
     let [fd, address, length, flags, ..] = *args;
     match number {
         41 => super::fs::socket(fd, address, length),
-        42 => unix_path(address, length).map_or_else(
+        42 => unix_name(address, length).map_or_else(
             |error| error,
             |path| super::fs::connect(fd, &path, socket_credentials()),
         ),
@@ -3019,7 +3026,7 @@ fn unix_socket_call(number: u64, args: &[u64; 6]) -> i64 {
         51 => socket_name(fd, address, length).unwrap_or_else(|error| error),
         54 => uevent_option(args).unwrap_or_else(|error| error),
         49 => {
-            unix_path(address, length).map_or_else(|error| error, |path| super::fs::bind(fd, &path))
+            unix_name(address, length).map_or_else(|error| error, |path| super::fs::bind(fd, &path))
         }
         50 => super::fs::listen(fd, pid_arg(address), socket_credentials()),
         55 => getsockopt(args).unwrap_or_else(|error| error),

@@ -293,7 +293,8 @@ queued tasks for the compositor, desktop services, and their worker threads.
 Guest changes are stored in RAM for this test. Read-only shared file
 mappings used by fonts and keyboard layouts return snapshots of RAM files.
 Unix sockets report their local address to D-Bus for descriptor-passing
-negotiation. Priority-inheritance futex locking reports an unsupported
+negotiation. Abstract Unix stream sockets let COSMIC applets connect to
+the compositor through their Wayland listeners. Priority-inheritance futex locking reports an unsupported
 operation so musl callers can fall back to ordinary mutexes. The kernel
 accepts the `MAP_NORESERVE` hint. The desktop profile reserves a 128 MiB
 virtual window for shared mappings, including audio and graphics buffers. XWayland is

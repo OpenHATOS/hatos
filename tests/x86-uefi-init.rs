@@ -212,7 +212,7 @@ extern "C" fn main(
     if !test_drm(command.is_some_and(|line| line.ends_with(b"probe=1\n"))) {
         return 43;
     }
-    if !test_unix_listener() {
+    if !test_unix_listener() || !test_abstract_unix_listener() {
         return 28;
     }
     if !test_epoll() || !test_notifications() || !test_inotify() || !test_uevent_monitor() {
@@ -1449,6 +1449,39 @@ fn test_unix_socket_name(fd: i64, expected: &[u8]) -> bool {
         syscall(51, fd, address.as_mut_ptr(), &raw mut length) == 0
             && length as usize == expected.len()
             && address[..expected.len()] == *expected
+    }
+}
+
+fn test_abstract_unix_listener() -> bool {
+    // The name includes a second NUL and a non-UTF-8 byte, both significant.
+    let address = b"\x01\0\0panel\0\xff";
+    let mut message = 0_u8;
+    // SAFETY: The socket address and one-byte I/O buffer are valid for the
+    // exact lengths supplied to the kernel.
+    unsafe {
+        let listener = syscall(41, 1_u64, 1_u64, 0_u64);
+        let client = syscall(41, 1_u64, 1_u64, 0_u64);
+        let other = syscall(41, 1_u64, 1_u64, 0_u64);
+        if listener < 0 || client < 0 || other < 0
+            || syscall(49, listener, address.as_ptr(), address.len()) != 0
+            || syscall(49, other, address.as_ptr(), address.len()) != -1
+            || *__errno_location() != 98
+            || syscall(50, listener, 1_u64) != 0
+            || syscall(42, client, address.as_ptr(), address.len()) != 0
+        {
+            return false;
+        }
+        let server = syscall(43, listener, 0_u64, 0_u64);
+        server >= 0
+            && test_unix_socket_name(server, address)
+            && syscall(3, listener) == 0
+            && syscall(49, other, address.as_ptr(), address.len()) == 0
+            && syscall(1, client, b"p".as_ptr(), 1_usize) == 1
+            && syscall(0, server, &raw mut message, 1_usize) == 1
+            && message == b'p'
+            && syscall(3, other) == 0
+            && syscall(3, client) == 0
+            && syscall(3, server) == 0
     }
 }
 

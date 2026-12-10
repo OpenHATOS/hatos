@@ -173,7 +173,7 @@ enum File {
         shutdown: u8,
         peer: Option<u64>,
         peer_cred: Option<UCred>,
-        local_name: Option<Rc<str>>,
+        local_name: Option<Rc<[u8]>>,
         rights: VecDeque<RightsMessage>,
         incoming: VecDeque<u8>,
         flags: u32,
@@ -181,7 +181,7 @@ enum File {
     Datagram(DatagramSocket),
     Listener {
         bound: Option<(FsId, u64)>,
-        local_name: Option<Rc<str>>,
+        local_name: Option<Rc<[u8]>>,
         listener_cred: Option<UCred>,
         backlog: Option<usize>,
         pending: VecDeque<u64>,
@@ -991,7 +991,9 @@ impl Namespace {
 
     fn bind(&mut self, fd: u64, path: &str) -> Result<(), i64> {
         match self.file(fd)? {
-            File::Listener { bound: None, .. }
+            File::Listener {
+                local_name: None, ..
+            }
             | File::Datagram(DatagramSocket {
                 bound: None,
                 peer: None,
@@ -1020,7 +1022,7 @@ impl Namespace {
                 bound, local_name, ..
             } => {
                 *bound = Some((filesystem, inode));
-                *local_name = Some(Rc::from(path));
+                *local_name = Some(Rc::from(path.as_bytes()));
             }
             File::Datagram(socket) => socket.bound = Some((filesystem, inode, path.into())),
             _ => return Err(-errno::ENOTSOCK),
@@ -1028,10 +1030,37 @@ impl Namespace {
         Ok(())
     }
 
-    fn connect(&mut self, fd: u64, path: &str, credentials: UCred) -> Result<(), i64> {
+    fn bind_abstract(&mut self, fd: u64, name: &[u8]) -> Result<(), i64> {
+        match self.file(fd)? {
+            File::Listener {
+                local_name: None, ..
+            } => {}
+            File::Listener { .. }
+            | File::Stream {
+                peer_cred: Some(_), ..
+            } => {
+                return Err(-errno::EINVAL);
+            }
+            File::Datagram(_) => return Err(-errno::EOPNOTSUPP),
+            _ => return Err(-errno::ENOTSOCK),
+        }
+        if self.files.values().any(|file| {
+            matches!(file, File::Listener { local_name: Some(existing), .. } if existing.as_ref() == name)
+        }) {
+            return Err(-errno::EADDRINUSE);
+        }
+        if let File::Listener { local_name, .. } = self.file_mut(fd)? {
+            *local_name = Some(Rc::from(name));
+        }
+        Ok(())
+    }
+
+    fn connect(&mut self, fd: u64, name: &[u8], credentials: UCred) -> Result<(), i64> {
         let flags = match self.file(fd)? {
             File::Listener {
-                bound: None, flags, ..
+                local_name: None,
+                flags,
+                ..
             } => *flags,
             File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
                 return Err(-errno::EISCONN);
@@ -1039,17 +1068,23 @@ impl Namespace {
             File::Listener { .. } => return Err(-errno::EINVAL),
             _ => return Err(-errno::ENOTSOCK),
         };
-        let location = self.lookup(path)?;
-        check_access(
-            self.stat_location(&location)?,
-            &super::user::current_credentials(),
-            false,
-            true,
-            false,
-        )?;
-        let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
-        let VnodeKey::Ino(inode) = location.vnode else {
-            return Err(-errno::ECONNREFUSED);
+        let pathname_inode = if name.first() == Some(&0) {
+            None
+        } else {
+            let path = core::str::from_utf8(name).map_err(|_| -errno::EINVAL)?;
+            let location = self.lookup(path)?;
+            check_access(
+                self.stat_location(&location)?,
+                &super::user::current_credentials(),
+                false,
+                true,
+                false,
+            )?;
+            let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+            let VnodeKey::Ino(inode) = location.vnode else {
+                return Err(-errno::ECONNREFUSED);
+            };
+            Some((filesystem, inode))
         };
         let pending_id = self.next_file;
         let client_id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
@@ -1058,13 +1093,17 @@ impl Namespace {
             .values_mut()
             .find_map(|file| match file {
                 File::Listener {
-                    bound: Some(bound),
+                    bound,
                     local_name,
                     backlog: Some(limit),
                     listener_cred: Some(credentials),
                     pending,
                     ..
-                } if *bound == (filesystem, inode) => {
+                } if pathname_inode.map_or_else(
+                    || local_name.as_deref() == Some(name),
+                    |inode| *bound == Some(inode),
+                ) =>
+                {
                     Some((pending, *limit, *credentials, local_name.clone()))
                 }
                 _ => None,
@@ -2830,19 +2869,26 @@ pub(super) fn uevent_option(fd: u64, level: u64, option: u64, value: u32) -> Res
     })
 }
 
-pub(super) fn bind(fd: u64, path: &str) -> i64 {
-    with_root(|ns| ns.bind(fd, path)).map_or_else(|error| error, |()| 0)
+pub(super) fn bind(fd: u64, name: &[u8]) -> i64 {
+    with_root(|ns| {
+        if name.first() == Some(&0) {
+            ns.bind_abstract(fd, name)
+        } else {
+            ns.bind(fd, core::str::from_utf8(name).map_err(|_| -errno::EINVAL)?)
+        }
+    })
+    .map_or_else(|error| error, |()| 0)
 }
 
-pub(super) fn connect(fd: u64, path: &str, credentials: UCred) -> i64 {
-    with_root(|ns| ns.connect(fd, path, credentials)).map_or_else(|error| error, |()| 0)
+pub(super) fn connect(fd: u64, name: &[u8], credentials: UCred) -> i64 {
+    with_root(|ns| ns.connect(fd, name, credentials)).map_or_else(|error| error, |()| 0)
 }
 
 pub(super) fn listen(fd: u64, backlog: i32, credentials: UCred) -> i64 {
     const MAX_PENDING: usize = 16;
     with_root(|ns| {
         let File::Listener {
-            bound: Some(_),
+            local_name: Some(_),
             backlog: limit,
             listener_cred,
             ..
@@ -2870,13 +2916,16 @@ pub(super) fn unix_socket_name(fd: u64, output: &mut [u8; 111]) -> Result<usize,
                 peer_cred: Some(_),
                 ..
             } => local_name.as_deref(),
-            File::Datagram(socket) => socket.bound.as_ref().map(|(_, _, path)| path.as_str()),
+            File::Datagram(socket) => socket.bound.as_ref().map(|(_, _, path)| path.as_bytes()),
             _ => return Err(-errno::ENOTSOCK),
         };
         output[..2].copy_from_slice(&1_u16.to_ne_bytes());
         let Some(path) = path else { return Ok(2) };
         let end = 2 + path.len();
-        output[2..end].copy_from_slice(path.as_bytes());
+        output[2..end].copy_from_slice(path);
+        if path.first() == Some(&0) {
+            return Ok(end);
+        }
         output[end] = 0;
         Ok(end + 1)
     })
