@@ -6,7 +6,7 @@
 
 use super::inotify;
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
     string::String,
     vec::Vec,
@@ -1543,6 +1543,11 @@ impl Namespace {
                         | File::Input(..)
                         | File::DmaBuf { .. }
                         | File::Memfd(_)
+                        | File::Listener { .. }
+                        | File::Stream {
+                            peer_cred: None,
+                            ..
+                        }
                 )
             ) {
                 return Err(-errno::EOPNOTSUPP);
@@ -1550,6 +1555,34 @@ impl Namespace {
             files.push(descriptor.file);
         }
         Ok(files)
+    }
+
+    // Listeners own their pending connections, whose queues can hold other
+    // listeners. Reject cycles so closing a socket can reclaim queued rights.
+    fn listener_rights_reach(&self, files: &[u64], receiver: u64) -> bool {
+        let mut pending = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut next = files.iter().copied();
+        loop {
+            let Some(id) = next.next().or_else(|| pending.pop()) else {
+                return false;
+            };
+            if id == receiver {
+                return true;
+            }
+            match self.files.get(&id) {
+                Some(File::Listener {
+                    pending: connections,
+                    ..
+                }) if visited.insert(id) => {
+                    pending.extend(connections);
+                }
+                Some(File::Stream { rights, .. }) if visited.insert(id) => {
+                    pending.extend(rights.iter().flat_map(|message| &message.files));
+                }
+                _ => {}
+            }
+        }
     }
 
     fn send_stream(&mut self, fd: u64, bytes: &[u8], descriptors: &[i32]) -> Result<usize, i64> {
@@ -1576,6 +1609,9 @@ impl Namespace {
         }
         let peer = peer.ok_or(-errno::EPIPE)?;
         let files = self.files_for_rights(descriptors)?;
+        if self.listener_rights_reach(&files, peer) {
+            return Err(-errno::ETOOMANYREFS);
+        }
         let Some(File::Stream {
             incoming,
             rights,
