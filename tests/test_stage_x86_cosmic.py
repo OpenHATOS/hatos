@@ -98,8 +98,8 @@ class CosmicManifestTests(unittest.TestCase):
                     self.assertIn("/usr/bin/cosmic-term", entries)
                     self.assertIn("/usr/bin/cosmic-player", entries)
                     self.assertIn("/usr/libexec/gstreamer-1.0/gst-plugin-scanner", entries)
-                    self.assertIn("/usr/lib/gstreamer-1.0/libgstmatroska.so", entries)
-                    self.assertIn("/usr/lib/gstreamer-1.0/libgstvpx.so", entries)
+                    for plugin in ("audiofx", "deinterlace", "matroska", "vpx"):
+                        self.assertIn(f"/usr/lib/gstreamer-1.0/libgst{plugin}.so", entries)
                     for application in ("CosmicFiles", "CosmicPlayer", "CosmicTerm"):
                         self.assertIn(
                             f"/usr/share/applications/com.system76.{application}.desktop", entries,

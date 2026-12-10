@@ -34,9 +34,11 @@
 /usr/lib/gbm/dri_gbm.so usr/lib/gbm/dri_gbm.so 755
 /usr/lib/gstreamer-1.0/libgstapp.so usr/lib/gstreamer-1.0/libgstapp.so 755
 /usr/lib/gstreamer-1.0/libgstaudioconvert.so usr/lib/gstreamer-1.0/libgstaudioconvert.so 755
+/usr/lib/gstreamer-1.0/libgstaudiofx.so usr/lib/gstreamer-1.0/libgstaudiofx.so 755
 /usr/lib/gstreamer-1.0/libgstaudioresample.so usr/lib/gstreamer-1.0/libgstaudioresample.so 755
 /usr/lib/gstreamer-1.0/libgstautodetect.so usr/lib/gstreamer-1.0/libgstautodetect.so 755
 /usr/lib/gstreamer-1.0/libgstcoreelements.so usr/lib/gstreamer-1.0/libgstcoreelements.so 755
+/usr/lib/gstreamer-1.0/libgstdeinterlace.so usr/lib/gstreamer-1.0/libgstdeinterlace.so 755
 /usr/lib/gstreamer-1.0/libgstmatroska.so usr/lib/gstreamer-1.0/libgstmatroska.so 755
 /usr/lib/gstreamer-1.0/libgstogg.so usr/lib/gstreamer-1.0/libgstogg.so 755
 /usr/lib/gstreamer-1.0/libgstplayback.so usr/lib/gstreamer-1.0/libgstplayback.so 755
@@ -83,6 +85,7 @@
 /usr/lib/libgstapp-1.0.so.0 usr/lib/libgstapp-1.0.so.0 755
 /usr/lib/libgstaudio-1.0.so.0 usr/lib/libgstaudio-1.0.so.0 755
 /usr/lib/libgstbase-1.0.so.0 usr/lib/libgstbase-1.0.so.0 755
+/usr/lib/libgstfft-1.0.so.0 usr/lib/libgstfft-1.0.so.0 755
 /usr/lib/libgstpbutils-1.0.so.0 usr/lib/libgstpbutils-1.0.so.0 755
 /usr/lib/libgstreamer-1.0.so.0 usr/lib/libgstreamer-1.0.so.0 755
 /usr/lib/libgstriff-1.0.so.0 usr/lib/libgstriff-1.0.so.0 755
