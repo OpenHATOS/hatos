@@ -365,6 +365,11 @@ password with PAM. The standard image passed Super+Escape, password unlock,
 logout, seat release, and a second login. A native diagnostic image also
 passed power-menu lock. See [#351](https://github.com/OpenHATOS/hatos/issues/351).
 
+If graphical startup fails, the COSMIC supervisor stops the services it
+started and starts the HATOS recovery shell on the guest serial console.
+Connect to the VM’s serial device for recovery. Serial reads block by default,
+and callers can request nonblocking reads with `O_NONBLOCK`.
+
 For a COSMIC VM with a persistent home and Hat Rack data directory, build
 a data-enabled image and create a separate ext4 data volume. Reuse the same
 volume across boots:

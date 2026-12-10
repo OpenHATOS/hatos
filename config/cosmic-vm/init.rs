@@ -1,8 +1,8 @@
 use std::{
-    fs,
+    fs, io,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::Path,
-    process::Command,
+    process::{Child, Command},
     thread,
     time::Duration,
 };
@@ -18,25 +18,156 @@ unsafe extern "C" {
     fn chown(path: *const std::ffi::c_char, uid: u32, gid: u32) -> i32;
 }
 
-fn main() {
-    if !Path::new("/proc/cmdline").is_file() {
-        fs::create_dir_all("/proc").expect("create proc mount point");
-        // SAFETY: The mount arguments are static C strings and proc takes no options.
-        assert_eq!(
-            unsafe {
-                mount(
-                    c"proc".as_ptr(),
-                    c"/proc".as_ptr(),
-                    c"proc".as_ptr(),
-                    0,
-                    std::ptr::null(),
-                )
-            },
-            0,
-            "mount procfs"
-        );
+const BUS_ADDRESS: &str = "unix:path=/run/dbus/system_bus_socket";
+
+#[derive(Default)]
+struct Children(Vec<Child>);
+
+impl Children {
+    fn start(&mut self, command: &mut Command) -> io::Result<usize> {
+        let child = command.spawn().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{}: {error}", command.get_program().display()),
+            )
+        })?;
+        self.0.push(child);
+        Ok(self.0.len() - 1)
     }
-    fs::create_dir_all("/run/udev/data").expect("create udev database");
+
+    fn wait_ready(
+        &mut self,
+        child: usize,
+        name: &str,
+        mut ready: impl FnMut() -> io::Result<bool>,
+    ) -> io::Result<()> {
+        for _ in 0..40 {
+            if let Some(status) = self.0[child].try_wait()? {
+                return Err(io::Error::other(format!("{name} exited with {status}")));
+            }
+            if ready()? {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{name} did not become ready"),
+        ))
+    }
+}
+
+impl Drop for Children {
+    fn drop(&mut self) {
+        for mut child in self.0.drain(..).rev() {
+            if matches!(child.try_wait(), Ok(None)) && child.kill().is_ok() {
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+fn main() {
+    if let Err(error) = run_desktop() {
+        eprintln!("HATOS COSMIC startup ended: {error}");
+    }
+    eprintln!("HATOS COSMIC serial recovery console");
+    let error = Command::new("/bin/hatos-console").exec();
+    eprintln!("HATOS recovery console failed: {error}");
+    std::process::exit(1);
+}
+
+fn run_desktop() -> io::Result<()> {
+    prepare_devices_and_directories()?;
+    let mut children = Children::default();
+    let seat = children.start(
+        Command::new("/usr/bin/seatd")
+            .args(["-g", "seat", "-l", "debug"])
+            .env("SEATD_VTBOUND", "0"),
+    )?;
+    children.wait_ready(seat, "seatd", || Ok(Path::new("/run/seatd.sock").exists()))?;
+    let bus = children.start(
+        Command::new("/usr/bin/dbus-daemon")
+            .args(["--system", "--nofork", "--nopidfile"])
+            .uid(102)
+            .gid(103),
+    )?;
+    children.wait_ready(bus, "system bus", || {
+        Ok(Path::new("/run/dbus/system_bus_socket").exists())
+    })?;
+    fs::set_permissions(
+        "/run/dbus/system_bus_socket",
+        fs::Permissions::from_mode(0o666),
+    )?;
+
+    let session = children.start(
+        Command::new("/usr/bin/hatos-cosmic-session-service")
+            .env("DBUS_SYSTEM_BUS_ADDRESS", BUS_ADDRESS),
+    )?;
+    children.wait_ready(session, "COSMIC session service", || {
+        let response = dbus_request(&[
+            "--dest=org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.NameHasOwner",
+            "string:org.freedesktop.login1",
+        ])?;
+        Ok(response.status.success()
+            && String::from_utf8_lossy(&response.stdout).contains("boolean true"))
+    })?;
+
+    let accounts = children.start(
+        Command::new("/usr/bin/cosmic-greeter-daemon").env("DBUS_SYSTEM_BUS_ADDRESS", BUS_ADDRESS),
+    )?;
+    children.wait_ready(accounts, "COSMIC account daemon", || {
+        let response = dbus_request(&[
+            "--dest=com.system76.CosmicGreeter",
+            "/com/system76/CosmicGreeter",
+            "com.system76.CosmicGreeter.GetUserData",
+        ])?;
+        if response.status.success() {
+            let users = String::from_utf8_lossy(&response.stdout);
+            println!(
+                "HATOS COSMIC accounts ready; guest user listed: {}",
+                users.contains("uid:1001") && !users.contains("uid:1000")
+            );
+        }
+        Ok(response.status.success())
+    })?;
+    let greeter = children.start(
+        Command::new("/usr/sbin/greetd")
+            .args(["-c", "/etc/greetd/config.toml"])
+            .env("PATH", "/usr/bin:/usr/sbin:/bin:/sbin"),
+    )?;
+    let status = children.0[greeter].wait()?;
+    Err(io::Error::other(format!("greetd exited with {status}")))
+}
+
+fn dbus_request(arguments: &[&str]) -> io::Result<std::process::Output> {
+    Command::new("/usr/bin/dbus-send")
+        .args(["--system", "--print-reply", "--reply-timeout=5000"])
+        .args(arguments)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", BUS_ADDRESS)
+        .output()
+}
+
+fn prepare_devices_and_directories() -> io::Result<()> {
+    if !Path::new("/proc/cmdline").is_file() {
+        fs::create_dir_all("/proc")?;
+        // SAFETY: The mount strings are fixed and proc takes no options.
+        if unsafe {
+            mount(
+                c"proc".as_ptr(),
+                c"/proc".as_ptr(),
+                c"proc".as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    fs::create_dir_all("/run/udev/data")?;
     for (minor, class) in [
         (64, "E:ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1"),
         (65, "E:ID_INPUT_MOUSE=1"),
@@ -44,143 +175,22 @@ fn main() {
         fs::write(
             format!("/run/udev/data/c13:{minor}"),
             format!("I:1\nE:ID_INPUT=1\n{class}\nE:ID_SEAT=seat0\nG:seat\nQ:seat\nV:1\n"),
-        )
-        .expect("classify input");
+        )?;
     }
-    for (path, uid) in [
-        (c"/run/cosmic-greeter", 1000),
-        (c"/run/user/1001", 1001),
-        (c"/home/cosmic", 1001),
+    for (path, uid, gid, mode) in [
+        (c"/run/cosmic-greeter", 1000, 1000, 0o700),
+        (c"/run/user/1001", 1001, 1001, 0o700),
+        (c"/home/cosmic", 1001, 1001, 0o700),
+        (c"/run/dbus", 102, 103, 0o755),
+        (c"/run/hatos-cosmic", 0, 0, 0o700),
     ] {
         let name = path.to_str().unwrap();
-        fs::create_dir_all(name).expect("create session directory");
-        fs::set_permissions(name, fs::Permissions::from_mode(0o700))
-            .expect("set session directory mode");
-        // SAFETY: The paths are static, NUL terminated strings.
-        assert_eq!(unsafe { chown(path.as_ptr(), uid, uid) }, 0);
-    }
-    let mut seat = Command::new("/usr/bin/seatd")
-        .args(["-g", "seat", "-l", "debug"])
-        .env("SEATD_VTBOUND", "0")
-        .spawn()
-        .expect("launch seatd");
-    for _ in 0..40 {
-        if Path::new("/run/seatd.sock").exists() {
-            break;
+        fs::create_dir_all(name)?;
+        fs::set_permissions(name, fs::Permissions::from_mode(mode))?;
+        // SAFETY: These paths are fixed NUL-terminated strings.
+        if unsafe { chown(path.as_ptr(), uid, gid) } != 0 {
+            return Err(io::Error::last_os_error());
         }
-        assert!(seat.try_wait().expect("poll seatd").is_none());
-        thread::sleep(Duration::from_millis(50));
     }
-    fs::create_dir_all("/run/dbus").expect("create D-Bus runtime directory");
-    // SAFETY: Static C string and the image's messagebus account IDs.
-    assert_eq!(unsafe { chown(c"/run/dbus".as_ptr(), 102, 103) }, 0);
-    let mut bus = Command::new("/usr/bin/dbus-daemon")
-        .args(["--system", "--nofork", "--nopidfile"])
-        .uid(102)
-        .gid(103)
-        .spawn()
-        .expect("launch the system bus");
-    for _ in 0..20 {
-        if Path::new("/run/dbus/system_bus_socket").exists() || bus.try_wait().unwrap().is_some() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    if Path::new("/run/dbus/system_bus_socket").exists() {
-        fs::set_permissions(
-            "/run/dbus/system_bus_socket",
-            fs::Permissions::from_mode(0o666),
-        )
-        .expect("allow local clients to connect under the D-Bus policy");
-    }
-    start_session_service();
-    let mut greeter_daemon = Command::new("/usr/bin/cosmic-greeter-daemon")
-        .env(
-            "DBUS_SYSTEM_BUS_ADDRESS",
-            "unix:path=/run/dbus/system_bus_socket",
-        )
-        .env("RUST_LOG", "warn,zbus::connection=trace")
-        .spawn()
-        .expect("launch the COSMIC account daemon");
-    let mut accounts_ready = false;
-    for _ in 0..8 {
-        assert!(
-            greeter_daemon
-                .try_wait()
-                .expect("poll account daemon")
-                .is_none()
-        );
-        let response = Command::new("/usr/bin/dbus-send")
-            .args([
-                "--system",
-                "--print-reply",
-                "--reply-timeout=20000",
-                "--dest=com.system76.CosmicGreeter",
-                "/com/system76/CosmicGreeter",
-                "com.system76.CosmicGreeter.GetUserData",
-            ])
-            .env(
-                "DBUS_SYSTEM_BUS_ADDRESS",
-                "unix:path=/run/dbus/system_bus_socket",
-            )
-            .output()
-            .expect("query the account daemon");
-        if response.status.success() {
-            let users = String::from_utf8_lossy(&response.stdout);
-            println!(
-                "HATOS COSMIC accounts ready; guest user listed: {}",
-                users.contains("uid:1001") && !users.contains("uid:1000")
-            );
-            accounts_ready = true;
-            break;
-        }
-        println!(
-            "HATOS COSMIC account query pending: {}",
-            String::from_utf8_lossy(&response.stderr).trim()
-        );
-        thread::sleep(Duration::from_millis(250));
-    }
-    assert!(
-        accounts_ready,
-        "COSMIC account daemon did not answer GetUserData"
-    );
-    let error = Command::new("/usr/sbin/greetd")
-        .args(["-c", "/etc/greetd/config.toml"])
-        .env("PATH", "/usr/bin:/usr/sbin:/bin:/sbin")
-        .exec();
-    println!("HATOS greetd probe result: {error}");
-}
-
-fn start_session_service() {
-    const ADDRESS: &str = "unix:path=/run/dbus/system_bus_socket";
-    fs::create_dir_all("/run/hatos-cosmic").expect("create desktop session registry");
-    fs::set_permissions("/run/hatos-cosmic", fs::Permissions::from_mode(0o700))
-        .expect("protect desktop session registry");
-    let mut service = Command::new("/usr/bin/hatos-cosmic-session-service")
-        .env("DBUS_SYSTEM_BUS_ADDRESS", ADDRESS)
-        .spawn()
-        .expect("launch COSMIC session service");
-    for _ in 0..10 {
-        assert!(service.try_wait().expect("poll session service").is_none());
-        let result = Command::new("/usr/bin/dbus-send")
-            .args([
-                "--system",
-                "--print-reply",
-                "--reply-timeout=5000",
-                "--dest=org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.NameHasOwner",
-                "string:org.freedesktop.login1",
-            ])
-            .env("DBUS_SYSTEM_BUS_ADDRESS", ADDRESS)
-            .output()
-            .expect("check ownership of the session service D-Bus name");
-        if result.status.success()
-            && String::from_utf8_lossy(&result.stdout).contains("boolean true")
-        {
-            return;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    panic!("COSMIC session service did not register with the system bus");
+    Ok(())
 }

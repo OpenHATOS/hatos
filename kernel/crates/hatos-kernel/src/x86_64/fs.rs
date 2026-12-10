@@ -172,6 +172,7 @@ enum File {
     Input(super::ps2::Input, u32),
     Console {
         access: u32,
+        status: u32,
         rdev: u64,
     },
     Framebuffer {
@@ -385,7 +386,11 @@ fn console_device(rdev: u64, flags: u32) -> Result<File, i64> {
     let access = flags & open_flags::O_ACCMODE;
     let flags = access | (flags & open_flags::O_NONBLOCK);
     match rdev {
-        0x0400 | 0x0401 | 0x0440 | 0x0501 => Ok(File::Console { access, rdev }),
+        0x0400 | 0x0401 | 0x0440 | 0x0501 => Ok(File::Console {
+            access,
+            status: flags & open_flags::O_NONBLOCK,
+            rdev,
+        }),
         0x0d40 if matches!(access, open_flags::O_RDONLY | open_flags::O_RDWR) => {
             Ok(File::Input(super::ps2::Input::Keyboard, flags))
         }
@@ -499,6 +504,7 @@ pub(super) fn init(root: MemFs, framebuffer: Option<super::gop::Framebuffer>) {
                     0,
                     File::Console {
                         access: open_flags::O_RDONLY,
+                        status: 0,
                         rdev: (5 << 8) | 1,
                     },
                 ),
@@ -506,6 +512,7 @@ pub(super) fn init(root: MemFs, framebuffer: Option<super::gop::Framebuffer>) {
                     1,
                     File::Console {
                         access: open_flags::O_WRONLY,
+                        status: 0,
                         rdev: (5 << 8) | 1,
                     },
                 ),
@@ -2465,6 +2472,9 @@ pub(super) fn blocking_reader(fd: u64) -> bool {
                 flags,
                 ..
             } => flags & (open_flags::O_ACCMODE | open_flags::O_NONBLOCK) == open_flags::O_RDONLY,
+            File::Console { access, status, .. } => {
+                *access != open_flags::O_WRONLY && status & open_flags::O_NONBLOCK == 0
+            }
             File::Terminal { status, .. } | File::Signal { flags: status, .. } => {
                 status & open_flags::O_NONBLOCK == 0
             }
@@ -3868,10 +3878,10 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
                 1034 => return Ok(i64::from(file.seals())),
                 _ => (&mut file.flags, 0),
             },
-            File::Terminal { access, status, .. } => (status, *access),
-            File::Console { access, .. } | File::DmaBuf { access, .. } | File::Null { access }
-                if command == fd_cmd::F_GETFL =>
-            {
+            File::Terminal { access, status, .. } | File::Console { access, status, .. } => {
+                (status, *access)
+            }
+            File::DmaBuf { access, .. } | File::Null { access } if command == fd_cmd::F_GETFL => {
                 return Ok(i64::from(*access));
             }
             File::Playback(_) if command == fd_cmd::F_GETFL => {

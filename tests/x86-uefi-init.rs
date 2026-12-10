@@ -304,6 +304,9 @@ extern "C" fn main(
         || !test_futex_requeue(132) || !test_spawn_with_threads() {
         return 30;
     }
+    if !test_serial_nonblocking() {
+        return 93;
+    }
     if !test_exec_group(false) || !test_exec_group(true) {
         return 92;
     }
@@ -1285,6 +1288,21 @@ fn test_exec_auxv(secure: bool) -> bool {
         }
         let mut status = -1_i32;
         pid > 0 && syscall(61, pid, &raw mut status, 0_i32, 0_u64) == pid && status == 0
+    }
+}
+
+fn test_serial_nonblocking() -> bool {
+    let mut byte = 0_u8;
+    // SAFETY: The terminal pathname is static and read receives one writable byte.
+    unsafe {
+        let fd = open(c"/dev/ttyS0".as_ptr(), 0x800);
+        fd >= 0
+            && syscall(72, fd, 3_i32) == 0x800
+            && read(fd, &raw mut byte, 1) == -1
+            && *__errno_location() == 11
+            && syscall(72, fd, 4_i32, 0_u64) == 0
+            && syscall(72, fd, 3_i32) == 0
+            && close(fd) == 0
     }
 }
 

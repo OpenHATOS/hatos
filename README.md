@@ -199,7 +199,8 @@ root-owned, protected programs on the boot RAM filesystem. The COSMIC image
 uses a root-owned session service for screen locking and Alpine PAM for
 unlocking. The standard GTK image passed Super+Escape, password unlock,
 logout, seat release, and a second login. The power-menu lock was verified in
-the native diagnostic guest. See [#351](https://github.com/OpenHATOS/hatos/issues/351).
+the native diagnostic guest. Failed graphical startup opens a serial
+recovery shell. See [#351](https://github.com/OpenHATOS/hatos/issues/351).
 Set `HATOS_X86_RUST_DATA=1` when building the COSMIC image and launch with
 `--data-disk` to persist home and Hat Rack data on an ext4 VM disk. Use
 `rack launch <id>` to start an installed Hat Rack Wayland app from that session.
