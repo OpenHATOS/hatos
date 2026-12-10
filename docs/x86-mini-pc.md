@@ -144,7 +144,9 @@ as Linux does for full speed, did not change this. At the
 hang PORTSC is 0x00020603 (connected, enabled, powered, full speed), USBSTS has
 only the port-change bit, and CRCR shows the command ring still running, so the
 controller is waiting on the device. Always resetting the port first, a longer
-wait, and a 64-byte endpoint 0 did not change this. Port
+wait, a 64-byte endpoint 0, and three attempts (a fresh port reset, ring and
+slot context each time, with a long delay between) did not change this: the
+third attempt reports the same result as the first. Port
 status-change events arrive first and must be skipped. There is no USB device
 enumeration, NIC or GPU driver yet.
 
