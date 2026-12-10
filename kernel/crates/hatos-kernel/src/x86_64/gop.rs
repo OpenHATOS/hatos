@@ -204,7 +204,14 @@ pub(super) unsafe fn write_mapping(offset: usize, length: usize, mapping: Option
                 // MMIO needs uncached pages. DRM buffer storage is ordinary RAM.
                 let cache = if map.is_mmio() { 0x18 } else { 0 };
                 let flags = (1 << 63) | cache | 5 | (u64::from(map.writable) * 2);
-                (map.base() + relative as u64) | flags
+                let address = map.base() + relative as u64;
+                let physical = if map.is_mmio() {
+                    address
+                } else {
+                    // Kernel memory may be demand paged; give the page a frame.
+                    super::lazy::resolve(address as *const u8)
+                };
+                physical | flags
             } else {
                 0
             };

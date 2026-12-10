@@ -2879,6 +2879,35 @@ pub(super) fn epoll_wait(fd: u64, output: &mut [u8]) -> i64 {
     .unwrap_or_else(|error| error)
 }
 
+/// The bytes of a readable regular file that still lives in the boot archive,
+/// which is part of the kernel image and never changes.
+pub(super) fn archive_file(fd: u64) -> Option<&'static [u8]> {
+    with_root(|ns| {
+        let File::Regular {
+            filesystem,
+            inode,
+            flags,
+            ..
+        } = ns.file(fd)?
+        else {
+            return Err(-errno::ESPIPE);
+        };
+        if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+            return Err(-errno::EBADF);
+        }
+        let Some(Volume::Memory(volume)) = ns.volumes.get(*filesystem) else {
+            return Err(-errno::ENOENT);
+        };
+        match volume.inode(*inode).map(|inode| &inode.kind) {
+            Some(kernel_core::vfs::InodeKind::File(alloc::borrow::Cow::Borrowed(bytes))) => {
+                Ok(*bytes)
+            }
+            _ => Err(-errno::ENOENT),
+        }
+    })
+    .ok()
+}
+
 pub(super) fn pread(fd: u64, output: &mut [u8], offset: usize) -> i64 {
     with_root(|ns| {
         if let File::Memfd(file) = ns.file(fd)? {

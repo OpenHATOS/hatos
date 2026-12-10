@@ -168,6 +168,15 @@ impl<'a> Iterator for CpioIter<'a> {
         if self.done || self.offset >= self.bytes.len() {
             return None;
         }
+        // Zero words between entries are padding (Linux accepts them too). The
+        // HATOS packer uses them to start file data on a page boundary.
+        while self.bytes.get(self.offset..self.offset + 4) == Some(&[0; 4]) {
+            self.offset += 4;
+        }
+        if self.offset >= self.bytes.len() {
+            self.done = true;
+            return Some(Err(CpioError::Truncated));
+        }
         let Some(header) = self.bytes.get(self.offset..self.offset + HEADER_LEN) else {
             self.done = true;
             return Some(Err(CpioError::Truncated));

@@ -90,9 +90,9 @@ def main():
     cosmic_memory = os.environ.get("HATOS_X86_SMOKE_COSMIC_MEMORY") == "1"
     desktop_memory = cosmic_memory or os.environ.get("HATOS_X86_SMOKE_DESKTOP_MEMORY") == "1"
     if cosmic_memory:
-        kernel_feature, memory = "x86-cosmic-memory", "49152"
+        kernel_feature, memory = "x86-cosmic-memory", "8192"
     elif desktop_memory:
-        kernel_feature, memory = "x86-desktop-memory", "20480"
+        kernel_feature, memory = "x86-desktop-memory", "4096"
     else:
         kernel_feature, memory = "x86-uefi", "1536"
     hardware = os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1"

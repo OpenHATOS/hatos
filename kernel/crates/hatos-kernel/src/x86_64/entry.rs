@@ -11,7 +11,6 @@ use core::{
 };
 
 use alloc::vec;
-use heap::{HEAP_BYTES, HEAP_PAGES};
 
 #[path = "clock.rs"]
 mod clock;
@@ -35,6 +34,8 @@ mod hwprobe;
 mod igc;
 #[path = "inotify.rs"]
 mod inotify;
+#[path = "lazy.rs"]
+mod lazy;
 #[path = "notify.rs"]
 mod notify;
 #[path = "pci.rs"]
@@ -50,10 +51,39 @@ mod random;
 #[path = "xhci.rs"]
 mod xhci;
 
+// The archive starts on a page boundary, so file data the packer page-aligned
+// can be mapped into processes in place.
 #[cfg(has_initramfs)]
-static INITRAMFS: &[u8] = include_bytes!(env!("HATOS_INITRAMFS_CPIO"));
+core::arch::global_asm!(
+    ".section .rdata,\"dr\"",
+    ".balign 4096",
+    ".global hatos_initramfs_start",
+    "hatos_initramfs_start:",
+    concat!(".incbin \"", env!("HATOS_INITRAMFS_CPIO"), "\""),
+    ".global hatos_initramfs_end",
+    "hatos_initramfs_end:",
+    ".text",
+);
+#[cfg(has_initramfs)]
+unsafe extern "C" {
+    static hatos_initramfs_start: u8;
+    static hatos_initramfs_end: u8;
+}
+
+#[cfg(has_initramfs)]
+fn initramfs() -> &'static [u8] {
+    // SAFETY: The assembler placed the archive between these two symbols in
+    // the read-only data of the image.
+    unsafe {
+        let start = &raw const hatos_initramfs_start;
+        let end = &raw const hatos_initramfs_end;
+        core::slice::from_raw_parts(start, end.addr() - start.addr())
+    }
+}
 #[cfg(not(has_initramfs))]
-static INITRAMFS: &[u8] = &[];
+fn initramfs() -> &'static [u8] {
+    &[]
+}
 
 const INVALID_PARAMETER: usize = (1 << 63) | 2;
 const FOUR_GIB: usize = 1 << 32;
@@ -118,34 +148,16 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
         )
     };
 
-    // The low identity map remains supervisor-only below the userspace window.
-    // AllocateMaxAddress (1) reserves EfiLoaderData (2) before the final map.
-    let mut heap_addresses = [0; heap::HEAP_ARENAS];
-    for address in &mut heap_addresses {
-        *address = (user::USER_BASE - 1) as u64;
-        // SAFETY: Firmware receives a writable maximum-address slot.
-        if unsafe { allocate_pages(1, 2, HEAP_PAGES, address) } != 0 {
-            fail("could not reserve kernel heap arena");
-        }
-        if *address > (user::USER_BASE - HEAP_BYTES) as u64 || !address.is_multiple_of(4096) {
-            fail("invalid kernel heap address");
-        }
+    // Device buffers need physical addresses below 4 GiB. AllocateMaxAddress (1)
+    // reserves EfiLoaderData (2) before the final map. All other kernel memory
+    // comes from the frame pool built from that map.
+    let mut dma = (FOUR_GIB - 1) as u64;
+    // SAFETY: Firmware receives a writable maximum-address slot.
+    if unsafe { allocate_pages(1, 2, heap::DMA_BYTES / 4096, &raw mut dma) } != 0 {
+        fail("could not reserve the device memory pool");
     }
-
-    #[cfg(feature = "x86-desktop-memory")]
-    {
-        let mut initial_backing = (user::USER_BASE - 1) as u64;
-        // SAFETY: Firmware receives a writable slot and reserves the requested pages.
-        if unsafe { allocate_pages(1, 2, user::USER_SIZE / 4096, &raw mut initial_backing) } != 0 {
-            fail("could not reserve initial userspace");
-        }
-        if initial_backing > (user::USER_BASE - user::USER_SIZE) as u64
-            || !initial_backing.is_multiple_of(4096)
-        {
-            fail("invalid initial userspace address");
-        }
-        // SAFETY: The entire range was reserved by firmware and lies inside the identity map.
-        unsafe { user::install_initial_backing(initial_backing as *mut u8) };
+    if dma > (FOUR_GIB - heap::DMA_BYTES) as u64 || !dma.is_multiple_of(4096) {
+        fail("invalid device memory pool address");
     }
 
     clock::init(system_table);
@@ -194,9 +206,23 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             serial("HATOS x86 kernel: ExitBootServices succeeded, map entries=");
             serial_hex((size / entry_size) as u64);
             serial("\r\n");
-            // SAFETY: Firmware reserved this page range. Interrupts are masked
-            // and the same range stays accessible in the kernel's identity map.
-            unsafe { heap::init(&heap_addresses) };
+            let root = early_paging();
+            let stack: u64;
+            // SAFETY: Reading RSP has no side effects.
+            unsafe { asm!("mov {}, rsp", out(reg) stack, options(nomem, nostack, preserves_flags)) };
+            // SAFETY: The map is final, the kernel's page tables are active and
+            // the page-fault handler is installed. The pool leaves out the
+            // range holding the firmware stack this function still runs on.
+            unsafe {
+                let map = core::slice::from_raw_parts(addr_of!(MEMORY_MAP).cast::<u8>(), size);
+                lazy::init(map, entry_size, user::USER_BASE as u64, stack, root);
+                heap::init(dma);
+            }
+            #[cfg(feature = "x86-desktop-memory")]
+            user::allocate_initial_backing();
+            serial("HATOS x86 kernel: RAM frames=");
+            serial_hex(lazy::usage().0);
+            serial("\r\n");
             #[cfg(feature = "x86-hardware")]
             hwprobe::run();
 
@@ -212,7 +238,9 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
     fail("memory map key kept changing");
 }
 
-fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
+/// Installs the kernel's page tables and CPU tables, so the page-fault handler
+/// can back the heap. Returns the PML4.
+fn early_paging() -> *mut u64 {
     let root = addr_of_mut!(TABLES).cast::<u64>();
     let stack: usize;
     let cr4: u64;
@@ -230,14 +258,6 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     {
         fail("requires OVMF four-level paging and a low-memory image and stack");
     }
-
-    let transport = pci::find_virtio_gpu();
-    let sound = pci::find_virtio_sound();
-    let (program, probe_gpu, probe_block, persistent_data, probe_sound) = load_init(framebuffer);
-    let block = (probe_block || persistent_data)
-        .then(pci::find_virtio_block)
-        .flatten();
-    serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
     // EFI image. The identity page directories cover the range below userspace with 2 MiB
     // supervisor pages. The checked code, stack, and tables stay mapped.
@@ -254,6 +274,28 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         }
         user::enable_nx();
         user::map(root);
+        asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+        // CR0.WP: kernel writes to read-only pages fault, which is how a shared
+        // file page gets its private copy.
+        asm!("mov {scratch}, cr0", "bts {scratch}, 16", "mov cr0, {scratch}",
+            scratch = out(reg) _, options(nostack));
+        user::install_descriptors();
+    }
+    root
+}
+
+fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
+    let root = addr_of_mut!(TABLES).cast::<u64>();
+    let transport = pci::find_virtio_gpu();
+    let sound = pci::find_virtio_sound();
+    let (program, probe_gpu, probe_block, persistent_data, probe_sound) = load_init(framebuffer);
+    let block = (probe_block || persistent_data)
+        .then(pci::find_virtio_block)
+        .flatten();
+    serial("HATOS x86 kernel: before CR3 switch\r\n");
+    // SAFETY: The kernel's tables are active; device apertures are added to
+    // them and the translations reloaded.
+    unsafe {
         let probe = if probe_gpu {
             transport
                 .as_ref()
@@ -273,6 +315,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
                 virtio_mmio::map_region(root, transport.notify, 5)?,
             ))
         });
+        user::refresh();
         asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
         if let Some(((function, transport), config)) = sound.as_ref().zip(sound_config) {
             virtio_sound::inspect(function, transport, config, sound_control, probe_sound);
@@ -317,7 +360,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
 }
 
 fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool, bool, bool) {
-    let (root, entries) = kernel_core::cpio::prepare_embedded_boot_archive(INITRAMFS)
+    let (root, entries) = kernel_core::cpio::prepare_embedded_boot_archive(initramfs())
         .unwrap_or_else(|_| fail("invalid executable initramfs"));
     let init = root
         .lookup_nofollow("/init")

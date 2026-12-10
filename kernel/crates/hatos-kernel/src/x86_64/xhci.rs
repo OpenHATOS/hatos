@@ -4,7 +4,7 @@
 //! kernel's identity map covers that range (uncached above 3 GiB).
 use super::pcicfg::{self as pci, Function};
 use super::{serial, serial_hex};
-use alloc::alloc::{Layout, alloc_zeroed};
+use alloc::alloc::Layout;
 use core::ptr::{read_volatile, write_volatile};
 
 const CLASS_XHCI: u32 = 0x0c_0330;
@@ -207,15 +207,13 @@ const RING_TRBS: usize = 16;
 /// Transfer ring for endpoint 0: room for the full enumeration and HID setup.
 const CONTROL_TRBS: usize = 64;
 
-/// Allocates zeroed memory below 4 GiB (the heap lies below 3 GiB), in whole
+/// Allocates zeroed device memory below 4 GiB, in whole
 /// pages. xHCI contexts and ring segments must not cross a page boundary (xHCI
 /// 1.1 section 6), and with a smaller alignment the mini PC's controller
 /// stopped polling interrupt endpoints on most boots.
 pub(super) fn dma(size: usize, align: usize) -> Option<usize> {
     let layout = Layout::from_size_align(size.next_multiple_of(4096), align.max(4096)).ok()?;
-    // SAFETY: The layout has a non-zero size.
-    let pointer = unsafe { alloc_zeroed(layout) } as usize;
-    (pointer != 0 && pointer < 1 << 32).then_some(pointer)
+    super::heap::dma_alloc(layout).map(|pointer| pointer.as_ptr() as usize)
 }
 
 /// Programs the device context array, command ring and one event ring, starts

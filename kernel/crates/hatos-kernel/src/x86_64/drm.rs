@@ -5,7 +5,7 @@
 )]
 
 use alloc::{
-    alloc::{Layout, alloc_zeroed, dealloc},
+    alloc::Layout,
     collections::BTreeMap,
     rc::Rc,
 };
@@ -53,7 +53,8 @@ impl Buffer {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| -errno::ENOSPC)?;
         // SAFETY: The layout is nonempty and page aligned.
-        let memory = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(-errno::ENOMEM)?;
+        // The display device reads the pixels by physical address.
+        let memory = super::heap::dma_alloc(layout).ok_or(-errno::ENOMEM)?;
         Ok(Rc::new(Self {
             inode,
             memory,
@@ -74,7 +75,7 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         // SAFETY: The last owner releases the original allocation and layout.
-        unsafe { dealloc(self.memory.as_ptr(), self.layout) };
+        unsafe { super::heap::dma_free(self.memory, self.layout) };
     }
 }
 

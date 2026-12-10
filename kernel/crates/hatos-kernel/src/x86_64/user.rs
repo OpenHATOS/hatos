@@ -16,10 +16,10 @@ use kernel_core::{
     elf::ElfImage,
 };
 
-pub(super) const USER_BASE: usize = if cfg!(feature = "x86-cosmic-memory") {
-    16 * FOUR_GIB
-} else if cfg!(feature = "x86-desktop-memory") {
-    8 * FOUR_GIB
+/// Start of the user window and end of the identity map, so also the highest
+/// physical address the kernel can use: 256 GiB for the desktop profiles.
+pub(super) const USER_BASE: usize = if cfg!(feature = "x86-desktop-memory") {
+    64 * FOUR_GIB
 } else {
     FOUR_GIB
 };
@@ -71,11 +71,58 @@ static mut NEXT_MAPPING: usize = 0;
 static mut PROGRAM_BREAK: usize = BRK_BASE;
 static mut CLEAR_CHILD_TID: u64 = 0;
 
+/// Allocates PID 1's image from the heap.
 #[cfg(feature = "x86-desktop-memory")]
-pub(super) unsafe fn install_initial_backing(address: *mut u8) {
-    // SAFETY: Firmware reserved the range and ELF loading initializes
-    // the image pages and stack before installing user mappings.
-    unsafe { INITIAL_BACKING = address };
+pub(super) fn allocate_initial_backing() {
+    let layout = core::alloc::Layout::from_size_align(USER_SIZE, PAGE_SIZE)
+        .unwrap_or_else(|_| fail("invalid user image layout"));
+    // SAFETY: The layout is not empty. ELF loading initializes the image pages
+    // and stack before installing user mappings.
+    unsafe {
+        let address = alloc::alloc::alloc(layout);
+        if address.is_null() {
+            fail("could not reserve initial userspace");
+        }
+        INITIAL_BACKING = address;
+    }
+}
+
+/// The user page-table entry for a backing page: empty until the page has a
+/// frame, so the first access faults and `page_fault_handler` fills it in.
+fn user_entry(walker: &mut super::lazy::Walker, pointer: *const u8, flags: u64) -> u64 {
+    if flags == 0 {
+        return 0;
+    }
+    // A shared file page stays read-only until a write fault copies it.
+    walker.lookup(pointer).map_or(0, |(physical, shared)| {
+        physical | if shared { flags & !WRITE } else { flags }
+    })
+}
+
+/// Makes `length` bytes of kernel memory read as zero, releasing whole
+/// demand-paged pages. Pages of the active user image that lose their frame
+/// leave the user page tables too.
+///
+/// # Safety
+/// The range must be writable memory that no reference covers.
+unsafe fn zero_backing(pointer: *mut u8, length: usize) {
+    let backing = active_backing() as usize;
+    // SAFETY: Per the function contract. The user tables and backing belong to
+    // the active task on this CPU.
+    unsafe {
+        super::lazy::zero(pointer, length, |page| {
+            if !USER_PAGES.is_null() && (backing..backing + USER_SIZE).contains(&page) {
+                let offset = page - backing;
+                USER_PAGES.add(offset / PAGE_SIZE).write(0);
+                asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
+            }
+        });
+    }
+}
+
+/// Installs the active image's pages in the user window.
+pub(super) fn refresh() {
+    refresh_user_pages();
 }
 
 pub(super) fn load(elf: &[u8]) -> Entry {
@@ -110,9 +157,6 @@ fn validate_image(elf: &[u8], base: usize, end: usize) -> Result<ElfImage, i64> 
 
 fn install_image(elf: &[u8], image: &ElfImage, interpreter: Option<(&[u8], &ElfImage)>) {
     let backing = active_backing();
-    if backing as usize + USER_SIZE > USER_BASE {
-        fail("user backing image outside the identity map");
-    }
     let rights = addr_of_mut!(RIGHTS).cast::<u64>();
     // SAFETY: The dispatcher exclusively owns the active page rights table.
     unsafe {
@@ -126,9 +170,7 @@ fn install_image(elf: &[u8], image: &ElfImage, interpreter: Option<(&[u8], &ElfI
     // SAFETY: Image ranges are below the stack. Only this CPU modifies the
     // active rights table and allocation cursor.
     unsafe {
-        backing
-            .add(USER_SIZE - STACK_SIZE)
-            .write_bytes(0, STACK_SIZE);
+        zero_backing(backing.add(USER_SIZE - STACK_SIZE), STACK_SIZE);
         for index in (USER_SIZE - STACK_SIZE) / PAGE_SIZE..PAGE_COUNT {
             rights.add(index).write(PRESENT | USER_ACCESS | WRITE | NX);
         }
@@ -157,7 +199,7 @@ fn populate_segments(elf: &[u8], image: &ElfImage, backing: *mut u8, rights: *mu
                 let page = rights.add(index);
                 let previous = page.read();
                 if previous == 0 {
-                    backing.add(index * PAGE_SIZE).write_bytes(0, PAGE_SIZE);
+                    zero_backing(backing.add(index * PAGE_SIZE), PAGE_SIZE);
                 }
                 let mut flags = PRESENT | USER_ACCESS;
                 if segment.write || previous & WRITE != 0 {
@@ -254,13 +296,10 @@ fn refresh_user_pages() {
     // SAFETY: This runs after paging initialization. The only active userspace
     // mappings correspond to these backing pages and per-page permissions.
     unsafe {
+        let mut walker = super::lazy::Walker::new();
         for page in 0..PAGE_COUNT {
             let flags = rights.add(page).read();
-            let entry = if flags == 0 {
-                0
-            } else {
-                backing.add(page * PAGE_SIZE) as u64 | flags
-            };
+            let entry = user_entry(&mut walker, backing.add(page * PAGE_SIZE), flags);
             USER_PAGES.add(page).write(entry);
         }
     }
@@ -293,12 +332,13 @@ pub(super) unsafe fn map(root: *mut u64) {
                 .add(index)
                 .write(pages.add(index * 512) as u64 | 7);
         }
+        let mut walker = super::lazy::Walker::new();
         for page in 0..PAGE_COUNT {
             let flags = rights.add(page).read();
             if flags != 0 {
                 pages
                     .add(page)
-                    .write(backing.add(page * PAGE_SIZE) as u64 | flags);
+                    .write(user_entry(&mut walker, backing.add(page * PAGE_SIZE), flags));
             }
         }
     }
@@ -335,7 +375,12 @@ fn gate(handler: unsafe extern "C" fn()) -> [u64; 2] {
     ]
 }
 
-pub(super) fn enter(program: Entry) -> ! {
+/// Loads the kernel's GDT, TSS and IDT, and reloads the segment registers so
+/// exception handlers can return.
+///
+/// # Safety
+/// The kernel's page tables must be active and interrupts masked.
+pub(super) unsafe fn install_descriptors() {
     let gdt = addr_of_mut!(GDT).cast::<u64>();
     let tss = addr_of_mut!(TSS).cast::<u8>();
     let idt = addr_of_mut!(IDT).cast::<[u64; 2]>();
@@ -349,13 +394,8 @@ pub(super) fn enter(program: Entry) -> ! {
     };
     let base = tss as u64;
     let tss_low = 0x67 | ((base & 0x00ff_ffff) << 16) | (0x89 << 40) | ((base & 0xff00_0000) << 32);
-    serial("HATOS x86 kernel: entering ring-3 ELF at ");
-    serial_hex(program.instruction);
-    serial("\r\n");
-
     // SAFETY: All descriptor objects and the ring-0 stack live in the mapped
-    // EFI image. Interrupts remain disabled. Only the known test ELF is mapped
-    // at user privilege. The single CPU uses a dedicated syscall stack.
+    // EFI image. The far return reloads CS with the kernel code selector.
     unsafe {
         gdt.add(1).write(0x00af_9a00_0000_ffff);
         gdt.add(2).write(0x00cf_9200_0000_ffff);
@@ -370,9 +410,39 @@ pub(super) fn enter(program: Entry) -> ! {
         idt.add(6).write(gate(no_code_fault));
         idt.add(13).write(gate(protection_fault));
         idt.add(14).write(gate(page_fault));
-        asm!("lgdt [{}]", "lidt [{}]", in(reg) &raw const gdtr, in(reg) &raw const idtr, options(readonly, nostack));
+        asm!(
+            "lgdt [{gdtr}]",
+            "lidt [{idtr}]",
+            "push 8",
+            "lea {scratch}, [rip + 2f]",
+            "push {scratch}",
+            "retfq",
+            "2:",
+            "mov {scratch:e}, 0x10",
+            "mov ss, {scratch:e}",
+            "mov ds, {scratch:e}",
+            "mov es, {scratch:e}",
+            gdtr = in(reg) &raw const gdtr,
+            idtr = in(reg) &raw const idtr,
+            scratch = out(reg) _,
+        );
         asm!("ltr ax", in("ax") 0x28_u16, options(nostack));
-        write_msr(0xc000_0081, (0x10 << 48) | (8 << 32));
+    }
+}
+
+pub(super) fn enter(program: Entry) -> ! {
+    serial("HATOS x86 kernel: entering ring-3 ELF at ");
+    serial_hex(program.instruction);
+    serial("\r\n");
+
+    // SAFETY: `install_descriptors` ran. Interrupts remain disabled. Only the
+    // known test ELF is mapped at user privilege. The single CPU uses a
+    // dedicated syscall stack.
+    unsafe {
+        // SYSRET takes CS and SS from bits 48 to 63 plus 16 and 8. AMD CPUs load
+        // that SS selector as written, so it carries RPL 3 here: an exception
+        // from ring 3 then saves a selector IRETQ accepts.
+        write_msr(0xc000_0081, (0x13 << 48) | (8 << 32));
         write_msr(0xc000_0082, syscall_entry as *const () as u64);
         write_msr(0xc000_0084, 0x700);
         asm!(
@@ -995,10 +1065,21 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         let source = active_backing();
         let rights = addr_of_mut!(RIGHTS).cast::<u64>();
         copy_nonoverlapping(rights, image.rights.as_mut_ptr(), PAGE_COUNT);
+        let mut walker = super::lazy::Walker::new();
         for (page, &flags) in image.rights.iter().enumerate() {
             if flags != 0 {
                 let offset = page * PAGE_SIZE;
-                copy_nonoverlapping(source.add(offset), target.add(offset), PAGE_SIZE);
+                // A parent page without a frame reads as zero, and so does the
+                // child's once any stale frame is released.
+                match walker.lookup(source.add(offset)) {
+                    // A shared file page stays shared with the child.
+                    Some((physical, true))
+                        if super::lazy::alias(target.add(offset), physical) => {}
+                    Some(_) => {
+                        copy_nonoverlapping(source.add(offset), target.add(offset), PAGE_SIZE);
+                    }
+                    None => super::lazy::zero(target.add(offset), PAGE_SIZE, |_| {}),
+                }
             }
         }
         image.mapping_floor = MAPPING_FLOOR;
@@ -1689,6 +1770,7 @@ fn aligned_page_range(address: u64, length: usize) -> Option<core::ops::Range<us
 unsafe fn set_user_pages(range: core::ops::Range<usize>, flags: u64) {
     let rights = addr_of_mut!(RIGHTS).cast::<u64>();
     let backing = active_backing();
+    let mut walker = super::lazy::Walker::new();
     for offset in range.step_by(PAGE_SIZE) {
         let page = offset / PAGE_SIZE;
         // SAFETY: The caller bounded the range and only this CPU changes these tables.
@@ -1696,7 +1778,7 @@ unsafe fn set_user_pages(range: core::ops::Range<usize>, flags: u64) {
             rights.add(page).write(flags);
             USER_PAGES
                 .add(page)
-                .write(backing.add(offset) as u64 | flags);
+                .write(user_entry(&mut walker, backing.add(offset), flags));
             asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
         }
     }
@@ -1788,18 +1870,36 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
         let backing = active_backing();
         let start = backing.add(range.start);
         if flags & MAP_ANONYMOUS != 0 {
-            start.write_bytes(0, size);
+            zero_backing(start, size);
         } else {
             // Initialize holes before creating the slice passed to pread.
             // Leave existing pages intact if a fixed file mapping fails.
             let page_rights = addr_of_mut!(RIGHTS).cast::<u64>();
             for offset in range.clone().step_by(PAGE_SIZE) {
                 if page_rights.add(offset / PAGE_SIZE).read() == 0 {
-                    backing.add(offset).write_bytes(0, PAGE_SIZE);
+                    zero_backing(backing.add(offset), PAGE_SIZE);
                 }
             }
-            let output = core::slice::from_raw_parts_mut(start, size);
-            let count = super::fs::pread(fd, output, file_offset);
+            // Whole pages of a file in the boot archive are mapped in place and
+            // shared; a write gives the page a private copy.
+            let mut shared = 0;
+            if let Some(bytes) = super::fs::archive_file(fd)
+                && file_offset.is_multiple_of(PAGE_SIZE)
+                && bytes.as_ptr().addr().is_multiple_of(PAGE_SIZE)
+            {
+                let whole = bytes.len().saturating_sub(file_offset).min(size) / PAGE_SIZE
+                    * PAGE_SIZE;
+                while shared < whole
+                    && super::lazy::alias(
+                        start.add(shared),
+                        bytes.as_ptr().add(file_offset + shared) as u64,
+                    )
+                {
+                    shared += PAGE_SIZE;
+                }
+            }
+            let output = core::slice::from_raw_parts_mut(start.add(shared), size - shared);
+            let count = super::fs::pread(fd, output, file_offset + shared);
             if count < 0 {
                 return Err(count);
             }
@@ -1877,12 +1977,15 @@ fn brk(address: u64) -> i64 {
             } else {
                 0
             };
-            let entry = if flags == 0 {
-                0
-            } else {
-                backing.add(offset).write_bytes(0, PAGE_SIZE);
-                backing.add(offset) as u64 | flags
-            };
+            // A released page has no frame; the first access gives it one.
+            if flags != 0 {
+                zero_backing(backing.add(offset), PAGE_SIZE);
+            }
+            let entry = user_entry(
+                &mut super::lazy::Walker::new(),
+                backing.add(offset),
+                flags,
+            );
             rights.add(page).write(flags);
             USER_PAGES.add(page).write(entry);
             asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
@@ -4546,9 +4649,99 @@ unsafe extern "C" fn protection_fault() {
     naked_asm!("mov edi, 13", "mov rsi, [rsp]", "mov rdx, [rsp + 8]", "and rsp, -16", "call {report}", "ud2", report = sym fault);
 }
 
+// Saves the registers a Rust call may change, and the floating-point state
+// (the interrupted kernel code may be using it), then returns to the faulting
+// instruction if the handler gave the page a frame. The CPU leaves the stack
+// 16-byte aligned below the error code; nine pushes and 520 bytes keep it so.
 #[unsafe(naked)]
 unsafe extern "C" fn page_fault() {
-    naked_asm!("mov edi, 14", "mov rsi, [rsp]", "mov rdx, [rsp + 8]", "and rsp, -16", "call {report}", "ud2", report = sym fault);
+    naked_asm!(
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 520",
+        "fxsave64 [rsp]",
+        "mov rdi, cr2",
+        "mov rsi, [rsp + 592]",
+        "mov rdx, [rsp + 600]",
+        "cld",
+        "call {handler}",
+        "fxrstor64 [rsp]",
+        "add rsp, 520",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "add rsp, 8",
+        "iretq",
+        handler = sym page_fault_handler,
+    );
+}
+
+/// Backs a demand-paged kernel page, or a page of the user window whose
+/// backing page had no frame yet. Any other page fault is fatal.
+extern "sysv64" fn page_fault_handler(address: u64, code: u64, pc: u64) {
+    let address = address as usize;
+    let (present, write) = (code & 1 != 0, code & 2 != 0);
+    if super::lazy::contains(address) {
+        // SAFETY: The active task's user tables belong to this CPU.
+        unsafe {
+            if !present {
+                super::lazy::resolve(address as *const u8);
+                return;
+            }
+            if write && super::lazy::copy_on_write(address) {
+                // The user window still maps the shared frame; drop that entry
+                // so the next access takes the private copy.
+                let backing = active_backing() as usize;
+                if !USER_PAGES.is_null() && (backing..backing + USER_SIZE).contains(&address) {
+                    let offset = (address - backing) & !(PAGE_SIZE - 1);
+                    USER_PAGES.add(offset / PAGE_SIZE).write(0);
+                    asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
+                }
+                return;
+            }
+        }
+    } else if let Some(offset) = address
+        .checked_sub(USER_BASE)
+        .filter(|offset| *offset < USER_SIZE)
+    {
+        // SAFETY: The active task's rights table and user tables belong to
+        // this CPU; the page index is inside both.
+        unsafe {
+            let page = offset / PAGE_SIZE;
+            let flags = addr_of_mut!(RIGHTS).cast::<u64>().add(page).read();
+            let backing = active_backing().add(page * PAGE_SIZE);
+            let allowed = flags & PRESENT != 0 && !USER_PAGES.is_null();
+            if allowed && !present {
+                let (physical, shared) = super::lazy::resolve_shared(backing);
+                let flags = if shared { flags & !WRITE } else { flags };
+                USER_PAGES.add(page).write(physical | flags);
+                return;
+            }
+            if allowed && write && flags & WRITE != 0
+                && super::lazy::copy_on_write(backing as usize)
+            {
+                USER_PAGES
+                    .add(page)
+                    .write(super::lazy::resolve(backing) | flags);
+                asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
+                return;
+            }
+        }
+    }
+    fault(14, code, pc)
 }
 
 extern "sysv64" fn fault(vector: u64, code: u64, pc: u64) -> ! {
