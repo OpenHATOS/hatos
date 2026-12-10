@@ -350,6 +350,12 @@ build-x86-rust-desktop:
 run-x86-rust-desktop: build-x86-rust-desktop
     python3 scripts/hatos-x86-rust-desktop.py
 
+# Open the stock x86-64 Rust desktop with a persistent ext4 data image.
+[positional-arguments]
+run-x86-rust-persistent disk:
+    HATOS_X86_RUST_DATA=1 just build-x86-rust-desktop
+    python3 scripts/hatos-x86-rust-desktop.py --data-disk "$1"
+
 # Boot the x86-64 Rust desktop and verify Notes through mouse and keyboard input.
 build-x86-cosmic:
     bash scripts/build-x86-cosmic.sh

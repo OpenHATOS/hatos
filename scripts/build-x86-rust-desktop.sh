@@ -4,6 +4,10 @@ cd "$(dirname "$0")/.."
 root=$PWD
 shared=$root/build/x86-linux
 out=$root/build/x86-rust-desktop
+image=boot.efi
+if [[ ${HATOS_X86_RUST_DATA:-0} == 1 ]]; then
+    image=boot-data.efi
+fi
 mkdir -p "$shared" "$out"
 exec 8>"$out/build.lock"
 flock 8
@@ -15,7 +19,12 @@ trap 'rm -r -- "$work"' EXIT
     flock 9
     bash scripts/stage-x86-guest.sh
     cp "$shared/stage/guest.list" "$work/guest.list"
-    printf 'hatos.target=graphical.target\n' > "$work/x86-cmdline"
+    if [[ $image == boot-data.efi ]]; then
+        printf 'hatos.target=graphical.target hatos.virtio-data=1\n' > "$work/x86-cmdline"
+        printf '\nslink /root home/root 777 0 0\n' >> "$work/guest.list"
+    else
+        printf 'hatos.target=graphical.target\n' > "$work/x86-cmdline"
+    fi
     printf '\nfile /etc/hatos/x86-cmdline %s 644 0 0\n' "$work/x86-cmdline" >> "$work/guest.list"
     python3 scripts/pack-initramfs.py "$work/guest.list" "$work/root.cpio"
 ) 9>"$shared/build.lock"
@@ -25,4 +34,4 @@ export HATOS_INITRAMFS_CPIO=$work/root.cpio
 cargo build --locked --manifest-path kernel/Cargo.toml --release --target x86_64-unknown-uefi \
     -p hatos-kernel --features x86-uefi --bin hatos-kernel-x86
 cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/hatos-kernel-x86.efi" "$work/boot.efi"
-mv -f -- "$work/boot.efi" "$out/boot.efi"
+mv -f -- "$work/boot.efi" "$out/$image"

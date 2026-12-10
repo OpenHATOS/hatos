@@ -22,7 +22,7 @@ def qemu_path(path):
     return str(path).replace(",", ",,")
 
 
-def boot(directory, scratch, graphical, *, kernel=None, cosmic=False):
+def boot(directory, scratch, graphical, *, kernel=None, cosmic=False, data_disk=None):
     if kernel is None:
         kernel = BUILD / "boot.efi"
     machine = "q35,accel=kvm,max-ram-below-4g=3328M" if cosmic else "q35,accel=tcg"
@@ -38,6 +38,12 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False):
     subprocess.run(["mcopy", "-i", esp, kernel, "::/EFI/BOOT/BOOTX64.EFI"], check=True)
     variables = scratch / "vars.fd"
     shutil.copyfile(OVMF / "OVMF_VARS.fd", variables)
+    storage = []
+    if data_disk is not None:
+        storage.extend((
+            "-drive", f"if=none,id=data,format=raw,cache=writeback,file={qemu_path(data_disk)}",
+            "-device", "virtio-blk-pci,drive=data,disable-legacy=on",
+        ))
     # Fixed QEMU executable, no shell, and comma-escaped filenames.
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
     return subprocess.Popen([
@@ -50,6 +56,7 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False):
         "-drive", f"if=pflash,format=raw,file={qemu_path(variables)}",
         "-drive", f"if=none,id=efi,format=raw,file={qemu_path(esp)}",
         "-device", "ide-hd,drive=efi,bootindex=0",
+        *storage,
     ], cwd=ROOT)
 
 
@@ -138,19 +145,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--cosmic", action="store_true")
+    parser.add_argument("--data-disk", type=Path, help="Ext4 data image for the native guest")
     args = parser.parse_args()
     if args.cosmic and args.smoke:
         parser.error("the COSMIC file test runs in an interactive guest")
     build = ROOT / "build/x86-cosmic" if args.cosmic else BUILD
-    kernel = build / "boot.efi"
+    data_disk = args.data_disk.resolve() if args.data_disk else None
+    if data_disk is not None and (args.cosmic or not data_disk.is_file()):
+        parser.error("--data-disk requires a regular ext4 image and the stock desktop")
+    kernel = build / ("boot-data.efi" if data_disk else "boot.efi")
     if not kernel.is_file():
         recipe = "build-x86-cosmic" if args.cosmic else "build-x86-rust-desktop"
+        if data_disk:
+            parser.error("build the data-enabled guest with HATOS_X86_RUST_DATA=1 just build-x86-rust-desktop")
         parser.error(f"run just {recipe} first")
     directory = Path(tempfile.mkdtemp(prefix="guest-", dir=build))
     print(f"VM artifacts: {directory}", flush=True)
     with tempfile.TemporaryDirectory(prefix="hatos-x86-desktop-") as temporary:
         scratch = Path(temporary)
-        vm = boot(directory, scratch, graphical=not args.smoke, kernel=kernel, cosmic=args.cosmic)
+        vm = boot(directory, scratch, graphical=not args.smoke, kernel=kernel, cosmic=args.cosmic,
+                  data_disk=data_disk)
         try:
             if args.smoke:
                 verify_desktop(vm, directory, scratch / "qmp")

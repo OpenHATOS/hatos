@@ -75,6 +75,8 @@ mod virtio_block;
 mod virtio_gpu;
 #[path = "virtio_pci.rs"]
 mod virtio_pci;
+#[path = "volume.rs"]
+mod volume;
 
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
@@ -198,8 +200,10 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     }
 
     let transport = pci::find_virtio_gpu();
-    let (program, probe_gpu, probe_block) = load_init(framebuffer);
-    let block = probe_block.then(pci::find_virtio_block).flatten();
+    let (program, probe_gpu, probe_block, persistent_data) = load_init(framebuffer);
+    let block = (probe_block || persistent_data)
+        .then(pci::find_virtio_block)
+        .flatten();
     serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
     // EFI image. The identity page directories cover the range below userspace with 2 MiB
@@ -228,14 +232,26 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
             .as_ref()
             .and_then(|(_, transport)| virtio_block::map(root, transport));
         asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
-        if probe_block {
+        if probe_block || persistent_data {
             let (device, registers) = block
                 .as_ref()
                 .zip(block_registers)
                 .unwrap_or_else(|| fail("VirtIO block fixture transport missing"));
             device.0.enable_memory_dma();
-            virtio_block::probe(&registers).unwrap_or_else(|| fail("VirtIO block fixture failed"));
-            serial("HATOS x86 VirtIO block read/write/flush: PASS\r\n");
+            if probe_block {
+                virtio_block::probe(&registers)
+                    .unwrap_or_else(|| fail("VirtIO block fixture failed"));
+                serial("HATOS x86 VirtIO block read/write/flush: PASS\r\n");
+            } else {
+                let disk = virtio_block::Device::open(&registers)
+                    .unwrap_or_else(|| fail("could not initialize VirtIO data device"));
+                if let Err(error) = fs::mount_data(disk) {
+                    serial("HATOS x86 ext4 /data mount errno=");
+                    serial_hex(error.unsigned_abs());
+                    fail("could not mount the VirtIO data volume");
+                }
+                serial("HATOS x86 ext4 /data mounted\r\n");
+            }
         }
         if let Some((device, registers)) = transport.as_ref().zip(probe) {
             device.0.enable_memory_dma();
@@ -254,7 +270,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     user::enter(program)
 }
 
-fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool) {
+fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool, bool) {
     let (root, entries) = kernel_core::cpio::prepare_embedded_boot_archive(INITRAMFS)
         .unwrap_or_else(|_| fail("invalid executable initramfs"));
     let init = root
@@ -281,8 +297,12 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool)
     };
     let gpu = probe(b"hatos.virtio-gpu-probe=1");
     let block = probe(b"hatos.virtio-block-probe=1");
+    let persistent = probe(b"hatos.virtio-data=1");
+    if block && persistent {
+        fail("select the VirtIO probe or the persistent data mount");
+    }
     fs::init(root, framebuffer);
-    (program, gpu, block)
+    (program, gpu, block, persistent)
 }
 
 unsafe fn outb(port: u16, value: u8) {

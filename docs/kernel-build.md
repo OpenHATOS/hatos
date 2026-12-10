@@ -42,7 +42,19 @@ Set `HATOS_X86_SMOKE_VIRTIO_BLOCK=1` when running
 The kernel reads a fixture marker, writes it to a second sector, flushes
 the device, and reads it back. The smoke also checks the backing file on
 the host. The block probe can run alongside the VirtIO GPU probe.
-The x86 filesystem namespace still uses RAM-backed volumes.
+The native x86 desktop uses RAM-backed volumes by default. To persist Rack
+and user data in QEMU, create a disposable ext4 image and boot with it.
+
+```sh
+mkdir -p build
+cargo run --locked --release -p hatos-image -- build-volume --data-layout config/data-layout --out build/x86-data.ext4
+just run-x86-rust-persistent build/x86-data.ext4
+```
+
+The kernel mounts the VirtIO disk at `/data` and uses its `home` and `var`
+directories at `/home` and `/var`. This places the default Rack store and
+application data on disk. The root filesystem still comes from the initramfs.
+The raw block probe and the ext4 mount use separate boots.
 The fixture also sets and reads back runtime directory permissions and
 exercises pathname Unix datagrams with bounded queues and nonblocking
 receives. It checks directory iteration and directory-relative file
