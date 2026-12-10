@@ -107,6 +107,16 @@ smoke-sdroot-degraded-gui:
 ui-snapshots:
     cargo nextest run -p hatos-ui --run-ignored only snapshots
 
+# Build a Hat Rack app archive from a staged payload.
+[positional-arguments]
+rack-package *args:
+    python3 scripts/rack-pack.py "$@"
+
+# Assemble a signed offline Hat Rack catalog from app archives.
+[positional-arguments]
+rack-catalog *args:
+    python3 scripts/rack-catalog.py "$@"
+
 # Check userspace, kernel, and dependency licences.
 check: check-userspace check-kernel check-licenses check-python
 

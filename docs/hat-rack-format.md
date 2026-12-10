@@ -1,0 +1,226 @@
+# Hat Rack v1 package and offline catalog format
+
+This is the interoperability contract for implementing Hat Rack. The
+[Hat Rack RFC](https://github.com/OpenHATOS/hatos/wiki/Hat-Rack-RFC) describes
+the manager, generation transactions and release gates. The first version
+handles optional first-party applications on x86-64. The RFC’s earlier
+Pi target informs a later ARM64 port. The immutable base image and its A/B
+updater use the separate [system release format](system-updates.md). Hat Rack
+packages do not supply base files, service units, install scripts or shared
+runtime dependencies.
+
+## Common encoding
+
+- JSON documents use UTF-8 without a byte-order mark. Each document contains one
+  object, with optional trailing JSON whitespace. Reject duplicate object keys,
+  unknown fields and fields of the wrong type. Integers use decimal JSON
+  integer tokens in the ranges specified below.
+- IDs, repository names and CLI command names match
+  `[a-z][a-z0-9]*(-[a-z0-9]+)*` and are at most 64 ASCII bytes. IDs are case
+  sensitive. The name `rack` and names already provided by the base are reserved
+  for CLI dispatch. IDs used by the built-in session are reserved for GUI launch.
+- A digest is exactly 64 lowercase hexadecimal characters representing SHA-256.
+  All sizes are bytes. Versions use SemVer 2.0.0, with prereleases supported and
+  build metadata omitted. Use the nonnegative 32-bit `revision` to distinguish
+  rebuilds. Sort by SemVer precedence and then by revision, in increasing order.
+  A release identity comprises the repository, ID, version, revision and target.
+  Within a repository a release identity always maps to the same archive digest
+  and length, including across catalog revisions.
+- V1 targets `x86_64-unknown-linux-musl`. An app API level is an unsigned
+  32-bit integer published by the running base. `base_api.min` and
+  `base_api.max` form an inclusive range. Reject inverted ranges. Evaluate
+  the range for the current base before selecting a package.
+
+## Package archive
+
+A package is one gzip member containing a POSIX ustar archive. It has one
+`manifest.json` file as its first entry and regular files under `payload/`.
+Directory entries may be omitted and created from validated file paths.
+Reject concatenated gzip members, trailing data outside the gzip member,
+nonzero bytes after the tar end marker, format extensions, sparse entries,
+special files, hard links and symbolic links. The ustar end marker consists of
+two zero blocks. Additional zero padding inside the member is permitted.
+
+A payload path is relative to `payload/` and comprises one or more nonempty
+slash-separated ASCII components. Components contain only letters, digits,
+dots, underscores and hyphens. Reject `.` and `..` as components, leading or
+trailing slashes, duplicate paths and directory/file conflicts. A path can have
+at most 240 bytes and each component at most 100 bytes. Validate the effective
+ustar name after joining the prefix and name fields. Directory headers may
+end in one slash and are checked using the normalized directory name. Every
+regular payload file must occur exactly once in the manifest and archive.
+Paths are case sensitive.
+
+File modes in the manifest are strings. V1 accepts `"0644"` and `"0755"`.
+Check that the payload headers carry the corresponding mode. Ignore ownership
+from the archive and apply local ownership policy. Validate the actual file
+length and SHA-256 before publishing the payload. A launch entry must reference
+a declared `0755` static x86-64 musl executable. Use an absolute installed
+executable path when dispatching it and use the payload root as its working
+directory. V1 entry points carry no interpreter, shell command or extra
+arguments.
+
+### Manifest example
+
+This example shows the shape of the manifest. Its sample length and digest
+must be replaced by the values of the actual executable before packaging.
+
+```json
+{
+  "schema_version": 1,
+  "id": "notes",
+  "version": "1.2.0",
+  "revision": 0,
+  "target": "x86_64-unknown-linux-musl",
+  "base_api": {"min": 1, "max": 1},
+  "files": [
+    {
+      "path": "bin/notes",
+      "size": 4096,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mode": "0755"
+    }
+  ],
+  "entry_points": {
+    "cli": [{"name": "notes", "executable": "bin/notes"}],
+    "wayland": {"name": "Notes", "executable": "bin/notes"}
+  },
+  "licenses": "MIT OR Apache-2.0",
+  "source_revision": "b0ade04"
+}
+```
+
+Both entry point fields are required. Use an empty CLI array or JSON null for
+the Wayland entry when absent. A Wayland entry uses the package ID as its app ID.
+The Wayland display name is a nonempty UTF-8 string of at most 128 bytes with
+no control characters. A manifest must contain at least one launch entry.
+`licenses` is an SPDX expression. `source_revision` identifies the source
+revision and is a nonempty printable string of at most 256 UTF-8 bytes.
+Every declared executable must also pass the runtime's target and executable
+validation. Paths inside two different private payloads may match. Declared
+CLI names and GUI IDs must be unique in the assembled generation.
+
+Publishers produce deterministic bytes by sorting payload paths by ASCII
+order, omitting directory headers, fixing ustar UID, GID and mtime to zero,
+and emitting gzip with mtime zero and no original name or comment. Pin the
+compression implementation and level in the builder. The manifest writer
+uses stable field order, compact JSON and exactly one final LF. Verification
+uses the actual bytes and has no dependency on reserializing JSON.
+
+## Offline catalog bundle
+
+The offline bundle is an **uncompressed POSIX ustar archive** with these files,
+in order. It has no directory headers or unrelated entries.
+
+1. `catalog.json` — the catalog bytes.
+2. `catalog.sig` — one raw 64-byte Ed25519 signature.
+3. `packages/<sha256>.tar.gz` — one archive per distinct digest referenced in
+   the catalog, ordered by ascending digest. Reject missing files, extra files,
+   and duplicate paths. An empty catalog has no packages.
+
+The catalog is an object containing `schema_version` (1), `repository` (an ID),
+`revision` (a positive unsigned 64-bit integer), `expires_unix` (Unix UTC
+seconds, positive and no greater than 253402300799), and `releases` (an array).
+Each release contains `id`, `version`, `revision`, `target`, `base_api`,
+`sha256` and `size`. It binds the complete gzip package bytes to the release.
+Verify that the manifest's identity, target and base API range match the
+catalog entry.
+
+The suite is pure Ed25519. The message is the ASCII string
+`HATOS-RACK-CATALOG`, a NUL byte, and the exact contents of `catalog.json`.
+The verifier looks up the repository named in the bounded catalog using
+independently provisioned trust configuration and verifies with that
+repository's configured raw 32-byte public key. The bundle carries no
+authority to introduce a trust anchor. Rotate the key through authenticated
+operator provisioning and continue the repository revision sequence.
+A different key does not reset the local revision floor.
+
+Verify the signature before using catalog claims to accept releases. Require
+credible UTC at import and when using the catalog to install or upgrade.
+At `now >= expires_unix`, the catalog is expired. Fail the operation if the
+trust configuration or credible current time is unavailable. Preserve the
+highest accepted revision, its catalog SHA-256, and accepted release identity
+bindings independently of generations. Reject a lower revision or different
+catalog bytes at the same revision. Reimport of the exact, still-valid catalog
+is idempotent. Advance the durable trust record only after successful bundle
+and artifact verification. Existing accepted generations can run or be
+restored according to local recovery policy after catalog expiry. A rollback
+does not lower the catalog floor.
+
+### Catalog example
+
+```json
+{
+  "schema_version": 1,
+  "repository": "hatos",
+  "revision": 1,
+  "expires_unix": 1893456000,
+  "releases": [
+    {
+      "id": "notes",
+      "version": "1.2.0",
+      "revision": 0,
+      "target": "x86_64-unknown-linux-musl",
+      "base_api": {"min": 1, "max": 1},
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "size": 2048
+    }
+  ]
+}
+```
+
+Replace the illustrative size and digest with the full package values, then
+sign the resulting catalog. A correctly signed catalog is rejected if it
+contains two records with the same release identity, if a known identity maps
+to changed bytes, or if the named bundle file differs from the declared digest
+or length. Package examples that fail validation include two headers for
+`payload/bin/notes`, a manifest that lists `bin/notes` as `0644` and launches
+it, and a second app declaring a `notes` CLI name in the same generation.
+
+## V1 format limits
+
+| Item | Limit |
+| --- | ---: |
+| Manifest JSON | 256 KiB |
+| Catalog JSON | 1 MiB |
+| Releases in one catalog | 256 |
+| CLI entries in one package | 32 |
+| Files and directories in one package | 4,096 tar entries including the manifest |
+| Complete package gzip bytes | 64 MiB |
+| Decoded package bytes including headers and padding | 256 MiB |
+| Complete offline bundle bytes including headers and padding | 1 GiB |
+
+The limits apply to counts and bytes actually read. Use checked size arithmetic
+and stream archives to bound memory use. Declare an error on exceeding a limit
+before activation. These are wire limits. The installer still preflights free
+space for the incoming artifacts and retained generations. The size budget
+covers the package fixtures measured on the Pi while bounding parsing
+for the initial x86-64 target. [Pi measurements](https://github.com/OpenHATOS/hatos/wiki/Packaging-Spike-344)
+
+## Host package builder
+
+Run the builder on an x86-64 host with Python 3.11 or newer. Prepare a private
+payload tree containing the target executables and assets. The command checks
+the launch entry's ELF target and linkage fields, then writes the package.
+Guest execution still needs separate verification, including any libraries an
+application opens at runtime.
+
+```sh
+just rack-package --id notes --version 1.2.0 \
+  --base-min 1 --base-max 1 --licenses 'MIT OR Apache-2.0' \
+  --source-revision "$(git rev-parse HEAD)" --wayland Notes bin/notes \
+  --payload path/to/staged-payload --output build/notes-1.2.0.tar.gz
+```
+
+Combine app archives into an offline bundle with the host catalog publisher.
+Use an Ed25519 PEM key and the desired UTC expiry as Unix seconds. Signing
+runs on the publishing host and is separate from app build automation.
+
+```sh
+just rack-catalog --repository hatos --revision 1 --expires-unix 1893456000 \
+  --key /path/to/publisher-key.pem --output build/hatos-apps.tar \
+  build/notes-1.2.0.tar.gz
+```
+
+The publisher writes an uncompressed tar bundle. Guest import and activation
+are separate implementation steps.

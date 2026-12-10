@@ -390,6 +390,10 @@ the Iced launcher underneath.
 
 ## 🧱 Architecture
 
+Hat Rack is planned for optional apps installed outside the immutable base.
+The [v1 package and offline catalog format](docs/hat-rack-format.md) defines
+the contract for the builder and installer.
+
 ```text
 HATOS Rust Kernel (EL1) [or Linux fallback]
   └─ hatos-init (PID 1): core mounts, units, dependencies, targets
@@ -450,6 +454,10 @@ per app and sends input only to the foreground app. See the
 
 ## ⚠️ Limits
 
+- Hat Rack has an x86-64 musl host package builder and offline catalog publisher.
+  The guest installer,
+  signed catalog importer and app generation manager are in development.
+  See the [package format and builder](docs/hat-rack-format.md).
 - The opt-in Pi 3 B A/B updater supports signed releases, offline-root key delegation and operator-triggered HTTPS fetch, trial, confirmation and rollback. The client budgets download time from the signed release size. Physical Pi testing covered HTTPS fetch, confirmation and watchdog fallback ([system updates](docs/system-updates.md)).
 - Unicode-capable journal regex matching keeps the guest `hatosctl` at about
   1.18 MB stripped; its size-focused build disables regex acceleration, so
