@@ -261,6 +261,9 @@ extern "C" fn main(
     if !test_poll_and_signals() {
         return 26;
     }
+    if !test_signalfd() {
+        return 91;
+    }
     if !test_framebuffer() {
         return 27;
     }
@@ -1479,6 +1482,101 @@ fn test_poll_and_signals() -> bool {
             && syscall(7, &raw mut fd, 1_u64, 0_i32) == 1
             && fd.revents == 0x20
             && test_immediate_ppoll_yields()
+    }
+}
+
+fn test_signalfd() -> bool {
+    let mut status = -1_i32;
+    // SAFETY: wait4 receives space for a status word. Use a child so /init
+    // keeps its existing signal mask and is never the target of SIGTERM.
+    unsafe {
+        let child = syscall(57);
+        if child == 0 {
+            let passed = verify_signal_descriptor() && verify_child_signal_descriptor();
+            syscall(231, i32::from(!passed));
+            return false;
+        }
+        child > 0 && syscall(61, child, &raw mut status, 0_i32, 0_usize) == child && status == 0
+    }
+}
+
+fn verify_signal_descriptor() -> bool {
+    let mask = 1_u64 << 14;
+    let empty_mask = 0_u64;
+    let mut event = [0_u8; 12];
+    event[..4].copy_from_slice(&0x8000_0001_u32.to_ne_bytes());
+    let mut ready = [0_u8; 12];
+    let mut record = [0_u32; 32];
+    // SAFETY: These buffers match the x86-64 kernel layouts for a signal
+    // mask, packed epoll event, and signalfd_siginfo.
+    unsafe {
+        if syscall(14, 0_i32, &raw const mask, 0_usize, 8_usize) != 0 {
+            return false;
+        }
+        let fd = syscall(289, -1_i32, &raw const mask, 8_usize, 0x80800_i32);
+        let poller = syscall(291, 0_i32);
+        let pid = getpid();
+        if fd < 0
+            || poller < 0
+            || syscall(72, fd, 1_i32) != 1
+            || syscall(72, fd, 3_i32) != 0x800
+            || syscall(233, poller, 1_i32, fd, event.as_ptr()) != 0
+            || syscall(0, fd, record.as_mut_ptr(), 128_usize) != -1
+            || *__errno_location() != 11
+            || syscall(282, fd, &raw const empty_mask, 8_usize) != fd
+            || syscall(62, pid, 15_i32) != 0
+            || syscall(232, poller, ready.as_mut_ptr(), 1_i32, 0_i32) != 0
+            || syscall(282, fd, &raw const mask, 8_usize) != fd
+        {
+            return false;
+        }
+        for attempt in 0..2 {
+            if (attempt != 0 && syscall(62, pid, 15_i32) != 0)
+                || syscall(232, poller, ready.as_mut_ptr(), 1_i32, 0_i32) != 1
+                || ready[..4] != 1_u32.to_ne_bytes()
+                || syscall(0, fd, record.as_mut_ptr(), 127_usize) != -1
+                || *__errno_location() != 22
+                || syscall(0, fd, record.as_mut_ptr(), 128_usize) != 128
+                || record[0] != 15
+                || record[3] != pid.cast_unsigned()
+                || i64::from(record[4]) != syscall(102)
+                || syscall(232, poller, ready.as_mut_ptr(), 1_i32, 0_i32) != 0
+            {
+                return false;
+            }
+        }
+        syscall(3, fd) == 0 && syscall(3, poller) == 0
+    }
+}
+
+fn verify_child_signal_descriptor() -> bool {
+    let mask = 1_u64 << 16;
+    let mut info = [0_u32; 32];
+    let mut status = -1_i32;
+    // SAFETY: The blocked mask, wait status and signal record buffers match
+    // the x86-64 syscall ABI. The grandchild terminates with a known status.
+    unsafe {
+        if syscall(14, 0_i32, &raw const mask, 0_usize, 8_usize) != 0 {
+            return false;
+        }
+        let fd = syscall(289, -1_i32, &raw const mask, 8_usize, 0x800_i32);
+        if fd < 0 {
+            return false;
+        }
+        let pid = syscall(57);
+        if pid == 0 {
+            syscall(231, 42_i32);
+            return false;
+        }
+        pid > 0
+            && syscall(61, pid, &raw mut status, 0_i32, 0_usize) == pid
+            && status == 42 << 8
+            && syscall(0, fd, info.as_mut_ptr(), 128_usize) == 128
+            && info[0] == 17
+            && info[2] == 1
+            && i64::from(info[3]) == pid
+            && info[10] == 42
+            && syscall(3, fd) == 0
     }
 }
 

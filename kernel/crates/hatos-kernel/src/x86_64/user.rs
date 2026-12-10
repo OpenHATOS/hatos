@@ -427,6 +427,7 @@ struct Identity {
     session: i32,
     parent_death_signal: u8,
     pending_control: u64,
+    control_senders: [(i32, u32); CONTROL_SIGNALS.len()],
     nofile: [u64; 2],
 }
 
@@ -574,6 +575,7 @@ static mut ACTIVE: Identity = Identity {
     session: 1,
     parent_death_signal: 0,
     pending_control: 0,
+    control_senders: [(0, 0); CONTROL_SIGNALS.len()],
     nofile: [super::fs::FD_LIMIT; 2],
 };
 static mut ACTIVE_MEMORY: Option<Vec<MaybeUninit<u8>>> = None;
@@ -997,6 +999,7 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         context.signals.deadline = None;
         context.signals.child_exit = None;
         context.id.pending_control = 0;
+        context.id.control_senders = [(0, 0); CONTROL_SIGNALS.len()];
         context.id.tgid = pid;
         context.id.parent = ACTIVE.tgid;
         context.clear_child_tid = 0;
@@ -1044,6 +1047,7 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
         context.signals.child_exit = None;
         context.signals.stack = SignalStack::DISABLED;
         context.id.pending_control = 0;
+        context.id.control_senders = [(0, 0); CONTROL_SIGNALS.len()];
         context.frame.stack = stack;
         context.fs_base = tls;
         context.clear_child_tid = child_tid;
@@ -1094,6 +1098,7 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             parent: previous.tgid,
             parent_death_signal: 0,
             pending_control: 0,
+            control_senders: [(0, 0); CONTROL_SIGNALS.len()],
             ..previous
         };
         SIGNALS.deadline = None;
@@ -1262,7 +1267,9 @@ fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
         };
         let runnable = &mut *addr_of_mut!(RUNNABLE);
         let eligible = |task: &&mut Task| {
-            task.context.id.tgid == parent_pid && task.context.signals.child_action[0] > 1
+            task.context.id.tgid == parent_pid
+                && (task.context.signals.child_action[0] > 1
+                    || task.context.signal_mask & CHILD_MASK != 0)
         };
         let receiver = runnable
             .iter_mut()
@@ -1995,6 +2002,7 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
         return Err(-errno::EOPNOTSUPP);
     }
     let caller = current_credentials();
+    let sender = (current_pid(), caller.uid);
     let same_group_thread = thread.is_some() && pid == current_pid();
     let matches = |id: &Identity| {
         if let Some(thread) = thread {
@@ -2019,6 +2027,11 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
             || (target.pid == 1 && signal != 0 && !(signal == 34 && same_group_thread))
         {
             return Err(-errno::EPERM);
+        }
+        if let Some(index) = control_index(signal)
+            && target.pending_control & control_mask(signal) == 0
+        {
+            target.control_senders[index] = sender;
         }
         target.pending_control |= control_mask(signal);
     }
@@ -2057,6 +2070,75 @@ fn pending_control_signal() -> Option<u8> {
     CONTROL_SIGNALS.into_iter().find(|&signal| {
         saved.is_none() && pending & control_mask(signal) != 0 && mask & control_mask(signal) == 0
     })
+}
+
+pub(super) fn pending_signals(watched: u64) -> u64 {
+    // SAFETY: The dispatcher owns the current task's pending signals.
+    let (control, child, deadline) =
+        unsafe { (ACTIVE.pending_control, SIGNALS.child_exit, SIGNALS.deadline) };
+    let alarm = deadline.is_some_and(|end| monotonic_ns().is_ok_and(|now| now >= end));
+    (control | (u64::from(child.is_some()) * CHILD_MASK) | (u64::from(alarm) * ALARM_MASK))
+        & watched
+}
+
+pub(super) fn read_signals(watched: u64, output: &mut [u8]) -> Result<usize, i64> {
+    const RECORD_SIZE: usize = 128;
+    if output.len() < RECORD_SIZE {
+        return Err(-errno::EINVAL);
+    }
+    let mut bytes = 0;
+    for record in output.as_chunks_mut::<RECORD_SIZE>().0 {
+        let pending = pending_signals(watched);
+        if pending == 0 {
+            break;
+        }
+        let signal = u8::try_from(pending.trailing_zeros() + 1).unwrap();
+        // SAFETY: Reads consume only signals belonging to the current task.
+        let (code, pid, uid, status) = unsafe {
+            if signal == SIGCHLD {
+                let notice = SIGNALS.child_exit.unwrap();
+                SIGNALS.child_exit = None;
+                let info = signal_info(signal, Some(notice));
+                (info[2], info[4], info[5], info[6])
+            } else if signal == SIGALRM {
+                SIGNALS.deadline = None;
+                (128, 0, 0, 0)
+            } else {
+                ACTIVE.pending_control &= !control_mask(signal);
+                let index = control_index(signal).unwrap();
+                let (pid, uid) = ACTIVE.control_senders[index];
+                ACTIVE.control_senders[index] = (0, 0);
+                (if pid == 0 { 128 } else { 0 }, pid.cast_unsigned(), uid, 0)
+            }
+        };
+        record.fill(0);
+        for (offset, value) in [
+            (0, u32::from(signal)),
+            (8, code),
+            (12, pid),
+            (16, uid),
+            (40, status),
+        ] {
+            record[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        bytes += RECORD_SIZE;
+    }
+    if bytes == 0 {
+        Err(-errno::EAGAIN)
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn signalfd_call(number: u64, [fd, address, size, flags, ..]: [u64; 6]) -> Result<i64, i64> {
+    if size != 8 {
+        return Err(-errno::EINVAL);
+    }
+    let pointer = user_buffer(address, 8, false).ok_or(-errno::EFAULT)?;
+    // SAFETY: The entire kernel signal mask was validated for reading.
+    let mask = unsafe { pointer.cast::<u64>().read_unaligned() };
+    let mask = mask & !control_mask(SIGKILL) & !control_mask(19);
+    super::fs::signalfd(pid_arg(fd), mask, if number == 282 { 0 } else { flags })
 }
 
 fn sigaltstack(new: u64, old: u64, stack: u64) -> Result<i64, i64> {
@@ -2240,6 +2322,9 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             (SIGNALS.alarm_action, None)
         } else {
             ACTIVE.pending_control &= !control_mask(signal);
+            if let Some(index) = control_index(signal) {
+                ACTIVE.control_senders[index] = (0, 0);
+            }
             (
                 control_index(signal).map_or([0; 4], |index| SIGNALS.control_actions[index]),
                 None,
@@ -4205,6 +4290,14 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     }
 }
 
+fn notification_call(number: u64, args: [u64; 6]) -> Result<i64, i64> {
+    match number {
+        282 | 289 => signalfd_call(number, args),
+        283 | 290 => super::fs::notification_create(number, args[0], args[1]),
+        _ => timerfd_spec(number, args),
+    }
+}
+
 fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
     let args = frame.args;
     match number {
@@ -4219,10 +4312,9 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         5 => stat_to_user(args[1], super::fs::fstat(args[0])),
         6 => stat_path(args[0], args[1], false),
         137 | 138 => statfs_call(number, args[0], args[1]),
-        283 | 290 => {
-            super::fs::notification_create(number, args[0], args[1]).unwrap_or_else(|error| error)
+        282 | 283 | 286 | 287 | 289 | 290 => {
+            notification_call(number, args).unwrap_or_else(|error| error)
         }
-        286 | 287 => timerfd_spec(number, args).unwrap_or_else(|error| error),
         253..=255 | 294 => inotify_call(number, args).unwrap_or_else(|error| error),
         262 => newfstatat(&args),
         41..=43 | 49..=51 | 54 | 55 | 288 => unix_socket_call(number, &args),

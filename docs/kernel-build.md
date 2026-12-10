@@ -317,6 +317,12 @@ COSMIC VM memory profile.
 
 ### COSMIC login and editor VM
 
+The x86 Rust kernel supports `signalfd` and `signalfd4` for the control, alarm,
+and child-exit signals provided by the kernel. The regular
+`just smoke-x86-rust-uefi` test checks signal records, descriptor flags, mask
+updates, and edge-triggered epoll readiness for a blocked control signal.
+Screen locking still requires session registration and PAM verification.
+
 The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
 system bus, account daemon, and greetd. It uses Alpine x86-64 packages for
 COSMIC, Mesa, PAM, seatd, and D-Bus. QEMU runs with KVM, OVMF, a VirtIO GPU,

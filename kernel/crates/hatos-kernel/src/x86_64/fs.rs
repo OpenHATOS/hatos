@@ -156,6 +156,10 @@ enum File {
         buffer_size: u32,
     },
     Inotify(inotify::Inotify, u32),
+    Signal {
+        mask: u64,
+        flags: u32,
+    },
     EventCounter {
         value: u64,
         semaphore: bool,
@@ -706,13 +710,15 @@ impl Namespace {
                 st_nlink: 1,
                 ..Stat::default()
             }),
-            File::Epoll(_) | File::Inotify(..) | File::EventCounter { .. } | File::Timer { .. } => {
-                Ok(Stat {
-                    st_mode: 0o600,
-                    st_nlink: 1,
-                    ..Stat::default()
-                })
-            }
+            File::Epoll(_)
+            | File::Inotify(..)
+            | File::Signal { .. }
+            | File::EventCounter { .. }
+            | File::Timer { .. } => Ok(Stat {
+                st_mode: 0o600,
+                st_nlink: 1,
+                ..Stat::default()
+            }),
             File::Memfd(file) => Ok(Stat {
                 st_mode: file_mode::S_IFREG | 0o777,
                 st_nlink: 0,
@@ -1540,6 +1546,7 @@ impl Namespace {
             File::Input(input, _) => super::ps2::read(*input, output),
             File::Timer { timer, .. } => timer.read(output),
             File::Inotify(watches, _) => watches.read(output),
+            File::Signal { mask, .. } => super::user::read_signals(*mask, output),
             File::DrmCard(card) => card.read_events(output),
             File::UeventMonitor { .. } => Err(-errno::EAGAIN),
             File::EventCounter {
@@ -2443,7 +2450,9 @@ pub(super) fn blocking_reader(fd: u64) -> bool {
                 flags,
                 ..
             } => flags & (open_flags::O_ACCMODE | open_flags::O_NONBLOCK) == open_flags::O_RDONLY,
-            File::Terminal { status, .. } => status & open_flags::O_NONBLOCK == 0,
+            File::Terminal { status, .. } | File::Signal { flags: status, .. } => {
+                status & open_flags::O_NONBLOCK == 0
+            }
             _ => false,
         })
     })
@@ -2468,6 +2477,7 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
         File::Input(input, _) => i16::from(super::ps2::ready(*input)) * POLLIN,
         File::Timer { timer, .. } => i16::from(timer.ready()) * POLLIN,
         File::Inotify(watches, _) => i16::from(watches.ready()) * POLLIN,
+        File::Signal { mask, .. } => i16::from(super::user::pending_signals(*mask) != 0) * POLLIN,
         File::DrmCard(card) => i16::from(card.events_ready()) * POLLIN,
         File::DmaBuf { .. } | File::UeventMonitor { .. } => 0,
         File::EventCounter { value, .. } => {
@@ -2580,6 +2590,39 @@ pub(super) fn map_memfd(
     with_root(|ns| match ns.file(fd)? {
         File::Memfd(file) => file.mapping(offset, length, writable).map(Some),
         _ => Ok(None),
+    })
+}
+
+pub(super) fn signalfd(fd: i32, mask: u64, flags: u64) -> Result<i64, i64> {
+    use kernel_core::abi::eventfd::{EFD_CLOEXEC, EFD_NONBLOCK};
+    if flags & !(EFD_CLOEXEC | EFD_NONBLOCK) != 0 {
+        return Err(-errno::EINVAL);
+    }
+    with_root(|ns| {
+        if fd == -1 {
+            let fd = ns.allocate_fd(0)?;
+            let status = if flags & EFD_NONBLOCK == 0 {
+                0
+            } else {
+                open_flags::O_NONBLOCK
+            };
+            ns.install(
+                fd,
+                File::Signal {
+                    mask,
+                    flags: status,
+                },
+                flags & EFD_CLOEXEC != 0,
+            );
+            return i64::try_from(fd).map_err(|_| -errno::EMFILE);
+        }
+        let descriptor = u64::try_from(fd).map_err(|_| -errno::EBADF)?;
+        let File::Signal { mask: current, .. } = ns.file_mut(descriptor)? else {
+            return Err(-errno::EINVAL);
+        };
+        *current = mask;
+        ns.clear_drained_edges(descriptor);
+        Ok(i64::from(fd))
     })
 }
 
@@ -3798,7 +3841,9 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
             File::Listener { flags, .. } | File::EventCounter { flags, .. } => {
                 (flags, open_flags::O_RDWR)
             }
-            File::Timer { flags, .. } | File::Inotify(_, flags) => (flags, open_flags::O_RDONLY),
+            File::Timer { flags, .. } | File::Inotify(_, flags) | File::Signal { flags, .. } => {
+                (flags, open_flags::O_RDONLY)
+            }
             File::UeventMonitor { flags, .. } => (flags, open_flags::O_RDWR),
             File::Stream { flags, .. } | File::Regular { flags, .. } | File::Input(_, flags) => {
                 (flags, 0)
