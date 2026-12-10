@@ -6,26 +6,82 @@
     reason = "x86-64 privileged instructions and UEFI firmware interfaces"
 )]
 
+extern crate alloc;
+
 use core::{
     arch::asm,
     panic::PanicInfo,
     ptr::{addr_of, addr_of_mut},
 };
 
-struct NoHeap;
+struct KernelHeap(core::cell::UnsafeCell<linked_list_allocator::Heap>);
 
-// SAFETY: This bring-up kernel uses static backing. Returning null reports
-// allocation failure and dealloc never receives a pointer allocated by NoHeap.
-unsafe impl core::alloc::GlobalAlloc for NoHeap {
-    unsafe fn alloc(&self, _: core::alloc::Layout) -> *mut u8 {
-        core::ptr::null_mut()
+// SAFETY: The kernel runs on a single CPU and no interrupt or exception path
+// allocates, so accesses to the heap never overlap.
+unsafe impl Sync for KernelHeap {}
+
+// SAFETY: Allocation requests are forwarded to the heap, which returns null on
+// failure, and `deallocate` only receives pointers this allocator returned.
+unsafe impl core::alloc::GlobalAlloc for KernelHeap {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        // SAFETY: Single CPU, see the `Sync` impl.
+        unsafe { (*self.0.get()).allocate_first_fit(layout) }
+            .map_or(core::ptr::null_mut(), core::ptr::NonNull::as_ptr)
     }
 
-    unsafe fn dealloc(&self, _: *mut u8, _: core::alloc::Layout) {}
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: core::alloc::Layout) {
+        if let Some(pointer) = core::ptr::NonNull::new(pointer) {
+            // SAFETY: Single CPU, and the pointer came from `alloc` above.
+            unsafe { (*self.0.get()).deallocate(pointer, layout) };
+        }
+    }
 }
 
 #[global_allocator]
-static ALLOCATOR: NoHeap = NoHeap;
+static ALLOCATOR: KernelHeap = KernelHeap(core::cell::UnsafeCell::new(
+    linked_list_allocator::Heap::empty(),
+));
+
+const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+/// Keep clear of the legacy low megabytes and the firmware's early structures.
+const HEAP_FLOOR: u64 = 32 << 20;
+const HEAP_LIMIT: u64 = 3 << 30;
+const HEAP_MAX: u64 = 256 << 20;
+
+/// Gives the allocator the largest free region of the UEFI memory map that the
+/// identity map covers. Returns its size in bytes, or zero when none exists.
+fn init_heap(entries: usize, entry_size: usize) -> u64 {
+    let mut best = (0u64, 0u64);
+    for index in 0..entries {
+        // SAFETY: GetMemoryMap filled `entries` descriptors of `entry_size` bytes
+        // in MEMORY_MAP, and the buffer is only read here.
+        let (kind, start, pages) = unsafe {
+            let descriptor = addr_of!(MEMORY_MAP).cast::<u8>().add(index * entry_size);
+            (
+                descriptor.cast::<u32>().read(),
+                descriptor.add(8).cast::<u64>().read_unaligned(),
+                descriptor.add(24).cast::<u64>().read_unaligned(),
+            )
+        };
+        if kind != EFI_CONVENTIONAL_MEMORY {
+            continue;
+        }
+        let begin = start.max(HEAP_FLOOR);
+        let end = (start + pages * 4096).min(HEAP_LIMIT);
+        if end > begin && end - begin > best.1 - best.0 {
+            best = (begin, end);
+        }
+    }
+    let size = (best.1 - best.0).min(HEAP_MAX);
+    if size < (1 << 20) {
+        return 0;
+    }
+    // SAFETY: The region is firmware-reported conventional memory inside the
+    // identity map, not used by the image, its stack, or any table, and is
+    // handed to the allocator exactly once.
+    unsafe { (*ALLOCATOR.0.get()).init(best.0 as *mut u8, size as usize) };
+    size
+}
 
 #[cfg(has_initramfs)]
 static INITRAMFS: &[u8] = include_bytes!(env!("HATOS_INITRAMFS_CPIO"));
@@ -103,6 +159,16 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             serial("HATOS x86 kernel: ExitBootServices succeeded, map entries=");
             serial_hex((size / entry_size) as u64);
             serial("\r\n");
+            let heap = init_heap(size / entry_size, entry_size);
+            serial("HATOS x86 kernel: heap bytes=");
+            serial_hex(heap);
+            serial("\r\n");
+            if heap != 0 {
+                let probe = alloc::vec![0xa5_u8; 1 << 20];
+                serial("HATOS x86 kernel: heap probe sum=");
+                serial_hex(probe.iter().map(|byte| u64::from(*byte)).sum());
+                serial("\r\n");
+            }
             enter_kernel();
         }
         if status != INVALID_PARAMETER {

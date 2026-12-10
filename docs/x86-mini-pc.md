@@ -120,8 +120,9 @@ Things that broke on real hardware and how they were fixed:
 `hatos-kernel-x86` (the `x86-uefi` feature) boots on this machine over iPXE and
 runs its bring-up `/init`: it switches CR3, enters a ring-3 static musl ELF, and
 prints `musl CRT, PID and mmap: PASS` and `/init exit=0`. This is the existing
-bring-up payload only. It is not HATOS userspace or COSMIC, and the kernel has no
-heap, PCI, USB, NIC or GPU support yet.
+bring-up payload only. It is not HATOS userspace or COSMIC. The kernel now has a
+heap (the largest free region below 3 GiB, capped at 256 MiB; a 1 MiB probe read
+back correctly on this machine) but no PCI, USB, NIC or GPU support yet.
 
 - **Visibility.** The kernel mirrors its serial log to the UEFI GOP framebuffer
   (`x86_64/fb.rs`, 8x13 font from `font.rs`), because this machine has no COM1.
@@ -130,5 +131,5 @@ heap, PCI, USB, NIC or GPU support yet.
   images at their preferred base, which the kernel's 4 GiB identity map does not
   cover. `kernel/.cargo/config.toml` links the UEFI kernel at 0x10000000. Cargo
   reads that file from the working directory, so build from `kernel/`.
-- **Next.** A heap, PCI enumeration, xHCI keyboard and mouse, the igc NIC and a
+- **Next.** PCI enumeration, xHCI keyboard and mouse, the igc NIC and a
   display path are needed before HATOS userspace or COSMIC can run on it.
