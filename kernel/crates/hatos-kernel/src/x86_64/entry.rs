@@ -15,22 +15,40 @@ use heap::{HEAP_BYTES, HEAP_PAGES};
 
 #[path = "clock.rs"]
 mod clock;
+#[cfg(feature = "x86-hardware")]
+#[path = "fb.rs"]
+mod fb;
+#[cfg(feature = "x86-hardware")]
+#[path = "font.rs"]
+mod font;
 #[path = "fs.rs"]
 mod fs;
 #[path = "gop.rs"]
 mod gop;
 #[path = "heap.rs"]
 mod heap;
+#[cfg(feature = "x86-hardware")]
+#[path = "hwprobe.rs"]
+mod hwprobe;
+#[cfg(feature = "x86-hardware")]
+#[path = "igc.rs"]
+mod igc;
 #[path = "inotify.rs"]
 mod inotify;
 #[path = "notify.rs"]
 mod notify;
 #[path = "pci.rs"]
 mod pci;
+#[cfg(feature = "x86-hardware")]
+#[path = "pcicfg.rs"]
+mod pcicfg;
 #[path = "ps2.rs"]
 mod ps2;
 #[path = "random.rs"]
 mod random;
+#[cfg(feature = "x86-hardware")]
+#[path = "xhci.rs"]
+mod xhci;
 
 #[cfg(has_initramfs)]
 static INITRAMFS: &[u8] = include_bytes!(env!("HATOS_INITRAMFS_CPIO"));
@@ -132,6 +150,12 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
 
     clock::init(system_table);
     let framebuffer = gop::discover(system_table);
+    // SAFETY: OVMF supplies a valid system table whose BootServices pointer is at
+    // byte 96. Boot services are still running.
+    #[cfg(feature = "x86-hardware")]
+    unsafe {
+        fb::init(system_table.add(12).read() as *const usize)
+    };
     if let Some(fb) = framebuffer {
         serial("HATOS x86 GOP: XRGB8888 base=");
         serial_hex(fb.base);
@@ -173,6 +197,8 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             // SAFETY: Firmware reserved this page range. Interrupts are masked
             // and the same range stays accessible in the kernel's identity map.
             unsafe { heap::init(&heap_addresses) };
+            #[cfg(feature = "x86-hardware")]
+            hwprobe::run();
 
             ps2::init();
             enter_kernel(framebuffer);
@@ -364,6 +390,8 @@ fn serial_bytes(value: &[u8]) {
             }
             outb(0x3f8, byte);
         }
+        #[cfg(feature = "x86-hardware")]
+        fb::put(byte);
     }
 }
 

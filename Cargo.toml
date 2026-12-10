@@ -25,6 +25,12 @@ opt-level = "s"
 strip = true
 overflow-checks = true
 
+# Keep dev builds light: line tables give backtraces without full DWARF, and
+# unpacked split debuginfo keeps the linker's input small.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
 # Host tooling tests hash whole sparse images; keep the hasher fast in debug builds.
 [profile.dev.package.sha2]
 opt-level = 3
