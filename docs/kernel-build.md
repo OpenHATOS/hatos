@@ -62,7 +62,8 @@ calls let queued tasks run before returning zero. The x86 epoll API exposes pack
 readiness events, level-triggered watches and one-shot rearming. The current
 implementation accepts `epoll_pwait2` timeouts and has no edge-triggered watches. File unlink supports absolute and directory-relative paths and
 keeps open files readable after their names are removed. Reads and writes that would block return `EAGAIN`.
-RAM files support create, truncate, append and same-filesystem rename.
+RAM files support create, truncate, append, same-filesystem rename, and
+`lseek` relative to the start, current offset, and end of the file.
 The stock Wayland launcher uses `ftruncate` and `pwrite64` for its unlinked
 pixel buffer. The compositor reads that same file through `pread64`.
 Timer waits spin on the calibrated counter in this single-task VM path.

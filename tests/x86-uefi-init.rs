@@ -882,7 +882,13 @@ fn test_file_write() -> bool {
             return false;
         }
         let fd = open(stage.as_ptr(), 0x401);
-        if fd < 0 || write(fd, b"!".as_ptr(), 1) != 1 || close(fd) != 0 {
+        if fd < 0
+            || syscall(8, fd, 0_i64, 2_i32) != 2
+            || syscall(8, fd, 0_i64, 0_i32) != 0
+            || write(fd, b"!".as_ptr(), 1) != 1
+            || syscall(8, fd, 0_i64, 1_i32) != 3
+            || close(fd) != 0
+        {
             return false;
         }
         if syscall(82, stage.as_ptr(), final_path.as_ptr()) != 0
@@ -895,6 +901,11 @@ fn test_file_write() -> bool {
         fd >= 0
             && read(fd, output.as_mut_ptr(), output.len()) == 3
             && &output[..3] == b"ok!"
+            && syscall(8, fd, -2_i64, 2_i32) == 1
+            && syscall(8, fd, -2_i64, 1_i32) == -1
+            && *__errno_location() == 22
+            && read(fd, output.as_mut_ptr(), output.len()) == 2
+            && &output[..2] == b"k!"
             && close(fd) == 0
     }
 }

@@ -2757,16 +2757,54 @@ pub(super) fn sync_file(fd: u64) -> i64 {
     .unwrap_or_else(|error| error)
 }
 
+pub(super) fn seek_offset(
+    position: &mut usize,
+    length: usize,
+    offset: i64,
+    whence: u64,
+) -> Result<i64, i64> {
+    let base = match whence {
+        0 => 0,
+        1 => *position,
+        2 => length,
+        _ => return Err(-errno::EINVAL),
+    };
+    let next = i64::try_from(base)
+        .map_err(|_| -errno::EOVERFLOW)?
+        .checked_add(offset)
+        .ok_or(-errno::EOVERFLOW)?;
+    *position = usize::try_from(next).map_err(|_| -errno::EINVAL)?;
+    Ok(next)
+}
+
 pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> i64 {
-    with_root(|ns| match ns.file_mut(fd)? {
-        File::DmaBuf { buffer, .. } => match (offset, whence) {
-            (0, 0) => Ok(0),
-            (0, 2) => i64::try_from(buffer.size()).map_err(|_| -errno::EOVERFLOW),
-            _ => Err(-errno::EINVAL),
-        },
-        File::Memfd(file) => file.seek(i64::from_ne_bytes(offset.to_ne_bytes()), whence),
-        File::Terminal { .. } => Err(-errno::ESPIPE),
-        _ => Err(-errno::ENODEV),
+    let signed_offset = i64::from_ne_bytes(offset.to_ne_bytes());
+    with_root(|ns| {
+        let id = ns.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
+        match ns.files.get_mut(&id).ok_or(-errno::EBADF)? {
+            File::Regular {
+                filesystem,
+                inode,
+                offset: position,
+                ..
+            } => {
+                let length = if whence == 2 {
+                    let volume = ns.volumes.get(filesystem).ok_or(-errno::ENOENT)?;
+                    usize::try_from(volume.stat(*inode)?.st_size).map_err(|_| -errno::EOVERFLOW)?
+                } else {
+                    0
+                };
+                seek_offset(position, length, signed_offset, whence)
+            }
+            File::DmaBuf { buffer, .. } => match (offset, whence) {
+                (0, 0) => Ok(0),
+                (0, 2) => i64::try_from(buffer.size()).map_err(|_| -errno::EOVERFLOW),
+                _ => Err(-errno::EINVAL),
+            },
+            File::Memfd(file) => file.seek(signed_offset, whence),
+            File::Terminal { .. } => Err(-errno::ESPIPE),
+            _ => Err(-errno::ENODEV),
+        }
     })
     .unwrap_or_else(|error| error)
 }

@@ -209,18 +209,7 @@ impl MemFile {
     }
 
     pub(super) fn seek(&mut self, offset: i64, whence: u64) -> Result<i64, i64> {
-        let base = match whence {
-            0 => 0,
-            1 => self.offset,
-            2 => self.length,
-            _ => return Err(-errno::EINVAL),
-        };
-        let position = i64::try_from(base)
-            .map_err(|_| -errno::EOVERFLOW)?
-            .checked_add(offset)
-            .ok_or(-errno::EOVERFLOW)?;
-        self.offset = usize::try_from(position).map_err(|_| -errno::EINVAL)?;
-        Ok(position)
+        super::fs::seek_offset(&mut self.offset, self.length, offset, whence)
     }
 
     pub(super) fn seals(&self) -> u32 {
