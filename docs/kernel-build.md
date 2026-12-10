@@ -458,6 +458,10 @@ Repeated `clock_gettime` calls yield periodically so another guest task can run.
 The same smoke test verifies this with a sibling thread. On x86, the ELF
 auxiliary vector exposes real and effective user and group IDs. It sets
 `AT_SECURE` when either pair differs. The smoke test covers both launch modes.
+For GDBus authentication, Unix socket sends accept `SCM_CREDENTIALS` for the
+caller’s own process and IDs. Receivers obtain the peer identity from
+`SO_PEERCRED`. Receiving per-message credentials with `SO_PASSCRED` is
+currently unsupported.
 The kernel
 accepts the `MAP_NORESERVE` hint. The desktop profile reserves a 128 MiB
 virtual window for shared mappings, including audio and graphics buffers. XWayland is

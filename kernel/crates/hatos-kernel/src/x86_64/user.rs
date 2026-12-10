@@ -12,7 +12,7 @@ use core::{
 };
 use kernel_core::abi::{auxv, clock_id};
 use kernel_core::{
-    abi::{CMsgHdr, IoVec, MsgHdr, StatFs, errno, sock},
+    abi::{CMsgHdr, IoVec, MsgHdr, StatFs, UCred, errno, sock},
     elf::ElfImage,
 };
 
@@ -3132,7 +3132,7 @@ fn message_vectors(message: &MsgHdr, writable: bool) -> Result<(UserBuffers, usi
     Ok((buffers, total.min(MAX_MESSAGE_BYTES)))
 }
 
-fn message_rights(message: &MsgHdr) -> Result<Vec<i32>, i64> {
+fn message_descriptors(message: &MsgHdr) -> Result<Vec<i32>, i64> {
     let mut descriptors = Vec::new();
     let length = usize::try_from(message.msg_controllen).map_err(|_| -errno::EINVAL)?;
     if length == 0 {
@@ -3151,17 +3151,38 @@ fn message_rights(message: &MsgHdr) -> Result<Vec<i32>, i64> {
         if size < header || size > length - offset || !(size - header).is_multiple_of(4) {
             return Err(-errno::EINVAL);
         }
-        if u64::try_from(record.cmsg_level) != Ok(sock::SOL_SOCKET)
-            || record.cmsg_type != sock::SCM_RIGHTS
-        {
+        if u64::try_from(record.cmsg_level) != Ok(sock::SOL_SOCKET) {
             return Err(-errno::EOPNOTSUPP);
         }
-        for byte in (header..size).step_by(4) {
-            if descriptors.len() == MAX_RIGHTS {
-                return Err(-errno::EINVAL);
+        match record.cmsg_type {
+            sock::SCM_RIGHTS => {
+                for byte in (header..size).step_by(4) {
+                    if descriptors.len() == MAX_RIGHTS {
+                        return Err(-errno::EINVAL);
+                    }
+                    // SAFETY: The complete i32 falls within the validated control record.
+                    descriptors
+                        .push(unsafe { input.add(offset + byte).cast::<i32>().read_unaligned() });
+                }
             }
-            // SAFETY: The complete i32 falls within the validated control record.
-            descriptors.push(unsafe { input.add(offset + byte).cast::<i32>().read_unaligned() });
+            sock::SCM_CREDENTIALS => {
+                if size - header != size_of::<UCred>() {
+                    return Err(-errno::EINVAL);
+                }
+                // SAFETY: The validated record covers a complete ucred.
+                let supplied =
+                    unsafe { input.add(offset + header).cast::<UCred>().read_unaligned() };
+                let own = current_credentials();
+                if supplied.pid != current_pid()
+                    || ![own.uid, own.euid, own.suid].contains(&supplied.uid)
+                    || ![own.gid, own.egid, own.sgid].contains(&supplied.gid)
+                {
+                    return Err(-errno::EPERM);
+                }
+                // Linux only delivers these records to receivers using SO_PASSCRED.
+                // This kernel exposes connection credentials through SO_PEERCRED.
+            }
+            _ => return Err(-errno::EOPNOTSUPP),
         }
         offset += size.next_multiple_of(8).min(length - offset);
     }
@@ -3178,7 +3199,7 @@ fn send_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
     if message.msg_name != 0 {
         return Err(-errno::EOPNOTSUPP);
     }
-    let descriptors = message_rights(&message)?;
+    let descriptors = message_descriptors(&message)?;
     let (vectors, length) = message_vectors(&message, false)?;
     let mut bytes = Vec::with_capacity(length);
     for (pointer, size) in vectors {

@@ -311,7 +311,7 @@ extern "C" fn main(
             return 33;
         }
     }
-    if !test_recvmsg_edge() || !test_socket_messages() || !test_fd_limits() || !test_blocking_pipe() {
+    if !test_recvmsg_edge() || !test_send_credentials() || !test_socket_messages() || !test_fd_limits() || !test_blocking_pipe() {
         return 34;
     }
     if !test_positioned_file_io() || !test_renameat() || !test_sigbus_disposition() {
@@ -2626,6 +2626,34 @@ fn test_recvmsg_edge() -> bool {
             }
         }
         close(sender) == 0 && close(reader) == 0 && syscall(3, epoll) == 0
+    }
+}
+
+fn test_send_credentials() -> bool {
+    let mut pair = [-1_i32; 2];
+    let vector = [b"x".as_ptr().addr(), 1];
+    let mut received = 0;
+    // SAFETY: The aligned control, message, iovec and receive buffers match the x86 ABI.
+    unsafe {
+        if syscall(53, 1_i32, 0x801_i32, 0_i32, pair.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let pid = u64::try_from(getpid()).unwrap_or(0);
+        let [sender, receiver] = pair;
+        let send_as = |uid: u64| {
+            let control = [28_u64, 1 | 2 << 32, pid | uid << 32, 0];
+            let message = [0_usize, 0, vector.as_ptr().addr(), 1, control.as_ptr().addr(), 32, 0];
+            syscall(46, sender, message.as_ptr(), 0_i32)
+        };
+        send_as(1001) == -1
+            && *__errno_location() == 1
+            && read(receiver, &raw mut received, 1) == -1
+            && *__errno_location() == 11
+            && send_as(0) == 1
+            && read(receiver, &raw mut received, 1) == 1
+            && received == b'x'
+            && close(sender) == 0
+            && close(receiver) == 0
     }
 }
 
