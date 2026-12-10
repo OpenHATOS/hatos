@@ -94,6 +94,7 @@ def verify_virtio_sound(recording):
 
 def main():
     virtio_gpu = os.environ.get("HATOS_X86_SMOKE_VIRTIO_GPU") == "1"
+    virtio_block = os.environ.get("HATOS_X86_SMOKE_VIRTIO_BLOCK") == "1"
     virtio_sound = os.environ.get("HATOS_X86_SMOKE_VIRTIO_SOUND") == "1"
     pcm_userspace = os.environ.get("HATOS_X86_SMOKE_PCM_USERSPACE") == "1"
     virtio_sound = virtio_sound or pcm_userspace
@@ -129,11 +130,13 @@ def main():
             + f"file /exec-child {init.relative_to(ROOT)} 755 0 0\n"
             + "slink /init-link /init 777 0 0\n"
         )
-        if virtio_gpu or virtio_sound:
+        if virtio_gpu or virtio_sound or virtio_block:
             cmdline = work / "cmdline"
             options = ["hatos.target=console.target"]
             if virtio_gpu:
                 options.append("hatos.virtio-gpu-probe=1")
+            if virtio_block:
+                options.append("hatos.virtio-block-probe=1")
             if pcm_userspace:
                 options.append("hatos.pcm-fixture=1")
             elif virtio_sound:
@@ -179,6 +182,16 @@ def main():
         if virtio_sound:
             args.extend(("-audiodev", f"wav,id=smoke-audio,path={qemu_path(recording)},out.frequency=48000",
                          "-device", "virtio-sound-pci,audiodev=smoke-audio,streams=1"))
+        if virtio_block:
+            block = work / "block.raw"
+            marker = b"HATOS-VIRTIO-BLOCK-TEST".ljust(512, b"\0")
+            with block.open("xb") as handle:
+                handle.truncate(8 << 20)
+                handle.write(marker)
+            args.extend((
+                "-drive", f"if=none,id=probe,format=raw,cache=writeback,file={qemu_path(block)}",
+                "-device", "virtio-blk-pci,drive=probe,disable-legacy=on",
+            ))
         # Fixed QEMU executable, no shell, and comma-escaped drive filenames.
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         with subprocess.Popen(args, cwd=ROOT) as vm:
@@ -207,11 +220,17 @@ def main():
                                     and "VirtIO sound PCM 0: prepared and released stereo S16 at 48000 Hz" in log
                                 ))
                                 and (not pcm_userspace or "HATOS PCM userspace: PASS" in log)
+                                and (not virtio_block or "VirtIO block read/write/flush: PASS" in log)
                                 and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
                             if virtio_gpu:
                                 verify_virtio_scanout(qmp, results / "virtio-scanout.ppm")
+                            if virtio_block:
+                                with block.open("rb") as handle:
+                                    handle.seek(512)
+                                    if handle.read(512) != marker:
+                                        raise RuntimeError("VirtIO block flush did not reach the fixture")
                             break
                     time.sleep(0.1)
                 else:

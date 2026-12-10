@@ -7,6 +7,7 @@ const CONFIG_ADDRESS: u16 = 0xcf8;
 const CONFIG_DATA: u16 = 0xcfc;
 const VIRTIO_GPU: u32 = 0x1050_1af4;
 const VIRTIO_SOUND: u32 = 0x1059_1af4;
+const VIRTIO_BLOCK: u32 = 0x1042_1af4;
 
 #[derive(Clone, Copy)]
 pub(super) struct Region {
@@ -152,6 +153,10 @@ pub(super) fn find_virtio_gpu() -> Option<(Function, VirtioTransport)> {
 // are optional and are not needed for a PCM playback probe.
 pub(super) fn find_virtio_sound() -> Option<(Function, VirtioTransport)> {
     find_virtio(VIRTIO_SOUND, 12, "sound")
+}
+
+pub(super) fn find_virtio_block() -> Option<(Function, VirtioTransport)> {
+    find_virtio(VIRTIO_BLOCK, 8, "block")
 }
 
 fn find_virtio(

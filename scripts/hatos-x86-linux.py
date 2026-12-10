@@ -232,14 +232,113 @@ def smoke(directory, port, accel):
     print(f"PASS: x86-64 Linux EFI boot, storage, SSH, console, Wayland and USB input. Artifacts: {directory}")
 
 
+def rack_disk(directory):
+    payload = directory / "payload"
+    payload.mkdir()
+    guest_ui = BUILD / "guest-target/x86_64-unknown-linux-musl/release/hatos-ui"
+    data = directory / "seed.ext4"
+    with (BUILD / "build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        shutil.copy2(guest_ui, payload / "hatos-ui")
+        shutil.copyfile(BUILD / "data.ext4", data)
+    archive = directory / "packages.tar"
+    with tempfile.TemporaryDirectory(prefix="rack-sign-") as secret:
+        key = Path(secret) / "key.pem"
+        run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", key)
+        public = subprocess.check_output(
+            ["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"]
+        )[-32:].hex()
+        (directory / "trust.json").write_text(json.dumps({
+            "repository": "rack-smoke", "ed25519_public_key": public,
+            "not_before_unix": 1000000000,
+        }))
+        packages = []
+        for schema in (1, 2):
+            package = directory / f"fixture-{schema}.tar.gz"
+            run("python3", ROOT / "scripts/rack-pack.py", "--id", "rack-fixture",
+                "--version", f"{schema}.0.0", "--base-min", "1", "--base-max", "1",
+                "--data-schema", str(schema), "--licenses", "MIT", "--source-revision", "smoke",
+                "--wayland", "Rack Fixture", "hatos-ui", "--payload", payload, "--output", package)
+            packages.append(package)
+        run("python3", ROOT / "scripts/rack-catalog.py", "--repository", "rack-smoke",
+            "--revision", "1", "--expires-unix", str(int(time.time()) + 86400),
+            "--key", key, "--output", archive, *packages)
+    for name in ("packages.tar", "trust.json"):
+        run("debugfs", "-w", "-R", f"write {name} /{name}", data, cwd=directory)
+    disk = directory / "storage.raw"
+    with (BUILD / "build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        make_disk(disk, [(BUILD / "root.ext4", "linux"), (data, "linux")])
+    data.unlink()
+    return disk
+
+
+def select_rack_tile(directory):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(5)
+        connection.connect(str(directory / "qmp"))
+        with connection.makefile("rwb", buffering=0) as wire:
+            if "QMP" not in json.loads(wire.readline()):
+                raise RuntimeError("QEMU monitor did not identify itself")
+            qmp_request(wire, "qmp_capabilities")
+            for key in ("down", "down", "down", "ret"):
+                qmp_request(wire, "human-monitor-command", {"command-line": f"sendkey {key} 60"})
+                time.sleep(0.3)
+
+
+def smoke_rack(directory, port, accel):
+    disk = rack_disk(directory)
+    rack = "/bin/rack --trust /data/trust.json"
+    for attempt in (1, 2):
+        artifacts = directory / f"boot-{attempt}"
+        artifacts.mkdir()
+        vm = launch(artifacts, disk, port, accel)
+        try:
+            ssh = ssh_command(port)
+            wait_ready(vm, ssh)
+
+            def serial():
+                return (artifacts / "serial.log").read_text(errors="replace")
+
+            wait_for_log(serial, "APP FOCUS: launcher", vm)
+            if attempt == 1:
+                success(ssh(f"{rack} import /data/packages.tar"))
+                success(ssh(f"{rack} install rack-fixture@1.0.0"))
+                success(ssh(f"{rack} install rack-fixture@2.0.0"))
+            listing = success(ssh(f"{rack} list"))
+            expected = "2.0.0" if attempt == 1 else "1.0.0"
+            if f"rack-fixture {expected}-r0" not in listing:
+                raise RuntimeError(f"Rack selected the wrong release: {listing!r}")
+            time.sleep(2)
+            select_rack_tile(artifacts)
+            if attempt == 1:
+                wait_for_log(serial, "APP FOCUS: rack-fixture@", vm)
+                marker = "/root/.local/share/hatos/rack/apps/rack-fixture/.rack-data-schema"
+                if success(ssh(f"cat {marker}")).strip() != "2":
+                    raise RuntimeError("Rack failed to advance the app data schema")
+                success(ssh(f"{rack} rollback"))
+            else:
+                wait_for_log(serial, "rack-fixture data requires schema 2", vm)
+                if "APP START: rack-fixture@" in serial():
+                    raise RuntimeError("Rack unexpectedly started the older package")
+            ssh("/bin/hatosctl poweroff")
+            if vm.wait(timeout=45):
+                raise RuntimeError("guest failed to power off")
+        finally:
+            stop(vm)
+    print(f"PASS: x86-64 Rack launched schema 2 and blocked the older app after reboot. Artifacts: {directory}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--smoke", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--smoke", action="store_true")
+    modes.add_argument("--rack-smoke", action="store_true")
     parser.add_argument("--disk", type=Path, help="Persistent GPT guest disk for interactive use")
     parser.add_argument("--ssh-port", type=int)
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
     args = parser.parse_args()
-    if args.smoke and args.disk is not None:
+    if (args.smoke or args.rack_smoke) and args.disk is not None:
         parser.error("the smoke uses a disposable disk")
     if args.ssh_port is not None and not 1 <= args.ssh_port <= 65535:
         parser.error("--ssh-port must be between 1 and 65535")
@@ -252,7 +351,9 @@ def main():
             port = reservation.getsockname()[1]
     directory = Path(tempfile.mkdtemp(prefix="guest-", dir=BUILD))
     print(f"VM artifacts: {directory}", flush=True)
-    if args.smoke:
+    if args.rack_smoke:
+        smoke_rack(directory, port, args.accel)
+    elif args.smoke:
         smoke(directory, port, args.accel)
     else:
         disk = args.disk.resolve() if args.disk else None

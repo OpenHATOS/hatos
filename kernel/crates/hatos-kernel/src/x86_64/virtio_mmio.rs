@@ -12,7 +12,7 @@ use core::{
 use super::pci::Region;
 
 const PAGE_SIZE: u64 = 4096;
-const APERTURE_DIRECTORY: usize = 510;
+const APERTURE_DIRECTORY: usize = 508;
 const APERTURE: u64 = (APERTURE_DIRECTORY as u64) << 30;
 
 #[repr(C, align(4096))]

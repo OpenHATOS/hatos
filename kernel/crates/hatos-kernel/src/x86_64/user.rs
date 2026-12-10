@@ -12,7 +12,7 @@ use core::{
 };
 use kernel_core::abi::clock_id;
 use kernel_core::{
-    abi::{CMsgHdr, IoVec, MsgHdr, errno, sock},
+    abi::{CMsgHdr, IoVec, MsgHdr, StatFs, errno, sock},
     elf::ElfImage,
 };
 
@@ -754,7 +754,7 @@ fn current_tid() -> i32 {
     unsafe { ACTIVE.pid }
 }
 
-fn current_pid() -> i32 {
+pub(super) fn current_pid() -> i32 {
     // SAFETY: The single CPU dispatches syscalls synchronously.
     unsafe { ACTIVE.tgid }
 }
@@ -948,7 +948,8 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
     }
 }
 
-const PTHREAD_FLAGS: u64 = 0x007d_0f00;
+const PTHREAD_FLAGS: u64 = 0x003d_0f00;
+const CLONE_DETACHED: u64 = 0x0040_0000;
 
 fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
     let [_, stack, parent_tid, child_tid, tls, ..] = frame.args;
@@ -996,7 +997,7 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
 fn clone_child(frame: &mut SyscallFrame) -> i64 {
     use kernel_core::abi::{errno, proc};
     let [flags, stack, ..] = frame.args;
-    if flags == PTHREAD_FLAGS {
+    if flags & !CLONE_DETACHED == PTHREAD_FLAGS {
         return clone_thread(frame).unwrap_or_else(|error| error);
     }
     if flags != proc::CLONE_VM | proc::CLONE_VFORK | u64::from(proc::SIGCHLD) {
@@ -1546,6 +1547,10 @@ const MAP_PRIVATE: u64 = 2;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
 const MAP_NORESERVE: u64 = 0x4000;
+// Linux ignores these legacy mapping hints. The glibc loader still uses them.
+const MAP_DENYWRITE: u64 = 0x0800;
+const MAP_EXECUTABLE: u64 = 0x1000;
+const MAP_STACK: u64 = 0x0002_0000;
 
 fn page_flags(protection: u64) -> Result<u64, i64> {
     if protection & !7 != 0 {
@@ -1630,7 +1635,14 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
     let [hint, length, protection, flags, fd, offset] = *arguments;
     if length == 0
         || flags & MAP_PRIVATE == 0
-        || flags & !(MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS) != 0
+        || flags
+            & !(MAP_PRIVATE
+                | MAP_FIXED
+                | MAP_ANONYMOUS
+                | MAP_DENYWRITE
+                | MAP_EXECUTABLE
+                | MAP_STACK)
+            != 0
     {
         return Err(-errno::EINVAL);
     }
@@ -1833,8 +1845,23 @@ fn mkdir(fd: Option<u64>, address: u64, mode: u64) -> i64 {
     )
 }
 
-fn unlink(fd: Option<u64>, address: u64) -> i64 {
-    read_path(address).map_or_else(|error| error, |path| super::fs::unlink(fd, &path))
+fn unlink_call(number: u64, args: [u64; 6]) -> i64 {
+    let (fd, address, directory) = match number {
+        84 => (None, args[0], true),
+        87 => (None, args[0], false),
+        _ => {
+            let flags = args[2] & u64::from(u32::MAX);
+            let removedir = u64::from(kernel_core::abi::open_flags::AT_REMOVEDIR);
+            if flags != 0 && flags != removedir {
+                return -22;
+            }
+            (dirfd(args[0]), args[1], flags == removedir)
+        }
+    };
+    read_path(address).map_or_else(
+        |error| error,
+        |path| super::fs::unlink(fd, &path, directory),
+    )
 }
 
 fn mount(args: &[u64; 6]) -> i64 {
@@ -3398,6 +3425,24 @@ fn stat_path(address: u64, output: u64, follow: bool) -> i64 {
     )
 }
 
+fn statfs_call(number: u64, input: u64, address: u64) -> i64 {
+    let stats = if number == 137 {
+        read_path(input).and_then(|path| super::fs::statfs(&path))
+    } else {
+        super::fs::fstatfs(input)
+    };
+    let stats = match stats {
+        Ok(stats) => stats,
+        Err(error) => return error,
+    };
+    let Some(output) = user_buffer(address, size_of::<StatFs>(), true) else {
+        return -errno::EFAULT;
+    };
+    // SAFETY: The validated user range is writable for the complete statfs layout.
+    unsafe { output.cast::<StatFs>().write_unaligned(stats) };
+    0
+}
+
 fn newfstatat(args: &[u64; 6]) -> i64 {
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     const AT_NO_AUTOMOUNT: u64 = 0x800;
@@ -3853,6 +3898,43 @@ fn dirfd(fd: u64) -> Option<u64> {
     (fd & u64::from(u32::MAX) != 0xffff_ff9c).then_some(fd)
 }
 
+fn fcntl(fd: u64, command: u64, argument: u64) -> i64 {
+    use kernel_core::abi::{
+        Flock,
+        fcntl::{F_GETLK, F_SETLK},
+    };
+    if !matches!(command, F_GETLK | F_SETLK) {
+        return super::fs::fcntl(fd, command, argument);
+    }
+    let Some(pointer) = user_buffer(argument, 32, command == F_GETLK) else {
+        return -errno::EFAULT;
+    };
+    // SAFETY: The user buffer contains 32 readable bytes and, for GETLK,
+    // is writable. The x86-64 flock layout is little endian with padding.
+    let input = unsafe { pointer.cast::<[u8; 32]>().read_unaligned() };
+    let mut lock = Flock {
+        l_type: i16::from_le_bytes([input[0], input[1]]),
+        l_whence: i16::from_le_bytes([input[2], input[3]]),
+        l_start: i64::from_le_bytes(input[8..16].try_into().unwrap()),
+        l_len: i64::from_le_bytes(input[16..24].try_into().unwrap()),
+        l_pid: i32::from_le_bytes(input[24..28].try_into().unwrap()),
+    };
+    if let Err(error) = super::fs::record_lock(fd, command, &mut lock) {
+        return error;
+    }
+    if command == F_GETLK {
+        let mut output = [0_u8; 32];
+        output[0..2].copy_from_slice(&lock.l_type.to_le_bytes());
+        output[2..4].copy_from_slice(&lock.l_whence.to_le_bytes());
+        output[8..16].copy_from_slice(&lock.l_start.to_le_bytes());
+        output[16..24].copy_from_slice(&lock.l_len.to_le_bytes());
+        output[24..28].copy_from_slice(&lock.l_pid.to_le_bytes());
+        // SAFETY: The GETLK user buffer was validated for a 32-byte write.
+        unsafe { pointer.cast::<[u8; 32]>().write_unaligned(output) };
+    }
+    0
+}
+
 fn openat([directory, address, flags, mode, ..]: [u64; 6]) -> Result<i64, i64> {
     let path = read_path(address)?;
     Ok(super::fs::open(dirfd(directory), &path, flags, mode))
@@ -3901,6 +3983,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         4 => stat_path(args[0], args[1], true),
         5 => stat_to_user(args[1], super::fs::fstat(args[0])),
         6 => stat_path(args[0], args[1], false),
+        137 | 138 => statfs_call(number, args[0], args[1]),
         283 | 290 => {
             super::fs::notification_create(number, args[0], args[1]).unwrap_or_else(|error| error)
         }
@@ -3918,7 +4001,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         53 => descriptor_pair(args[3], || {
             super::fs::socketpair(args[0], args[1], args[2], socket_credentials())
         }),
-        72 => super::fs::fcntl(args[0], args[1], args[2]),
+        72 => fcntl(args[0], args[1], args[2]),
         73 => flock(frame).unwrap_or_else(|error| error),
         74 | 75 => super::fs::sync_file(args[0]),
         89 | 267 => readlink_call(number, args),
@@ -3926,12 +4009,12 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         79 => getcwd(args[0], args[1]),
         80 => read_path(args[0]).map_or_else(|error| error, |path| super::fs::chdir(&path)),
         82 | 264 => rename_call(number, args),
-        87 => unlink(None, args[0]),
-        263 if args[2] & u64::from(u32::MAX) == 0 => unlink(dirfd(args[0]), args[1]),
+        84 | 87 | 263 => unlink_call(number, args),
         90 => read_path(args[0]).map_or_else(
             |error| error,
             |path| super::fs::chmod(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
         ),
+        91 => super::fs::fchmod(args[0], u32::try_from(args[1] & 0o7777).unwrap_or(0)),
         165 => mount(&args),
         258 => mkdir(dirfd(args[0]), args[1], args[2]),
         217 => getdents64(args[0], args[1], args[2]),
@@ -3982,7 +4065,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
             unsafe { write_msr(0xc000_0100, args[1]) };
             0
         }
-        158 | 263 => -22,
+        158 => -22,
         218 => {
             // SAFETY: The single CPU stores this pointer for revalidation at exit.
             unsafe { CLEAR_CHILD_TID = args[0] };

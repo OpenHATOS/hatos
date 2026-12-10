@@ -10,7 +10,7 @@ use core::{
 use kernel_core::abi::errno;
 
 use super::{
-    pci::VirtioTransport,
+    pci::{Function, VirtioTransport},
     virtio_mmio::{self, Available, Descriptor, Used},
 };
 
@@ -133,14 +133,36 @@ static mut TX: TxQueue = TxQueue {
     status: [0; 2],
 };
 
-/// Probe the playback control sequence for PCM stream zero once at boot.
-/// The caller owns the mapped register regions and has enabled PCI DMA.
-pub(super) unsafe fn report_pcm(
+/// Read the mapped device configuration and probe PCM when queues are mapped.
+pub(super) unsafe fn inspect(
+    function: &Function,
     transport: &VirtioTransport,
-    common: u64,
-    notify: u64,
+    config: u64,
+    control: Option<(u64, u64)>,
     play_test: bool,
 ) {
+    function.enable_memory();
+    let base = config as *const u32;
+    // SAFETY: The caller mapped the capability and its three config words.
+    unsafe {
+        super::serial("HATOS x86 VirtIO sound config: jacks=");
+        super::serial_hex(u64::from(read_volatile(base)));
+        super::serial(" streams=");
+        let streams = read_volatile(base.add(1));
+        super::serial_hex(u64::from(streams));
+        super::serial(" channel maps=");
+        super::serial_hex(u64::from(read_volatile(base.add(2))));
+        super::serial("\r\n");
+        if let Some((common, notify)) = control.filter(|_| streams != 0) {
+            function.enable_memory_dma();
+            report_pcm(transport, common, notify, play_test);
+        }
+    }
+}
+
+/// Probe the playback control sequence for PCM stream zero once at boot.
+/// The caller owns the mapped register regions and has enabled PCI DMA.
+unsafe fn report_pcm(transport: &VirtioTransport, common: u64, notify: u64, play_test: bool) {
     let queue = addr_of_mut!(QUEUE);
     let tx = addr_of_mut!(TX);
     if queue.addr() + size_of::<ControlQueue>() > super::user::USER_BASE

@@ -12,9 +12,10 @@ use core::{
 
 use super::{
     pci::VirtioTransport,
-    virtio_mmio::{Available, Descriptor, QUEUE_SIZE, Used},
+    virtio_pci::{Aperture, QueueAddresses, Registers, wait},
 };
 
+const QUEUE_SIZE: u16 = 2;
 const GET_DISPLAY_INFO: u32 = 0x0100;
 const OK_DISPLAY_INFO: u32 = 0x1101;
 const OK_NODATA: u32 = 0x1100;
@@ -23,26 +24,35 @@ pub(super) const HEIGHT: usize = 480;
 const RESOURCE: u32 = 1;
 static mut PIXELS: [u32; WIDTH * HEIGHT] = [0; WIDTH * HEIGHT];
 
-pub(super) struct Registers {
-    common: u64,
-    notify: u64,
-    notify_length: u32,
-    notify_multiplier: u32,
-    device: u64,
+static mut TABLES: Aperture = Aperture::new();
+
+/// Map the GPU register regions before installing the kernel's page tables.
+pub(super) unsafe fn map(root: *mut u64, transport: &VirtioTransport) -> Option<Registers> {
+    // SAFETY: The caller owns the boot tables. The GPU exclusively owns slot 510.
+    unsafe { Aperture::map(addr_of_mut!(TABLES), root, 510, transport) }
 }
 
-/// Map the three GPU register regions before installing the kernel's page tables.
-pub(super) unsafe fn map(root: *mut u64, transport: &VirtioTransport) -> Option<Registers> {
-    // SAFETY: Slots 0 through 2 belong to the GPU and the caller owns the boot tables.
-    unsafe {
-        Some(Registers {
-            common: super::virtio_mmio::map_region(root, transport.common, 0)?,
-            notify: super::virtio_mmio::map_region(root, transport.notify, 1)?,
-            notify_length: transport.notify.length,
-            notify_multiplier: transport.notify_multiplier,
-            device: super::virtio_mmio::map_region(root, transport.device, 2)?,
-        })
-    }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Descriptor {
+    address: u64,
+    length: u32,
+    flags: u16,
+    next: u16,
+}
+
+#[repr(C)]
+struct Available {
+    flags: u16,
+    index: u16,
+    entries: [u16; 2],
+}
+
+#[repr(C)]
+struct Used {
+    flags: u16,
+    index: u16,
+    entries: [[u32; 2]; 2],
 }
 
 #[repr(C, align(4096))]
@@ -80,24 +90,17 @@ fn configure(registers: &Registers) -> Option<u64> {
     if queue.addr() + size_of::<ControlQueue>() > super::user::USER_BASE {
         return None;
     }
-    // SAFETY: The registers are mapped and the static queue is reserved for GPU DMA.
-    unsafe {
-        super::virtio_mmio::configure(
-            registers.common,
-            registers.notify,
-            registers.notify_length,
-            registers.notify_multiplier,
-            [(
-                0,
-                [
-                    addr_of_mut!((*queue).descriptors) as u64,
-                    addr_of_mut!((*queue).available) as u64,
-                    addr_of_mut!((*queue).used) as u64,
-                ],
-            )],
-        )
-        .map(|[doorbell]| doorbell)
-    }
+    // SAFETY: The static control queue is identity-mapped memory reserved for the GPU.
+    let addresses = unsafe {
+        QueueAddresses {
+            descriptors: addr_of_mut!((*queue).descriptors) as u64,
+            available: addr_of_mut!((*queue).available) as u64,
+            used: addr_of_mut!((*queue).used) as u64,
+        }
+    };
+    registers
+        .configure(QUEUE_SIZE, &addresses, 0)
+        .map(|(notify, _)| notify)
 }
 
 // A session owns the next available-ring index. Stop using the DMA buffers
@@ -151,8 +154,7 @@ impl Session {
             write_volatile(addr_of_mut!((*available).index), sequence);
             fence(Ordering::SeqCst);
             write_volatile(self.notify as *mut u16, 0);
-            if !super::virtio_mmio::wait(|| read_volatile(addr_of_mut!((*used).index)) == sequence)
-            {
+            if !wait(|| read_volatile(addr_of_mut!((*used).index)) == sequence) {
                 self.stalled = true;
                 return None;
             }
@@ -307,7 +309,6 @@ pub(super) fn report_display(registers: &Registers, identity: super::pci::Identi
         return;
     }
     super::serial("HATOS x86 VirtIO GPU display probe failed\r\n");
-    // SAFETY: This is the mapped device status register. The static buffers
-    // remain allocated even if the device takes time to finish resetting.
-    unsafe { write_volatile((registers.common + 20) as *mut u8, 0) };
+    // The static buffers remain allocated while the device resets.
+    registers.reset();
 }

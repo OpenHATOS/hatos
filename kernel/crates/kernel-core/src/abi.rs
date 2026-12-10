@@ -846,7 +846,7 @@ pub struct Stat {
     pub unused: [u32; 2],
 }
 
-/// Linux `AArch64` `struct statfs` (120 bytes, matching `musl/mod.rs`).
+/// Linux `struct statfs` for `AArch64` and x86-64 (120 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatFs {

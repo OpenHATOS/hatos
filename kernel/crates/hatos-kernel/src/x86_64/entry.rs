@@ -69,12 +69,18 @@ mod drm;
 mod memfd;
 #[path = "user.rs"]
 mod user;
+#[path = "virtio_block.rs"]
+mod virtio_block;
 #[path = "virtio_gpu.rs"]
 mod virtio_gpu;
 #[path = "virtio_mmio.rs"]
 mod virtio_mmio;
+#[path = "virtio_pci.rs"]
+mod virtio_pci;
 #[path = "virtio_sound.rs"]
 mod virtio_sound;
+#[path = "volume.rs"]
+mod volume;
 
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
@@ -199,7 +205,10 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
 
     let transport = pci::find_virtio_gpu();
     let sound = pci::find_virtio_sound();
-    let (program, probe_gpu, probe_sound) = load_init(framebuffer);
+    let (program, probe_gpu, probe_block, persistent_data, probe_sound) = load_init(framebuffer);
+    let block = (probe_block || persistent_data)
+        .then(pci::find_virtio_block)
+        .flatten();
     serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
     // EFI image. The identity page directories cover the range below userspace with 2 MiB
@@ -224,6 +233,9 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         } else {
             None
         };
+        let block_registers = block
+            .as_ref()
+            .and_then(|(_, transport)| virtio_block::map(root, transport));
         let sound_config = sound
             .as_ref()
             .and_then(|(_, transport)| virtio_mmio::map_region(root, transport.device, 3));
@@ -235,22 +247,30 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         });
         asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
         if let Some(((function, transport), config)) = sound.as_ref().zip(sound_config) {
-            function.enable_memory();
-            let base = config as *const u32;
-            serial("HATOS x86 VirtIO sound config: jacks=");
-            serial_hex(u64::from(core::ptr::read_volatile(base)));
-            serial(" streams=");
-            let streams = core::ptr::read_volatile(base.add(1));
-            serial_hex(u64::from(streams));
-            serial(" channel maps=");
-            serial_hex(u64::from(core::ptr::read_volatile(base.add(2))));
-            serial("\r\n");
-            if let Some((common, notify)) = sound_control.filter(|_| streams != 0) {
-                function.enable_memory_dma();
-                virtio_sound::report_pcm(transport, common, notify, probe_sound);
-            }
+            virtio_sound::inspect(function, transport, config, sound_control, probe_sound);
         }
 
+        if probe_block || persistent_data {
+            let (device, registers) = block
+                .as_ref()
+                .zip(block_registers)
+                .unwrap_or_else(|| fail("VirtIO block fixture transport missing"));
+            device.0.enable_memory_dma();
+            if probe_block {
+                virtio_block::probe(&registers)
+                    .unwrap_or_else(|| fail("VirtIO block fixture failed"));
+                serial("HATOS x86 VirtIO block read/write/flush: PASS\r\n");
+            } else {
+                let disk = virtio_block::Device::open(&registers)
+                    .unwrap_or_else(|| fail("could not initialize VirtIO data device"));
+                if let Err(error) = fs::mount_data(disk) {
+                    serial("HATOS x86 ext4 /data mount errno=");
+                    serial_hex(error.unsigned_abs());
+                    fail("could not mount the VirtIO data volume");
+                }
+                serial("HATOS x86 ext4 /data mounted\r\n");
+            }
+        }
         if let Some((device, registers)) = transport.as_ref().zip(probe) {
             device.0.enable_memory_dma();
             virtio_gpu::report_display(&registers, device.0.identity());
@@ -268,7 +288,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     user::enter(program)
 }
 
-fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool) {
+fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool, bool, bool) {
     let (root, entries) = kernel_core::cpio::prepare_embedded_boot_archive(INITRAMFS)
         .unwrap_or_else(|_| fail("invalid executable initramfs"));
     let init = root
@@ -287,15 +307,26 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool)
     serial_hex(entries as u64);
     serial("\r\n");
     let program = user::load(&elf);
-    let (probe_gpu, probe_sound) = fs::boot_cmdline(&root).map_or((false, false), |line| {
-        let mut args = line.split(u8::is_ascii_whitespace);
-        (
-            args.clone().any(|arg| arg == b"hatos.virtio-gpu-probe=1"),
-            args.any(|arg| arg == b"hatos.virtio-sound-probe=1"),
-        )
-    });
+    let command = fs::boot_cmdline(&root);
+    let probe = |flag: &[u8]| {
+        command
+            .as_ref()
+            .is_ok_and(|line| line.split(u8::is_ascii_whitespace).any(|arg| arg == flag))
+    };
+    let gpu = probe(b"hatos.virtio-gpu-probe=1");
+    let block = probe(b"hatos.virtio-block-probe=1");
+    let persistent = probe(b"hatos.virtio-data=1");
+    if block && persistent {
+        fail("select the VirtIO probe or the persistent data mount");
+    }
     fs::init(root, framebuffer);
-    (program, probe_gpu, probe_sound)
+    (
+        program,
+        gpu,
+        block,
+        persistent,
+        probe(b"hatos.virtio-sound-probe=1"),
+    )
 }
 
 unsafe fn outb(port: u16, value: u8) {
