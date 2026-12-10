@@ -315,9 +315,13 @@ fn run(args: impl IntoIterator<Item = OsString>, writer: impl io::Write) -> io::
         .transpose()?;
     if command == "run" {
         let store = store.canonicalize()?;
-        let (program, _) =
-            hatos_rack::resolve_command(&store, base, operand.as_deref().ok_or_else(usage)?)?;
-        return Err(Command::new(program).args(args).exec());
+        let app = hatos_rack::resolve_command(&store, base, operand.as_deref().ok_or_else(usage)?)?;
+        let dirs = hatos_xdg::BaseDirs::from_env();
+        let data = hatos_rack::prepare_app_data(&dirs.data_home, &app.id, app.data_schema)?;
+        return Err(Command::new(app.executable)
+            .env("HATOS_APP_DATA_DIR", data)
+            .args(args)
+            .exec());
     }
     require_end(&mut args)?;
     if command == "verify" {

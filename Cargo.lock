@@ -2941,6 +2941,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "hatos-apps",
+ "hatos-xdg",
  "hex",
  "rustix 1.1.6",
  "semver",

@@ -135,6 +135,9 @@ def build(args):
         "files": list(files.values()), "entry_points": {"cli": cli, "wayland": wayland},
         "licenses": args.licenses, "source_revision": args.source_revision,
     }
+    if args.data_schema is not None:
+        require(1 <= args.data_schema <= 2**32 - 1, "invalid app data schema")
+        manifest["data_schema"] = args.data_schema
     contents = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
     require(len(contents) <= 256 * 1024, "manifest exceeds 256 KiB")
     total += 512 + ((len(contents) + 511) // 512) * 512
@@ -164,6 +167,7 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--revision", type=int, default=0)
     parser.add_argument("--base-min", type=int, required=True)
+    parser.add_argument("--data-schema", type=int, help="App data schema written by this release")
     parser.add_argument("--base-max", type=int, required=True)
     parser.add_argument("--licenses", required=True)
     parser.add_argument("--source-revision", required=True)

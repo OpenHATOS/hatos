@@ -170,6 +170,7 @@ mod tests {
             digest: "a".repeat(64),
             executable: "/data/fixture".into(),
             directory: "/data".into(),
+            data_schema: None,
         };
         assert!(replace_rack_apps(&mut state, vec![app.clone()]));
         assert_eq!(state.entries.len(), original_count + 1);

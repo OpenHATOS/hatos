@@ -123,8 +123,10 @@ The catalog is an object containing `schema_version` (1), `repository` (an ID),
 seconds, positive and no greater than 253402300799), and `releases` (an array).
 Each release contains `id`, `version`, `revision`, `target`, `base_api`,
 `sha256` and `size`. It binds the complete gzip package bytes to the release.
-Verify that the manifest's identity, target and base API range match the
-catalog entry.
+Packages can also declare `data_schema` as a positive 32-bit integer in the
+manifest. The publisher copies it into the release record. The verifier
+requires the manifest's identity, target, base API range, and data schema
+declaration to match the catalog entry. Omission means schema 1 at launch.
 
 The suite is pure Ed25519. The message is the ASCII string
 `HATOS-RACK-CATALOG`, a NUL byte, and the exact contents of `catalog.json`.
@@ -357,6 +359,24 @@ generation nor an accepted catalog. Both commands take the store lock and
 validate the retained generation records before selecting any objects.
 Every retained generation stays available for rollback.
 
+### App data compatibility
+
+Rack creates each app's persistent directory under
+`$XDG_DATA_HOME/hatos/rack/apps/<id>` and passes the absolute path as
+`HATOS_APP_DATA_DIR` to CLI and Wayland apps. Package authors can set
+`--data-schema N` when an app can write state older versions cannot open.
+An app must manage its own data format and use the supplied directory for
+Hat Rack-managed state. The environment also preserves any existing
+app-specific data location settings.
+
+Before starting a process, Rack records the newest data schema authorized
+to run in that directory. An older release is blocked if it declares a lower
+schema, even after app or base rollback. The marker advances before launch,
+including if starting the new executable subsequently fails. Existing
+processes can continue to run. Remove and rollback preserve the data and the
+marker. Recovery for older binaries requires restoring compatible app data
+and its matching marker through the app's recovery procedure.
+
 The static x86-64 build passed a two-boot QEMU test with the Linux kernel.
 The guest installed Tuido from a signed bundle with the base mounted read-only,
 added a todo, and read it back after reboot and again after removal and rollback.
@@ -371,5 +391,5 @@ In the x86-64 Linux QEMU guest, the launcher opened a signed, packaged Iced
 fixture with keyboard input. The compositor logged the package digest and
 process ID and focused the Wayland surface. The captured frame showed the
 fixture's Console prompt. RustyWX's static build still requires a compatible
-Wayland backend. Native Rust-kernel verification, app-data schema checks,
-and generation pruning remain in development.
+Wayland backend. Native Rust-kernel verification and generation pruning
+remain in development.

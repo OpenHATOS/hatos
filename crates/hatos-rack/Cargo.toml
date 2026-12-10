@@ -13,6 +13,7 @@ ed25519-dalek = { version = "3", default-features = false }
 flate2 = "1"
 hex = "0.4"
 hatos-apps = { path = "../hatos-apps" }
+hatos-xdg = { path = "../hatos-xdg" }
 rustix = { version = "1", features = ["fs"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }

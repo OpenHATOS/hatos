@@ -788,21 +788,67 @@ pub fn apply_checked(
 }
 
 fn writer_lock(store: &Path) -> io::Result<File> {
+    lock_file(&store.join("writer.lock"))
+}
+
+fn lock_file(path: &Path) -> io::Result<File> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(store.join("writer.lock"))?;
+        .open(path)?;
     lock.lock()?;
     Ok(lock)
 }
 
-/// Resolve a package executable and working directory from a single effective generation.
+/// Reserve the app's data schema and return its persistent data directory.
+///
+/// # Errors
+/// Returns an error when the stored schema is newer, invalid, or cannot be updated.
+pub fn prepare_app_data(
+    data_home: &Path,
+    id: &str,
+    schema: Option<std::num::NonZeroU32>,
+) -> io::Result<PathBuf> {
+    if !is_id(id) || !data_home.is_absolute() {
+        return Err(invalid("invalid app identity or data directory"));
+    }
+    let root = data_home.join("hatos/rack/apps").join(id);
+    fs::create_dir_all(&root)?;
+    let _lock = lock_file(&root.join(".rack-data.lock"))?;
+    let path = root.join(".rack-data-schema");
+    let schema = schema.map_or(1, std::num::NonZeroU32::get);
+    let existing =
+        read_optional::<std::num::NonZeroU32>(&path)?.map_or(0, std::num::NonZeroU32::get);
+    if existing > schema {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{id} data requires schema {existing}, but this release supports {schema}"),
+        ));
+    }
+    if existing < schema {
+        store_file(&root, &path, format!("{schema}\n").as_bytes())?;
+        for ancestor in root.ancestors().skip(1) {
+            File::open(ancestor)?.sync_all()?;
+        }
+    }
+    Ok(root)
+}
+
+/// A CLI entry resolved from the effective generation.
+#[derive(Debug)]
+pub struct CliApp {
+    pub id: String,
+    pub data_schema: Option<std::num::NonZeroU32>,
+    pub executable: PathBuf,
+}
+
+/// Resolve a package executable from a single effective generation.
 ///
 /// # Errors
 /// Returns an error if the command is absent or the generation cannot be read.
-pub fn resolve_command(store: &Path, base: u32, name: &str) -> io::Result<(PathBuf, PathBuf)> {
+pub fn resolve_command(store: &Path, base: u32, name: &str) -> io::Result<CliApp> {
     for app in installed(store, base)? {
         if let Some(command) = app
             .entry_points
@@ -810,14 +856,21 @@ pub fn resolve_command(store: &Path, base: u32, name: &str) -> io::Result<(PathB
             .iter()
             .find(|command| command.name == name)
         {
-            if !is_digest(&app.release.sha256) {
-                return Err(invalid("invalid digest in CLI registration"));
+            if !is_digest(&app.release.sha256)
+                || !is_id(&app.release.id)
+                || !crate::package::valid_path(&command.executable)
+            {
+                return Err(invalid("invalid installed CLI registration"));
             }
             let root = store
                 .join("objects")
                 .join(app.release.sha256)
                 .join("payload");
-            return Ok((root.join(&command.executable), root));
+            return Ok(CliApp {
+                id: app.release.id,
+                data_schema: app.release.data_schema,
+                executable: root.join(&command.executable),
+            });
         }
     }
     Err(io::Error::new(
@@ -834,6 +887,7 @@ pub struct WaylandApp {
     pub digest: String,
     pub executable: PathBuf,
     pub directory: PathBuf,
+    pub data_schema: Option<std::num::NonZeroU32>,
 }
 
 /// Read the system's active Hat Rack Wayland catalog.
@@ -874,6 +928,7 @@ pub fn wayland_apps(store: &Path, base: u32) -> io::Result<Vec<WaylandApp>> {
                 digest: release.sha256,
                 executable: directory.join(entry.executable),
                 directory,
+                data_schema: release.data_schema,
             });
         }
     }

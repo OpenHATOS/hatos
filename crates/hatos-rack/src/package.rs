@@ -57,6 +57,8 @@ struct Manifest {
     revision: u32,
     target: String,
     base_api: BaseApi,
+    #[serde(default)]
+    data_schema: Option<std::num::NonZeroU32>,
     files: Vec<PayloadFile>,
     entry_points: EntryPoints,
     licenses: String,
@@ -94,6 +96,7 @@ fn validate_manifest(manifest: &Manifest, release: &Release) -> io::Result<()> {
         || manifest.revision != release.revision
         || manifest.target != release.target
         || manifest.base_api != release.base_api
+        || manifest.data_schema != release.data_schema
     {
         return Err(invalid(
             "package manifest does not match the signed release",

@@ -34,6 +34,8 @@ pub struct Release {
     pub revision: u32,
     pub target: String,
     pub base_api: BaseApi,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_schema: Option<std::num::NonZeroU32>,
     pub sha256: String,
     pub size: u64,
 }
@@ -46,6 +48,8 @@ struct ManifestIdentity {
     revision: u32,
     target: String,
     base_api: BaseApi,
+    #[serde(default)]
+    data_schema: Option<std::num::NonZeroU32>,
 }
 
 impl ManifestIdentity {
@@ -61,6 +65,7 @@ impl ManifestIdentity {
             || manifest.revision != release.revision
             || manifest.target != release.target
             || manifest.base_api != release.base_api
+            || manifest.data_schema != release.data_schema
         {
             return Err(invalid(
                 "package manifest does not match the signed release",
@@ -690,7 +695,8 @@ mod tests {
     #[test]
     fn activates_upgrades_removes_and_restores_generations() -> io::Result<()> {
         use crate::{
-            Change, Source, apply, gc, installed, plan, resolve_command, verify, wayland_apps,
+            Change, Source, apply, gc, installed, plan, prepare_app_data, resolve_command, verify,
+            wayland_apps,
         };
         let temp = tempfile::tempdir()?;
         let store = temp.path();
@@ -711,8 +717,12 @@ mod tests {
         plan(store, Some(&source), 1, Change::Install("sample"))?;
         assert!(!store.join("active.json").exists());
         apply(store, Some(&source), 1, Change::Install("sample"))?;
-        let (v1, root) = resolve_command(store, 1, "sample")?;
-        assert_eq!(v1, root.join("sample"));
+        let app = resolve_command(store, 1, "sample")?;
+        let v1 = app.executable;
+        assert_eq!(v1.file_name().unwrap(), "sample");
+        let home = store.join("xdg-data");
+        let data = prepare_app_data(&home, &app.id, app.data_schema)?;
+        fs::write(data.join("saved"), b"existing data")?;
         let wayland_v1 = wayland_apps(store, 1)?.remove(0);
         assert_eq!(wayland_v1.executable, v1);
         import(
@@ -752,8 +762,13 @@ mod tests {
         assert!(installed(store, 1)?.is_empty());
         assert!(resolve_command(store, 1, "sample").is_err());
         apply(store, None, 1, Change::Rollback(None))?;
-        assert_eq!(resolve_command(store, 1, "sample")?.0, v1);
+        assert_eq!(resolve_command(store, 1, "sample")?.executable, v1);
         assert!(installed(store, 2)?.is_empty());
+        assert_eq!(fs::read(data.join("saved"))?, b"existing data");
+        let newer = std::num::NonZeroU32::new(2);
+        assert_eq!(prepare_app_data(&home, "sample", newer)?, data);
+        assert!(prepare_app_data(&home, "sample", None).is_err());
+        assert_eq!(fs::read(data.join("saved"))?, b"existing data");
         assert_eq!(verify(store, 1, None)?, ["sample"]);
         assert!(verify(store, 1, Some("missing")).is_err());
         let mut altered = fs::read(&v1)?;

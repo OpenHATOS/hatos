@@ -633,8 +633,11 @@ pub fn spawn_app_in(app: &str, dirs: &hatos_xdg::BaseDirs, display: &str) -> io:
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "active app generation changed")
             })?;
+        let data = hatos_rack::prepare_app_data(&dirs.data_home, id, entry.data_schema)?;
         let mut command = std::process::Command::new(entry.executable);
-        command.current_dir(entry.directory);
+        command
+            .current_dir(entry.directory)
+            .env("HATOS_APP_DATA_DIR", data);
         configure_app_command_with(command, id, dirs, display)
     };
     let child = command.spawn()?;
@@ -915,6 +918,7 @@ mod app_id_tests {
             digest: digest.into(),
             executable: "/data/fixture".into(),
             directory: "/data".into(),
+            data_schema: None,
         };
         assert_eq!(
             super::launch_instance_with("fixture", || Ok(vec![fixture("one")])),

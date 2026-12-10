@@ -40,7 +40,13 @@ def read_package(path):
             manifest = json.loads(manifest_data.decode("utf-8"), object_pairs_hook=unique_fields)
     if manifest["schema_version"] != 1 or manifest["target"] != TARGET:
         raise ValueError(f"{path}: unsupported manifest version or target")
-    return {**{field: manifest[field] for field in RELEASE_FIELDS}, "sha256": digest, "size": size}
+    release = {**{field: manifest[field] for field in RELEASE_FIELDS}, "sha256": digest, "size": size}
+    if "data_schema" in manifest:
+        schema = manifest["data_schema"]
+        if type(schema) is not int or not 1 <= schema <= 2**32 - 1:
+            raise ValueError(f"{path}: invalid app data schema")
+        release["data_schema"] = schema
+    return release
 
 
 def unique_fields(pairs):
