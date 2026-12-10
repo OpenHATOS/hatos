@@ -466,9 +466,11 @@ per app and sends input only to the foreground app. See the
   its Rack store and user data. Run `just smoke-rack-x86-native` to verify
   the CLI lifecycle over two boots. The native desktop smoke opened Notes
   with that disk attached. Rack also cleaned an interrupted staging tree
-  on native ext4. Fedora and Ubuntu builds of RustyWX verified on native ext4 after
-  reboot. Both aborted before opening a Wayland window. The hosted Ubuntu
-  packaging workflows remain unverified.
+  on native ext4. RustyWX verified on native ext4 after reboot.
+  It exceeds the stock kernel's private memory window. The Ubuntu package
+  rendered under the 20 GiB QEMU profile exposed by
+  `just run-x86-rust-persistent-large`. The hosted Ubuntu packaging workflows
+  remain unverified.
   Use `rack verify` to check
   installed payloads against their retained package archives and
   `rack --plan gc` to preview cleanup of interrupted staging.

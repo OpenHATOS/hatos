@@ -4,9 +4,19 @@ cd "$(dirname "$0")/.."
 root=$PWD
 shared=$root/build/x86-linux
 out=$root/build/x86-rust-desktop
+persistent_data=${HATOS_X86_RUST_DATA:-0}
 image=boot.efi
-if [[ ${HATOS_X86_RUST_DATA:-0} == 1 ]]; then
+features=x86-uefi
+if [[ $persistent_data == 1 ]]; then
     image=boot-data.efi
+fi
+if [[ ${HATOS_X86_DESKTOP_MEMORY:-0} == 1 ]]; then
+    if [[ $persistent_data != 1 ]]; then
+        printf 'The stock desktop memory profile requires HATOS_X86_RUST_DATA=1.\n' >&2
+        exit 2
+    fi
+    image=boot-data-desktop-memory.efi
+    features+=,x86-desktop-memory
 fi
 mkdir -p "$shared" "$out"
 exec 8>"$out/build.lock"
@@ -19,7 +29,7 @@ trap 'rm -r -- "$work"' EXIT
     flock 9
     bash scripts/stage-x86-guest.sh
     cp "$shared/stage/guest.list" "$work/guest.list"
-    if [[ $image == boot-data.efi ]]; then
+    if [[ $persistent_data == 1 ]]; then
         printf 'hatos.target=graphical.target hatos.virtio-data=1\n' > "$work/x86-cmdline"
         printf '\nslink /root home/root 777 0 0\n' >> "$work/guest.list"
     else
@@ -32,6 +42,6 @@ trap 'rm -r -- "$work"' EXIT
 export CARGO_TARGET_DIR=$out/kernel-target
 export HATOS_INITRAMFS_CPIO=$work/root.cpio
 cargo build --locked --manifest-path kernel/Cargo.toml --release --target x86_64-unknown-uefi \
-    -p hatos-kernel --features x86-uefi --bin hatos-kernel-x86
+    -p hatos-kernel --features "$features" --bin hatos-kernel-x86
 cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/hatos-kernel-x86.efi" "$work/boot.efi"
 mv -f -- "$work/boot.efi" "$out/$image"

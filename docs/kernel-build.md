@@ -59,6 +59,9 @@ just run-x86-rust-persistent build/x86-data.ext4
 The kernel mounts the VirtIO disk at `/data` and uses its `home` and `var`
 directories at `/home` and `/var`. This places the default Rack store and
 application data on disk. The root filesystem still comes from the initramfs.
+For apps that exceed the stock kernel's private memory window, such as
+RustyWX, use `just run-x86-rust-persistent-large build/x86-data.ext4`.
+It uses the desktop memory profile and assigns the VM 20 GiB of RAM.
 The raw block probe and the ext4 mount use separate boots. The stock desktop
 smoke opened Notes with an ext4 disk attached.
 The fixture also sets and reads back runtime directory permissions and

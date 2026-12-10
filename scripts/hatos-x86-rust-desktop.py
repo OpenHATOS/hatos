@@ -22,12 +22,12 @@ def qemu_path(path):
     return str(path).replace(",", ",,")
 
 
-def boot(directory, scratch, graphical, *, kernel=None, cosmic=False, data_disk=None):
+def boot(directory, scratch, graphical, *, kernel=None, cosmic=False, data_disk=None, desktop_memory=False):
     if kernel is None:
         kernel = BUILD / "boot.efi"
     machine = "q35,accel=kvm,max-ram-below-4g=3328M" if cosmic else "q35,accel=tcg"
     cpu = "host" if cosmic else "max"
-    memory = "20480" if cosmic else "1536"
+    memory = "20480" if cosmic or desktop_memory else "1536"
     video = ["-vga", "none", "-device", "virtio-vga"] if cosmic else ["-vga", "std"]
     name = "HATOS COSMIC VM" if cosmic else "HATOS Desktop"
     esp = scratch / "esp.raw"
@@ -147,6 +147,7 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--cosmic", action="store_true")
     parser.add_argument("--data-disk", type=Path, help="Ext4 data image for the native guest")
+    parser.add_argument("--desktop-memory", action="store_true", help="Use the 20 GiB persistent desktop profile")
     args = parser.parse_args()
     if args.cosmic and args.smoke:
         parser.error("the COSMIC file test runs in an interactive guest")
@@ -154,9 +155,16 @@ def main():
     data_disk = args.data_disk.resolve() if args.data_disk else None
     if data_disk is not None and (args.cosmic or not data_disk.is_file()):
         parser.error("--data-disk requires a regular ext4 image and the stock desktop")
-    kernel = build / ("boot-data.efi" if data_disk else "boot.efi")
+    if args.desktop_memory and data_disk is None:
+        parser.error("--desktop-memory requires --data-disk")
+    image = "boot-data.efi" if data_disk else "boot.efi"
+    if args.desktop_memory:
+        image = "boot-data-desktop-memory.efi"
+    kernel = build / image
     if not kernel.is_file():
         recipe = "build-x86-cosmic" if args.cosmic else "build-x86-rust-desktop"
+        if args.desktop_memory:
+            parser.error("run just run-x86-rust-persistent-large with the ext4 image")
         if data_disk:
             parser.error("build the data-enabled guest with HATOS_X86_RUST_DATA=1 just build-x86-rust-desktop")
         parser.error(f"run just {recipe} first")
@@ -165,7 +173,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hatos-x86-desktop-") as temporary:
         scratch = Path(temporary)
         vm = boot(directory, scratch, graphical=not args.smoke, kernel=kernel, cosmic=args.cosmic,
-                  data_disk=data_disk)
+                  data_disk=data_disk, desktop_memory=args.desktop_memory)
         try:
             if args.smoke:
                 verify_desktop(vm, directory, scratch / "qmp")
