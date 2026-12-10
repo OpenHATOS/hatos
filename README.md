@@ -467,7 +467,7 @@ per app and sends input only to the foreground app. See the
   the CLI lifecycle over two boots. The native desktop smoke opened Notes
   with that disk attached. Rack also cleaned an interrupted staging tree
   on native ext4. Fedora and Ubuntu builds of RustyWX verified on native ext4 after
-  reboot. Both exited before opening a Wayland window. The hosted Ubuntu
+  reboot. Both aborted before opening a Wayland window. The hosted Ubuntu
   packaging workflows remain unverified.
   Use `rack verify` to check
   installed payloads against their retained package archives and
