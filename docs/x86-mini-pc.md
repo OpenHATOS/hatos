@@ -133,8 +133,11 @@ port, runs Address Device, reads 8 descriptor bytes to learn endpoint 0's packet
 size, runs Evaluate Context, and reads the 18-byte device descriptor. On 05:00.4
 this returned vendor and product 0d8c:0014 (the C-Media audio device), read by
 the Rust kernel from real hardware. On 05:00.3 the first connected port is the
-HID injector (full speed) and Address Device never completes (open problem: it
-succeeded once with an 8-byte first read and then failed with babble). At the
+HID injector (full speed) and the first control transfer fails (open problem). The kernel sends Address Device with BSR set first (no
+SET_ADDRESS), reads 8 bytes from address 0, then sends the real Address Device.
+That made Address Device complete on 05:00.3, but the injector's first control
+transfer then times out (no transfer event), while the C-Media device passes
+through the same code. At the
 hang PORTSC is 0x00020603 (connected, enabled, powered, full speed), USBSTS has
 only the port-change bit, and CRCR shows the command ring still running, so the
 controller is waiting on the device. Always resetting the port first, a longer

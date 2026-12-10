@@ -396,7 +396,11 @@ unsafe fn describe_device(
         write_volatile((endpoint + 16) as *mut u32, 8);
         write_volatile((dcbaa + slot as usize * 8) as *mut u64, output as u64);
 
-        let address = ring.submit(input as u64, TRB_TYPE_ADDRESS_DEVICE | slot << 24);
+        // Block SET_ADDRESS first (BSR), so the device is read at address 0.
+        let address = ring.submit(
+            input as u64,
+            TRB_TYPE_ADDRESS_DEVICE | ADDRESS_BSR | slot << 24,
+        );
         let Some((code, _)) = address else {
             // Report PORTSC, USBSTS and CRCR (low word) to show what is stuck.
             let crcr = read_volatile(reg(operational, 0x18));
@@ -410,21 +414,31 @@ unsafe fn describe_device(
             return [13, code >> 24, origin];
         }
         let mut next_trb = 0;
-        if !control_in(ring, slot, transfers, &mut next_trb, buffer, 8) {
-            return [14, 0, origin];
+        let code = control_in(ring, slot, transfers, &mut next_trb, buffer, 8);
+        if code != 1 && code != 13 {
+            return [14, code, origin];
         }
         let reported = u32::from(read_volatile((buffer + 7) as *const u8));
-        if speed <= 2 && reported != 0 && reported != max_packet {
-            // Evaluate Context: update endpoint 0's maximum packet size.
-            write_volatile((input + 4) as *mut u32, 2);
-            write_volatile((endpoint + 4) as *mut u32, 3 << 1 | 4 << 3 | reported << 16);
-            match ring.submit(input as u64, TRB_TYPE_EVALUATE_CONTEXT | slot << 24) {
-                Some((code, _)) if code >> 24 == 1 => {}
-                _ => return [15, 0, origin],
-            }
+        let packet = if speed <= 2 && reported != 0 {
+            reported
+        } else {
+            max_packet
+        };
+        // Now send SET_ADDRESS. Point endpoint 0 at the next free TRB, because the
+        // controller restarts the ring from the context's dequeue pointer.
+        write_volatile((input + 4) as *mut u32, 3);
+        write_volatile((endpoint + 4) as *mut u32, 3 << 1 | 4 << 3 | packet << 16);
+        write_volatile(
+            (endpoint + 8) as *mut u64,
+            (transfers + next_trb * 16) as u64 | 1,
+        );
+        match ring.submit(input as u64, TRB_TYPE_ADDRESS_DEVICE | slot << 24) {
+            Some((code, _)) if code >> 24 == 1 => {}
+            _ => return [15, 0, origin],
         }
-        if !control_in(ring, slot, transfers, &mut next_trb, buffer, 18) {
-            return [14, 1, origin];
+        let code = control_in(ring, slot, transfers, &mut next_trb, buffer, 18);
+        if code != 1 && code != 13 {
+            return [16, code, origin];
         }
         let vendor = read_volatile((buffer + 8) as *const u16);
         let product = read_volatile((buffer + 10) as *const u16);
@@ -436,9 +450,10 @@ unsafe fn describe_device(
     }
 }
 
-const TRB_TYPE_EVALUATE_CONTEXT: u32 = 13 << 10;
+const ADDRESS_BSR: u32 = 1 << 9;
 
-/// Reads the device descriptor's first `length` bytes through endpoint 0.
+/// Reads the device descriptor's first `length` bytes through endpoint 0 and
+/// returns the transfer completion code (1 or 13 mean success, 0 means timeout).
 /// `next_trb` is the next free TRB slot in the (link-less) transfer ring.
 ///
 /// # Safety
@@ -451,7 +466,7 @@ unsafe fn control_in(
     next_trb: &mut usize,
     buffer: usize,
     length: u32,
-) -> bool {
+) -> u32 {
     // SAFETY: Per the function contract. GET_DESCRIPTOR(device): setup, data
     // (IN), status (OUT), with the interrupt-on-completion flag on the status.
     unsafe {
@@ -478,11 +493,10 @@ unsafe fn control_in(
         write_volatile((ring.doorbells + slot as usize * 4) as *mut u32, 1);
         loop {
             let Some((status, control)) = ring.next_event() else {
-                return false;
+                return 0;
             };
             if control >> 10 & 0x3f == TRB_TYPE_TRANSFER_EVENT {
-                let completion = status >> 24;
-                return completion == 1 || completion == 13;
+                return status >> 24;
             }
         }
     }
