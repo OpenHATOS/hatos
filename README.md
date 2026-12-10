@@ -179,7 +179,7 @@ VirtIO GPU buffers above 4 GiB.
 `just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
 The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
 uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
-payload, including Compose tables for the C.UTF-8 session. Build with
+payload, including Compose tables for the en_US.UTF-8 session. Build with
 `HATOS_COSMIC_EDITOR_PROOF=1` to verify graphical login
 and a byte-for-byte save in COSMIC Text Editor.
 
