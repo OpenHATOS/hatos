@@ -206,7 +206,7 @@ shells can seek in x86 RAM files such as their command history. PTY seeks return
 `ESPIPE`. The x86 PTY sends Ctrl+C to the foreground process group when
 terminal signal processing is enabled, including when the foreground command
 is sleeping. The image uses a solid background when the upstream wallpaper is missing.
-The COSMIC VM reserves 44 GiB of guest RAM and allows 512 descriptors per
+The COSMIC VM reserves 48 GiB of guest RAM and allows 512 descriptors per
 process to accommodate the panel applets.
 Build with
 `HATOS_COSMIC_EDITOR_PROOF=1` to verify graphical login

@@ -19,7 +19,7 @@ pub(super) const HEAP_BYTES: usize = if cfg!(feature = "x86-desktop-memory") {
 pub(super) const HEAP_PAGES: usize = HEAP_BYTES / 4096;
 
 pub(super) const HEAP_ARENAS: usize = if cfg!(feature = "x86-cosmic-memory") {
-    50
+    56
 } else if cfg!(feature = "x86-desktop-memory") {
     22
 } else {

@@ -610,7 +610,9 @@ const PROCESS_SLOTS: usize = if cfg!(feature = "x86-desktop-memory") {
 } else {
     32
 };
-const RUNNABLE_LIMIT: usize = if cfg!(feature = "x86-desktop-memory") {
+const RUNNABLE_LIMIT: usize = if cfg!(feature = "x86-cosmic-memory") {
+    512
+} else if cfg!(feature = "x86-desktop-memory") {
     256
 } else {
     64

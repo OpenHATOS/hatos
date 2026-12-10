@@ -320,8 +320,8 @@ COSMIC VM memory profile.
 The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
 system bus, account daemon, and greetd. It uses Alpine x86-64 packages for
 COSMIC, Mesa, PAM, seatd, and D-Bus. QEMU runs with KVM, OVMF, a VirtIO GPU,
-44 GiB of guest RAM, and networking disabled. The `x86-cosmic-memory` build
-uses a 64 GiB supervisor identity map and 50 allocator arenas to accommodate
+48 GiB of guest RAM, and networking disabled. The `x86-cosmic-memory` build
+uses a 64 GiB supervisor identity map and 56 allocator arenas to accommodate
 the panel’s applet processes. It allows 512 open descriptors per process so the
 panel can receive shared-memory buffers from its applets. The desktop session
 uses Mesa software rendering.
@@ -444,8 +444,9 @@ directory containing that log. The x86-64 KVM test authenticated as UID 1001,
 opened the newly created file, and saved 40 bytes, including the final
 newline. The guest verifier reported an exact match.
 
-The desktop kernel profile reserves 64 process slots and allows up to 256
-queued tasks for the compositor, desktop services, and their worker threads.
+The COSMIC kernel profile allows up to 64 process slots and 512 queued tasks
+for the compositor, desktop services, and their worker threads. A burst of
+process launches can still exhaust the available image allocations.
 Guest changes are stored in RAM for this test. Read-only shared file
 mappings used by fonts and keyboard layouts return snapshots of RAM files.
 Unix sockets report their local address to D-Bus for descriptor-passing
