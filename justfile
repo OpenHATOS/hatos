@@ -107,6 +107,16 @@ smoke-sdroot-degraded-gui:
 ui-snapshots:
     cargo nextest run -p hatos-ui --run-ignored only snapshots
 
+# Build a Hat Rack app archive from a staged payload.
+[positional-arguments]
+rack-package *args:
+    python3 scripts/rack-pack.py "$@"
+
+# Assemble a signed offline Hat Rack catalog from app archives.
+[positional-arguments]
+rack-catalog *args:
+    python3 scripts/rack-catalog.py "$@"
+
 # Check userspace, kernel, and dependency licences.
 check: check-userspace check-kernel check-licenses check-python
 
@@ -233,6 +243,16 @@ build-x86-ota:
 smoke-x86-ota *args: build-x86-ota
     python3 scripts/smoke-x86-ota.py "$@"
 
+# Exercise Hat Rack's signed Wayland launch and data schema rollback guard.
+[positional-arguments]
+smoke-rack-x86 *args: build-x86-linux
+    python3 scripts/hatos-x86-linux.py --rack-smoke "$@"
+
+# Exercise the signed CLI lifecycle on native x86-64 VirtIO ext4 over two boots.
+[positional-arguments]
+smoke-rack-x86-native *args:
+    python3 scripts/smoke-rack-x86-native.py "$@"
+
 # Build or boot the same persistent SD image with the Linux fallback.
 run-linux:
     HATOS_KERNEL=linux just run
@@ -344,6 +364,18 @@ build-x86-rust-desktop:
 # Open the stock x86-64 Rust desktop in QEMU.
 run-x86-rust-desktop: build-x86-rust-desktop
     python3 scripts/hatos-x86-rust-desktop.py
+
+# Open the stock x86-64 Rust desktop with a persistent ext4 data image.
+[positional-arguments]
+run-x86-rust-persistent disk:
+    HATOS_X86_RUST_DATA=1 just build-x86-rust-desktop
+    python3 scripts/hatos-x86-rust-desktop.py --data-disk "$1"
+
+# Open the persistent stock desktop with the 20 GiB desktop memory profile.
+[positional-arguments]
+run-x86-rust-persistent-large disk:
+    HATOS_X86_RUST_DATA=1 HATOS_X86_DESKTOP_MEMORY=1 just build-x86-rust-desktop
+    python3 scripts/hatos-x86-rust-desktop.py --data-disk "$1" --desktop-memory
 
 # Boot the x86-64 Rust desktop and verify Notes through mouse and keyboard input.
 build-x86-cosmic:

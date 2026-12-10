@@ -160,3 +160,14 @@ See [testing](testing.md) for logs and screenshots, and
 
 The launcher status reports the number of applications in the catalog and the
 number of running entries other than the launcher.
+
+
+## Hat Rack packages
+
+On a base publishing an app API level, the launcher reads Wayland
+registrations from the effective Hat Rack generation when it refreshes the
+application list. The compositor resolves the requested ID and starts the
+registered executable using its normal Wayland session. Package instances are
+tracked by payload digest so an upgrade can open the new version while the old
+process remains running. See the [Hat Rack format and commands](hat-rack-format.md).
+Packaged GUI rendering in the x86-64 guest is still under verification.

@@ -1,0 +1,177 @@
+mod support;
+
+use std::{
+    fs, io,
+    path::PathBuf,
+    process::{Command, Output},
+};
+
+use ed25519_dalek::SigningKey;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Rack {
+    directory: TempDir,
+    store: PathBuf,
+    api: PathBuf,
+    trust: PathBuf,
+}
+
+impl Rack {
+    fn new() -> io::Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let store = directory.path().join("store");
+        let api = directory.path().join("api");
+        let trust = directory.path().join("trust.json");
+        fs::write(&api, "1\n")?;
+        let public = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        fs::write(
+            &trust,
+            json!({
+                "repository": "test",
+                "ed25519_public_key": hex::encode(public),
+                "not_before_unix": 1,
+            })
+            .to_string(),
+        )?;
+        Ok(Self {
+            directory,
+            store,
+            api,
+            trust,
+        })
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_rack"))
+            .arg("--store")
+            .arg(&self.store)
+            .arg("--trust")
+            .arg(&self.trust)
+            .arg("--base-api-file")
+            .arg(&self.api)
+            .env("XDG_DATA_HOME", self.directory.path().join("data"))
+            .args(args)
+            .output()
+            .expect("run Rack")
+    }
+
+    fn success(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("Rack output")
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        serde_json::from_str(&self.success(args)).expect("Rack JSON")
+    }
+
+    fn import(&self, revision: u64, version: &str) -> io::Result<()> {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let bundle = self.directory.path().join("bundle.tar");
+        fs::write(
+            &bundle,
+            support::bundle(&key, revision, version, 253_402_300_799),
+        )?;
+        let path = bundle.to_str().expect("bundle path");
+        if revision == 1 {
+            let loaded = self.json(&["--json", "import", path]);
+            assert_eq!(loaded["result"]["repository"], "test");
+        } else {
+            assert!(
+                self.success(&["import", path])
+                    .contains("catalog revision 2")
+            );
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn signed_catalog_and_generation_round_trip_through_cli() -> io::Result<()> {
+    let rack = Rack::new()?;
+    rack.import(1, "1.0.0")?;
+    assert_eq!(rack.success(&["search", "amp"]), "sample\n");
+    assert_eq!(
+        rack.json(&["--json", "search"])["result"]["ids"],
+        json!(["sample"])
+    );
+    assert_eq!(
+        rack.json(&["--json", "info", "sample"])["result"]["selected"],
+        Value::Null
+    );
+    let first = rack.json(&["info", "sample"]);
+    assert_eq!(first[0]["version"], "1.0.0");
+    let obsolete_archive = format!("archives/{}", first[0]["sha256"].as_str().expect("digest"));
+    let plan = rack.directory.path().join("saved.json");
+    fs::write(&plan, rack.success(&["--plan", "install", "sample"]))?;
+    let saved = plan.to_str().expect("plan path");
+    assert!(!rack.store.join("active.json").exists());
+    rack.import(2, "1.1.0")?;
+    assert_eq!(
+        rack.run(&["--expect-plan", saved, "install", "sample"])
+            .status
+            .code(),
+        Some(3)
+    );
+    fs::write(&plan, rack.success(&["--plan", "install", "sample"]))?;
+    rack.success(&["--expect-plan", saved, "install", "sample"]);
+    assert_eq!(rack.success(&["list"]), "sample 1.1.0-r0\n");
+    let list = rack.json(&["--json", "list"]);
+    assert_eq!(list["result"]["apps"][0]["release"]["id"], "sample");
+    assert_eq!(
+        rack.json(&["--json", "info", "sample"])["result"]["selected"]["release"]["version"],
+        "1.1.0"
+    );
+    assert_eq!(rack.success(&["verify", "sample"]), "Verified sample\n");
+    assert_eq!(
+        rack.json(&["--json", "verify"])["result"]["verified"],
+        json!(["sample"])
+    );
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(rack.success(&["run", "sample"]), "");
+    let before = rack.json(&["history"])["selection"]["effective"].clone();
+    rack.success(&["upgrade"]);
+    rack.success(&["remove", "sample"]);
+    assert_eq!(rack.success(&["list"]), "");
+    rack.success(&["rollback"]);
+    let after = rack.json(&["history"])["selection"]["effective"].clone();
+    assert_eq!(before, after);
+    assert_eq!(
+        rack.json(&["--json", "--plan", "gc"])["result"]["paths"],
+        json!([obsolete_archive])
+    );
+    assert_eq!(rack.json(&["gc"]), json!([obsolete_archive]));
+    assert_eq!(rack.json(&["--plan", "gc"]), json!([]));
+    fs::write(&rack.api, "2\n")?;
+    assert_eq!(rack.json(&["--json", "list"])["result"]["apps"], json!([]));
+    assert!(String::from_utf8_lossy(&rack.run(&["list"]).stderr).contains("incompatible"));
+    Ok(())
+}
+
+#[test]
+fn invalid_invocations_fail_with_usage_or_a_diagnostic() -> io::Result<()> {
+    let rack = Rack::new()?;
+    assert!(rack.success(&["--help"]).starts_with("usage:"));
+    for args in [
+        &[][..],
+        &["unknown"],
+        &["install"],
+        &["info"],
+        &["list", "extra"],
+        &["--plan", "--plan", "gc"],
+        &["--expect-plan", "unused", "list"],
+        &["--json", "run", "sample"],
+        &["import"],
+    ] {
+        assert_eq!(rack.run(args).status.code(), Some(2), "{args:?}");
+    }
+    for args in [&["verify", "sample"][..], &["run", "sample"], &["search"]] {
+        assert_eq!(rack.run(args).status.code(), Some(1), "{args:?}");
+    }
+    Ok(())
+}
