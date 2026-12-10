@@ -716,6 +716,11 @@ exercise QEMU, not physical Raspberry Pi hardware. The forwarding step creates
 ephemeral development certificates and starts its own collector without a user
 systemd service.
 
+The `rack-x86-smoke` job runs on `ubuntu-24.04` with OVMF and the musl and
+UEFI targets installed for the repository's pinned Rust toolchain. It runs
+`just smoke-rack-x86-native --full-disk --base-fallback` and retains available
+guest serial logs for seven days on failure.
+
 On 2026-12-03, [cold](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/1)
 and [warm](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/2)
 attempts of commit `e97a361` passed all six smokes. Times below are GitHub step
