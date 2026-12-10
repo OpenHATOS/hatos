@@ -113,6 +113,7 @@ the serial log and three QEMU screenshots in its artifact directory.
 
 The x86 Rust kernel serial exception report includes the current PID and, for a
 page fault, the faulting virtual address alongside the instruction address.
+The x86 UEFI fixture checks that a child can run while its parent sleeps.
 
 | Change | Required evidence to consider |
 | --- | --- |

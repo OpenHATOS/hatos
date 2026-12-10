@@ -179,7 +179,7 @@ extern "C" fn main(
     if !test_unlink() {
         return 17;
     }
-    if !test_sleep() {
+    if !test_sleep() || !test_sleep_schedules_child() {
         return 18;
     }
     if !test_file_write() {
@@ -715,6 +715,37 @@ fn test_sleep() -> bool {
             && nanos(end) >= deadline
             && syscall(230, 0_u64, 0_u64, invalid.as_ptr(), 0_u64) == -1
             && *__errno_location() == 22
+    }
+}
+
+fn test_sleep_schedules_child() -> bool {
+    let mut fds = [-1_i32; 2];
+    let mut time = [0_i64; 2];
+    let delay = [0_i64, 100_000_000];
+    let nanos = |[sec, ns]: [i64; 2]| sec * 1_000_000_000 + ns;
+    // SAFETY: The syscall buffers remain live throughout the operations.
+    unsafe {
+        if syscall(293, fds.as_mut_ptr(), 0_u64) != 0 {
+            return false;
+        }
+        let child = syscall(57);
+        if child == 0 {
+            let ok = syscall(228, 1_u64, time.as_mut_ptr()) == 0
+                && write(fds[1], time.as_ptr().cast(), size_of_val(&time)) == 16;
+            syscall(60, i32::from(!ok));
+            return false;
+        }
+        if child < 0 || close(fds[1]) != 0 || syscall(228, 1_u64, time.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let deadline = nanos(time) + delay[1];
+        let mut status = -1_i32;
+        syscall(35, delay.as_ptr(), 0_u64) == 0
+            && read(fds[0], time.as_mut_ptr().cast(), size_of_val(&time)) == 16
+            && nanos(time) < deadline
+            && syscall(61, child, &raw mut status, 0_u64, 0_u64) == child
+            && status == 0
+            && close(fds[0]) == 0
     }
 }
 

@@ -475,7 +475,7 @@ struct Context {
     sigpipe: [u64; 4],
     signals: UserSignals,
     saved_sigbus: [u64; 4],
-    poll_deadline: Option<i128>,
+    wait_deadline: Option<i128>,
     readiness_restart: bool,
     futex: Option<FutexWait>,
 }
@@ -516,7 +516,7 @@ static mut NEXT_PID: i32 = 2;
 static mut SIGNAL_MASK: u64 = 0;
 static mut SIGPIPE_ACTION: [u64; 4] = [0; 4];
 static mut SIGBUS_ACTION: [u64; 4] = [0; 4];
-static mut POLL_DEADLINE: Option<i128> = None;
+static mut WAIT_DEADLINE: Option<i128> = None;
 static mut READINESS_RESTART: bool = false;
 
 #[derive(Clone, Copy)]
@@ -668,7 +668,7 @@ fn save_context(frame: &SyscallFrame, result: i64) -> Context {
             sigpipe: SIGPIPE_ACTION,
             signals: SIGNALS,
             saved_sigbus: SIGBUS_ACTION,
-            poll_deadline: POLL_DEADLINE,
+            wait_deadline: WAIT_DEADLINE,
             readiness_restart: READINESS_RESTART,
             futex: FUTEX_WAIT,
         }
@@ -685,7 +685,7 @@ fn restore_context(frame: &mut SyscallFrame, context: &Context) -> i64 {
         SIGNAL_MASK = context.signal_mask;
         SIGPIPE_ACTION = context.sigpipe;
         SIGNALS = context.signals;
-        POLL_DEADLINE = context.poll_deadline;
+        WAIT_DEADLINE = context.wait_deadline;
         READINESS_RESTART = context.readiness_restart;
         FUTEX_WAIT = context.futex;
         write_msr(0xc000_0100, context.fs_base);
@@ -914,7 +914,7 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         context.id.parent = ACTIVE.tgid;
         context.clear_child_tid = 0;
         context.futex = None;
-        context.poll_deadline = None;
+        context.wait_deadline = None;
         super::fs::queue_child(pid)?;
         runnable.push_back(Task {
             context,
@@ -958,7 +958,7 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
         context.frame.stack = stack;
         context.fs_base = tls;
         context.clear_child_tid = child_tid;
-        context.poll_deadline = None;
+        context.wait_deadline = None;
         context.futex = None;
         parent_tid.cast::<i32>().write_unaligned(tid);
         runnable.push_back(Task {
@@ -1009,7 +1009,7 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
         };
         SIGNALS.deadline = None;
         NEXT_PID = next;
-        POLL_DEADLINE = None;
+        WAIT_DEADLINE = None;
         CLEAR_CHILD_TID = 0;
         FUTEX_WAIT = None;
     }
@@ -1127,7 +1127,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         FLOATING_POINT_STATE = state;
         CLEAR_CHILD_TID = 0;
         FUTEX_WAIT = None;
-        POLL_DEADLINE = None;
+        WAIT_DEADLINE = None;
         write_msr(0xc000_0100, 0);
     }
     super::fs::finish_exec(executable);
@@ -2191,8 +2191,7 @@ struct PollFd {
 }
 
 fn monotonic_ns() -> Result<i128, i64> {
-    super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC)
-        .map(|[seconds, nanos]| i128::from(seconds) * 1_000_000_000 + i128::from(nanos))
+    super::clock::time_ns(clock_id::CLOCK_MONOTONIC)
 }
 
 #[expect(
@@ -2251,18 +2250,18 @@ fn readiness_wait(
     // SAFETY: Deadline and queue belong to the active syscall dispatcher.
     unsafe {
         if ready != 0 || duration == Some(0) {
-            POLL_DEADLINE = None;
+            WAIT_DEADLINE = None;
             return Ok(Some(ready));
         }
         if alarm_due() || child_signal_due() || pending_control_signal().is_some() {
-            POLL_DEADLINE = None;
+            WAIT_DEADLINE = None;
             return Err(-errno::EINTR);
         }
         if let Some(duration) = duration {
             let now = monotonic_ns()?;
-            let deadline = (*addr_of_mut!(POLL_DEADLINE)).get_or_insert(now + duration);
+            let deadline = (*addr_of_mut!(WAIT_DEADLINE)).get_or_insert(now + duration);
             if now >= *deadline {
-                POLL_DEADLINE = None;
+                WAIT_DEADLINE = None;
                 return Ok(Some(0));
             }
         }
@@ -3318,18 +3317,6 @@ fn clock_gettime(clock: u64, address: u64) -> i64 {
     0
 }
 
-fn clock_sleep(clock: u64, flags: u64, request: u64) -> i64 {
-    if flags & !1 != 0 {
-        return -22;
-    }
-    let Some(input) = user_buffer(request, size_of::<[i64; 2]>(), false) else {
-        return -14;
-    };
-    // SAFETY: The validated user range contains both timespec fields.
-    let request = unsafe { input.cast::<[i64; 2]>().read_unaligned() };
-    super::clock::sleep(clock, flags == 1, request).map_or_else(|error| error, |()| 0)
-}
-
 fn getrandom(address: u64, length: u64, flags: u64) -> i64 {
     const GRND_RANDOM: u64 = 2;
     const GRND_INSECURE: u64 = 4;
@@ -3544,13 +3531,47 @@ fn finish_task(frame: &mut SyscallFrame, wait_status: i32, group_exit: bool, sta
     super::halt()
 }
 
-fn sleep_task(frame: &mut SyscallFrame, clock: u64, flags: u64, request: u64) -> i64 {
-    let result = clock_sleep(clock, flags, request);
-    if result == 0 {
-        schedule(frame, 0)
-    } else {
-        result
+fn sleep_task(
+    frame: &mut SyscallFrame,
+    number: i64,
+    clock: u64,
+    flags: u64,
+    request: u64,
+) -> Result<i64, i64> {
+    if flags & !1 != 0 {
+        return Err(-errno::EINVAL);
     }
+    let absolute = flags == 1;
+    let time_source = if absolute {
+        clock
+    } else {
+        clock_id::CLOCK_MONOTONIC
+    };
+    // SAFETY: The deadline belongs to the active task and survives a syscall restart.
+    let saved = unsafe { WAIT_DEADLINE };
+    let deadline = if let Some(deadline) = saved {
+        deadline
+    } else {
+        let input = user_buffer(request, size_of::<[i64; 2]>(), false).ok_or(-errno::EFAULT)?;
+        // SAFETY: The validated user range contains both timespec fields.
+        let request = unsafe { input.cast::<[i64; 2]>().read_unaligned() };
+        super::clock::sleep_deadline(clock, absolute, request)?
+    };
+    while super::clock::time_ns(time_source)? < deadline {
+        // SAFETY: Only this CPU can alter the active task and scheduler queue.
+        unsafe {
+            if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
+                WAIT_DEADLINE = Some(deadline);
+                READINESS_RESTART = true;
+                frame.instruction -= 2;
+                return Ok(schedule(frame, number));
+            }
+        }
+        core::hint::spin_loop();
+    }
+    // SAFETY: The deadline belongs to the active task.
+    unsafe { WAIT_DEADLINE = None };
+    Ok(schedule(frame, 0))
 }
 
 fn flock(frame: &mut SyscallFrame) -> Result<i64, i64> {
@@ -3727,8 +3748,9 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         228 => clock_gettime(args[0], args[1]),
         24 => schedule(frame, 0),
         204 => sched_getaffinity(args).unwrap_or_else(|error| error),
-        35 => sleep_task(frame, clock_id::CLOCK_MONOTONIC, 0, args[0]),
-        230 => sleep_task(frame, args[0], args[1], args[2]),
+        35 => sleep_task(frame, 35, clock_id::CLOCK_MONOTONIC, 0, args[0])
+            .unwrap_or_else(|error| error),
+        230 => sleep_task(frame, 230, args[0], args[1], args[2]).unwrap_or_else(|error| error),
         257 => openat(args).unwrap_or_else(|error| error),
         16 => ioctl(args[0], args[1], args[2]),
         7 | 271 => poll_task(frame, number).unwrap_or_else(|error| error),
