@@ -30,6 +30,7 @@ struct Client {
     activation_epoch: u64,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
+    shm_format: wl_shm::Format,
     wm: Option<xdg_wm_base::XdgWmBase>,
     surface: Option<wl_surface::WlSurface>,
     configured: bool,
@@ -267,7 +268,23 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for Client {
 }
 wayland_client::delegate_noop!(Client: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(Client: ignore wl_surface::WlSurface);
-wayland_client::delegate_noop!(Client: ignore wl_shm::WlShm);
+impl Dispatch<wl_shm::WlShm, ()> for Client {
+    fn event(
+        state: &mut Self,
+        _: &wl_shm::WlShm,
+        event: wl_shm::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_shm::Event::Format {
+            format: wayland_client::WEnum::Value(wl_shm::Format::Rgb565),
+        } = event
+        {
+            state.shm_format = wl_shm::Format::Rgb565;
+        }
+    }
+}
 wayland_client::delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
 fn wayland_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("Wayland: {error}"))
@@ -299,7 +316,13 @@ fn run_loop(
         {
             let damage = state.shell.frame();
             let render_end_ns = hatos_otel::monotonic_ns();
-            if write_damage(memory, surface, state.shell.pixels(), &damage)? {
+            if write_damage(
+                memory,
+                surface,
+                state.shell.pixels(),
+                &damage,
+                state.shm_format == wl_shm::Format::Rgb565,
+            )? {
                 surface.attach(Some(buffer), 0, 0);
                 surface.commit();
                 state.frame = FrameState::InFlight;
@@ -329,6 +352,7 @@ fn write_damage(
     surface: &wl_surface::WlSurface,
     pixels: &[u16],
     damage: &[hatos_graphics::Rect],
+    rgb565: bool,
 ) -> io::Result<bool> {
     let bytes: &[u8] = bytemuck::cast_slice(pixels);
     let mut damaged = false;
@@ -339,7 +363,28 @@ fn write_damage(
         let height = u32::try_from(rect.height).unwrap_or(u32::MAX);
         if let Some((rect, span)) = damage_span(x, y, width, height) {
             let start = span.start;
-            memory.write_all_at(&bytes[span], start as u64)?;
+            if rgb565 {
+                memory.write_all_at(&bytes[span], start as u64)?;
+            } else {
+                let mut expanded = [0_u32; 1024];
+                for (row, source) in pixels[span.start / 2..span.end / 2]
+                    .as_chunks::<1024>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    for (target, &pixel) in expanded.iter_mut().zip(source) {
+                        let red = u32::from(pixel >> 11);
+                        let green = u32::from(pixel >> 5 & 63);
+                        let blue = u32::from(pixel & 31);
+                        *target = ((red << 3 | red >> 2) << 16)
+                            | ((green << 2 | green >> 4) << 8)
+                            | (blue << 3 | blue >> 2);
+                    }
+                    let offset = start * 2 + row * 4096;
+                    memory.write_all_at(bytemuck::cast_slice(&expanded), offset as u64)?;
+                }
+            }
             surface.damage_buffer(
                 x,
                 y,
@@ -364,6 +409,24 @@ pub fn run(shell: Shell, app_id: &str) -> io::Result<()> {
     run_connected(shell, app_id, &runtime, UnixStream::connect(socket)?)
 }
 
+fn shared_buffer(runtime: &std::path::Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    match nix::sys::memfd::memfd_create(c"hatos-ui", nix::sys::memfd::MFdFlags::MFD_CLOEXEC) {
+        Ok(fd) => return Ok(File::from(fd)),
+        Err(nix::errno::Errno::ENOSYS) => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let path = runtime.join(format!("buffer-{}", std::process::id()));
+    let memory = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    std::fs::remove_file(path)?;
+    Ok(memory)
+}
+
 fn run_connected(
     shell: Shell,
     app_id: &str,
@@ -380,6 +443,7 @@ fn run_connected(
         activation_epoch: 0,
         compositor: None,
         shm: None,
+        shm_format: wl_shm::Format::Xrgb8888,
         wm: None,
         surface: None,
         configured: false,
@@ -392,6 +456,8 @@ fn run_connected(
         app: Box::leak(app_id.to_owned().into_boxed_str()),
         activating: false,
     };
+    queue.roundtrip(&mut state).map_err(wayland_error)?;
+    // The first roundtrip binds wl_shm. The second receives its formats.
     queue.roundtrip(&mut state).map_err(wayland_error)?;
     let compositor = state
         .compositor
@@ -411,16 +477,16 @@ fn run_connected(
     top.set_title(format!("HATOS {app_id}"));
     top.set_app_id(format!("org.hatos.{app_id}"));
     surface.commit();
-    let path = runtime.join(format!("buffer-{}", std::process::id()));
-    let memory = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    std::fs::remove_file(path)?;
-    memory.set_len(1024 * 768 * 2)?;
-    let pool = shm.create_pool(memory.as_fd(), 1024 * 768 * 2, &q, ());
-    let buffer = pool.create_buffer(0, 1024, 768, 2048, wl_shm::Format::Rgb565, &q, ());
+    let memory = shared_buffer(runtime)?;
+    let (stride, format) = if state.shm_format == wl_shm::Format::Rgb565 {
+        (2048, wl_shm::Format::Rgb565)
+    } else {
+        (4096, wl_shm::Format::Xrgb8888)
+    };
+    let size = stride * 768;
+    memory.set_len(u64::try_from(size).expect("positive buffer size"))?;
+    let pool = shm.create_pool(memory.as_fd(), size, &q, ());
+    let buffer = pool.create_buffer(0, 1024, 768, stride, format, &q, ());
     pool.destroy();
     state.surface = Some(surface);
     run_loop(&connection, queue, state, &memory, &buffer)

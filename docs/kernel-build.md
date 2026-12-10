@@ -99,8 +99,12 @@ implementation accepts `epoll_pwait2` timeouts and has no edge-triggered watches
 keeps open files readable after their names are removed. Reads and writes that would block return `EAGAIN`.
 RAM files support create, truncate, append, same-filesystem rename, and
 `lseek` relative to the start, current offset, and end of the file.
-The stock Wayland launcher uses `ftruncate` and `pwrite64` for its unlinked
-pixel buffer. The compositor reads that same file through `pread64`.
+The stock Wayland launcher uses `memfd_create` for its shared pixel buffer on
+kernels that support it. The launcher falls back to an unlinked runtime file
+when the syscall is unavailable. It sizes and writes the buffer with
+`ftruncate` and `pwrite64`. The stock compositor reads it through `pread64`. The client uses RGB565
+when the compositor advertises it and converts damaged rows to XRGB8888
+for compositors that offer only the standard formats.
 Timer waits spin on the calibrated counter in this single-task VM path.
 The x86 devtmpfs exposes `/dev/tty1` and `/dev/console` over COM1, plus
 `/dev/null`. The serial tty accepts text mode and translated keyboard mode.
