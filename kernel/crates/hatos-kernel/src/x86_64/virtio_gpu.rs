@@ -10,9 +10,11 @@ use core::{
     sync::atomic::{AtomicBool, Ordering, fence},
 };
 
-use super::pci::VirtioTransport;
+use super::{
+    pci::VirtioTransport,
+    virtio_mmio::{Available, Descriptor, QUEUE_SIZE, Used},
+};
 
-const QUEUE_SIZE: u16 = 2;
 const GET_DISPLAY_INFO: u32 = 0x0100;
 const OK_DISPLAY_INFO: u32 = 0x1101;
 const OK_NODATA: u32 = 0x1100;
@@ -41,29 +43,6 @@ pub(super) unsafe fn map(root: *mut u64, transport: &VirtioTransport) -> Option<
             device: super::virtio_mmio::map_region(root, transport.device, 2)?,
         })
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Descriptor {
-    address: u64,
-    length: u32,
-    flags: u16,
-    next: u16,
-}
-
-#[repr(C)]
-struct Available {
-    flags: u16,
-    index: u16,
-    entries: [u16; 2],
-}
-
-#[repr(C)]
-struct Used {
-    flags: u16,
-    index: u16,
-    entries: [[u32; 2]; 2],
 }
 
 #[repr(C, align(4096))]
@@ -96,86 +75,24 @@ static mut QUEUE: ControlQueue = ControlQueue {
     response: [0; 102],
 };
 
-fn wait(mut ready: impl FnMut() -> bool) -> bool {
-    let Ok(start) = super::clock::gettime(1) else {
-        return false;
-    };
-    for _ in 0..32_000_000 {
-        if ready() {
-            return true;
-        }
-        if super::clock::gettime(1).is_ok_and(|now| now[0] > start[0] + 1) {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    false
-}
-
 fn configure(registers: &Registers) -> Option<u64> {
-    let base = registers.common;
-    let status = (base + 20) as *mut u8;
-    let get16 = |offset| {
-        // SAFETY: The common capability covers the aligned register.
-        unsafe { read_volatile((base + offset) as *const u16) }
-    };
-    let put16 = |offset, value| {
-        // SAFETY: The common capability covers the aligned writable register.
-        unsafe { write_volatile((base + offset) as *mut u16, value) };
-    };
-    let put32 = |offset, value| {
-        // SAFETY: The common capability covers the aligned writable register.
-        unsafe { write_volatile((base + offset) as *mut u32, value) };
-    };
-    let dma_address = |offset, ptr: u64| {
-        let [low, high] = [ptr & u64::from(u32::MAX), ptr >> 32];
-        put32(offset, u32::try_from(low).unwrap_or(0));
-        put32(offset + 4, u32::try_from(high).unwrap_or(0));
-    };
-    // SAFETY: Register pointers address mapped PCI memory. The queue is
-    // identity-mapped RAM below 4 GiB, reserved exclusively for this device,
-    // and not released while it is available for DMA.
+    let queue = addr_of_mut!(QUEUE);
+    if queue.addr() + size_of::<ControlQueue>() > super::user::USER_BASE {
+        return None;
+    }
+    // SAFETY: The registers are mapped and the static queue is reserved for GPU DMA.
     unsafe {
-        write_volatile(status, 0);
-        if !wait(|| read_volatile(status) == 0) {
-            return None;
-        }
-        write_volatile(status, 3);
-        put32(0, 1);
-        if read_volatile((base + 4) as *const u32) & 1 == 0 {
-            return None;
-        }
-        put32(8, 0);
-        put32(12, 0);
-        put32(8, 1);
-        put32(12, 1);
-        write_volatile(status, 11);
-        if read_volatile(status) & 8 == 0 {
-            return None;
-        }
-        put16(22, 0);
-        if get16(24) < QUEUE_SIZE {
-            return None;
-        }
-        let offset = u32::from(get16(30)).checked_mul(registers.notify_multiplier)?;
-        if !offset.is_multiple_of(2) || offset.checked_add(2)? > registers.notify_length {
-            return None;
-        }
-        let queue = addr_of_mut!(QUEUE);
-        // VirtIO uses 64-bit physical addresses for identity-mapped buffers.
-        if queue.addr() + size_of::<ControlQueue>() > super::user::USER_BASE {
-            return None;
-        }
-        let descriptors = addr_of_mut!((*queue).descriptors);
-        let available = addr_of_mut!((*queue).available);
-        let used = addr_of_mut!((*queue).used);
-        put16(24, QUEUE_SIZE);
-        dma_address(32, descriptors as u64);
-        dma_address(40, available as u64);
-        dma_address(48, used as u64);
-        put16(28, 1);
-        write_volatile(status, 15);
-        Some(registers.notify + u64::from(offset))
+        super::virtio_mmio::configure(
+            registers.common,
+            registers.notify,
+            registers.notify_length,
+            registers.notify_multiplier,
+            [
+                addr_of_mut!((*queue).descriptors) as u64,
+                addr_of_mut!((*queue).available) as u64,
+                addr_of_mut!((*queue).used) as u64,
+            ],
+        )
     }
 }
 
@@ -230,7 +147,8 @@ impl Session {
             write_volatile(addr_of_mut!((*available).index), sequence);
             fence(Ordering::SeqCst);
             write_volatile(self.notify as *mut u16, 0);
-            if !wait(|| read_volatile(addr_of_mut!((*used).index)) == sequence) {
+            if !super::virtio_mmio::wait(|| read_volatile(addr_of_mut!((*used).index)) == sequence)
+            {
                 self.stalled = true;
                 return None;
             }

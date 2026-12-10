@@ -161,7 +161,10 @@ def main():
                             ])
                             pointer_sent = True
                         if ((not virtio_gpu or "VirtIO GPU test scanout presented" in log)
-                                and (not virtio_sound or "VirtIO sound config: jacks=0000000000000000 streams=0000000000000001" in log)
+                                and (not virtio_sound or (
+                                    "VirtIO sound config: jacks=0000000000000000 streams=0000000000000001" in log
+                                    and "VirtIO sound PCM 0: direction=0000000000000000 channels min=0000000000000001 max=0000000000000002" in log
+                                ))
                                 and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):

@@ -73,6 +73,8 @@ mod user;
 mod virtio_gpu;
 #[path = "virtio_mmio.rs"]
 mod virtio_mmio;
+#[path = "virtio_sound.rs"]
+mod virtio_sound;
 
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
@@ -225,17 +227,28 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         let sound_config = sound
             .as_ref()
             .and_then(|(_, transport)| virtio_mmio::map_region(root, transport.device, 3));
+        let sound_control = sound.as_ref().and_then(|(_, transport)| {
+            Some((
+                virtio_mmio::map_region(root, transport.common, 4)?,
+                virtio_mmio::map_region(root, transport.notify, 5)?,
+            ))
+        });
         asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
-        if let Some(((function, _), config)) = sound.as_ref().zip(sound_config) {
+        if let Some(((function, transport), config)) = sound.as_ref().zip(sound_config) {
             function.enable_memory();
             let base = config as *const u32;
             serial("HATOS x86 VirtIO sound config: jacks=");
             serial_hex(u64::from(core::ptr::read_volatile(base)));
             serial(" streams=");
-            serial_hex(u64::from(core::ptr::read_volatile(base.add(1))));
+            let streams = core::ptr::read_volatile(base.add(1));
+            serial_hex(u64::from(streams));
             serial(" channel maps=");
             serial_hex(u64::from(core::ptr::read_volatile(base.add(2))));
             serial("\r\n");
+            if let Some((common, notify)) = sound_control.filter(|_| streams != 0) {
+                function.enable_memory_dma();
+                virtio_sound::report_pcm(transport, common, notify);
+            }
         }
 
         if let Some((device, registers)) = transport.as_ref().zip(probe) {
