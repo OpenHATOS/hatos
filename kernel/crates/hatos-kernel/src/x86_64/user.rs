@@ -426,6 +426,7 @@ struct Identity {
     group: i32,
     session: i32,
     parent_death_signal: u8,
+    no_new_privileges: bool,
     pending_control: u64,
     control_senders: [(i32, u32); CONTROL_SIGNALS.len()],
     nofile: [u64; 2],
@@ -574,6 +575,7 @@ static mut ACTIVE: Identity = Identity {
     group: 1,
     session: 1,
     parent_death_signal: 0,
+    no_new_privileges: false,
     pending_control: 0,
     control_senders: [(0, 0); CONTROL_SIGNALS.len()],
     nofile: [super::fs::FD_LIMIT; 2],
@@ -3157,7 +3159,7 @@ fn credentials_query(number: u64, [first, second, third, ..]: [u64; 6]) -> Resul
     Ok(0)
 }
 
-fn parent_death_prctl([option, value, ..]: [u64; 6]) -> Result<i64, i64> {
+fn process_prctl([option, value, third, fourth, fifth, _]: [u64; 6]) -> Result<i64, i64> {
     match option {
         1 => {
             let signal = pid_arg(value);
@@ -3178,6 +3180,19 @@ fn parent_death_prctl([option, value, ..]: [u64; 6]) -> Result<i64, i64> {
                     .cast::<i32>()
                     .write_unaligned(i32::from(ACTIVE.parent_death_signal));
             };
+        }
+        38 | 39 => {
+            if third != 0 || fourth != 0 || fifth != 0 || value != u64::from(option == 38) {
+                return Err(-errno::EINVAL);
+            }
+            // SAFETY: This flag belongs to the current task and can only be set.
+            unsafe {
+                if option == 38 {
+                    ACTIVE.no_new_privileges = true;
+                } else {
+                    return Ok(i64::from(ACTIVE.no_new_privileges));
+                }
+            }
         }
         _ => return Err(-errno::ENOSYS),
     }
@@ -4479,7 +4494,7 @@ fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
         // Resident RAM backing and the absence of swap keep all user pages locked.
         200 => kill_task(current_pid(), Some(pid_arg(args[0])), pid_arg(args[1])),
         234 => kill_task(pid_arg(args[0]), Some(pid_arg(args[1])), pid_arg(args[2])),
-        157 => parent_death_prctl(args),
+        157 => process_prctl(args),
         97 | 160 | 302 => fd_resource_limit(number, args),
         151 if args[0] & 3 != 0 && args[0] & !7 == 0 => Ok(0),
         151 => Err(-errno::EINVAL),

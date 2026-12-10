@@ -98,7 +98,10 @@ extern "C" fn main(
         return unsafe {
             let mode = core::ffi::CStr::from_ptr(*argv.add(1));
             if mode == c"auxv-regular" || mode == c"auxv-secure" {
-                return i32::from(!verify_exec_auxv(mode == c"auxv-secure"));
+                return i32::from(
+                    !verify_exec_auxv(mode == c"auxv-secure")
+                        || syscall(157, 39_i32, 0_u64, 0_u64, 0_u64, 0_u64) != 1,
+                );
             }
             if getpid() > 1
                 && EXEC_BSS.load(Ordering::Relaxed) == 0
@@ -1252,7 +1255,11 @@ fn test_exec_auxv(secure: bool) -> bool {
     unsafe {
         let pid = syscall(57);
         if pid == 0 {
-            if syscall(119, real, 1001_u32, 1001_u32) == 0
+            if syscall(157, 39_i32, 0_u64, 0_u64, 0_u64, 0_u64) == 0
+                && syscall(157, 38_i32, 1_u64, 0_u64, 0_u64, 0_u64) == 0
+                && syscall(157, 38_i32, 0_u64, 0_u64, 0_u64, 0_u64) == -1
+                && *__errno_location() == 22
+                && syscall(119, real, 1001_u32, 1001_u32) == 0
                 && syscall(117, real, 1001_u32, 1001_u32) == 0
             {
                 syscall(59, args[0], args.as_ptr(), env.as_ptr());

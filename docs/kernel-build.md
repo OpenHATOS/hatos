@@ -321,7 +321,8 @@ The x86 Rust kernel supports `signalfd` and `signalfd4` for the control, alarm,
 and child-exit signals provided by the kernel. The regular
 `just smoke-x86-rust-uefi` test checks signal records, descriptor flags, mask
 updates, and edge-triggered epoll readiness for a blocked control signal.
-The smoke test also checks `getsid` before and after creating a session.
+The smoke test also checks `getsid` before and after creating a session and
+verifies that the `no_new_privs` process flag is retained across exec.
 Screen locking still requires session registration and PAM verification.
 
 The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
