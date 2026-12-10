@@ -3627,6 +3627,22 @@ fn clock_gettime(clock: u64, address: u64) -> i64 {
     0
 }
 
+fn read_clock(frame: &mut SyscallFrame) -> i64 {
+    const READS_PER_YIELD: u32 = 64;
+    static READ_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+    let result = clock_gettime(frame.args[0], frame.args[1]);
+    // Clock polling loops must let peers run, even when they never block.
+    if READ_COUNT
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1)
+        .is_multiple_of(READS_PER_YIELD)
+    {
+        return schedule(frame, result);
+    }
+    result
+}
+
 fn getrandom(address: u64, length: u64, flags: u64) -> i64 {
     const GRND_RANDOM: u64 = 2;
     const GRND_INSECURE: u64 = 4;
@@ -4171,7 +4187,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         165 => mount(&args),
         258 => mkdir(dirfd(args[0]), args[1], args[2]),
         217 => getdents64(args[0], args[1], args[2]),
-        228 => clock_gettime(args[0], args[1]),
+        228 => read_clock(frame),
         24 => schedule(frame, 0),
         204 => sched_getaffinity(args).unwrap_or_else(|error| error),
         35 => sleep_task(frame, 35, clock_id::CLOCK_MONOTONIC, 0, args[0])

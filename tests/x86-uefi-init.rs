@@ -277,6 +277,9 @@ extern "C" fn main(
         || !test_futex_requeue(132) || !test_spawn_with_threads() {
         return 30;
     }
+    if !test_clock_polling_yields() {
+        return 57;
+    }
     if !test_private_file_mapping() {
         return 47;
     }
@@ -2194,6 +2197,27 @@ fn test_thread_credentials() -> bool {
         let joined = pthread_join(thread, ptr::null_mut()) == 0;
         let restored = setegid(0) == 0;
         changed && joined && restored && group.load(Ordering::Acquire) == 1001
+    }
+}
+
+extern "C" fn mark_scheduled(argument: *mut u8) -> *mut u8 {
+    // SAFETY: The caller keeps the atomic flag alive through the join.
+    unsafe { &*argument.cast::<AtomicI32>() }.store(1, Ordering::Release);
+    ptr::null_mut()
+}
+
+fn test_clock_polling_yields() -> bool {
+    let mut ran = AtomicI32::new(0);
+    let mut thread = 0_usize;
+    let mut time = [0_i64; 2];
+    // SAFETY: The flag and timespec remain live for the child and clock calls.
+    unsafe {
+        if pthread_create(&raw mut thread, ptr::null(), mark_scheduled, (&raw mut ran).cast()) != 0 {
+            return false;
+        }
+        let clocks_ok = (0..128).all(|_| syscall(228, 1_u64, &raw mut time) == 0);
+        let ran_during_poll = ran.load(Ordering::Acquire) == 1;
+        pthread_join(thread, ptr::null_mut()) == 0 && clocks_ok && ran_during_poll
     }
 }
 

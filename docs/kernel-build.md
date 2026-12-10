@@ -454,6 +454,8 @@ the compositor through their Wayland listeners. Priority-inheritance futex locki
 operation so musl callers can fall back to ordinary mutexes. The x86 kernel
 supports `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` within a process. The UEFI
 smoke test verifies that a waiter moves to the destination futex and wakes there.
+Repeated `clock_gettime` calls yield periodically so another guest task can run.
+The same smoke test verifies this with a sibling thread.
 The kernel
 accepts the `MAP_NORESERVE` hint. The desktop profile reserves a 128 MiB
 virtual window for shared mappings, including audio and graphics buffers. XWayland is
