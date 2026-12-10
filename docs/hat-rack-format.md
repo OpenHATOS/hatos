@@ -453,7 +453,8 @@ again. It checks that the older base runs the retained compatible release
 without rewriting the active generation or user data. The newer base then
 runs the newer release again. This fixture switches the base API by
 booting separate EFI images. Signed base-update rollback on x86-64 is
-still a separate acceptance check.
+still a separate acceptance check. The QEMU smoke workflow runs the
+native CLI recipe with both `--full-disk` and `--base-fallback`.
 Run `just smoke-rack-x86 --accel tcg` for the Linux fallback's graphical
 launcher and data schema rollback smoke.
 

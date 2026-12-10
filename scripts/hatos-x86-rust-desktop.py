@@ -22,6 +22,15 @@ def qemu_path(path):
     return str(path).replace(",", ",,")
 
 
+def firmware_images():
+    for suffix in ("", "_4M"):
+        code = OVMF / f"OVMF_CODE{suffix}.fd"
+        variables = OVMF / f"OVMF_VARS{suffix}.fd"
+        if code.is_file() and variables.is_file():
+            return code, variables
+    raise FileNotFoundError(f"no matching OVMF code and variables images in {OVMF}")
+
+
 def boot(directory, scratch, graphical, *, kernel=None, cosmic=False, data_disk=None, desktop_memory=False):
     if kernel is None:
         kernel = BUILD / "boot.efi"
@@ -37,8 +46,9 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False, data_disk=
     subprocess.run(["mkfs.fat", "-F", "32", esp], check=True)
     subprocess.run(["mmd", "-i", esp, "::/EFI", "::/EFI/BOOT"], check=True)
     subprocess.run(["mcopy", "-i", esp, kernel, "::/EFI/BOOT/BOOTX64.EFI"], check=True)
+    code, template = firmware_images()
     variables = scratch / "vars.fd"
-    shutil.copyfile(OVMF / "OVMF_VARS.fd", variables)
+    shutil.copyfile(template, variables)
     storage = []
     if data_disk is not None:
         storage.extend((
@@ -53,7 +63,7 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False, data_disk=
         "-monitor", "none", "-nic", "none", "-no-reboot",
         "-serial", f"file:{directory / 'serial.log'}",
         "-qmp", f"unix:{qemu_path(scratch / 'qmp')},server=on,wait=off",
-        "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(OVMF / 'OVMF_CODE.fd')}",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(code)}",
         "-drive", f"if=pflash,format=raw,file={qemu_path(variables)}",
         "-drive", f"if=none,id=efi,format=raw,file={qemu_path(esp)}",
         "-device", "ide-hd,drive=efi,bootindex=0",
