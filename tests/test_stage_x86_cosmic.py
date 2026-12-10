@@ -39,6 +39,8 @@ class CosmicManifestTests(unittest.TestCase):
             (alpine / "usr/bin/cosmic-panel-button").symlink_to("/usr/bin/cosmic-applets")
             files = {
                 "usr/share/cosmic/theme/v1/name": "example",
+                "usr/share/X11/locale/compose.dir": "en_US.UTF-8/Compose C.UTF-8\n",
+                "usr/share/X11/locale/en_US.UTF-8/Compose": "# fixture compose rules\n",
                 "usr/share/icons/example/index.theme": "[Icon Theme]\n",
                 "usr/share/applications/com.system76.CosmicSettings.desktop":
                     "[Desktop Entry]\nExec=cosmic-settings display\n",
@@ -68,6 +70,8 @@ class CosmicManifestTests(unittest.TestCase):
                     }
                     self.assertIn("/usr/share/cosmic/theme/v1/name", entries)
                     self.assertIn("/usr/share/icons/example/index.theme", entries)
+                    self.assertIn("/usr/share/X11/locale/compose.dir", entries)
+                    self.assertIn("/usr/share/X11/locale/en_US.UTF-8/Compose", entries)
                     self.assertIn("/usr/bin/pop-launcher", entries)
                     self.assertIn("/usr/lib/pop-launcher/plugins/desktop_entries/plugin.ron", entries)
                     self.assertIn("/usr/bin/cosmic-panel-button", entries)

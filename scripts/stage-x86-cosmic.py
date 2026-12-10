@@ -67,7 +67,7 @@ def main():
             file(path, payload_file(alpine / relative), mode)
 
     for tree in (
-        "/usr/share/X11/xkb", "/usr/share/xkeyboard-config-2",
+        "/usr/share/X11/xkb", "/usr/share/X11/locale", "/usr/share/xkeyboard-config-2",
         "/usr/share/fonts", "/etc/fonts", "/usr/share/libinput",
         "/usr/share/cosmic", "/usr/share/icons", "/usr/lib/pop-launcher",
     ):
