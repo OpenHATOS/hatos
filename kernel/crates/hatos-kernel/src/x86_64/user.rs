@@ -616,6 +616,12 @@ fn exchange_image(image: &mut Image) {
     refresh_user_pages();
 }
 
+pub(super) fn refresh_shared_pages() {
+    // SAFETY: ftruncate runs exclusively on the CPU that owns these mappings.
+    let mappings = unsafe { &*addr_of_mut!(SHARED_MAPPINGS) };
+    update_shared_pages(mappings, true);
+}
+
 fn update_shared_pages(mappings: &SharedMappings, install: bool) {
     for (&offset, mapping) in mappings {
         super::gop::set_mapping(offset, mapping.length, install.then_some(mapping));

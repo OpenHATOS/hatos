@@ -2583,7 +2583,7 @@ pub(super) fn pwrite(fd: u64, input: &[u8], offset: usize) -> i64 {
 pub(super) fn ftruncate(fd: u64, length: usize) -> i64 {
     with_root(|ns| {
         if let File::Memfd(file) = ns.file_mut(fd)? {
-            return file.resize(length);
+            return file.resize(length, true);
         }
         let File::Regular {
             filesystem,
@@ -2601,8 +2601,17 @@ pub(super) fn ftruncate(fd: u64, length: usize) -> i64 {
             .get_mut(&filesystem)
             .ok_or(-errno::ENOENT)?
             .truncate(inode, length)
+            .map(|()| false)
     })
-    .map_or_else(|error| error, |()| 0)
+    .map_or_else(
+        |error| error,
+        |refresh| {
+            if refresh {
+                super::user::refresh_shared_pages();
+            }
+            0
+        },
+    )
 }
 
 pub(super) fn getdents64(fd: u64, output: &mut [u8]) -> i64 {

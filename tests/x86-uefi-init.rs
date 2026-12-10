@@ -1925,7 +1925,38 @@ fn test_memfd() -> bool {
             && syscall(72, fd, 1034_u64) == 1
             && syscall(3, fd) == 0
             && test_memfd_seals()
+            && test_memfd_growth()
             && (!cfg!(hatos_desktop_memory) || test_desktop_shared_aperture())
+    }
+}
+
+fn test_memfd_growth() -> bool {
+    const PAGE: usize = 4096;
+    // SAFETY: Both mappings are checked before use, and each access stays
+    // within the corresponding mapping.
+    unsafe {
+        let fd = syscall(319, c"growing-wayland-pool".as_ptr(), 0_u64);
+        if fd < 0 || syscall(77, fd, PAGE) != 0 {
+            return false;
+        }
+        let original = mmap(ptr::null_mut(), PAGE, 3, 1, fd as i32, 0);
+        if original.addr() == usize::MAX {
+            return false;
+        }
+        original.write_volatile(41);
+        if syscall(77, fd, 2 * PAGE) != 0 || original.read_volatile() != 41 {
+            return false;
+        }
+        let grown = mmap(ptr::null_mut(), 2 * PAGE, 3, 1, fd as i32, 0);
+        if grown.addr() == usize::MAX || grown.read_volatile() != 41 {
+            return false;
+        }
+        grown.write_volatile(42);
+        original.read_volatile() == 42
+            && grown.add(PAGE).read_volatile() == 0
+            && syscall(11, original, PAGE) == 0
+            && syscall(11, grown, 2 * PAGE) == 0
+            && syscall(3, fd) == 0
     }
 }
 

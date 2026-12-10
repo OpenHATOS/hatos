@@ -266,7 +266,8 @@ presents a guest-written framebuffer using legacy modesetting. The card
 reports dumb-buffer support and one primary plane with XRGB8888 and ARGB8888 support. Backing buffers
 can include padded rows and be shared through PRIME DMA-BUF descriptors.
 A process can map multiple graphics buffers at once. Anonymous memfd files
-support shared mappings and seals for Wayland clients. Thread-heavy
+support shared mappings, growth through `ftruncate` while mapped, and seals
+for Wayland clients. Thread-heavy
 processes can start child processes while scheduler capacity remains. The
 x86 RAM filesystem supports file sync and directory-relative rename for
 application save paths.
