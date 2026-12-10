@@ -410,7 +410,7 @@ pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, flags: u64, addr_va: u64, addr
     if let Err(err) = uaccess::copy_from_user(&mut kbuf, buf_va) {
         return err;
     }
-    let dontwait = (flags & 0x40) != 0;
+    let dontwait = (flags & sock::MSG_DONTWAIT) != 0;
 
     match sock {
         AnySocket::Unix(u) => {
@@ -424,7 +424,8 @@ pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, flags: u64, addr_va: u64, addr
             };
             loop {
                 sched::check_pending_signals();
-                match u.lock().send(&kbuf, dest.as_deref()) {
+                let result = u.lock().send(&kbuf, dest.as_deref());
+                match file.record_write_result(kbuf.len(), result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         sched::sleep_ns(2_000_000);
@@ -448,7 +449,16 @@ pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, flags: u64, addr_va: u64, addr
                 .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
             loop {
                 sched::check_pending_signals();
-                match inet.lock().try_send(&kbuf, dest) {
+                let (result, more) = {
+                    let mut s = inet.lock();
+                    let r = s.try_send(&kbuf, dest);
+                    let more = r.is_ok() && (s.poll_events(poll::POLLOUT) & poll::POLLOUT) != 0;
+                    (r, more)
+                };
+                if more {
+                    file.bump_io_seq();
+                }
+                match file.record_write_result(kbuf.len(), result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         if let Some(end) = deadline
@@ -637,6 +647,31 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
     let dontwait = (flags & sock::MSG_DONTWAIT) != 0;
     match sock {
         AnySocket::Unix(u) => {
+            if !passed_fds.is_empty() {
+                let self_conn = match &u.lock().role {
+                    crate::ipc::UnixRole::StreamConn { conn, .. } => Some(conn.clone()),
+                    _ => None,
+                };
+                for f in &passed_fds {
+                    let other_sock = match &*f.object.lock() {
+                        FileObject::UnixSocket(other) => Some(other.clone()),
+                        _ => None,
+                    };
+                    if let Some(other) = other_sock {
+                        if Arc::ptr_eq(&u, &other) {
+                            return -errno::ELOOP;
+                        }
+                        if let Some(ref sc) = self_conn
+                            && let crate::ipc::UnixRole::StreamConn {
+                                conn: other_conn, ..
+                            } = &other.lock().role
+                            && Arc::ptr_eq(sc, other_conn)
+                        {
+                            return -errno::ELOOP;
+                        }
+                    }
+                }
+            }
             let dest = if msg.msg_name != 0 && msg.msg_namelen > 0 {
                 match read_sockaddr_un(msg.msg_name, u64::from(msg.msg_namelen)) {
                     Ok(p) => Some(p),
@@ -647,7 +682,8 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
             };
             loop {
                 sched::check_pending_signals();
-                match u.lock().send_with_fds(&kbuf, dest.as_deref(), &passed_fds) {
+                let result = u.lock().send_with_fds(&kbuf, dest.as_deref(), &passed_fds);
+                match file.record_write_result(kbuf.len(), result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         if sched::has_deliverable_signal() {
@@ -674,7 +710,16 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                 .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
             loop {
                 sched::check_pending_signals();
-                match inet.lock().try_send(&kbuf, dest) {
+                let (result, more) = {
+                    let mut s = inet.lock();
+                    let r = s.try_send(&kbuf, dest);
+                    let more = r.is_ok() && (s.poll_events(poll::POLLOUT) & poll::POLLOUT) != 0;
+                    (r, more)
+                };
+                if more {
+                    file.bump_io_seq();
+                }
+                match file.record_write_result(kbuf.len(), result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         if let Some(end) = deadline
@@ -824,45 +869,73 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
         msg.msg_namelen = 16;
     }
 
-    if !rx_fds.is_empty() && msg.msg_control != 0 {
+    if rx_fds.is_empty() {
+        msg.msg_controllen = 0;
+        msg.msg_flags = 0;
+        if let Err(err) = uaccess::write_pod(msg_va, &msg) {
+            return err;
+        }
+    } else {
+        let total_rx_fds = rx_fds.len();
+        let max_fds_in_buf = if msg.msg_control == 0 || msg.msg_controllen < 16 {
+            0
+        } else {
+            usize::try_from((msg.msg_controllen - 16) / 4).unwrap_or(0)
+        };
         let Some(fds) = sched::current_fds() else {
             return -errno::EBADF;
         };
-        let installed: Vec<i32> = {
+        let nofile = sched::current_rlimit(rlimit::RLIMIT_NOFILE).rlim_cur;
+        let mut installed = Vec::new();
+        {
             let mut table = fds.lock();
-            rx_fds
-                .into_iter()
-                .map(|f| table.insert_from(0, f, cmsg_cloexec))
-                .collect()
-        };
-        let payload_len = 16 + installed.len() * 4;
-        let space = payload_len.next_multiple_of(8);
-        let mut ctrl = vec![0u8; space];
-        let hdr = CMsgHdr {
-            cmsg_len: payload_len as u64,
-            cmsg_level: 1, // SOL_SOCKET
-            cmsg_type: sock::SCM_RIGHTS,
-        };
-        ctrl[0..8].copy_from_slice(&hdr.cmsg_len.to_le_bytes());
-        ctrl[8..12].copy_from_slice(&hdr.cmsg_level.to_le_bytes());
-        ctrl[12..16].copy_from_slice(&hdr.cmsg_type.to_le_bytes());
-        for (idx, fd_num) in installed.iter().enumerate() {
-            let pos = 16 + idx * 4;
-            ctrl[pos..pos + 4].copy_from_slice(&fd_num.to_le_bytes());
+            for f in rx_fds.into_iter().take(max_fds_in_buf) {
+                if let Some(fd_num) = table.try_insert_from(0, nofile, f, cmsg_cloexec) {
+                    installed.push(fd_num);
+                } else {
+                    break;
+                }
+            }
         }
-        let write_len = ctrl
-            .len()
-            .min(usize::try_from(msg.msg_controllen).unwrap_or(0));
-        if let Err(err) = uaccess::copy_to_user(msg.msg_control, &ctrl[..write_len]) {
+        let ctrunc = installed.len() < total_rx_fds;
+        if installed.is_empty() {
+            msg.msg_controllen = 0;
+        } else {
+            let payload_len = 16 + installed.len() * 4;
+            let space = payload_len.next_multiple_of(8);
+            let mut ctrl = vec![0u8; space];
+            let hdr = CMsgHdr {
+                cmsg_len: payload_len as u64,
+                cmsg_level: 1, // SOL_SOCKET
+                cmsg_type: sock::SCM_RIGHTS,
+            };
+            ctrl[0..8].copy_from_slice(&hdr.cmsg_len.to_le_bytes());
+            ctrl[8..12].copy_from_slice(&hdr.cmsg_level.to_le_bytes());
+            ctrl[12..16].copy_from_slice(&hdr.cmsg_type.to_le_bytes());
+            for (idx, fd_num) in installed.iter().enumerate() {
+                let pos = 16 + idx * 4;
+                ctrl[pos..pos + 4].copy_from_slice(&fd_num.to_le_bytes());
+            }
+            let write_len = ctrl
+                .len()
+                .min(usize::try_from(msg.msg_controllen).unwrap_or(0));
+            if let Err(err) = uaccess::copy_to_user(msg.msg_control, &ctrl[..write_len]) {
+                let mut table = fds.lock();
+                for fd_num in installed {
+                    let _ = table.close(fd_num);
+                }
+                return err;
+            }
+            msg.msg_controllen = write_len as u64;
+        }
+        msg.msg_flags = if ctrunc { sock::MSG_CTRUNC } else { 0 };
+        if let Err(err) = uaccess::write_pod(msg_va, &msg) {
+            let mut table = fds.lock();
+            for fd_num in installed {
+                let _ = table.close(fd_num);
+            }
             return err;
         }
-        msg.msg_controllen = write_len as u64;
-    } else {
-        msg.msg_controllen = 0;
-    }
-    msg.msg_flags = 0;
-    if let Err(err) = uaccess::write_pod(msg_va, &msg) {
-        return err;
     }
     i64::try_from(n).unwrap_or(i64::MAX)
 }

@@ -980,20 +980,35 @@ impl<D: BlockDevice> Fat32Fs<D> {
     /// Rename or move an entry within `/data` (overwriting an existing target file if present).
     ///
     /// # Errors
-    /// Returns `-ENOENT`, `-EISDIR`, `-ENOTDIR`, `-ENOSPC`, or `-EIO`.
+    /// Returns `-ENOENT`, `-EINVAL`, `-EISDIR`, `-ENOTDIR`, `-ENOSPC`, or `-EIO`.
     pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i64> {
         if old_path.eq_ignore_ascii_case(new_path) {
             return Ok(());
         }
         let (_, old_rec) = self.resolve_record(old_path)?.ok_or(-errno::EBUSY)?;
-        let (dst_parent, dst_leaf) = self.resolve_parent(new_path)?;
+        let dst_comps = split_components(new_path);
+        let (&dst_leaf, dst_parent_comps) = dst_comps.split_last().ok_or(-errno::EINVAL)?;
+        if dst_leaf == "." || dst_leaf == ".." || dst_leaf.is_empty() {
+            return Err(-errno::EINVAL);
+        }
+        let (dst_parent, dst_ancestors) = self.resolve_dir_with_ancestors(dst_parent_comps)?;
+        let moving_dir = (old_rec.attr & ATTR_DIRECTORY) != 0;
+        if moving_dir
+            && old_rec.first_cluster >= 2
+            && dst_ancestors.contains(&old_rec.first_cluster)
+        {
+            return Err(-errno::EINVAL);
+        }
+        let mut old_dst_chain = None;
         if let Some(existing) = self.find_in_dir(dst_parent, dst_leaf)? {
             if (existing.attr & ATTR_DIRECTORY) != 0 {
                 return Err(-errno::EISDIR);
             }
-            let chain = self.cluster_chain(existing.first_cluster)?;
+            if moving_dir {
+                return Err(-errno::ENOTDIR);
+            }
+            old_dst_chain = Some(self.cluster_chain(existing.first_cluster)?);
             self.mark_record_deleted(&existing)?;
-            self.free_validated_chain(chain)?;
         }
         self.insert_dir_entry(
             dst_parent,
@@ -1002,8 +1017,16 @@ impl<D: BlockDevice> Fat32Fs<D> {
             old_rec.first_cluster,
             old_rec.size,
         )?;
-        self.mark_record_deleted(&old_rec)?;
-        if (old_rec.attr & ATTR_DIRECTORY) != 0 && old_rec.first_cluster >= 2 {
+        if let Err(err) = self.mark_record_deleted(&old_rec) {
+            if let Ok(Some(inserted)) = self.find_in_dir(dst_parent, dst_leaf) {
+                let _ = self.mark_record_deleted(&inserted);
+            }
+            return Err(err);
+        }
+        if let Some(chain) = old_dst_chain {
+            self.free_validated_chain(chain)?;
+        }
+        if moving_dir && old_rec.first_cluster >= 2 {
             // Update `..` pointer inside moved directory.
             let cbytes = self.cluster_bytes();
             let mut buf = vec![0u8; cbytes];
@@ -1674,5 +1697,25 @@ mod tests {
         assert_eq!(fs.rename("/src", "/dst"), Err(-errno::EIO));
         assert!(fs.stat("/src").is_ok());
         assert!(fs.stat("/dst").is_ok());
+    }
+
+    #[test]
+    fn rename_rejects_cycles_and_type_mismatches_without_losing_data() {
+        let mut fs = Fat32Fs::mount(RamDisk::formatted_mbr_fat32(2)).unwrap();
+        fs.mkdir("/parent").unwrap();
+        fs.mkdir("/parent/child").unwrap();
+        fs.create_file("/file", false).unwrap();
+        fs.write_file("/file", 0, b"keep").unwrap();
+
+        assert_eq!(
+            fs.rename("/parent", "/parent/child/moved"),
+            Err(-errno::EINVAL)
+        );
+        assert!(fs.stat("/parent/child").is_ok());
+
+        assert_eq!(fs.rename("/parent", "/file"), Err(-errno::ENOTDIR));
+        let mut buf = [0u8; 4];
+        assert_eq!(fs.read_file("/file", 0, &mut buf), Ok(4));
+        assert_eq!(&buf, b"keep");
     }
 }

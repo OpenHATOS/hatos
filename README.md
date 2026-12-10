@@ -162,8 +162,78 @@ on AArch64 and x86-64.
 
 `just smoke-x86-rust-uefi` boots the experimental x86-64 Rust kernel in a
 single-vCPU OVMF VM and runs a static musl fixture as PID 1. The fixture
-checks console output and anonymous memory mapping. See the
-[x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel).
+checks serial console and null-device I/O, anonymous memory mapping, heap growth, vectored reads and writes, descriptor polling and epoll, CPU random bytes, signal masks, the initial RAM-backed mounts,
+file metadata and permissions, repeated edge-triggered epoll wakeups on an
+unread event counter, a Unix98 pseudo-terminal round trip, and a
+pathname Unix datagram exchange. It also covers Unix stream pairs and pathname listeners with peer credentials and file-descriptor passing, anonymous
+pipes, descriptor duplication and redirection, working directories, directory reads, RAM file writes, resizing, positioned reads and writes, rename and unlink, clock queries and
+timer waits, and the no-child wait result. A successful child exec releases its vfork parent and schedules the child cooperatively. Child exec can load a musl interpreter and map shared libraries. Services can spawn and reap their own children. The x86 scheduler supports
+32 child-process slots and a 64-task runnable limit, subject to available memory. See the
+[x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel). The x86 initramfs can
+select a boot target through `/etc/hatos/x86-cmdline`. The VM reserves a 64 MiB private window per process. The kernel logs supported
+OVMF framebuffer modes during boot and exposes a supported mode as `/dev/fb0`.
+The QEMU PS/2 keyboard and relative mouse are available through evdev. An opt-in
+[x86 desktop memory profile](docs/kernel-build.md#x86-desktop-memory-profile)
+provides larger private process windows for experimental sessions and supports
+VirtIO GPU buffers above 4 GiB. The x86 kernel initializes private pages as it
+maps them into each process.
+`just run-x86-rust-desktop` opens the stock desktop.
+`just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
+The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
+uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
+payload, including Compose tables for the en_US.UTF-8 greeter and session.
+The image bundles COSMIC Files, Terminal, Text Editor, and Player, with the
+shared MIME database, COSMIC desktop associations, and Alpine Git for
+Text Editor’s local project tools. The guest includes `notify-send` for
+checking notifications from a COSMIC session. The image uses a HATOS
+adaptation of System76 COSMIC Notifications Epoch 1.0.15 for the
+notification center on the VM.
+The [optional HATOS COSMIC Store probe](docs/kernel-build.md#cosmic-login-and-editor-vm)
+is based on System76 COSMIC Store and uses signed offline Hat Rack catalogs.
+Native x86 userspace supports alternate signal stacks and can use
+`mkdir -p` through existing system directories. The kernel exposes pending
+control, alarm, and child-exit signals through `signalfd` and `signalfd4`.
+Native x86 userspace can query process session IDs with `getsid` and set the
+`no_new_privs` process flag. The kernel supports set-group-ID execution for
+root-owned, protected programs on the boot RAM filesystem. The COSMIC image
+uses a root-owned session service for screen locking and Alpine PAM for
+unlocking. The standard GTK image passed Super+Escape, password unlock,
+logout, seat release, and a second login. The power-menu lock was verified in
+the native diagnostic guest. Failed graphical startup opens a serial
+recovery shell. See [#351](https://github.com/OpenHATOS/hatos/issues/351).
+Set `HATOS_X86_RUST_DATA=1` when building the COSMIC image and launch with
+`--data-disk` to persist home and Hat Rack data on an ext4 VM disk. Use
+`rack launch <id>` to start an installed Hat Rack Wayland app from that session.
+HATOS UI uses anonymous memory files for Wayland buffers where supported and
+falls back to files in the runtime directory on older kernels. Its Wayland
+client supports the standard XRGB8888 format and can redraw while the
+compositor holds the previous frame. The Player
+payload includes GStreamer subtitle rendering, deinterlacing, and audio effects
+and runs Player
+with Mesa software OpenGL. Its desktop entry runs the setup script through
+`/bin/sh`. The x86 kernel detects the QEMU VirtIO sound
+transport and verifies that QEMU can prepare and release a stereo PCM stream
+during boot. The opt-in sound smoke test sends a test tone and checks QEMU’s
+WAV recording. The COSMIC payload includes a GStreamer sink that sends Player
+audio to `/dev/hatos-pcm` when QEMU audio is enabled. Playback qualification is tracked in [#376](https://github.com/OpenHATOS/hatos/issues/376). Interactive
+shells can seek in x86 RAM files such as their command history. PTY seeks return
+`ESPIPE`. The x86 PTY sends Ctrl+C to the foreground process group when
+terminal signal processing is enabled, including when the foreground command
+is sleeping. The image uses a solid background when the upstream wallpaper is missing.
+The COSMIC VM reserves 48 GiB of guest RAM and allows 512 descriptors per
+process to accommodate the panel applets.
+Build with
+`HATOS_COSMIC_EDITOR_PROOF=1` to verify graphical login
+and a byte-for-byte save in COSMIC Text Editor. The x86 kernel supports passing
+Unix listeners, connected streams, and pipe descriptors for COSMIC panel applets. Empty, zero-timeout
+polls let other runnable tasks make progress. The image includes the D-Bus
+activation file for the COSMIC system tray watcher. The x86 kernel supports
+futex requeue operations used by musl condition variables and lets other
+tasks run during repeated clock reads. The ELF startup stack carries the
+process credentials that musl uses to determine secure-execution mode. The x86
+Unix socket send path validates the sender credentials used by GDBus. The COSMIC
+VM mounts procfs so same-user services can open a live process’s root directory.
+The image includes the COSMIC desktop portal for native app file dialogs.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The justfile sets `RUSTC_WRAPPER` to `sccache` when it is on `PATH` (install it with `cargo binstall sccache`); an existing `RUSTC_WRAPPER` takes precedence, and `RUSTC_WRAPPER= just ...` turns it off. The wrapper applies to `just` recipes and the scripts they call, not to bare `cargo` commands. CI caches both Cargo workspaces (`.` and `kernel/`) with `Swatinem/rust-cache`. The dev profile uses `debug = "line-tables-only"` (backtraces keep file and line, but debuggers lose variable info), and the userspace workspace also uses `split-debuginfo = "unpacked"`. Release profiles are unchanged. Not done: a faster cross linker for `aarch64-unknown-linux-musl` (needs `lld` or `mold` installed) and a reduced-optimization local release profile.
@@ -190,6 +260,67 @@ decision logic, wrapper errors, and in-memory Console and Files behavior.
 
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
+
+The x86 VM provides one virtual terminal. Login services can query VT 1
+and request automatic activation through `/dev/tty0` or `/dev/tty1`.
+A session leader can claim the console with `TIOCSCTTY`. The kernel
+releases the claim when that leader exits. A worker can request
+a parent-death SIGTERM or SIGKILL. The kernel delivers the signal at
+a syscall boundary and reports signal termination through wait4.
+The x86 guest can arm an alarm, interrupt poll or epoll, and return
+from a SIGALRM handler. The alarm is checked cooperatively in kernel
+calls, and handler return restores the saved register state. A child exit
+can also interrupt poll or epoll with SIGCHLD. The exit status stays
+available through wait4. The x86 guest supports SIGHUP, SIGINT, SIGABRT, and
+SIGTERM handlers and delivery to an authorized positive PID. Thread-directed
+signals support musl synchronizing effective credential changes across pthreads,
+including when a receiving thread is waiting on a futex.
+
+The x86 kernel supports connected Unix datagram pairs for session
+workers. Blocking `recvfrom` yields to runnable tasks while waiting for a
+packet. Each receive consumes one packet and discards any truncated bytes.
+Connected Unix stream and datagram sockets support directional shutdown.
+Unix sequenced-packet pairs preserve message boundaries, report
+truncation in recvmsg, and can transfer file descriptors with SCM_RIGHTS.
+Socket clients can query SO_ERROR after a synchronous kernel connect.
+Draining a socket with recvmsg or recvfrom rearms edge-triggered reads
+when more data arrives.
+Service launchers can set their descriptor limit within the x86 ceiling
+of 128 and block on pipe reads while their child starts.
+A readlink of `/proc/self/exe` reports the calling process's executable
+path as resolved at its last successful exec.
+
+The x86 kernel reports the calling task's user and group IDs and uses its
+effective IDs for Unix socket peer credentials. The RAM filesystem checks
+credentials for directory traversal, opens, file creation, and execution.
+A privileged task can set user IDs, group IDs, and supplementary groups
+before launching a session. The RAM filesystem preserves initramfs UID
+and GID values for provisioned home directories. Privileged services
+can assign owners and groups to runtime paths with `chown` and `lchown`. The x86 UEFI fixture tests the change to a
+non-root account and verifies its RAM filesystem permissions. The
+COSMIC greeter and authenticated session are still experimental.
+The x86 RAM-backed kernel accepts `mlockall` and `munlockall`.
+User pages stay resident because the kernel has no swap.
+
+The x86 PS/2 keyboard and pointer expose evdev identity and capability
+queries, sysfs input class links, and device-number links. Seat managers
+can open the input devices read/write and pass their descriptors over Unix
+stream sockets.
+
+The experimental x86 VirtIO GPU diagnostic exposes DRM/KMS topology and
+presents a guest-written framebuffer using legacy modesetting. The card
+reports dumb-buffer support and one primary plane with XRGB8888 and ARGB8888 support. Backing buffers
+can include padded rows and be shared through PRIME DMA-BUF descriptors.
+A process can map multiple graphics buffers at once. Anonymous memfd files
+support shared mappings, growth through `ftruncate` while mapped, and seals
+for Wayland clients. Thread-heavy
+processes can start child processes while scheduler capacity remains. The
+x86 RAM filesystem supports file sync and directory-relative rename for
+application save paths.
+The driver reports page-flip completion after the VirtIO flush. Sysfs lists
+the card under its VirtIO PCI device when the diagnostic is enabled. See the
+[kernel build guide](docs/kernel-build.md) for the QEMU
+smoke command and current display limitations.
 
 ### x86-64 Linux VM
 
@@ -314,6 +445,10 @@ the Iced launcher underneath.
 
 ## 🧱 Architecture
 
+Hat Rack manages optional apps in writable storage outside the immutable base.
+The [v1 package and offline catalog format](docs/hat-rack-format.md) defines
+the contract for the builder and installer.
+
 ```text
 HATOS Rust Kernel (EL1) [or Linux fallback]
   └─ hatos-init (PID 1): core mounts, units, dependencies, targets
@@ -374,6 +509,36 @@ per app and sends input only to the foreground app. See the
 
 ## ⚠️ Limits
 
+- Hat Rack has an x86-64 musl host package builder and offline catalog publisher.
+  The x86-64 staging workflow includes `rack`. Signed import, installation,
+  CLI launch, removal and generation rollback passed a two-boot Tuido test
+  in the x86-64 Linux QEMU guest. A packaged Iced fixture also rendered
+  after a normal launcher selection. The Fedora-built RustyWX package also
+  rendered through the launcher using its private runtime. The native x86-64
+  Rust kernel also verified packaged Tuido service startup and todo
+  persistence on native ext4 across a VM stop and reboot.
+  The native VirtIO block smoke verified reads, writes, and flushes on a
+  disposable image. Native x86 QEMU can also opt into journaled ext4 for
+  its Rack store and user data. The native kernel checks for aged journal
+  transactions during guest activity and reports file renames to inotify
+  watchers. Run `just smoke-rack-x86-native` to verify
+  the CLI lifecycle over two boots. The native desktop smoke opened Notes
+  with that disk attached. Rack also cleaned an interrupted staging tree
+  on native ext4. RustyWX verified on native ext4 after reboot.
+  It exceeds the stock kernel's private memory window. The Ubuntu package
+  rendered under the 20 GiB QEMU profile exposed by
+  `just run-x86-rust-persistent-large`. The hosted Ubuntu packaging workflows
+  remain unverified.
+  Use `rack verify` to check
+  installed payloads against their retained package archives and
+  `rack --plan gc` to preview cleanup of interrupted staging.
+  A saved transaction plan can be checked at apply time with `--expect-plan`.
+  `rack history` reports the effective generation and any fallback reason.
+  Use `rack --json` for versioned output in scripts.
+  Packaged apps can declare a data schema to block incompatible older
+  launches after rollback. Run `just smoke-rack-x86 --accel tcg` to exercise
+  the Wayland launch and rollback guard in QEMU.
+  See the [package format and builder](docs/hat-rack-format.md).
 - The opt-in Pi 3 B A/B updater supports signed releases, offline-root key delegation and operator-triggered HTTPS fetch, trial, confirmation and rollback. The client budgets download time from the signed release size. Physical Pi testing covered HTTPS fetch, confirmation and watchdog fallback ([system updates](docs/system-updates.md)).
 - Unicode-capable journal regex matching keeps the guest `hatosctl` at about
   1.18 MB stripped; its size-focused build disables regex acceleration, so
@@ -381,11 +546,9 @@ per app and sends input only to the foreground app. See the
   and [#9](https://github.com/kerryhatcher/hatos/issues/9).
 - Snyk does not scan Rust source here: Snyk Code's Rust support is Enterprise early access.
   Cargo dependencies are scanned through `snyk sbom test`, which the CLI lists as an
-  Enterprise-plan feature. The advisory for `naga` (SNYK-RUST-NAGA-7251687) has no upstream
-  fix, so it is accepted until 2027-03-06 in `config/snyk/accepted-risks.json`. It enters the
-  build only through the `wgpu` path that the workspace-wide feature graph enables, which
-  HATOS does not use at runtime. Removing that path is tracked in
-  [#210](https://github.com/kerryhatcher/hatos/issues/210). See
+  Enterprise-plan feature. `wgpu` and `naga` (`SNYK-RUST-NAGA-7251687`) are excluded from
+  the compiled build graph and Snyk SBOM across all three shipped targets because HATOS
+  uses `tiny-skia` (`iced_renderer` `wgpu` feature disabled). See
   [Snyk dependency and code scan](docs/testing.md#snyk-dependency-and-code-scan).
 
 HATOS is a focused research OS and hardware bring-up platform, not a full
@@ -409,7 +572,8 @@ desktop distribution.
 - `hgit` checkout and restore are not transactional, and concurrent writers inside the worktree are outside their trust boundary ([#30](https://github.com/kerryhatcher/hatos/issues/30))
 - `hatos-init` stop signals only the service's process group and does not contain detached descendants ([#31](https://github.com/kerryhatcher/hatos/issues/31))
 - The Rust kernel has known open gaps in OOM lock ordering, fork rollback, IRQ-off latency, PTY and descriptor limits, SCM_RIGHTS, netboot (HTTP netboot is unauthenticated and opt-in), FAT32/ext2 rename and VCHIQ port reuse ([#21](https://github.com/kerryhatcher/hatos/issues/21)-[#28](https://github.com/kerryhatcher/hatos/issues/28)); the new hardening is host-tested but lacks guest and hardware tests ([#29](https://github.com/kerryhatcher/hatos/issues/29))
-- SSH DATA delivery can stall on a full application queue, and a locally closed channel with deferred output holds its quota slot until the peer grants window or closes ([#33](https://github.com/kerryhatcher/hatos/issues/33)); some build-time dependency advisories are accepted ([#34](https://github.com/kerryhatcher/hatos/issues/34)); Windows watcher confinement in `hatos-ff-search` is best effort ([#35](https://github.com/kerryhatcher/hatos/issues/35)); under QEMU, non-PTY SSH output can stall after 16–80 KiB, so `smoke-rust-ssh` is flaky ([#38](https://github.com/kerryhatcher/hatos/issues/38)); signal handlers that leave through `siglongjmp` at 64 distinct stack addresses exhaust the signal-frame record bound, and the next delivery raises SIGSEGV ([#46](https://github.com/kerryhatcher/hatos/issues/46)); netboot metadata allocation is infallible, so heap exhaustion while validating a downloaded initramfs panics instead of falling back ([#26](https://github.com/kerryhatcher/hatos/issues/26)); the Rust kernel has no file-backed `mmap`, so `hgit status`, `commit` and `restore` fail there ([#47](https://github.com/kerryhatcher/hatos/issues/47)); VM page-map metadata allocation and OOM reclaim under the VM lock can panic or deadlock the Rust kernel ([#50](https://github.com/kerryhatcher/hatos/issues/50))
+- Non-PTY SSH in QEMU can still time out during command execution or transfer ([#38](https://github.com/OpenHATOS/hatos/issues/38)).
+- SSH DATA delivery can stall on a full application queue, and a locally closed channel with deferred output holds its quota slot until the peer grants window or closes ([#33](https://github.com/kerryhatcher/hatos/issues/33)); some build-time dependency advisories are accepted ([#34](https://github.com/kerryhatcher/hatos/issues/34)); Windows watcher confinement in `hatos-ff-search` is best effort ([#35](https://github.com/kerryhatcher/hatos/issues/35)); signal handlers that leave through `siglongjmp` at 64 distinct stack addresses exhaust the signal-frame record bound, and the next delivery raises SIGSEGV ([#46](https://github.com/kerryhatcher/hatos/issues/46)); netboot metadata allocation is infallible, so heap exhaustion while validating a downloaded initramfs panics instead of falling back ([#26](https://github.com/kerryhatcher/hatos/issues/26)); the Rust kernel has no file-backed `mmap`, so `hgit status`, `commit` and `restore` fail there ([#47](https://github.com/kerryhatcher/hatos/issues/47)); VM page-map metadata allocation and OOM reclaim under the VM lock can panic or deadlock the Rust kernel ([#50](https://github.com/kerryhatcher/hatos/issues/50))
 - The kernel is licensed `GPL-2.0-or-later`, not `GPL-2.0-only`; the kernel's dependencies are all permissive, so `GPL-2.0-only` remains possible, and the choice is tracked in [#40](https://github.com/kerryhatcher/hatos/issues/40)
 
 ## Host test notes
@@ -536,6 +700,10 @@ upstream.
   `hatos-russh` is based on russh 0.65.4 but modified (Apache-2.0)
 - [FFF](https://github.com/dmtrKovalenko/fff) by Dmitriy Kovalenko and contributors:
   `hatos-ff-search` is based on `fff-search` 0.11.1-nightly.f9760ac but modified (MIT)
+- [System76 COSMIC Notifications](https://github.com/pop-os/cosmic-notifications)
+  Epoch 1.0.15 (GPLv3), adapted as HATOS COSMIC Notifications. The
+  [downstream changes](config/cosmic-vm/notifications/HATOS-CHANGES.md)
+  describe the longer startup handshake.
 - [gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`) by Sebastian Thiel and contributors:
   pure Rust Git used by `hff` and `hgit` (MIT OR Apache-2.0), unmodified
 - [ureq](https://github.com/algesten/ureq), [rustls](https://github.com/rustls/rustls), and [rustls-rustcrypto](https://github.com/RustCrypto/rustls-rustcrypto): unmodified pure Rust HTTP and TLS dependencies (MIT OR Apache-2.0; rustls also ISC)

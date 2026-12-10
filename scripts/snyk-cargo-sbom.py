@@ -63,8 +63,39 @@ def source_problem(package: dict, workspace: set[str], repo_root: Path = REPO_RO
     return f"{package['name']} {package['version']} ({source or 'path dependency outside the repository'})"
 
 
+def compiled_package_keys(manifest: Path, target: str) -> set[tuple[str, str]]:
+    """Return `(name, version)` pairs that Cargo actually compiles for `target`."""
+    proc = subprocess.run(
+        [
+            "cargo",
+            "tree",
+            "--locked",
+            "--manifest-path",
+            str(manifest),
+            "--workspace",
+            "--target",
+            target,
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    keys: set[tuple[str, str]] = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            keys.add((parts[0], parts[1].lstrip("v")))
+    return keys
+
+
 def resolved_packages(manifest: Path, target: str) -> tuple[list[dict], list[str]]:
-    """Return the packages Cargo resolves for `target`, plus non-crates.io sources found."""
+    """Return the packages Cargo compiles for `target`, plus non-crates.io sources found."""
     proc = subprocess.run(
         [
             "cargo",
@@ -85,10 +116,13 @@ def resolved_packages(manifest: Path, target: str) -> tuple[list[dict], list[str
     by_id = {package["id"]: package for package in metadata["packages"]}
     workspace = set(metadata["workspace_members"])
     reachable = {node["id"] for node in metadata["resolve"]["nodes"]}
+    compiled = compiled_package_keys(manifest, target)
     packages: list[dict] = []
     foreign: list[str] = []
     for package_id in sorted(reachable):
         package = by_id[package_id]
+        if (package["name"], package["version"]) not in compiled:
+            continue
         problem = source_problem(package, workspace)
         if problem is not None:
             foreign.append(problem)

@@ -2,7 +2,10 @@
 
 extern crate alloc;
 
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{
+    collections::{TryReserveError, VecDeque},
+    vec::Vec,
+};
 
 /// A bounded FIFO byte queue.
 #[derive(Debug, Clone)]
@@ -19,6 +22,20 @@ impl RingBuf {
             data: VecDeque::with_capacity(capacity.min(4096)),
             capacity: capacity.max(1),
         }
+    }
+
+    /// Construct a new empty ring buffer, returning an error if initial backing allocation fails.
+    ///
+    /// # Errors
+    /// Returns [`TryReserveError`] when the allocator cannot reserve the initial queue capacity.
+    pub fn try_new(capacity: usize) -> Result<Self, TryReserveError> {
+        let cap = capacity.max(1);
+        let mut data = VecDeque::new();
+        data.try_reserve(cap.min(4096))?;
+        Ok(Self {
+            data,
+            capacity: cap,
+        })
     }
 
     #[must_use]
@@ -50,12 +67,37 @@ impl RingBuf {
         true
     }
 
+    /// Fallibly push a single byte if capacity remains, returning `true` on success.
+    ///
+    /// # Errors
+    /// Returns [`TryReserveError`] when growing the backing queue fails.
+    pub fn try_push(&mut self, byte: u8) -> Result<bool, TryReserveError> {
+        if self.data.len() >= self.capacity {
+            return Ok(false);
+        }
+        self.data.try_reserve(1)?;
+        self.data.push_back(byte);
+        Ok(true)
+    }
+
     /// Push as many bytes from `src` as fit, returning the number written.
     pub fn write(&mut self, src: &[u8]) -> usize {
         let avail = self.capacity.saturating_sub(self.data.len());
         let count = src.len().min(avail);
         self.data.extend(&src[..count]);
         count
+    }
+
+    /// Fallibly push as many bytes from `src` as fit, returning the number written.
+    ///
+    /// # Errors
+    /// Returns [`TryReserveError`] when growing the backing queue fails.
+    pub fn try_write(&mut self, src: &[u8]) -> Result<usize, TryReserveError> {
+        let avail = self.capacity.saturating_sub(self.data.len());
+        let count = src.len().min(avail);
+        self.data.try_reserve(count)?;
+        self.data.extend(&src[..count]);
+        Ok(count)
     }
 
     /// Pop up to `dst.len()` bytes into `dst`, returning the number read.
@@ -72,6 +114,11 @@ impl RingBuf {
     /// Pop a single byte if available.
     pub fn pop(&mut self) -> Option<u8> {
         self.data.pop_front()
+    }
+
+    /// Discard all queued bytes while retaining the backing allocation.
+    pub fn clear(&mut self) {
+        self.data.clear();
     }
 
     /// Drain all currently buffered bytes into a `Vec`.
@@ -95,5 +142,18 @@ mod tests {
         assert_eq!(ring.write(b"efg"), 2);
         assert_eq!(ring.drain_all(), b"cdef");
         assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn try_new_and_try_write_enforce_capacity() {
+        let mut ring = RingBuf::try_new(0).expect("try_new clamps zero to 1");
+        assert_eq!(ring.try_push(b'x'), Ok(true));
+        assert_eq!(ring.try_push(b'y'), Ok(false));
+        assert_eq!(ring.drain_all(), b"x");
+
+        let mut large = RingBuf::try_new(4).expect("try_new(4)");
+        assert_eq!(large.try_write(b"abcdef"), Ok(4));
+        assert_eq!(large.try_write(b"z"), Ok(0));
+        assert_eq!(large.drain_all(), b"abcd");
     }
 }

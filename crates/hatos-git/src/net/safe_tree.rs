@@ -24,10 +24,34 @@ pub(crate) fn check(
     commit: gix::ObjectId,
     worktree: Option<&Path>,
 ) -> Result<()> {
+    check_with_tracked(repo, commit, worktree, None)
+}
+
+/// Check a commit tree before `branch::checkout`, allowing tracked files being replaced.
+///
+/// # Errors
+/// Returns an error for unsafe tree entries or untracked/symlinked worktree collisions.
+#[allow(clippy::unnecessary_debug_formatting)] // Escape hostile path characters.
+pub(crate) fn check_checkout(
+    repo: &gix::Repository,
+    commit: gix::ObjectId,
+    worktree: &Path,
+    tracked: &HashSet<PathBuf>,
+) -> Result<()> {
+    check_with_tracked(repo, commit, Some(worktree), Some(tracked))
+}
+
+#[allow(clippy::unnecessary_debug_formatting)] // Escape hostile path characters.
+fn check_with_tracked(
+    repo: &gix::Repository,
+    commit: gix::ObjectId,
+    worktree: Option<&Path>,
+    tracked: Option<&HashSet<PathBuf>>,
+) -> Result<()> {
     let tree = repo.find_commit(commit)?.tree()?;
-    let mut pending = vec![(tree.id, PathBuf::new(), 0usize)];
+    let mut pending = vec![(tree.id, PathBuf::new(), 0usize, worktree)];
     let mut count = 0usize;
-    while let Some((id, parent, depth)) = pending.pop() {
+    while let Some((id, parent, depth, worktree)) = pending.pop() {
         if depth > 4096 {
             return Err(Error::msg("tree depth limit exceeded"));
         }
@@ -55,8 +79,11 @@ pub(crate) fn check(
                 gix::validate::path::component::Options::default(),
             )
             .map_err(|_| fail("invalid component"))?;
-            if name.contains('\0') || !seen.insert(name.to_ascii_lowercase()) {
-                return Err(fail("invalid or colliding name"));
+            if name.contains('\0') {
+                return Err(fail("invalid name"));
+            }
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(fail("colliding name in the way"));
             }
             if mode.is_link()
                 && [".gitmodules", ".gitignore", ".gitattributes", ".mailmap"]
@@ -71,16 +98,28 @@ pub(crate) fn check(
             if !(mode.is_tree() || mode.is_blob() || mode.is_link()) {
                 return Err(fail("unsupported mode"));
             }
+            let mut child_worktree = worktree;
             if let Some(worktree) = worktree {
+                let is_tracked = tracked.is_some_and(|set| set.contains(&path));
                 match std::fs::symlink_metadata(worktree.join(&path)) {
-                    Ok(metadata) if mode.is_tree() && metadata.file_type().is_dir() => (),
+                    Ok(metadata) if mode.is_tree() && metadata.file_type().is_dir() => {}
+                    Ok(metadata)
+                        if is_tracked
+                            && (!mode.is_tree() || !metadata.file_type().is_symlink()) =>
+                    {
+                        if mode.is_tree() {
+                            // Tracked file will be replaced by a directory during apply;
+                            // validate subtree entries without stating through the old file.
+                            child_worktree = None;
+                        }
+                    }
                     Ok(_) => return Err(fail("worktree path is occupied or a symlink")),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
                     Err(error) => return Err(error.into()),
                 }
             }
             if mode.is_tree() {
-                pending.push((entry.id().detach(), path, depth + 1));
+                pending.push((entry.id().detach(), path, depth + 1, child_worktree));
             }
         }
     }

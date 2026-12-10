@@ -98,9 +98,26 @@ file. Both kernels finish with a clean data filesystem check.
 
 `just smoke-x86-rust-uefi` uses a disposable EFI disk and an embedded
 static musl `/init`. A pass requires the guest to verify PID 1, check
-that the first byte of an anonymous mapping is zero, write to that byte
-and read it back, print a result to serial, and exit successfully. Each
+that the first byte of an anonymous mapping is zero, verify both ends of a 20 MiB mapping, write to that byte
+and read it back, check heap shrink and regrowth and vectored pipe writes, verify poll timeouts and hangup, check signal masks and SIGPIPE disposition, mount procfs, read the default console command line, exercise
+read-only sysfs and writable devtmpfs and tmpfs, exercise the serial console and null device, check fbdev mode information and mapped pixel writes, verify keyboard device discovery, idle reads, and QMP keyboard and pointer delivery, verify a Unix98 PTY
+round trip and hangup, check path and descriptor metadata and runtime directory permissions, verify pathname Unix datagram delivery and
+peer addresses, verify directory iteration and descriptor-relative lookup and monotonic and realtime clock queries, check PID 1 can reap an empty child list, check Unix stream pair transfer and peer close, exercise pathname listen/connect/accept, cross-process peer credentials, queued file descriptors and close-on-exec, and queue cleanup, verify packed epoll events and one-shot rearming, check random bytes and error returns, verify file unlink preserves open descriptors, check relative and absolute timer waits, verify RAM file creation, truncation, positioned I/O on unlinked files, append and rename, exercise pipe direction and EOF, verify stdout redirection and descriptor lifetime, run a vfork child with its own working directory and reap its exit status by process group, execute a static child ELF with arguments and environment, verify close-on-exec, parent resumption before child exit, cooperative scheduling, and child ownership, and print a
+result to serial, and exit successfully. Each
 run keeps its own serial log under `build/x86-rust-kernel/`.
+
+`just smoke-x86-rust-desktop` verifies the stock graphical target under the
+x86-64 Rust kernel. It requires a visible launcher frame, opens Notes using the
+QEMU mouse, and verifies typed characters change the editor pixels. It keeps
+the serial log and three QEMU screenshots in its artifact directory.
+
+The x86 Rust kernel serial exception report includes the current PID and, for a
+page fault, the faulting virtual address alongside the instruction address.
+The x86 UEFI fixture checks that a child can run while its parent sleeps. It
+also checks that an outer edge-triggered epoll watch wakes again after the
+inner epoll queue is drained and receives a new event. The SIGCHLD fixture
+installs a process-wide handler from a worker thread and checks child-exit
+notification after the worker exits.
 
 | Change | Required evidence to consider |
 | --- | --- |
@@ -331,14 +348,16 @@ Excluded from Miri:
 Run `just geiger` (requires `cargo-geiger` `0.14.0`, installable via
 `cargo binstall --no-confirm cargo-geiger@0.14.0`) to run `scripts/cargo-geiger.py`
 and print per-crate `unsafe` usage counts across all 33 userspace crates and all
-4 kernel crates (`aarch64-unknown-none-softfloat` for bare-metal kernel crates).
+4 kernel crates (`aarch64-unknown-none-softfloat` for bare-metal kernel crates,
+plus `x86_64-unknown-uefi` with `--features x86-uefi` for `hatos-kernel-x86`).
 The non-required `Cargo Geiger` workflow (`.github/workflows/cargo-geiger.yml`)
 publishes this Markdown table to `$GITHUB_STEP_SUMMARY` (scanning PR-changed
-userspace crates or `hatos-init` plus all kernel crates on `pull_request`, and
-all 37 crates on `push` to `main`, weekly schedule, and `workflow_dispatch`).
+userspace crates or `hatos-init` plus all kernel targets on `pull_request`, and
+all 37 crates / both `hatos-kernel` targets on `push` to `main`, weekly schedule, and `workflow_dispatch`).
 Measured baseline (`2026-12-08`, `Functions / Expressions / Impls / Traits / Methods` used/total):
-- Kernel crates (expected `unsafe` for MMIO, inline AArch64 assembly, page tables,
-  and boot): `hatos-kernel` (`0/0 / 702/702 / 6/6 / 0/0 / 3/3`), `hatos-boot`
+- Kernel crates (expected `unsafe` for MMIO, inline AArch64/x86-64 assembly, page tables,
+  and boot): `hatos-kernel` AArch64 (`0/8 / 702/973 / 6/7 / 0/0 / 3/5`),
+  `hatos-kernel-x86` x86-64 UEFI (`8/8 / 271/973 / 1/7 / 0/0 / 2/5`), `hatos-boot`
   (`0/0 / 151/151 / 2/2 / 0/0 / 3/3`), `hatos-uartboot` (`0/0 / 19/19 / 0/0 / 0/0 / 0/0`),
   `kernel-core` (`0/0 / 0/0 / 0/0 / 0/0 / 0/0`).
 - Userspace crates: 18 of 33 crates report `0/0` across all metrics (including
@@ -375,6 +394,12 @@ tracked in `supply-chain/config.toml` `exemptions` (baseline: 51 fully audited,
 588 exempted on `2026-12-08`). Under this report-only baseline policy, new or
 upgraded dependencies must be covered by trusted imports, audited in
 `supply-chain/audits.toml`, or explicitly exempted during review.
+
+The lockfile uses `p521` 0.14.1 and its required `ecdsa` 0.17.1 patch
+for [RUSTSEC-2026-0662](https://rustsec.org/advisories/RUSTSEC-2026-0662.html).
+The configured audit sources do not cover these patch releases, so the
+existing exemptions move to those exact versions. `memchr` uses the existing
+exempt version 2.8.3.
 
 Run `just fuzz` (or `just fuzz <seconds>`, requires `nightly` toolchain and
 `cargo-fuzz`) to fuzz-test the standalone `fuzz/` crate (`hatos-fuzz`) across
@@ -705,6 +730,11 @@ exercise QEMU, not physical Raspberry Pi hardware. The forwarding step creates
 ephemeral development certificates and starts its own collector without a user
 systemd service.
 
+The `rack-x86-smoke` job runs on `ubuntu-24.04` with OVMF and the musl and
+UEFI targets installed for the repository's pinned Rust toolchain. It runs
+`just smoke-rack-x86-native --full-disk --base-fallback` and retains available
+guest serial logs for seven days on failure.
+
 On 2026-12-03, [cold](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/1)
 and [warm](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/2)
 attempts of commit `e97a361` passed all six smokes. Times below are GitHub step
@@ -929,6 +959,22 @@ Ed25519 key-only OpenSSH, exit codes, PTY vs non-PTY `/proc/self/stat`
 SHA-256 round-trips, 3 concurrent SSH sessions, rejected user/key auth, and
 outbound TCP/UDP round trips.
 
+To check for the non-PTY send stall from #38, run repeated transfers on one
+boot. Each download uses closed stdin and checks the full digest and exit
+status. `sendto` and `sendmsg` rearm edge-triggered write readiness after a
+short send or `EAGAIN`, just as `write` does. Pipe and socket reads and writes
+likewise rearm readiness while the buffer still holds data or space, and an
+exhausted pipe polls as readable as well as hung up, matching Linux so
+edge-triggered consumers observe EOF. CPU 0 keeps executing while idle instead
+of entering `wfi`: under QEMU TCG the virtual clock advances only while a vCPU
+runs, so with every core halted the armed tick never fires and the poll-only
+USB and network paths have no other wake source.
+
+```sh
+just build-rust-kernel
+python3 scripts/smoke-rust-ssh.py --target qemu --binary-round-trips 15
+```
+
 `just smoke-rust-gui` runs [scripts/smoke-rust-gui.py](../scripts/smoke-rust-gui.py)
 against QEMU (`--target qemu`), booting `graphical.target`, asserting `/dev/fb0`
 and Wayland compositor/launcher readiness markers, and verifying a QEMU
@@ -1088,11 +1134,12 @@ just snyk
    an entry that no longer matches a finding, so stale exceptions are removed.
 
 The `snyk sbom test` step ignores `.snyk` policy files, so exceptions are kept
-in the reviewed JSON file instead. Current accepted risks are
-`SNYK-RUST-NAGA-7251687` (no upstream fix; reached only through the unused
-`wgpu` path in the workspace-wide feature graph; tracked in
-[#210](https://github.com/kerryhatcher/hatos/issues/210)) and one `python/XSS` false
-positive in `scripts/smoke-hgit.py`. Both expire on 2027-03-06.
+in the reviewed JSON file instead. The `SNYK-RUST-NAGA-7251687` (`naga`) entry was
+removed because `wgpu` and `naga` are excluded from the compiled build graph and
+Snyk SBOM across all three shipped targets (`scripts/snyk-cargo-sbom.py`
+intersects `cargo metadata` with `cargo tree --edges normal,build`). The
+remaining accepted risk is one `python/XSS` false positive in
+`scripts/smoke-hgit.py` (expires 2027-03-06).
 
 The `snyk` job in `.github/workflows/snyk.yml` runs `just snyk` on pushes to
 `main` and on pull requests from this repository. It needs the repository secret

@@ -2,7 +2,7 @@
 //!
 //! Only controllers whose registers sit below 4 GiB are used, because the
 //! kernel's identity map covers that range (uncached above 3 GiB).
-use super::pci::{self, Function};
+use super::pcicfg::{self as pci, Function};
 use alloc::alloc::{Layout, alloc_zeroed};
 use core::ptr::{read_volatile, write_volatile};
 

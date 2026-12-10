@@ -329,7 +329,7 @@ fn read_backing_file(path: &PathRequest, executable: bool) -> Result<(Vec<u8>, S
         .inode(backend::inode(&node.vnode)?)
         .ok_or(-errno::ENOENT)?;
     match &inode.kind {
-        InodeKind::File(data) => Ok((data.clone(), vfs.mounts.path_of(&node, &mut vfs.query())?)),
+        InodeKind::File(data) => Ok((data.to_vec(), vfs.mounts.path_of(&node, &mut vfs.query())?)),
         _ => Err(-errno::EISDIR),
     }
 }
@@ -517,7 +517,7 @@ pub struct OpenFile {
     pub ofd_id: u64,
     pub object: IrqSpinLock<FileObject>,
     pub status_flags: IrqSpinLock<kernel_core::vfs::OpenFlags>,
-    /// Incremented whenever non-blocking I/O observes `EAGAIN`, resetting `EPOLLET` latches.
+    /// Incremented after `EAGAIN` or short I/O, resetting `EPOLLET` latches.
     pub io_seq: AtomicU64,
     mount: Option<(MountId, Arc<()>)>,
 }
@@ -567,9 +567,24 @@ impl OpenFile {
         self.status_flags.lock().get() & open_flags::O_PATH != 0
     }
 
-    /// Record an `EAGAIN` transition so edge-triggered `epoll` re-arms on the next readiness event.
+    /// Rearm edge-triggered `epoll` after I/O consumes the available readiness.
     pub fn bump_io_seq(&self) {
         self.io_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Preserve the write result and rearm readiness when the writer runs out of space.
+    ///
+    /// # Errors
+    /// Returns the original write error, if any.
+    pub fn record_write_result(
+        &self,
+        requested: usize,
+        result: Result<usize, i64>,
+    ) -> Result<usize, i64> {
+        if result == Err(-errno::EAGAIN) || matches!(result, Ok(n) if n < requested) {
+            self.bump_io_seq();
+        }
+        result
     }
 }
 
@@ -610,11 +625,12 @@ impl FdTable {
 
     /// Reserve an open descriptor before performing filesystem side effects, respecting `RLIMIT_NOFILE`.
     pub fn reserve_open(&mut self) -> Option<i32> {
+        let max_hard = i32::try_from(kernel_core::resource::DEFAULT_NOFILE_HARD).unwrap_or(4096);
         let limit = i32::try_from(
             crate::sched::current_rlimit(kernel_core::abi::rlimit::RLIMIT_NOFILE).rlim_cur,
         )
-        .unwrap_or(1024)
-        .min(1024);
+        .unwrap_or(max_hard)
+        .min(max_hard);
         let fd =
             (0..limit).find(|fd| !self.entries.contains_key(fd) && !self.reserved.contains(fd))?;
         self.reserved.insert(fd);
@@ -651,16 +667,6 @@ impl FdTable {
             fd = fd.checked_add(1)?;
         }
         None
-    }
-
-    /// Allocate the lowest unused descriptor >= `min_fd`.
-    pub fn insert_from(&mut self, min_fd: i32, file: Arc<OpenFile>, cloexec: bool) -> i32 {
-        let mut fd = min_fd.max(0);
-        while self.entries.contains_key(&fd) || self.reserved.contains(&fd) {
-            fd += 1;
-        }
-        self.entries.insert(fd, FdEntry { file, cloexec });
-        fd
     }
 
     /// Install `file` at exact descriptor `fd`, returning any previous descriptor there.
@@ -2153,7 +2159,10 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
                 revents |= poll::POLLIN;
             }
             if g.writers == 0 {
-                revents |= poll::POLLHUP;
+                // Linux marks an exhausted pipe readable as well as hung up: EOF is
+                // readable, and epoll consumers that only decode IN/HUP bits must
+                // observe it as such.
+                revents |= poll::POLLIN | poll::POLLHUP;
             }
         }
         FileObject::PipeWrite(pipe) => {
@@ -2254,8 +2263,13 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
     if let Some(target) = fast {
         return match target {
             FastRead::Inet(sock) => {
-                let res = sock.lock().try_recv(dst).map(|(n, _)| n);
-                if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < dst.len()) {
+                let (res, more) = {
+                    let mut s = sock.lock();
+                    let r = s.try_recv(dst).map(|(n, _)| n);
+                    let more = r.is_ok() && (s.poll_events(poll::POLLIN) & poll::POLLIN) != 0;
+                    (r, more)
+                };
+                if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < dst.len()) || more {
                     file.bump_io_seq();
                 }
                 res
@@ -2354,7 +2368,14 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             FileObject::PipeRead(pipe) => {
                 let mut g = pipe.lock();
                 if !g.buf.is_empty() {
-                    Ok(g.buf.read(dst))
+                    let n = g.buf.read(dst);
+                    // Re-arm edge-triggered readiness while data remains, so a
+                    // consumer that cleared its readiness after a full read still
+                    // observes what arrived in between.
+                    if !g.buf.is_empty() {
+                        file.bump_io_seq();
+                    }
+                    Ok(n)
                 } else if g.writers == 0 {
                     Ok(0)
                 } else {
@@ -2434,10 +2455,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 Ok(n)
             }
         };
-        if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < src.len()) {
-            file.bump_io_seq();
-        }
-        return res;
+        return file.record_write_result(src.len(), res);
     }
 
     let res = {
@@ -2539,6 +2557,12 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                     return Err(-errno::EPIPE);
                 }
                 let n = g.buf.write(src);
+                // Re-arm edge-triggered writability while capacity remains, so a
+                // producer that cleared its readiness after a full send still sees
+                // the space freed by the consumer.
+                if !g.buf.is_full() {
+                    file.bump_io_seq();
+                }
                 if n == 0 && !src.is_empty() {
                     Err(-errno::EAGAIN)
                 } else {
@@ -2551,10 +2575,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FileObject::PtySlave(pty) => pty.lock().slave_write(src),
         }
     };
-    if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < src.len()) {
-        file.bump_io_seq();
-    }
-    res
+    file.record_write_result(src.len(), res)
 }
 
 fn ext4_write_flags(file: &OpenFile) -> Result<u32, i64> {

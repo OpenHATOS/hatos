@@ -9,6 +9,7 @@ description = "Iced launcher and guest application roles over Wayland"
 publish = false
 
 [dependencies]
+hatos-rack = { path = "../hatos-rack" }
 iced_core = { version = "=0.14.0", default-features = false }
 iced_widget = { version = "=0.14.2", default-features = false, features = ["svg"] }
 iced_runtime = { version = "=0.14.0", default-features = false }

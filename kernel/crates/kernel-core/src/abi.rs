@@ -8,6 +8,8 @@ pub mod errno {
     pub const EINTR: i64 = 4;
     pub const EIO: i64 = 5;
     pub const ENXIO: i64 = 6;
+    pub const E2BIG: i64 = 7;
+    pub const ENOEXEC: i64 = 8;
     pub const EBADF: i64 = 9;
     pub const ECHILD: i64 = 10;
     pub const EAGAIN: i64 = 11;
@@ -40,6 +42,8 @@ pub mod errno {
     pub const EOVERFLOW: i64 = 75;
     pub const ENOTSOCK: i64 = 88;
     pub const EOPNOTSUPP: i64 = 95;
+    pub const ENOPROTOOPT: i64 = 92;
+    pub const EPROTONOSUPPORT: i64 = 93;
     pub const EAFNOSUPPORT: i64 = 97;
     pub const EADDRINUSE: i64 = 98;
     pub const ENETUNREACH: i64 = 101;
@@ -47,6 +51,7 @@ pub mod errno {
     pub const ENOBUFS: i64 = 105;
     pub const EISCONN: i64 = 106;
     pub const ENOTCONN: i64 = 107;
+    pub const ETOOMANYREFS: i64 = 109;
     pub const ETIMEDOUT: i64 = 110;
     pub const ECONNREFUSED: i64 = 111;
     pub const EINPROGRESS: i64 = 115;
@@ -153,16 +158,22 @@ pub mod nr {
     pub const SETPRIORITY: u64 = 140;
     pub const GETPRIORITY: u64 = 141;
     pub const REBOOT: u64 = 142;
+    pub const SETREGID: u64 = 143;
     pub const SETGID: u64 = 144;
+    pub const SETREUID: u64 = 145;
     pub const SETUID: u64 = 146;
     pub const SETRESUID: u64 = 147;
     pub const GETRESUID: u64 = 148;
     pub const SETRESGID: u64 = 149;
     pub const GETRESGID: u64 = 150;
+    pub const SETFSUID: u64 = 151;
+    pub const SETFSGID: u64 = 152;
     pub const SETPGID: u64 = 154;
     pub const TIMES: u64 = 153;
     pub const GETPGID: u64 = 155;
     pub const SETSID: u64 = 157;
+    pub const GETGROUPS: u64 = 158;
+    pub const SETGROUPS: u64 = 159;
     pub const UNAME: u64 = 160;
     pub const GETRUSAGE: u64 = 165;
     pub const UMASK: u64 = 166;
@@ -377,6 +388,8 @@ pub mod sock {
     pub const SO_RCVTIMEO: u64 = 20;
     pub const SO_SNDTIMEO: u64 = 21;
     pub const SCM_RIGHTS: i32 = 1;
+    pub const SCM_CREDENTIALS: i32 = 2;
+    pub const MSG_CTRUNC: i32 = 0x8;
     pub const MSG_DONTWAIT: u64 = 0x40;
     pub const MSG_WAITFORONE: u64 = 0x1_0000;
     pub const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
@@ -485,6 +498,7 @@ pub mod epoll {
     pub const EPOLL_CTL_MOD: u64 = 3;
     pub const EPOLL_CLOEXEC: u64 = 0o200_0000;
     pub const EPOLLIN: u32 = 0x0000_0001;
+    pub const EPOLLPRI: u32 = 0x0000_0002;
     pub const EPOLLOUT: u32 = 0x0000_0004;
     pub const EPOLLERR: u32 = 0x0000_0008;
     pub const EPOLLHUP: u32 = 0x0000_0010;
@@ -833,7 +847,7 @@ pub struct Stat {
     pub unused: [u32; 2],
 }
 
-/// Linux `AArch64` `struct statfs` (120 bytes, matching `musl/mod.rs`).
+/// Linux `struct statfs` for `AArch64` and x86-64 (120 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatFs {

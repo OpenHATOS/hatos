@@ -1,0 +1,452 @@
+//! Experimental x86-64 UEFI kernel entry implementation.
+#![expect(
+    unsafe_code,
+    reason = "x86-64 privileged instructions and UEFI firmware interfaces"
+)]
+
+use core::{
+    arch::asm,
+    panic::PanicInfo,
+    ptr::{addr_of, addr_of_mut},
+};
+
+use alloc::vec;
+use heap::{HEAP_BYTES, HEAP_PAGES};
+
+#[path = "clock.rs"]
+mod clock;
+#[cfg(feature = "x86-hardware")]
+#[path = "fb.rs"]
+mod fb;
+#[cfg(feature = "x86-hardware")]
+#[path = "font.rs"]
+mod font;
+#[path = "fs.rs"]
+mod fs;
+#[path = "gop.rs"]
+mod gop;
+#[path = "heap.rs"]
+mod heap;
+#[cfg(feature = "x86-hardware")]
+#[path = "hwprobe.rs"]
+mod hwprobe;
+#[cfg(feature = "x86-hardware")]
+#[path = "igc.rs"]
+mod igc;
+#[path = "inotify.rs"]
+mod inotify;
+#[path = "notify.rs"]
+mod notify;
+#[path = "pci.rs"]
+mod pci;
+#[cfg(feature = "x86-hardware")]
+#[path = "pcicfg.rs"]
+mod pcicfg;
+#[path = "ps2.rs"]
+mod ps2;
+#[path = "random.rs"]
+mod random;
+#[cfg(feature = "x86-hardware")]
+#[path = "xhci.rs"]
+mod xhci;
+
+#[cfg(has_initramfs)]
+static INITRAMFS: &[u8] = include_bytes!(env!("HATOS_INITRAMFS_CPIO"));
+#[cfg(not(has_initramfs))]
+static INITRAMFS: &[u8] = &[];
+
+const INVALID_PARAMETER: usize = (1 << 63) | 2;
+const FOUR_GIB: usize = 1 << 32;
+const IDENTITY_DIRECTORIES: usize = user::USER_BASE >> 30;
+const USER_DIRECTORY: usize = 2 + IDENTITY_DIRECTORIES;
+const USER_TABLE_START: usize = USER_DIRECTORY + 1;
+
+type AllocatePages = unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize;
+type GetMemoryMap =
+    unsafe extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> usize;
+type ExitBootServices = unsafe extern "efiapi" fn(usize, usize) -> usize;
+
+#[repr(C, align(8))]
+struct MemoryMap([u8; 65536]);
+
+#[repr(C, align(4096))]
+struct PageTables([[u64; 512]; USER_TABLE_START + user::USER_LEAF_TABLES]);
+
+#[repr(C, packed)]
+struct DescriptorTable {
+    limit: u16,
+    base: u64,
+}
+
+static mut MEMORY_MAP: MemoryMap = MemoryMap([0; 65536]);
+static mut TABLES: PageTables = PageTables([[0; 512]; USER_TABLE_START + user::USER_LEAF_TABLES]);
+static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
+#[path = "drm.rs"]
+mod drm;
+#[path = "memfd.rs"]
+mod memfd;
+#[path = "user.rs"]
+mod user;
+#[path = "virtio_block.rs"]
+mod virtio_block;
+#[path = "virtio_gpu.rs"]
+mod virtio_gpu;
+#[path = "virtio_mmio.rs"]
+mod virtio_mmio;
+#[path = "virtio_pci.rs"]
+mod virtio_pci;
+#[path = "virtio_sound.rs"]
+mod virtio_sound;
+#[path = "volume.rs"]
+mod volume;
+
+#[unsafe(no_mangle)]
+extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
+    serial_init();
+    serial("HATOS x86 kernel: UEFI entry\r\n");
+
+    // SAFETY: OVMF supplies a valid 64-bit EFI_SYSTEM_TABLE. Its BootServices
+    // field is at byte 96. EFI_BOOT_SERVICES has a 24-byte header followed by
+    // pointers in specification order (AllocatePages index 2, GetMemoryMap
+    // index 4, and ExitBootServices index 26).
+    let (allocate_pages, get_map, exit_boot_services) = unsafe {
+        let boot_services = system_table.add(12).read() as *const usize;
+        (
+            core::mem::transmute::<usize, AllocatePages>(boot_services.add(5).read()),
+            core::mem::transmute::<usize, GetMemoryMap>(boot_services.add(7).read()),
+            core::mem::transmute::<usize, ExitBootServices>(boot_services.add(29).read()),
+        )
+    };
+
+    // The low identity map remains supervisor-only below the userspace window.
+    // AllocateMaxAddress (1) reserves EfiLoaderData (2) before the final map.
+    let mut heap_addresses = [0; heap::HEAP_ARENAS];
+    for address in &mut heap_addresses {
+        *address = (user::USER_BASE - 1) as u64;
+        // SAFETY: Firmware receives a writable maximum-address slot.
+        if unsafe { allocate_pages(1, 2, HEAP_PAGES, address) } != 0 {
+            fail("could not reserve kernel heap arena");
+        }
+        if *address > (user::USER_BASE - HEAP_BYTES) as u64 || !address.is_multiple_of(4096) {
+            fail("invalid kernel heap address");
+        }
+    }
+
+    #[cfg(feature = "x86-desktop-memory")]
+    {
+        let mut initial_backing = (user::USER_BASE - 1) as u64;
+        // SAFETY: Firmware receives a writable slot and reserves the requested pages.
+        if unsafe { allocate_pages(1, 2, user::USER_SIZE / 4096, &raw mut initial_backing) } != 0 {
+            fail("could not reserve initial userspace");
+        }
+        if initial_backing > (user::USER_BASE - user::USER_SIZE) as u64
+            || !initial_backing.is_multiple_of(4096)
+        {
+            fail("invalid initial userspace address");
+        }
+        // SAFETY: The entire range was reserved by firmware and lies inside the identity map.
+        unsafe { user::install_initial_backing(initial_backing as *mut u8) };
+    }
+
+    clock::init(system_table);
+    let framebuffer = gop::discover(system_table);
+    // SAFETY: OVMF supplies a valid system table whose BootServices pointer is at
+    // byte 96. Boot services are still running.
+    #[cfg(feature = "x86-hardware")]
+    unsafe {
+        fb::init(system_table.add(12).read() as *const usize)
+    };
+    if let Some(fb) = framebuffer {
+        serial("HATOS x86 GOP: XRGB8888 base=");
+        serial_hex(fb.base);
+        serial(" width=");
+        serial_hex(u64::from(fb.width));
+        serial(" height=");
+        serial_hex(u64::from(fb.height));
+        serial(" pitch=");
+        serial_hex(u64::from(fb.pitch));
+        serial(" length=");
+        serial_hex(u64::from(fb.length));
+        serial("\r\n");
+    }
+    for _ in 0..3 {
+        let (mut size, mut key, mut entry_size, mut version) = (65536, 0, 0, 0);
+        // SAFETY: The caller owns the writable map buffer and all output slots.
+        // Its static backing remains in the loaded image after boot services exit.
+        let status = unsafe {
+            get_map(
+                &raw mut size,
+                addr_of_mut!(MEMORY_MAP).cast(),
+                &raw mut key,
+                &raw mut entry_size,
+                &raw mut version,
+            )
+        };
+        if status != 0 || size == 0 || entry_size == 0 {
+            fail("GetMemoryMap failed or returned an empty map");
+        }
+        // SAFETY: The map key is from the latest successful GetMemoryMap call.
+        let status = unsafe { exit_boot_services(image, key) };
+        if status == 0 {
+            // SAFETY: The VM now owns the boot-services memory map. Disable
+            // maskable interrupts before replacing firmware CPU tables.
+            unsafe { asm!("cli", options(nomem, nostack)) };
+            serial("HATOS x86 kernel: ExitBootServices succeeded, map entries=");
+            serial_hex((size / entry_size) as u64);
+            serial("\r\n");
+            // SAFETY: Firmware reserved this page range. Interrupts are masked
+            // and the same range stays accessible in the kernel's identity map.
+            unsafe { heap::init(&heap_addresses) };
+            #[cfg(feature = "x86-hardware")]
+            hwprobe::run();
+
+            ps2::init();
+            enter_kernel(framebuffer);
+        }
+        if status != INVALID_PARAMETER {
+            fail("ExitBootServices failed");
+        }
+    }
+    fail("memory map key kept changing");
+}
+
+fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
+    let root = addr_of_mut!(TABLES).cast::<u64>();
+    let stack: usize;
+    let cr4: u64;
+    // SAFETY: Register reads have no side effects. This runs at CPL0 in OVMF.
+    unsafe {
+        asm!("mov {}, rsp", out(reg) stack, options(nomem, nostack, preserves_flags));
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    if cr4 & (1 << 12) != 0
+        || stack >= user::USER_BASE
+        || root as usize + size_of::<PageTables>() > user::USER_BASE
+        || enter_kernel as *const () as usize >= user::USER_BASE
+        || addr_of!(MEMORY_MAP) as usize >= user::USER_BASE
+        || addr_of!(IDT) as usize >= user::USER_BASE
+    {
+        fail("requires OVMF four-level paging and a low-memory image and stack");
+    }
+
+    let transport = pci::find_virtio_gpu();
+    let sound = pci::find_virtio_sound();
+    let (program, probe_gpu, probe_block, persistent_data, probe_sound) = load_init(framebuffer);
+    let block = (probe_block || persistent_data)
+        .then(pci::find_virtio_block)
+        .flatten();
+    serial("HATOS x86 kernel: before CR3 switch\r\n");
+    // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
+    // EFI image. The identity page directories cover the range below userspace with 2 MiB
+    // supervisor pages. The checked code, stack, and tables stay mapped.
+    unsafe {
+        root.write(root.add(512) as u64 | 7);
+        for directory in 0..IDENTITY_DIRECTORIES {
+            let table = root.add((directory + 2) * 512);
+            root.add(512 + directory).write(table as u64 | 7);
+            for entry in 0..512 {
+                let physical = ((directory * 512 + entry) as u64) << 21;
+                let cache_flags = if directory == 3 { 0x18 } else { 0 };
+                table.add(entry).write(physical | 0x83 | cache_flags);
+            }
+        }
+        user::enable_nx();
+        user::map(root);
+        let probe = if probe_gpu {
+            transport
+                .as_ref()
+                .and_then(|(_, transport)| virtio_gpu::map(root, transport))
+        } else {
+            None
+        };
+        let block_registers = block
+            .as_ref()
+            .and_then(|(_, transport)| virtio_block::map(root, transport));
+        let sound_config = sound
+            .as_ref()
+            .and_then(|(_, transport)| virtio_mmio::map_region(root, transport.device, 3));
+        let sound_control = sound.as_ref().and_then(|(_, transport)| {
+            Some((
+                virtio_mmio::map_region(root, transport.common, 4)?,
+                virtio_mmio::map_region(root, transport.notify, 5)?,
+            ))
+        });
+        asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+        if let Some(((function, transport), config)) = sound.as_ref().zip(sound_config) {
+            virtio_sound::inspect(function, transport, config, sound_control, probe_sound);
+        }
+
+        if probe_block || persistent_data {
+            let (device, registers) = block
+                .as_ref()
+                .zip(block_registers)
+                .unwrap_or_else(|| fail("VirtIO block fixture transport missing"));
+            device.0.enable_memory_dma();
+            if probe_block {
+                virtio_block::probe(&registers)
+                    .unwrap_or_else(|| fail("VirtIO block fixture failed"));
+                serial("HATOS x86 VirtIO block read/write/flush: PASS\r\n");
+            } else {
+                let disk = virtio_block::Device::open(&registers)
+                    .unwrap_or_else(|| fail("could not initialize VirtIO data device"));
+                if let Err(error) = fs::mount_data(disk) {
+                    serial("HATOS x86 ext4 /data mount errno=");
+                    serial_hex(error.unsigned_abs());
+                    fail("could not mount the VirtIO data volume");
+                }
+                serial("HATOS x86 ext4 /data mounted\r\n");
+            }
+        }
+        if let Some((device, registers)) = transport.as_ref().zip(probe) {
+            device.0.enable_memory_dma();
+            virtio_gpu::report_display(&registers, device.0.identity());
+        }
+    }
+    let active: usize;
+    // SAFETY: Reading CR3 at CPL0 leaves the page tables unchanged.
+    unsafe { asm!("mov {}, cr3", out(reg) active, options(nomem, nostack, preserves_flags)) };
+    if active != root as usize {
+        fail("CR3 readback did not match probe table");
+    }
+    serial("HATOS x86 kernel: kernel CR3=");
+    serial_hex(active as u64);
+    serial("\r\n");
+    user::enter(program)
+}
+
+fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool, bool, bool) {
+    let (root, entries) = kernel_core::cpio::prepare_embedded_boot_archive(INITRAMFS)
+        .unwrap_or_else(|_| fail("invalid executable initramfs"));
+    let init = root
+        .lookup_nofollow("/init")
+        .unwrap_or_else(|_| fail("initramfs has no /init"));
+    let length = root
+        .stat(init)
+        .ok()
+        .and_then(|stat| usize::try_from(stat.st_size).ok())
+        .unwrap_or_else(|| fail("invalid /init file size"));
+    let mut elf = vec![0; length];
+    if root.read_at(init, 0, &mut elf) != Ok(length) {
+        fail("could not read /init from the RAM filesystem");
+    }
+    serial("HATOS x86 kernel: unpacked initramfs entries=");
+    serial_hex(entries as u64);
+    serial("\r\n");
+    let program = user::load(&elf);
+    let command = fs::boot_cmdline(&root);
+    let probe = |flag: &[u8]| {
+        command
+            .as_ref()
+            .is_ok_and(|line| line.split(u8::is_ascii_whitespace).any(|arg| arg == flag))
+    };
+    let gpu = probe(b"hatos.virtio-gpu-probe=1");
+    let block = probe(b"hatos.virtio-block-probe=1");
+    let persistent = probe(b"hatos.virtio-data=1");
+    if block && persistent {
+        fail("select the VirtIO probe or the persistent data mount");
+    }
+    fs::init(root, framebuffer);
+    (
+        program,
+        gpu,
+        block,
+        persistent,
+        probe(b"hatos.virtio-sound-probe=1"),
+    )
+}
+
+unsafe fn outb(port: u16, value: u8) {
+    // SAFETY: The caller selects a VM I/O device register and runs at CPL0.
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
+    };
+}
+
+fn serial_init() {
+    // SAFETY: QEMU COM1 uses the standard 16550 I/O range.
+    unsafe {
+        outb(0x3f9, 0);
+        outb(0x3fb, 0x80);
+        outb(0x3f8, 1);
+        outb(0x3f9, 0);
+        outb(0x3fb, 3);
+    }
+}
+
+fn serial(value: &str) {
+    serial_bytes(value.as_bytes());
+}
+
+fn serial_bytes(value: &[u8]) {
+    for &byte in value {
+        // SAFETY: QEMU COM1 line status and transmit registers.
+        unsafe {
+            let mut status: u8;
+            loop {
+                asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
+                if status & 0x20 != 0 {
+                    break;
+                }
+            }
+            outb(0x3f8, byte);
+        }
+        #[cfg(feature = "x86-hardware")]
+        fb::put(byte);
+    }
+}
+
+fn serial_input_ready() -> bool {
+    let status: u8;
+    // SAFETY: COM1 line status is safe to inspect without consuming input.
+    unsafe {
+        asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
+    }
+    status & 1 != 0
+}
+
+fn serial_read(output: &mut [u8]) -> usize {
+    let mut count = 0;
+    for slot in output {
+        let status: u8;
+        // SAFETY: These are the QEMU COM1 status and receive registers.
+        unsafe {
+            asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
+            if status & 1 == 0 {
+                break;
+            }
+            asm!("in al, dx", in("dx") 0x3f8_u16, out("al") *slot, options(nomem, nostack, preserves_flags));
+        }
+        count += 1;
+    }
+    count
+}
+
+fn serial_hex(mut value: u64) {
+    let mut ascii = [b'0'; 16];
+    for digit in ascii.iter_mut().rev() {
+        *digit = b"0123456789abcdef"[(value & 15) as usize];
+        value >>= 4;
+    }
+    if let Ok(ascii) = core::str::from_utf8(&ascii) {
+        serial(ascii);
+    }
+}
+
+fn fail(message: &str) -> ! {
+    serial("HATOS x86 probe failed: ");
+    serial(message);
+    serial("\r\n");
+    halt()
+}
+
+fn halt() -> ! {
+    loop {
+        // SAFETY: Giving up the single VM CPU after reporting the result.
+        unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+    }
+}
+
+#[panic_handler]
+fn panic(_: &PanicInfo<'_>) -> ! {
+    fail("panic")
+}

@@ -57,6 +57,9 @@ file /init $guest_bins/hatos-init 755 0 0
 LIST
 if [[ $guest_arch == aarch64 ]]; then
     printf 'file /bin/check-mmc-driver %s/scripts/check-mmc-driver.sh 755 0 0\n' "$root" >> "$manifest"
+elif [[ $guest_arch == x86_64 ]]; then
+    printf 'file /bin/rack %s/rack 755 0 0\n' "$guest_bins" >> "$manifest"
+    printf 'file /etc/hatos/app-api %s/config/app-api 644 0 0\n' "$root" >> "$manifest"
 fi
 for applet in "${coreutils_applets[@]}"; do
     printf 'slink /bin/%s coreutils 777 0 0\n' "$applet" >> "$manifest"

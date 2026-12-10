@@ -16,7 +16,9 @@ any time.
 `just build-x86-linux` builds the pinned Linux submodule with
 [`config/qemu-x86-64.config`](../config/qemu-x86-64.config) and static
 `x86_64-unknown-linux-musl` HATOS userspace. The shared Linux guest manifest
-feeds the boot initramfs and the ext4 root volume. The script writes `boot.efi`,
+feeds the boot initramfs and the ext4 root volume, including the
+[Hat Rack app manager](hat-rack-format.md#application-generation-commands).
+The script writes `boot.efi`,
 `root.ext4`, and `data.ext4` to `build/x86-linux/`. The VM runner packages
 the EFI stub at `EFI/BOOT/BOOTX64.EFI` and attaches the root and data volumes
 on a separate GPT disk through virtio-blk.
@@ -38,9 +40,96 @@ not verified.
 
 The optional `hatos-kernel-x86` binary boots as an EFI application under
 QEMU/Q35 and OVMF. It takes ownership of the EFI memory map, switches to
-kernel page tables, loads a static x86-64 ELF from the embedded initramfs,
-and enters ring 3. Its smoke fixture tests musl startup, PID 1, anonymous
-read/write mappings, serial writes and process exit.
+kernel page tables, unpacks the embedded initramfs into a RAM filesystem,
+and loads a static x86-64 ELF from it. Its smoke fixture tests musl startup,
+PID 1, anonymous mappings, serial writes, and process exit. It also mounts
+procfs and reads `/proc/cmdline`, exercises read-only sysfs, and creates
+directories on the device and runtime RAM filesystems. It also mounts
+`devpts`, unlocks a pseudo-terminal, exchanges bytes in both directions,
+and checks slave EOF after master close. It also verifies that an unprivileged
+process can open its own slave by path or with `TIOCGPTPEER`, claim it as a
+controlling terminal after
+creating a session, and read and set terminal attributes and window size.
+The fixture also checks both blocking and nonblocking reads on the slave. It
+verifies the controlling terminal alias `/dev/tty` and foreground group ioctls.
+The fixture verifies the x86-64
+`stat` layout for regular files, symbolic links, and open descriptors.
+It checks `statfs` and `fstatfs` on bounded tmpfs, regular-file `lseek`,
+and file permission changes through `fchmod`. It also checks empty-directory
+removal through `rmdir` and `unlinkat`, including refusal of nonempty
+directories and invalid flags. The x86 mapping smoke exercises private ELF
+segments with the legacy loader flags and anonymous mappings with the stack
+hint used by glibc. The native thread entry point accepts the Linux pthread
+flags used by musl and glibc, including the optional legacy detached flag.
+The native x86 kernel supports nonblocking POSIX byte-range locks on
+regular files through `F_GETLK` and `F_SETLK`. Its UEFI smoke checks
+cross-process visibility, contention, and release when the owner closes
+another descriptor for the same file.
+Set `HATOS_X86_SMOKE_VIRTIO_BLOCK=1` when running
+`just smoke-x86-rust-uefi` to include a disposable VirtIO block device.
+The kernel reads a fixture marker, writes it to a second sector, flushes
+the device, and reads it back. The smoke also checks the backing file on
+the host. The block probe can run alongside the VirtIO GPU probe.
+The native x86 desktop uses RAM-backed volumes by default. To persist Rack
+and user data in QEMU, create a disposable ext4 image and boot with it.
+
+```sh
+mkdir -p build
+cargo run --locked --release -p hatos-image -- build-volume --data-layout config/data-layout --out build/x86-data.ext4
+just run-x86-rust-persistent build/x86-data.ext4
+```
+
+The kernel mounts the VirtIO disk at `/data` and uses its `home` and `var`
+directories at `/home` and `/var`. This places the default Rack store and
+application data on disk. The root filesystem still comes from the initramfs.
+For apps that exceed the stock kernel's private memory window, such as
+RustyWX, use `just run-x86-rust-persistent-large build/x86-data.ext4`.
+It uses the desktop memory profile and assigns the VM 20 GiB of RAM.
+The raw block probe and the ext4 mount use separate boots. The stock desktop
+smoke opened Notes with an ext4 disk attached.
+The fixture also sets and reads back runtime directory permissions and
+exercises pathname Unix datagrams with bounded queues and nonblocking
+receives. It checks directory iteration and directory-relative file
+opens and metadata. Monotonic time uses the VM timestamp counter calibrated
+with UEFI Stall. Realtime is seeded from the firmware RTC. The smoke checks
+both clocks, relative and absolute timer waits, and the no-child `wait4` result. Abstract addresses and blocking socket waits are pending.
+Unix stream socket pairs support bounded byte queues, descriptor flags, and
+peer close. Anonymous pipes use directional descriptors, preserve small
+writes atomically, and report EOF once the final writer descriptor closes.
+Descriptor duplication shares the open file and its status flags. Each
+descriptor retains its own close-on-exec flag. Pathname Unix stream sockets
+support bind, listen, connect and accept with a bounded queue. Unnamed peers
+can send bytes before accept. `SO_PEERCRED` reports the PID recorded at
+connect or listen and the guest’s current root-only UID and GID. Connected Unix streams support vectored `sendmsg` and `recvmsg`.
+`SCM_RIGHTS` retains queued descriptors until receipt or discard. Supported descriptors
+include regular files, `/dev/null`, graphics and input devices, memfds, Unix stream
+sockets and listeners, and anonymous pipe ends. A transfer that would create a
+cycle through queued descriptors or pending connections returns `ETOOMANYREFS`.
+An empty accept queue returns `EAGAIN`. Empty, zero-timeout `poll` and `ppoll`
+calls let queued tasks run before returning zero. The x86 epoll API exposes packed
+readiness events, level-triggered and edge-triggered watches, and one-shot
+rearming. It accepts `epoll_pwait2` timeouts. A successful event counter write
+can notify an edge-triggered watcher again while the counter stays readable. File unlink supports absolute and directory-relative paths and
+keeps open files readable after their names are removed. Reads and writes that would block return `EAGAIN`.
+RAM files support create, truncate, append, same-filesystem rename, and
+`lseek` relative to the start, current offset, and end of the file.
+The stock Wayland launcher uses `memfd_create` for its shared pixel buffer on
+kernels that support it. The launcher falls back to an unlinked runtime file
+when the syscall is unavailable. It sizes and writes the buffer with
+`ftruncate` and `pwrite64`. The stock compositor reads it through `pread64`. The client uses RGB565
+when the compositor advertises it and converts damaged rows to XRGB8888
+for compositors that offer only the standard formats. Two shared buffers let
+the client submit a new frame while the compositor holds the previous one.
+Timer waits spin on the calibrated counter in this single-task VM path.
+The x86 devtmpfs exposes `/dev/tty1` and `/dev/console` over COM1, plus
+`/dev/null`. The serial tty accepts text mode and translated keyboard mode.
+Reads return `EAGAIN` when COM1 has no byte ready.
+PTY reads use nonblocking
+semantics on the single-task x86 path. Both PTY endpoints return `ESPIPE`
+from `lseek`. On an attached PTY with `ISIG` enabled, the configured
+interrupt character sends SIGINT to the controlling session’s foreground
+process group. Pending deliverable signals also interrupt nanosleep and
+clock_nanosleep waits. The namespace has no discovered block or network devices.
 
 ```sh
 rustup target add x86_64-unknown-uefi x86_64-unknown-linux-musl
@@ -52,10 +141,402 @@ dosfstools and mtools. Build artifacts and the serial log are in
 `build/x86-rust-kernel/`. The EFI binary is enabled by the
 `x86-uefi` Cargo feature in the kernel workspace.
 
-This VM bring-up path has one process, a fixed user address range and no
-kernel heap. It uses deterministic auxiliary-vector bytes for the smoke
-fixture. Stock HATOS PID 1 still needs additional Linux syscalls and a
-filesystem. See [the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
+Before leaving UEFI, the kernel probes the Graphics Output Protocol and logs
+the physical address, dimensions and pitch for a supported XRGB8888 mode.
+A supported mode appears as `/dev/fb0` with Linux fixed and variable
+screen information and a shared, uncached pixel mapping. The VM framebuffer
+fixture verifies mode ioctls and pixel writeback.
+
+The VM path runs one task at a time. Each process has a 64 MiB private
+window for the executable, anonymous memory, heap, and stack. The first
+48 MiB cover the executable and anonymous maps. The kernel reserves a
+512 MiB heap in the low 4 GiB for process images and other kernel allocations.
+The x86 private process window starts at 4 GiB, above the kernel identity map.
+Use position-independent x86 guest executables for this layout.
+The x86 VM provides one virtual terminal. Login services can query VT 1
+and request automatic activation through `/dev/tty0` or `/dev/tty1`.
+A session leader can claim the console with `TIOCSCTTY`. The kernel
+releases the claim when that leader exits. A worker can request
+a parent-death SIGTERM or SIGKILL. The kernel delivers the signal at
+a syscall boundary and reports signal termination through wait4.
+The x86 guest can arm an alarm, interrupt poll or epoll, and return
+from a SIGALRM handler. The alarm is checked cooperatively in kernel
+calls, and handler return restores the saved register state. A child exit
+can also interrupt poll or epoll with SIGCHLD. The exit status stays
+available through wait4. The x86 guest supports SIGHUP, SIGINT, SIGABRT, and
+SIGTERM handlers and delivery to an authorized positive PID. Thread-directed
+signals support musl synchronizing effective credential changes across pthreads,
+including when a receiving thread is waiting on a futex.
+
+The x86 kernel supports connected Unix datagram pairs for session
+workers. Blocking `recvfrom` yields to runnable tasks while waiting for a
+packet. Each receive consumes one packet and discards any truncated bytes.
+Connected Unix stream and datagram sockets support directional shutdown.
+Unix sequenced-packet pairs preserve message boundaries, report
+truncation in recvmsg, and can transfer file descriptors with SCM_RIGHTS.
+Socket clients can query SO_ERROR after a synchronous kernel connect.
+Draining a socket with recvmsg or recvfrom rearms edge-triggered reads
+when more data arrives.
+Service launchers can set their descriptor limit within the x86 ceiling
+of 128 and block on pipe reads while their child starts.
+A readlink of `/proc/self/exe` reports the calling process's executable
+path as resolved at its last successful exec.
+
+The x86 kernel reports the calling task's user and group IDs and uses its
+effective IDs for Unix socket peer credentials. The RAM filesystem checks
+credentials for directory traversal, opens, file creation, and execution.
+A privileged task can set user IDs, group IDs, and supplementary groups
+before launching a session. The RAM filesystem preserves initramfs UID
+and GID values for provisioned home directories. Privileged services
+can assign owners and groups to runtime paths with `chown` and `lchown`. The x86 UEFI fixture tests the change to a
+non-root account and verifies its RAM filesystem permissions. The
+COSMIC greeter and authenticated session are still experimental.
+The x86 RAM-backed kernel accepts `mlockall` and `munlockall`.
+User pages stay resident because the kernel has no swap.
+
+The x86 PS/2 keyboard and pointer expose evdev identity and capability
+queries, sysfs input class links, and device-number links. Seat managers
+can open the input devices read/write and pass their descriptors over Unix
+stream sockets.
+
+Run `HATOS_X86_SMOKE_VIRTIO_GPU=1 just smoke-x86-rust-uefi` to check
+the VirtIO GPU control queue on the QEMU root bus. The kernel queries
+QEMU for the enabled scanout and its dimensions, then presents a two-color
+640×480 frame. The guest smoke queries the DRM/KMS topology, maps a dumb
+buffer, writes a new test pattern and presents it using legacy modesetting.
+The host checks the new colors in a QEMU screenshot. The smoke also checks
+that the card can be found through the DRM class and device-number links
+in sysfs and can read the PCI identity through the VirtIO device. It
+disables the CRTC and enables it again when setting the guest framebuffer.
+It verifies that duplicated descriptors share DRM master ownership
+and that independent open files cannot claim it at the same time. Seat
+managers can pass the open card to a compositor over a Unix stream socket.
+The experimental `/dev/dri/card0` supports up to eight buffers and eight
+framebuffers per open file. Each process can map multiple buffers within a
+64 MiB graphics aperture, and can unmap individual ranges. The smoke
+checks simultaneous aliases and partial unmapping. The driver accepts
+linear XRGB8888 and ARGB8888 framebuffers through legacy and AddFB2 ioctls. The visible
+mode is 640×480 and the backing buffer can have up to 1024 rows. Capability
+queries report
+dumb buffers with a preferred depth of 24 and shadow-copy presentation.
+The universal-planes client capability exposes the primary
+plane and its immutable type property. PRIME exports the same RAM backing
+as a DMA-BUF descriptor. It supports CPU mappings and import of writable
+descriptors into a DRM card. The smoke writes through the exported
+descriptor, closes it, and verifies the pixel through the card mapping.
+Legacy page flips report a readable completion event after the VirtIO
+flush. The smoke flips between two buffers and verifies the event and the
+final screenshot. The timestamp describes command completion. Hardware
+vblank synchronization, atomic KMS, and GPU-to-GPU sharing are pending. This opt-in diagnostic
+takes over the GPU output. Normal boots continue to use the OVMF GOP framebuffer.
+File sync calls complete on the RAM filesystem without device writeback.
+Directory-relative rename can atomically replace a file within one RAM
+mount. The smoke writes, syncs, renames, and reads back a temporary file.
+The kernel stores SIGBUS dispositions across thread switches and fork and
+resets caught dispositions on exec. Delivery of hardware faults as SIGBUS
+is still pending. The smoke checks that a vfork child can change its own
+disposition without changing the parent’s registration.
+The RAM root reads unchanged file bytes directly from the embedded archive
+and allocates separate storage on the first write. Private file mappings
+read directly into their reserved process backing pages. The x86 VM reuses
+released mmap ranges for later mappings. The x86 smoke also checks creating
+and accessing anonymous RAM-backed files with memfd. It verifies writable
+shared mappings, visibility through positioned reads, and file seals. A
+memfd cannot shrink or move its storage to grow while it is mapped. Shared
+mappings of regular filesystem files are still pending.
+The dispatcher counts process groups and unreaped children against the
+32 child-process slots. Threads share their process slot and count toward
+the 64-task runnable limit. The smoke starts a child with 40 sibling threads
+present. A new process can fail to allocate memory before those limits.
+The framebuffer mapping starts after the private window. The polled QEMU
+i8042 keyboard publishes Linux input events at `/dev/input/event0`.
+The compositor reads monotonic event timestamps and key press, release and
+repeat events. The PS/2 mouse publishes relative motion and button events at
+`/dev/input/event1`. The compositor accepts both relative motion and absolute
+tablet coordinates. Procfs defaults to `hatos.target=console.target`. Add a UTF-8
+`/etc/hatos/x86-cmdline` file to the initramfs to supply a different boot
+command line, for example `hatos.target=graphical.target`. Syscall entry saves the user stack
+pointer, return address, flags, arguments, and preserved integer registers
+in a frame. Floating-point state is saved separately.
+
+In a diagnostic VM build with temporary syscall shims, stock PID 1 entered
+the service loop and attempted `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)`.
+The kernel now runs this child context with its supplied stack and a separate
+descriptor table and working directory. It suspends the parent until child exit and reports exit
+status through `wait4`, including process-group selection. PID 1 loads a static ELF. Child exec also accepts ELF images with a dynamic interpreter and passes argv and envp. The interpreter uses private file mappings and page protections to load shared libraries. A successful exec gives the vfork child private backing pages and releases its parent. Ordinary fork copies the active private image and queues a child with its own descriptor table.
+The single-vCPU scheduler switches tasks at yield, sleep completion, blocking waits,
+and exit. The x86 kernel also runs cooperative musl pthreads with a shared
+address space and descriptor table, per-thread TLS, and basic futex wait and
+wake. The x86 scheduler reports its single CPU through the affinity ABI.
+The smoke joins a thread and checks its shared memory and pipe writes.
+Services can spawn and reap their own children. Exiting tasks leave
+orphaned children for PID 1 to reap. Each task has its own program break in the top portion of the user address range.
+The smoke checks heap release and reuse, and vectored pipe reads and writes.
+Poll and ppoll check descriptor readiness and reschedule cooperatively while
+waiting. The x86 ppoll path accepts a timespec and a null temporary signal mask.
+The x86 UEFI smoke also checks nonblocking event counters and monotonic
+one-shot timers through epoll. The nested epoll fixture checks repeated writes
+to an unread event counter. The x86 RAM
+filesystem also supports advisory locks and reading symlink targets. The
+inotify smoke covers entry creation, watch removal, and edge-triggered epoll
+readiness after the first event is drained. The x86
+watch backend also emits entry deletion and regular-file write notifications.
+The x86 smoke also checks binding a kobject uevent monitor for the fixed
+VM device set. The monitor has no hotplug event producer.
+The runtime supports signal masks and the default or ignored SIGPIPE disposition.
+Signal delivery and userspace handlers are pending.
+The x86 VM uses CPU RDRAND for `getrandom` and the ELF `AT_RANDOM` entry.
+A CPU without RDRAND returns `ENOSYS` for random bytes and omits `AT_RANDOM`.
+Timer waits still occupy the CPU until their deadlines. Service launch and desktop startup are tracked in
+[the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
+
+### Run the stock Rust desktop
+
+`just run-x86-rust-desktop` builds the stock graphical payload and opens an
+OVMF QEMU window. `just smoke-x86-rust-desktop` boots the same image headlessly,
+clicks Notes with PS/2 input, types into its editor, and checks the resulting
+pixels. The build uses the same x86-64 musl guest payload as the Linux lane and
+reports the artifact directory under `build/x86-rust-desktop/`. It needs the
+Rust x86-64 musl and UEFI targets, OVMF, QEMU, dosfstools, mtools, and readelf.
+
+This Rust desktop smoke uses a RAM root and a single TCG vCPU. It does not
+require networking, SSH, a persistent disk, or physical hardware.
+
+### x86 desktop memory profile
+
+The optional `x86-desktop-memory` kernel feature provides a 768 MiB private
+window per process, a 32 GiB supervisor identity map, and twenty-two 832 MiB
+allocator arenas reserved at boot. The ordinary x86 build uses its existing
+64 MiB private window and smaller heap. The desktop profile reserves backing
+for each live process, so the VM needs enough RAM for the configured arenas.
+The kernel reserves the private backing at fork or exec and initializes pages
+as they become accessible. Fork copies existing mapped pages. Exec clears
+the pages used by the new ELF image and stack. Mapping and heap operations
+initialize their new pages before exposing them.
+
+```sh
+HATOS_X86_SMOKE_DESKTOP_MEMORY=1 just smoke-x86-rust-uefi
+```
+
+This smoke uses 20 GiB of guest RAM and verifies the x86 Linux ABI fixture
+under the larger memory map. Set `HATOS_X86_SMOKE_VIRTIO_GPU=1` as well
+to verify the VirtIO scanout when the kernel can be loaded above 4 GiB.
+
+On a process switch, the x86 kernel rewrites both private and shared user
+page tables before reloading CR3 once to invalidate the old translations.
+
+Set `HATOS_X86_SMOKE_COSMIC_MEMORY=1` to run the same ABI fixture under the
+COSMIC VM memory profile.
+
+### COSMIC login and editor VM
+
+The x86 Rust kernel supports `signalfd` and `signalfd4` for the control, alarm,
+and child-exit signals provided by the kernel. The regular
+`just smoke-x86-rust-uefi` test checks signal records, descriptor flags, mask
+updates, and edge-triggered epoll readiness for a blocked control signal.
+The smoke test also checks `getsid` before and after creating a session and
+verifies that the `no_new_privs` process flag is retained across exec.
+The x86 exec path honors set-group-ID on root-owned boot RAM filesystem
+programs with group execute permission and without group or other write
+permission. It also checks the interpreter and honors `no_new_privs` and
+`nosuid`. The COSMIC image uses that support for Alpine’s `unix_chkpwd`
+helper. The desktop account retains its ordinary group membership.
+
+The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
+system bus, session service, account daemon, and greetd. It uses Alpine x86-64 packages for
+COSMIC, Mesa, PAM, seatd, and D-Bus. QEMU runs with KVM, OVMF, a VirtIO GPU,
+48 GiB of guest RAM, and networking disabled. The `x86-cosmic-memory` build
+uses a 64 GiB supervisor identity map and 56 allocator arenas to accommodate
+the panel’s applet processes. It allows 512 open descriptors per process so the
+panel can receive shared-memory buffers from its applets. The desktop session
+uses Mesa software rendering.
+QEMU backs guest pages as they are touched, so the guest RAM setting is larger
+than the measured host resident footprint. The image creates a disposable local
+user and prompts for a password during the build. The guest image stores
+the salted password hash. For unattended builds, supply a single password
+line on standard input.
+
+```sh
+podman build -t localhost/hatos-cosmic-vm config/cosmic-vm
+container=$(podman create localhost/hatos-cosmic-vm)
+payload=$(mktemp -d)
+podman export "$container" | tar -xf - -C "$payload" --no-same-owner
+podman rm "$container"
+HATOS_COSMIC_ROOT="$payload" just build-x86-cosmic
+just run-x86-cosmic
+```
+
+Log into the console window as `cosmic` with the password supplied at
+build time. The normal image starts the COSMIC session and uses the
+packaged theme defaults, icons, desktop entries, and Pop Launcher plugins.
+The greeter and session use the en_US.UTF-8 locale and include XKB Compose tables.
+The greetd PAM session hook records the COSMIC login’s POSIX session in a
+root-only directory and removes the record on logout. The root-owned D-Bus
+service allows COSMIC’s power-menu **Lock Screen** and **Super+Escape** actions
+to request a lock for that session. The stock COSMIC locker verifies the
+password with PAM. The standard image passed Super+Escape, password unlock,
+logout, seat release, and a second login. A native diagnostic image also
+passed power-menu lock. See [#351](https://github.com/OpenHATOS/hatos/issues/351).
+
+If graphical startup fails, the COSMIC supervisor stops the services it
+started and starts the HATOS recovery shell on the guest serial console.
+Connect to the VM’s serial device for recovery. Serial reads block by default,
+and callers can request nonblocking reads with `O_NONBLOCK`.
+
+For a COSMIC VM with a persistent home and Hat Rack data directory, build
+a data-enabled image and create a separate ext4 data volume. Reuse the same
+volume across boots:
+
+```sh
+HATOS_COSMIC_ROOT="$payload" HATOS_X86_RUST_DATA=1 just build-x86-cosmic
+cargo run --locked --release -p hatos-image -- build-volume --data-layout config/data-layout --out build/x86-cosmic/data.ext4
+python3 scripts/hatos-x86-rust-desktop.py --cosmic --data-disk build/x86-cosmic/data.ext4
+```
+
+The x86 kernel supports alternate stacks for its userspace signal handlers.
+It preserves the active thread’s stack registration across signal return
+and clears it on exec or creation of a shared-VM thread. Creating an
+existing directory reports `EEXIST` even when the caller cannot add entries
+to its parent, which lets ordinary `mkdir -p` traverse system directories.
+
+The native kernel mounts the disk at `/data` and binds its home and var
+directories at `/home` and `/var`. It checks for aged ext4 journal
+transactions about once a second at syscall entry. The default journal
+commit interval is five seconds. Use `fsync` for immediate durability.
+File renames emit paired inotify move records to watched directories and
+a move notification to watchers of the renamed file itself.
+The payload stages the shared MIME database and COSMIC desktop associations
+used by Files to identify documents and select an application. COSMIC Text
+Editor’s Git management uses the Alpine Git executable for local operations.
+The image includes the main executable and its runtime libraries.
+In a COSMIC Terminal session, run `notify-send "HATOS notification"` to
+send a desktop notification over the session bus. The image builds a
+HATOS adaptation of System76 COSMIC Notifications Epoch 1.0.15 with a
+longer panel handshake on the single-vCPU VM. The notification center
+retains messages after the popup closes. The payload includes the hicolor
+icon theme index for applet and desktop icon lookup.
+COSMIC startup provisions
+`/home/cosmic` with guest UID and GID 1001. The data-enabled image is
+`boot-data.efi`. Hat Rack’s CLI is included in the base guest payload.
+The optional HATOS COSMIC Store probe is based on System76 COSMIC Store
+Epoch 1.0.15, modified for signed offline Hat Rack catalogs. Build it with
+Podman and stage it in the persistent COSMIC guest:
+
+```sh
+bash scripts/build-cosmic-store.sh
+HATOS_COSMIC_ROOT="$payload" HATOS_X86_RUST_DATA=1 \
+    HATOS_COSMIC_STORE_BIN=build/x86-cosmic/store/hatos-cosmic-store-probe \
+    just build-x86-cosmic
+```
+
+Set up a trusted catalog for the COSMIC user before launching
+**HATOS COSMIC Store**. The VM test verified install, open, upgrade and removal
+against a signed fixture. Interactive search and navigation remain under
+qualification in [#356](https://github.com/OpenHATOS/hatos/issues/356).
+
+The image stages the Files applet that COSMIC Session starts at login. It also
+bundles COSMIC Files, Terminal, Text Editor, and Player with their desktop
+entries. The Player payload includes the GStreamer scanner and plugins for
+WebM with VP8 and Vorbis, WAV, text subtitle parsing and rendering, deinterlacing, and
+pitch-preserving speed changes. The VM desktop entry invokes the Player setup
+script through `/bin/sh`. The script selects Iced’s OpenGL renderer and makes
+GStreamer scan plugins in-process. A native VM
+probe displayed VP8 frames using Mesa llvmpipe. Guest audio output and
+Player controls are tracked in [#355](https://github.com/OpenHATOS/hatos/issues/355). The x86 kernel detects the QEMU
+VirtIO sound PCI transport, reads its stream count, and queries PCM stream 0
+through the control queue during boot. QEMU reports a playback stream with one
+or two channels. When the stream supports 48 kHz stereo signed 16-bit PCM,
+the probe sets those parameters, prepares the stream, and releases it. Verify
+that sequence and PCM transmission with
+`HATOS_X86_SMOKE_VIRTIO_SOUND=1 just smoke-x86-rust-uefi`. The smoke test
+sets `hatos.virtio-sound-probe=1`, which sends eight periods of a 750 Hz
+test tone followed by two periods of silence to drain the host audio buffer.
+It validates the stereo samples in the host-side
+`virtio-sound.wav` recording after QEMU exits.
+
+On supported QEMU playback devices, devtmpfs exposes `/dev/hatos-pcm` as a
+write-only device available to unprivileged processes in the VM. It accepts interleaved stereo
+signed 16-bit little-endian PCM at 48 kHz. One open file description owns the
+stream at a time. Writes can return short counts and wait for one period of
+transfer. The final close pads any partial period with silence, drains the
+output, and releases the stream. Verify unprivileged write access, exclusive
+open, and reopen with `HATOS_X86_SMOKE_PCM_USERSPACE=1 just smoke-x86-rust-uefi`.
+The smoke test compares the full recording with the waveform sent from
+userspace.
+
+The COSMIC container builds and packages `hatospcmsink`. On a VM
+with a supported audio device, GStreamer discovers the sink and converts
+decoded audio to the kernel format. Use the same COSMIC image and start
+QEMU with a recording or host playback backend:
+
+```sh
+python3 scripts/hatos-x86-rust-desktop.py --cosmic --audio wav
+python3 scripts/hatos-x86-rust-desktop.py --cosmic --audio pipewire
+```
+
+The WAV backend writes `virtio-sound.wav` in the printed VM artifact
+directory. The PipeWire backend uses the host’s default playback device.
+The audio device is optional. The sink reports a failed open when the
+device is absent, allowing GStreamer to try other sinks. A signed-in
+Player probe decoded a VP8/Vorbis sample and recorded its audio in QEMU.
+Player window responsiveness and reopen behavior are tracked in
+[#355](https://github.com/OpenHATOS/hatos/issues/355) and
+[#376](https://github.com/OpenHATOS/hatos/issues/376).
+The image uses a solid background when the Alpine payload omits the default
+wallpaper.
+The panel loads the packaged Wayland server library at runtime. The VM
+image includes Mesa’s software DRI drivers for EGL clients. To reproduce the editor
+test, rebuild with `HATOS_COSMIC_EDITOR_PROOF=1` alongside
+`HATOS_COSMIC_ROOT`, then launch the rebuilt image. In that test image,
+the authenticated session opens an empty
+`/home/cosmic/hatos-cosmic-proof.txt` in COSMIC Text Editor. Enter the text
+`Saved with COSMIC Text Editor on HATOS.`, press Enter, and save with
+Ctrl+S. The verifier reads the file as the logged-in user and reports an
+exact byte match in the VM serial log. The launcher prints the artifact
+directory containing that log. The x86-64 KVM test authenticated as UID 1001,
+opened the newly created file, and saved 40 bytes, including the final
+newline. The guest verifier reported an exact match.
+
+The COSMIC kernel profile allows up to 64 process slots and 512 queued tasks
+for the compositor, desktop services, and their worker threads. A burst of
+process launches can still exhaust the available image allocations.
+Guest changes are stored in RAM for this test. Read-only shared file
+mappings used by fonts and keyboard layouts return snapshots of RAM files.
+Unix sockets report their local address to D-Bus for descriptor-passing
+negotiation. Abstract Unix stream sockets let COSMIC applets connect to
+the compositor through their Wayland listeners. Priority-inheritance futex locking reports an unsupported
+operation so musl callers can fall back to ordinary mutexes. The x86 kernel
+supports `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` within a process. The UEFI
+smoke test verifies that a waiter moves to the destination futex and wakes there.
+Repeated `clock_gettime` calls yield periodically so another guest task can run.
+The same smoke test verifies this with a sibling thread. On x86, the ELF
+auxiliary vector exposes real and effective user and group IDs. It sets
+`AT_SECURE` when either pair differs. The smoke test covers both launch modes.
+For GDBus authentication, Unix socket sends accept `SCM_CREDENTIALS` for the
+caller’s own process and IDs. Receivers obtain the peer identity from
+`SO_PEERCRED`. Receiving per-message credentials with `SO_PASSCRED` is
+currently unsupported. The COSMIC init mounts procfs if it is absent.
+The x86 kernel resolves read-only opens of `/proc/<pid>/root` and
+`/proc/self/root` for live processes in the shared mount namespace. Root can
+open these handles. For other callers, the target’s real, effective, and
+saved user and group IDs must match the caller’s filesystem credentials.
+Relative paths opened from the directory handle still use the caller’s
+filesystem permissions. The UEFI smoke covers a valid directory handle,
+a missing process, and denial across users. The image stages the Alpine
+desktop portal, COSMIC backend, and their D-Bus activation files. COSMIC
+Player opened a VP8/Vorbis WebM through the native file chooser and played it
+in the authenticated VM session. The VM also played a Matroska clip with an
+embedded SubRip track and displayed the subtitle through GStreamer’s Pango
+renderer.
+The document portal requires a FUSE mount, and PipeWire-based portal
+features require a PipeWire service. Both are unavailable in this VM.
+The kernel
+accepts the `MAP_NORESERVE` hint. The desktop profile reserves a 128 MiB
+virtual window for shared mappings, including audio and graphics buffers. XWayland is
+unavailable. The panel and some desktop services may fail during
+initialization. Keep the COSMIC VM separate from physical hardware and the
+ordinary HATOS boot targets.
+
 
 ## Linux fallback inputs and generated outputs
 
@@ -286,11 +767,20 @@ include:
   state is limited to EL0t and user addresses. MemFs rename validates directory
   types, empty replacement directories, and descendant moves before mutation.
   These checks have host unit coverage; guest-level regression testing is pending.
-  `renameat2` supports `RENAME_NOREPLACE` and rejects other flags. Tmpfs file
+  `renameat2` supports `RENAME_NOREPLACE` and rejects other flags. FAT32 and
+  ext2 `rename` validate directory cycles (`EINVAL`), type mismatches
+  (`EISDIR`/`ENOTDIR`), and replacement preflight before mutating; MemFs
+  enforces `ENAMETOOLONG`, bounded inodes (`MAX_MEMFS_INODES = 65_536`), and
+  fallible metadata string/vector allocation (`ENOMEM`). Tmpfs file
   growth reports `ENOSPC` on allocation failure. Unix stream ancillary queues
-  retain at most 256 descriptors in each direction; PTYs are limited to 64 pairs
-  and canonical input lines to 4096 bytes (excess input is discarded). `openat`
-  observes the reported 1024 descriptor soft limit. `pselect6` enforces
+  retain at most 256 descriptors in each direction (returning `EAGAIN` on
+  transient saturation so blocking/nonblocking `sendmsg` behaves normally,
+  `ENOBUFS` for oversized sends, `ELOOP` on self-referential stream passing, and
+  draining unread queued descriptors when an endpoint closes); PTYs are limited to 64 pairs
+  and canonical input lines to 4096 bytes (excess input is discarded), with fallible
+  ring allocation returning `ENOMEM`. `openat`, `dup`/`dup3`/`F_DUPFD*`, `pipe2`,
+  `socket`/`socketpair`, and `SCM_RIGHTS` receive (`recvmsg`, setting `MSG_CTRUNC`
+  on truncation) all enforce `RLIMIT_NOFILE`. `pselect6` enforces
   `0 <= nfds <= FD_SETSIZE` (1024, matching `RLIMIT_NOFILE`) and returns `EINVAL`
   above 1024. Upstream Linux instead clamps `nfds` to the process's open
   descriptor table (`max_fds`). No current HATOS file object emits `POLLPRI`
@@ -309,7 +799,14 @@ include:
   and makes one Wi-Fi attachment attempt. If Wi-Fi attachment fails, it logs the failure
   once and leaves Wi-Fi unattached for that boot; periodic polling does not retry either
   initialization. Downloaded netboot archives
-  must contain an executable regular `/init` in the final extracted filesystem, including symlink-parent effects; invalid archives and archives exceeding the 64 MiB extracted file-data limit fall back locally. Successful validation reuses that filesystem and removes the temporary file-data limit. Download extraction rejects entry errors; local initramfs extraction retains its tolerant handling of optional entries. Metadata allocations are not included in that limit and can exhaust the heap before fallback (issue #26). These changes
+  must contain an executable regular `/init` that passes static `AArch64`
+  ELF64 verification (`prepare_verified_boot_archive`) in the final extracted
+  filesystem, including symlink-parent effects; invalid archives and archives
+  exceeding the 64 MiB extracted file-data limit fall back locally. Successful
+  validation reuses that filesystem and removes the temporary file-data limit.
+  Download extraction rejects entry errors; local initramfs extraction retains
+  its tolerant handling of optional entries (HTTP netboot remains unauthenticated
+  and opt-in). These changes
   have host unit coverage for shared validation logic, with guest verification pending.
 
 - **GUI & Wayland Compositor (Milestone 2A — QEMU & physical Raspberry Pi 3 B HDMI):**
@@ -345,7 +842,9 @@ include:
 
 - **Memory Management, 1.2 GHz Boost & Watchdog Reboot (Phase 1 Polish):**
   Atomic per-frame Copy-on-Write (`CoW`) reference counting in `mm/mod.rs` +
-  `VmSpace::clone_cow` & SMP-safe EL0/EL1 `uaccess` CoW write fault resolution,
+  `VmSpace::clone_cow` (with full parent CoW/PTE permission rollback on
+  failure), `clone` propagating `CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID`
+  write failures (`EFAULT`) before publishing the child task, & SMP-safe EL0/EL1 `uaccess` CoW write fault resolution,
   full `exit_group` sibling-thread teardown (threads killed by a group exit end
   as single threads, checked under the scheduler lock, so a group-killed
   sibling cannot replace the published status; races with a still-running
@@ -614,9 +1113,13 @@ include:
   smoke exercises it with a read-only SD root.
 
 - **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
-  - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC
-    checks, and `setuid`/`setgid`/`setresuid`/`setresgid` enforcement (plus
-    signal isolation in `sched/mod.rs` and `CAP_SYS_BOOT` on `reboot`).
+  - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities,
+    supplementary group lists (`NGROUPS_MAX = 64`, preserved across
+    `fork`/`execve`), DAC checks (including supplementary groups and
+    `fsuid`/`fsgid`), and `setuid`/`setgid`/`setreuid`/`setregid`/
+    `setresuid`/`setresgid`/`setfsuid`/`setfsgid`/`getgroups`/`setgroups`
+    enforcement (plus signal isolation in `sched/mod.rs` and `CAP_SYS_BOOT` on
+    `reboot`).
   - `kernel-core/src/ext2.rs` adds read/write `ext2` over `BlockDevice` (with
     automatic MBR `0x83` detection in `drivers/sdhost.rs` and FAT32 fallback).
     The legacy writer refuses journaled volumes, including clean journals,
@@ -818,4 +1321,7 @@ or signature verification; CRC32 detects accidental upload corruption only. Do
 not install it on deployed or untrusted devices. Uploads are limited to the
 validated RAM ranges below 0x3c000000 and cannot overwrite the relocated loader.
 
-The camera probe retires its local VCHIQ service registration on close. Peer CLOSE is best-effort; a failed send is logged and firmware may retain the service.
+The camera probe retires its local VCHIQ service registration on close,
+quarantines closing or timed-out local ports until peer `MSG_CLOSE`
+acknowledgement (waiting briefly on close), and skips busy/closing ports when
+allocating local VCHIQ port numbers across wraparound.

@@ -5,7 +5,7 @@
 use core::ptr::{read_volatile, write_volatile};
 
 use super::{
-    pci::{self, Function},
+    pcicfg::{self as pci, Function},
     xhci::dma,
 };
 

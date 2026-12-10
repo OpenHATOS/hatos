@@ -1429,10 +1429,27 @@ impl<D: BlockDevice> Ext2Fs<D> {
         Ok(())
     }
 
+    fn is_ancestor_dir(&mut self, ancestor_ino: u32, mut dir_ino: u32) -> Result<bool, i64> {
+        for _ in 0..256 {
+            if dir_ino == ancestor_ino {
+                return Ok(true);
+            }
+            if dir_ino == EXT2_ROOT_INO {
+                return Ok(false);
+            }
+            let next = self.lookup_in_dir(dir_ino, "..")?;
+            if next == dir_ino {
+                return Ok(false);
+            }
+            dir_ino = next;
+        }
+        Err(-errno::EIO)
+    }
+
     /// Rename/move an entry cleanly within the mounted `ext2` partition.
     ///
     /// # Errors
-    /// Returns `-ENOENT`, `-EINVAL`, `-ENOSPC`, or `-EIO`.
+    /// Returns `-ENOENT`, `-EINVAL`, `-EISDIR`, `-ENOTDIR`, `-ENOTEMPTY`, `-ENOSPC`, or `-EIO`.
     pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i64> {
         let (old_parent, old_leaf) = self.resolve_parent(old_path)?;
         let (new_parent, new_leaf) = self.resolve_parent(new_path)?;
@@ -1440,8 +1457,28 @@ impl<D: BlockDevice> Ext2Fs<D> {
         let child = self.read_inode(child_ino)?;
         self.check_dir_writable(old_parent)?;
         self.check_dir_writable(new_parent)?;
-        if self.lookup_in_dir(new_parent, &new_leaf).is_ok() {
-            let _ = self.unlink(new_path, child.is_dir());
+        if old_parent == new_parent && old_leaf == new_leaf {
+            return Ok(());
+        }
+        if child.is_dir() && self.is_ancestor_dir(child_ino, new_parent)? {
+            return Err(-errno::EINVAL);
+        }
+        let existing_ino = self.lookup_in_dir(new_parent, &new_leaf).ok();
+        if existing_ino == Some(child_ino) {
+            return Ok(());
+        }
+        if let Some(dst_ino) = existing_ino {
+            let dst = self.read_inode(dst_ino)?;
+            if dst.is_dir() && !child.is_dir() {
+                return Err(-errno::EISDIR);
+            }
+            if !dst.is_dir() && child.is_dir() {
+                return Err(-errno::ENOTDIR);
+            }
+            if dst.is_dir() && !self.list_dir(new_path)?.is_empty() {
+                return Err(-errno::ENOTEMPTY);
+            }
+            self.unlink(new_path, child.is_dir())?;
         }
         let ftype = if child.is_dir() {
             FT_DIR
@@ -1450,8 +1487,12 @@ impl<D: BlockDevice> Ext2Fs<D> {
         } else {
             FT_REG_FILE
         };
-        let _ = self.remove_dir_entry(old_parent, &old_leaf)?;
-        self.add_dir_entry(new_parent, child_ino, &new_leaf, ftype)
+        self.add_dir_entry(new_parent, child_ino, &new_leaf, ftype)?;
+        if let Err(err) = self.remove_dir_entry(old_parent, &old_leaf) {
+            let _ = self.remove_dir_entry(new_parent, &new_leaf);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Report `StatFs` capacity and free block counts (`EXT2_SUPER_MAGIC = 0xef53`).
@@ -1731,5 +1772,25 @@ mod tests {
         fs.create_fifo("myfifo", 0o640).unwrap();
         let st = fs.stat("myfifo").unwrap();
         assert_eq!(st.st_mode & file_mode::S_IFMT, file_mode::S_IFIFO);
+    }
+
+    #[test]
+    fn ext2_rename_rejects_cycles_and_type_mismatches() {
+        let mut disk = MemDisk::new(1024);
+        format_ext2(&mut disk, 100, 512).expect("format ext2");
+        let mut fs = Ext2Fs::mount(disk, 100).expect("mount");
+        fs.mkdir("dir").unwrap();
+        fs.mkdir("dir/sub").unwrap();
+        fs.mkdir("nonempty").unwrap();
+        fs.create_file("nonempty/item", true).unwrap();
+        fs.create_file("reg", true).unwrap();
+
+        assert_eq!(fs.rename("reg", "reg"), Ok(()));
+        assert_eq!(fs.rename("dir", "dir/sub/into_self"), Err(-errno::EINVAL));
+        assert_eq!(fs.rename("dir", "reg"), Err(-errno::ENOTDIR));
+        assert_eq!(fs.rename("reg", "dir"), Err(-errno::EISDIR));
+        assert_eq!(fs.rename("dir", "nonempty"), Err(-errno::ENOTEMPTY));
+        assert!(fs.stat("reg").is_ok());
+        assert!(fs.stat("nonempty/item").is_ok());
     }
 }

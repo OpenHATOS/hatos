@@ -82,8 +82,14 @@ pub fn diagnostic(message: &str) {
     eprintln!("{message}");
     // Tests must never open the real serial device.
     #[cfg(not(test))]
-    if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
-        let _ = writeln!(serial, "{message}");
+    {
+        #[cfg(target_arch = "x86_64")]
+        let device = "/dev/ttyS0";
+        #[cfg(not(target_arch = "x86_64"))]
+        let device = "/dev/ttyAMA0";
+        if let Ok(mut serial) = OpenOptions::new().write(true).open(device) {
+            let _ = writeln!(serial, "{message}");
+        }
     }
 }
 
@@ -615,13 +621,26 @@ pub fn spawn_app(app: &str) -> io::Result<Running> {
 /// # Errors
 /// Returns an error if the application cannot be spawned.
 pub fn spawn_app_in(app: &str, dirs: &hatos_xdg::BaseDirs, display: &str) -> io::Result<Running> {
-    if !valid_app_id(app) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid application id",
-        ));
-    }
-    let child = app_command_with(app, dirs, display).spawn()?;
+    let mut command = if app == "launcher" || hatos_apps::find(app).is_some() {
+        app_command_with(app, dirs, display)
+    } else {
+        let (id, digest) = app
+            .split_once('@')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown application id"))?;
+        let entry = hatos_rack::system_wayland_apps()?
+            .into_iter()
+            .find(|entry| entry.id == id && entry.digest == digest)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "active app generation changed")
+            })?;
+        let data = hatos_rack::prepare_app_data(&dirs.data_home, id, entry.data_schema)?;
+        let mut command = std::process::Command::new(entry.executable);
+        command
+            .current_dir(entry.directory)
+            .env("HATOS_APP_DATA_DIR", data);
+        configure_app_command_with(command, id, dirs, display)
+    };
+    let child = command.spawn()?;
     diagnostic(&format!("APP START: {app} pid={}", child.id()));
     Ok(Running { child })
 }
@@ -697,6 +716,27 @@ pub fn launch_requests(
 ) -> io::Result<()> {
     launch_requests_with_log(control, apps, state, runtime, spawn, &mut diagnostic)
 }
+fn launch_instance(id: &str) -> Option<String> {
+    launch_instance_with(id, hatos_rack::system_wayland_apps)
+}
+
+fn launch_instance_with(
+    id: &str,
+    catalog: impl FnOnce() -> io::Result<Vec<hatos_rack::WaylandApp>>,
+) -> Option<String> {
+    if !valid_app_id(id) {
+        return None;
+    }
+    if id == "launcher" || hatos_apps::find(id).is_some() {
+        return Some(id.to_owned());
+    }
+    catalog()
+        .ok()?
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .map(|entry| format!("{}@{}", entry.id, entry.digest))
+}
+
 const LAUNCH_REQUEST_LIMIT: usize = 32;
 fn launch_requests_with_log(
     control: &UnixDatagram,
@@ -735,10 +775,11 @@ fn launch_requests_with_limit(
         let Ok(id) = std::str::from_utf8(&request[..size]) else {
             continue;
         };
-        if id != "launcher" && hatos_apps::find(id).is_none() {
+        let Some(instance) = launch_instance(id) else {
             log("APP REJECT: unknown application");
             continue;
-        }
+        };
+        let id = instance.as_str();
         if state.focus_app(id) {
             log(&format!("APP RESUME: {id}"));
         } else {
@@ -867,6 +908,34 @@ mod app_id_tests {
         ] {
             assert!(!valid_app_id(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn rack_launch_instances_distinguish_payload_versions() {
+        let fixture = |digest: &str| hatos_rack::WaylandApp {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            digest: digest.into(),
+            executable: "/data/fixture".into(),
+            directory: "/data".into(),
+            data_schema: None,
+        };
+        assert_eq!(
+            super::launch_instance_with("fixture", || Ok(vec![fixture("one")])),
+            Some("fixture@one".into())
+        );
+        assert_eq!(
+            super::launch_instance_with("fixture", || Ok(vec![fixture("two")])),
+            Some("fixture@two".into())
+        );
+        assert_eq!(
+            super::launch_instance_with("fixture", || Ok(Vec::new())),
+            None
+        );
+        assert_eq!(
+            super::launch_instance_with("notes", || Ok(vec![fixture("one")])),
+            Some("notes".into())
+        );
     }
 
     #[test]

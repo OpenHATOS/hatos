@@ -381,10 +381,12 @@ impl UnixSocket {
             UnixRole::StreamConn { conn, side_a } => {
                 let mut guard = conn.lock();
                 if guard.is_seqpacket {
-                    let (peer_closed, packets) = if *side_a {
-                        (guard.b_closed, &mut guard.a_to_b_packets)
+                    let (peer_closed, queued_fds, packets) = if *side_a {
+                        let q = guard.a_to_b_packets.iter().map(|p| p.1.len()).sum();
+                        (guard.b_closed, q, &mut guard.a_to_b_packets)
                     } else {
-                        (guard.a_closed, &mut guard.b_to_a_packets)
+                        let q = guard.b_to_a_packets.iter().map(|p| p.1.len()).sum();
+                        (guard.a_closed, q, &mut guard.b_to_a_packets)
                     };
                     if peer_closed {
                         return Err(-errno::EPIPE);
@@ -392,6 +394,11 @@ impl UnixSocket {
                     if packets.len() >= MAX_DGRAM_QUEUE {
                         return Err(-errno::EAGAIN);
                     }
+                    kernel_core::limits::check_scm_rights_queue(
+                        queued_fds,
+                        fds.len(),
+                        kernel_core::limits::SCM_RIGHTS_MAX_FDS,
+                    )?;
                     packets.push_back((data.to_vec(), fds.to_vec()));
                     return Ok(data.len());
                 }
@@ -399,9 +406,11 @@ impl UnixSocket {
                     if guard.b_closed {
                         return Err(-errno::EPIPE);
                     }
-                    if !kernel_core::limits::fits(guard.a_to_b_fds.len(), fds.len(), 256) {
-                        return Err(-errno::ENOBUFS);
-                    }
+                    kernel_core::limits::check_scm_rights_queue(
+                        guard.a_to_b_fds.len(),
+                        fds.len(),
+                        kernel_core::limits::SCM_RIGHTS_MAX_FDS,
+                    )?;
                     guard
                         .a_to_b_fds
                         .try_reserve(fds.len())
@@ -418,9 +427,11 @@ impl UnixSocket {
                     if guard.a_closed {
                         return Err(-errno::EPIPE);
                     }
-                    if !kernel_core::limits::fits(guard.b_to_a_fds.len(), fds.len(), 256) {
-                        return Err(-errno::ENOBUFS);
-                    }
+                    kernel_core::limits::check_scm_rights_queue(
+                        guard.b_to_a_fds.len(),
+                        fds.len(),
+                        kernel_core::limits::SCM_RIGHTS_MAX_FDS,
+                    )?;
                     guard
                         .b_to_a_fds
                         .try_reserve(fds.len())
@@ -559,25 +570,45 @@ impl UnixSocket {
         }
     }
 
-    /// Mark stream peer closed on `shutdown` or descriptor drop.
+    /// Mark stream peer closed on `shutdown` or descriptor drop and release unread queued FDs.
     pub fn close_endpoint(&self) {
         match &self.role {
             UnixRole::StreamConn { conn, side_a } => {
-                let mut g = conn.lock();
-                if *side_a {
-                    g.a_closed = true;
-                } else {
-                    g.b_closed = true;
-                }
+                let (dropped_fds, dropped_packets) = {
+                    let mut g = conn.lock();
+                    if *side_a {
+                        g.a_closed = true;
+                        (
+                            core::mem::take(&mut g.b_to_a_fds),
+                            core::mem::take(&mut g.b_to_a_packets),
+                        )
+                    } else {
+                        g.b_closed = true;
+                        (
+                            core::mem::take(&mut g.a_to_b_fds),
+                            core::mem::take(&mut g.a_to_b_packets),
+                        )
+                    }
+                };
+                drop(dropped_fds);
+                drop(dropped_packets);
             }
             UnixRole::Dgram {
                 bound_path: Some(path),
                 ..
-            }
-            | UnixRole::StreamListener {
-                bound_path: path, ..
             } => {
                 UNIX_REGISTRY.lock().remove(path);
+            }
+            UnixRole::StreamListener {
+                bound_path: path,
+                listener,
+            } => {
+                UNIX_REGISTRY.lock().remove(path);
+                let dropped_pending = {
+                    let mut l = listener.lock();
+                    core::mem::take(&mut l.pending)
+                };
+                drop(dropped_pending);
             }
             _ => {}
         }

@@ -61,7 +61,8 @@ fn creates_writes_and_recovers_through_a_writable_mount() {
                 .all(|byte| *byte == 0)
         );
         assert_eq!(&read[3 * BLOCK + 20..], b"last");
-        fs.set_mode(ino, 0o600, TIME).unwrap();
+        fs.set_mode(ino, 0o6600, TIME).unwrap();
+        fs.set_owner(ino, 1001, 80001, TIME).unwrap();
         assert_eq!(
             fs.stat(ino, 0).unwrap().st_mtime,
             i64::try_from(TIME.unix_seconds).unwrap()
@@ -76,8 +77,8 @@ fn creates_writes_and_recovers_through_a_writable_mount() {
     let file = fs.lookup(dir, "file").unwrap();
     let stat = fs.stat(file, 0).unwrap();
     assert_eq!(
-        (stat.st_uid, stat.st_gid, stat.st_mode & 0o777),
-        (70000, 70001, 0o600)
+        (stat.st_uid, stat.st_gid, stat.st_mode & 0o7777),
+        (1001, 80001, 0o600)
     );
     let mut last = [0u8; 4];
     assert_eq!(fs.read(file, (3 * BLOCK + 20) as u64, &mut last), Ok(4));

@@ -1,6 +1,9 @@
 import importlib.util
+import json
 from pathlib import Path
+import subprocess
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +84,53 @@ class WorkspaceSbomTests(unittest.TestCase):
         purls = {component["purl"] for component in document["components"]}
         self.assertNotIn("pkg:cargo/hatos-fsprobe@0.1.0", purls)
         self.assertNotIn("pkg:cargo/kernel-core@0.1.0", purls)
+        self.assertNotIn("pkg:cargo/wgpu@27.0.1", purls)
+        self.assertNotIn("pkg:cargo/naga@27.0.3", purls)
+
+    def test_compiled_package_keys_parses_cargo_tree_and_excludes_inactive_deps(self):
+        tree_stdout = (
+            "hatos-ui v0.1.0 (/tmp/hatos-ui)\n"
+            "serde v1.0.219\n"
+            "async-trait v0.1.92 (proc-macro)\n"
+        )
+        metadata = {
+            "packages": [
+                {
+                    "id": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.219",
+                    "name": "serde",
+                    "version": "1.0.219",
+                    "source": sbom.CRATES_IO,
+                    "manifest_path": "/cargo/serde/Cargo.toml",
+                },
+                {
+                    "id": "registry+https://github.com/rust-lang/crates.io-index#naga@27.0.3",
+                    "name": "naga",
+                    "version": "27.0.3",
+                    "source": sbom.CRATES_IO,
+                    "manifest_path": "/cargo/naga/Cargo.toml",
+                },
+            ],
+            "workspace_members": [],
+            "resolve": {
+                "nodes": [
+                    {"id": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.219"},
+                    {"id": "registry+https://github.com/rust-lang/crates.io-index#naga@27.0.3"},
+                ]
+            },
+        }
+        with mock.patch.object(
+            subprocess,
+            "run",
+            side_effect=[
+                subprocess.CompletedProcess([], 0, stdout=json.dumps(metadata), stderr=""),
+                subprocess.CompletedProcess([], 0, stdout=tree_stdout, stderr=""),
+            ],
+        ):
+            packages, foreign = sbom.resolved_packages(
+                Path("Cargo.toml"), "x86_64-unknown-linux-gnu"
+            )
+        self.assertEqual(foreign, [])
+        self.assertEqual([pkg["name"] for pkg in packages], ["serde"])
 
 
 if __name__ == "__main__":

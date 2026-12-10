@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -19,6 +20,24 @@ LOCK_VAR = "HATOS_BUILD_LOCK_FD"
 FIXTURE_FLAGS = {"hatos.disposable_vm", "hatos.ext4.defer_checkpoint"}
 PI_FIRMWARE = ("bootcode.bin", "start.elf", "fixup.dat", "bcm2710-rpi-3-b.dtb", "overlays/disable-bt.dtbo")
 IMAGE_TOOL = ("cargo", "run", "--locked", "--release", "--quiet", "-p", "hatos-image", "--")
+
+
+def finalize_qemu_wav(recording):
+    """Fill the sizes on an unfinished QEMU stereo S16LE 48 kHz WAV."""
+    unfinished = struct.pack("<4sI4s4sIHHIIHH4sI",
+                             b"RIFF", 0, b"WAVE", b"fmt ", 16, 1, 2,
+                             48000, 192000, 4, 16, b"data", 0)
+    with recording.open("r+b") as audio:
+        if audio.read(len(unfinished)) != unfinished:
+            return
+        size = audio.seek(0, os.SEEK_END)
+        payload_size = size - len(unfinished)
+        if payload_size % 4 or size - 8 > 0xffffffff:
+            raise RuntimeError(f"Invalid QEMU WAV recording size. See {recording}")
+        audio.seek(4)
+        audio.write(struct.pack("<I", size - 8))
+        audio.seek(40)
+        audio.write(struct.pack("<I", payload_size))
 
 
 @contextmanager

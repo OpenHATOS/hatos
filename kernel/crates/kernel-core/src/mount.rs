@@ -12,7 +12,10 @@ use alloc::{
 };
 use core::fmt::Write;
 
-use crate::abi::{errno, mount_flags};
+use crate::{
+    abi::{errno, mount_flags},
+    vfs::{InodeId, MemFs},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FsId(pub u32);
@@ -165,6 +168,43 @@ pub trait FsQuery {
     /// # Errors
     /// Returns an error for a vnode without a live name.
     fn path(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<String, i64>;
+}
+
+fn ino(vnode: &VnodeKey) -> Result<InodeId, i64> {
+    match vnode {
+        VnodeKey::Ino(id) => Ok(*id),
+        VnodeKey::Path(_) => Err(-errno::EINVAL),
+    }
+}
+
+impl FsQuery for BTreeMap<FsId, MemFs> {
+    fn lookup(&mut self, fs: FsId, dir: &VnodeKey, name: &str) -> Result<VnodeKey, i64> {
+        self.get(&fs)
+            .ok_or(-errno::ENOENT)?
+            .lookup_child(ino(dir)?, name)
+            .map(VnodeKey::Ino)
+    }
+
+    fn kind(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<NodeKind, i64> {
+        self.get(&fs).ok_or(-errno::ENOENT)?.node_kind(ino(vnode)?)
+    }
+
+    fn readlink(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<String, i64> {
+        self.get(&fs)
+            .ok_or(-errno::ENOENT)?
+            .readlink_node(ino(vnode)?)
+    }
+
+    fn parent(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<VnodeKey, i64> {
+        self.get(&fs)
+            .ok_or(-errno::ENOENT)?
+            .parent_node(ino(vnode)?)
+            .map(VnodeKey::Ino)
+    }
+
+    fn path(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<String, i64> {
+        self.get(&fs).ok_or(-errno::ENOENT)?.node_path(ino(vnode)?)
+    }
 }
 
 impl MountTree {
@@ -655,6 +695,22 @@ pub fn walk(
     follow_last: bool,
     query: &mut impl FsQuery,
 ) -> Result<Loc, i64> {
+    walk_with_search(tree, root, cwd, path, follow_last, query, |_, _, _| Ok(()))
+}
+
+/// Resolve a path, checking search permission before consuming each component.
+///
+/// # Errors
+/// Returns the same errors as [`walk`] and any error from the search check.
+pub fn walk_with_search<Q: FsQuery>(
+    tree: &MountTree,
+    root: &Loc,
+    cwd: &Loc,
+    path: &str,
+    follow_last: bool,
+    query: &mut Q,
+    mut search: impl FnMut(&mut Q, FsId, &VnodeKey) -> Result<(), i64>,
+) -> Result<Loc, i64> {
     if path.is_empty() {
         return Err(-errno::ENOENT);
     }
@@ -670,6 +726,7 @@ pub fn walk(
         if query.kind(fs, &current.vnode)? != NodeKind::Directory {
             return Err(-errno::ENOTDIR);
         }
+        search(query, fs, &current.vnode)?;
         match component.as_str() {
             "." => (),
             ".." => current = tree.ascend(root, current, query)?,
