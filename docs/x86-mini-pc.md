@@ -125,7 +125,9 @@ heap (the largest free region below 3 GiB, capped at 256 MiB; a 1 MiB probe read
 back correctly on this machine) and it enumerates PCI through ports 0xCF8/0xCFC (`x86_64/pci.rs`), printing every
 function at boot. The result matched Linux: I225-V 8086:15f3 at 04:00.0, NVMe
 1d97:2263 at 01:00.0, GPU 1002:1638 at 05:00.0, xHCI 1022:1639 at 05:00.3 and
-05:00.4. There is still no USB, NIC or GPU driver.
+05:00.4. It also resets both xHCI controllers (version 1.1, 6 ports each) and powers
+their ports (`x86_64/xhci.rs`): 05:00.3 reports one connected device and 05:00.4
+two, matching Linux. There is no USB device enumeration, NIC or GPU driver yet.
 
 - **Visibility.** The kernel mirrors its serial log to the UEFI GOP framebuffer
   (`x86_64/fb.rs`, 8x13 font from `font.rs`), because this machine has no COM1.
@@ -134,5 +136,6 @@ function at boot. The result matched Linux: I225-V 8086:15f3 at 04:00.0, NVMe
   images at their preferred base, which the kernel's 4 GiB identity map does not
   cover. `kernel/.cargo/config.toml` links the UEFI kernel at 0x10000000. Cargo
   reads that file from the working directory, so build from `kernel/`.
-- **Next.** xHCI keyboard and mouse, the igc NIC and a
+- **Next.** Command and event rings with HID enumeration for the keyboard and
+  mouse, the igc NIC and a
   display path are needed before HATOS userspace or COSMIC can run on it.

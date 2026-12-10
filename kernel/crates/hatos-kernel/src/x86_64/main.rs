@@ -114,6 +114,7 @@ mod fb;
 mod font;
 mod pci;
 mod user;
+mod xhci;
 
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
@@ -182,6 +183,21 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
                 serial(" class=");
                 serial_hex(u64::from(found.class));
                 serial("\r\n");
+                if let Some(report) = xhci::probe(found) {
+                    serial("xhci ");
+                    serial_hex(u64::from(report.location));
+                    serial(" version=");
+                    serial_hex(u64::from(report.version));
+                    serial(" ports=");
+                    serial_hex(u64::from(report.ports));
+                    serial(" connected=");
+                    serial_hex(u64::from(report.connected));
+                    serial(if report.reset_ok {
+                        " reset=ok\r\n"
+                    } else {
+                        " reset=FAILED\r\n"
+                    });
+                }
             });
             enter_kernel();
         }

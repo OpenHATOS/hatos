@@ -39,6 +39,18 @@ pub fn read32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     value
 }
 
+/// Writes a 32-bit configuration register.
+pub fn write32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    // SAFETY: Standard PCI configuration mechanism 1 ports.
+    unsafe {
+        asm!("out dx, eax", in("dx") ADDRESS,
+            in("eax") config_address(bus, device, function, offset),
+            options(nomem, nostack, preserves_flags));
+        asm!("out dx, eax", in("dx") DATA, in("eax") value,
+            options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// Calls `visit` for every PCI function on every bus.
 pub fn scan(mut visit: impl FnMut(Function)) {
     for bus in 0..=255u8 {
