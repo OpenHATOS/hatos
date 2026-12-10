@@ -1,12 +1,15 @@
 //! Application roles and launcher control; display transport remains in the backend.
 use crate::{
     env::Env,
-    ui::{Mode, State},
+    ui::{AppEntry, Mode, State},
 };
 use std::{collections::BTreeMap, io, os::unix::net::UnixDatagram, path::Path};
 
 pub(crate) fn request_to(socket: &Path, id: &str) -> io::Result<()> {
-    if id != "launcher" && hatos_apps::find(id).is_none() {
+    if id != "launcher"
+        && hatos_apps::find(id).is_none()
+        && !hatos_rack::system_wayland_apps().is_ok_and(|apps| apps.iter().any(|app| app.id == id))
+    {
         return Err(io::Error::other("unknown app"));
     }
     UnixDatagram::unbound()?.send_to(id.as_bytes(), socket)?;
@@ -21,8 +24,7 @@ fn parse_running(text: &str) -> BTreeMap<&str, &str> {
     }
     result
 }
-fn launcher_status(running: &str, rejected: &str, catalog: &[hatos_apps::AppSpec]) -> String {
-    let catalog_len = catalog.len();
+fn launcher_status(running: &str, rejected: &str, catalog_len: usize) -> String {
     let count = running
         .lines()
         .filter(|line| !line.starts_with("launcher "))
@@ -67,15 +69,46 @@ pub fn install(state: &mut State, env: &Env) {
 
 const STORAGE_STATUS: &str = "Storage unavailable: changes will not be saved. Open Console and run hatosctl status storage.service";
 
+fn refresh_rack_apps(state: &mut State) -> bool {
+    replace_rack_apps(state, hatos_rack::system_wayland_apps().unwrap_or_default())
+}
+
+fn replace_rack_apps(state: &mut State, apps: Vec<hatos_rack::WaylandApp>) -> bool {
+    if state.rack_apps == apps {
+        return false;
+    }
+    state.entries.retain(|entry| {
+        !state.rack_apps.iter().any(|app| app.id == entry.id)
+            && !apps.iter().any(|app| app.id == entry.id)
+    });
+    state.entries.extend(apps.iter().map(|app| AppEntry {
+        id: app.id.clone(),
+        name: app.name.clone(),
+        description: String::new(),
+        icon_path: None,
+        pid: None,
+    }));
+    state.rack_apps = apps;
+    state.selected = state.selected.min(state.entries.len().saturating_sub(1));
+    true
+}
+
 pub fn update(state: &mut State, env: &Env) -> bool {
     match state.mode {
         Mode::Launcher => {
             let running = env.running();
-            let changed = running != state.running_snapshot;
+            let apps_changed = refresh_rack_apps(state);
+            let changed = apps_changed || running != state.running_snapshot;
             if changed {
                 let pids = parse_running(&running);
                 for entry in &mut state.entries {
-                    entry.pid = pids.get(entry.id.as_str()).map(|pid| (*pid).to_owned());
+                    let instance = state
+                        .rack_apps
+                        .iter()
+                        .find(|app| app.id == entry.id)
+                        .map(|app| format!("{}@{}", app.id, app.digest));
+                    let key = instance.as_deref().unwrap_or(&entry.id);
+                    entry.pid = pids.get(key).map(|pid| (*pid).to_owned());
                 }
             }
             let status = if env.storage_unavailable() {
@@ -84,7 +117,7 @@ pub fn update(state: &mut State, env: &Env) -> bool {
                 }
                 STORAGE_STATUS.to_owned()
             } else {
-                launcher_status(&running, &env.rejected(), &hatos_apps::APPS)
+                launcher_status(&running, &env.rejected(), state.entries.len())
             };
             let status_changed = state.launch_status != status;
             state.running_snapshot = running;
@@ -127,6 +160,28 @@ mod tests {
         assert_ne!(state.launch_status, STORAGE_STATUS);
     }
 
+    #[test]
+    fn launcher_tracks_the_selected_package_generation() {
+        let mut state = State::new(Mode::Launcher);
+        let original_count = state.entries.len();
+        let mut app = hatos_rack::WaylandApp {
+            id: "fixture".into(),
+            name: "External Fixture".into(),
+            digest: "a".repeat(64),
+            executable: "/data/fixture".into(),
+            directory: "/data".into(),
+            data_schema: None,
+        };
+        assert!(replace_rack_apps(&mut state, vec![app.clone()]));
+        assert_eq!(state.entries.len(), original_count + 1);
+        assert!(!replace_rack_apps(&mut state, vec![app.clone()]));
+        app.digest = "b".repeat(64);
+        assert!(replace_rack_apps(&mut state, vec![app]));
+        assert_eq!(state.entries.len(), original_count + 1);
+        assert!(replace_rack_apps(&mut state, Vec::new()));
+        assert_eq!(state.entries.len(), original_count);
+    }
+
     mod positive {
         use super::*;
         proptest! {
@@ -164,14 +219,14 @@ mod tests {
         #[test]
         fn launcher_status_reports_a_rejected_launch() {
             assert_eq!(
-                launcher_status("launcher 1\nclock 3\n", "notes", &hatos_apps::APPS),
+                launcher_status("launcher 1\nclock 3\n", "notes", hatos_apps::APPS.len()),
                 "Could not open notes. 1 running."
             );
         }
         #[test]
         fn launcher_status_counts_running_excluding_launcher() {
             assert_eq!(
-                launcher_status("launcher 1\nnotes 2\nclock 3\n", "", &hatos_apps::APPS),
+                launcher_status("launcher 1\nnotes 2\nclock 3\n", "", hatos_apps::APPS.len()),
                 format!(
                     "{} applications / 2 running. Click to launch or resume.",
                     hatos_apps::APPS.len()
@@ -233,7 +288,7 @@ mod tests {
                 description: "Fixture",
             });
             assert_eq!(
-                launcher_status("", "", &catalog),
+                launcher_status("", "", catalog.len()),
                 "7 applications / 0 running. Click to launch or resume."
             );
         }
