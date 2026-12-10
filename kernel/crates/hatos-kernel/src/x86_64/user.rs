@@ -2443,18 +2443,19 @@ fn file_offset(offset: u64) -> Result<usize, i64> {
 fn read_task(frame: &mut SyscallFrame) -> i64 {
     loop {
         let result = file_io(0, &frame.args);
-        if result != -errno::EAGAIN || !super::fs::blocking_pipe_reader(frame.args[0]) {
+        if result != -errno::EAGAIN || !super::fs::blocking_reader(frame.args[0]) {
             return result;
         }
         if alarm_due() || child_signal_due() || pending_control_signal().is_some() {
             return -errno::EINTR;
         }
         // SAFETY: Only this CPU can schedule x86 tasks.
-        if unsafe {
-            (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty()
-        } {
-            frame.instruction -= 2;
-            return schedule(frame, 0);
+        unsafe {
+            if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
+                READINESS_RESTART = true;
+                frame.instruction -= 2;
+                return schedule(frame, 0);
+            }
         }
         core::hint::spin_loop();
     }

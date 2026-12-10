@@ -2159,13 +2159,17 @@ pub(super) fn open(dir: Option<u64>, path: &str, flags: u64, mode: u64) -> i64 {
         )
 }
 
-pub(super) fn blocking_pipe_reader(fd: u64) -> bool {
+pub(super) fn blocking_reader(fd: u64) -> bool {
     with_root(|ns| {
-        Ok(matches!(
-            ns.file(fd)?,
-            File::Stream { peer_cred: None, flags, .. }
-                if flags & (open_flags::O_ACCMODE | open_flags::O_NONBLOCK) == open_flags::O_RDONLY
-        ))
+        Ok(match ns.file(fd)? {
+            File::Stream {
+                peer_cred: None,
+                flags,
+                ..
+            } => flags & (open_flags::O_ACCMODE | open_flags::O_NONBLOCK) == open_flags::O_RDONLY,
+            File::Terminal { status, .. } => status & open_flags::O_NONBLOCK == 0,
+            _ => false,
+        })
     })
     .unwrap_or(false)
 }

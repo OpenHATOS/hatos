@@ -413,8 +413,37 @@ fn check_user_pty() -> bool {
             && actual_size == size
             && ioctl(slave, 0x5401_i32, termios.as_mut_ptr()) == 0
             && ioctl(master, 0x5402_i32, termios.as_ptr()) == 0
+            && check_pty_blocking_read(master, slave)
             && close(slave) == 0
             && close(master) == 0
+    }
+}
+
+fn check_pty_blocking_read(master: i32, slave: i32) -> bool {
+    let mut output = [0_u8; 8];
+    // SAFETY: The PTY and data buffers stay open and live through both reads.
+    unsafe {
+        if syscall(72, slave, 4_u64, 0x800_u64) != 0
+            || read(slave, output.as_mut_ptr(), output.len()) != -1
+            || *__errno_location() != 11
+            || syscall(72, slave, 4_u64, 0_u64) != 0
+        {
+            return false;
+        }
+        let child = syscall(57);
+        if child == 0 {
+            let passed = read(slave, output.as_mut_ptr(), output.len()) == 3 && &output[..3] == b"ok\n";
+            syscall(231, i32::from(!passed));
+            return false;
+        }
+        if child < 0 {
+            return false;
+        }
+        syscall(24);
+        let mut status = -1_i32;
+        write(master, b"ok\n".as_ptr(), 3) == 3
+            && syscall(61, child, &raw mut status, 0_u64, 0_u64) == child
+            && status == 0
     }
 }
 
