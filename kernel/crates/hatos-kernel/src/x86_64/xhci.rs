@@ -3,6 +3,7 @@
 //! Only controllers whose registers sit below 4 GiB are used, because the
 //! kernel's identity map covers that range (uncached above 3 GiB).
 use super::pcicfg::{self as pci, Function};
+use super::{serial, serial_hex};
 use alloc::alloc::{Layout, alloc_zeroed};
 use core::ptr::{read_volatile, write_volatile};
 
@@ -132,6 +133,8 @@ const TRB_TYPE_ENABLE_SLOT: u32 = 9 << 10;
 const TRB_TYPE_COMMAND_COMPLETION: u32 = 33;
 const TRB_CYCLE: u32 = 1;
 const RING_TRBS: usize = 16;
+/// Transfer ring for endpoint 0: room for the full enumeration and HID setup.
+const CONTROL_TRBS: usize = 64;
 
 /// Allocates zeroed, aligned memory below 4 GiB (the heap lies below 3 GiB).
 pub(super) fn dma(size: usize, align: usize) -> Option<usize> {
@@ -208,6 +211,7 @@ unsafe fn start_and_noop(base: usize, operational: usize, device: &mut [u32; 3])
             enqueue: 0,
             dequeue: 0,
             cycle: 1,
+            last_parameter: 0,
         };
         let noop = ring.submit(0, TRB_TYPE_NOOP);
         let slot = noop.and_then(|_| ring.submit(0, TRB_TYPE_ENABLE_SLOT));
@@ -254,6 +258,8 @@ struct CommandRing {
     dequeue: usize,
     /// Consumer cycle state of the event ring.
     cycle: u32,
+    /// First two words of the most recent event TRB (a transfer event's TRB address).
+    last_parameter: u64,
 }
 
 impl CommandRing {
@@ -270,6 +276,7 @@ impl CommandRing {
             }) {
                 return None;
             }
+            self.last_parameter = read_volatile(trb as *const u64);
             let event = (
                 read_volatile((trb + 8) as *const u32),
                 read_volatile((trb + 12) as *const u32),
@@ -378,8 +385,8 @@ unsafe fn describe_device(
         let (Some(input), Some(output), Some(transfers), Some(buffer)) = (
             dma(34 * 64, 64),
             dma(32 * 64, 64),
-            dma(RING_TRBS * 16, 64),
-            dma(64, 64),
+            dma(CONTROL_TRBS * 16, 64),
+            dma(256, 64),
         ) else {
             return [12, 0, 0];
         };
@@ -452,6 +459,20 @@ unsafe fn describe_device(
         }
         let vendor = read_volatile((buffer + 8) as *const u16);
         let product = read_volatile((buffer + 10) as *const u16);
+        // HATOS: set up boot-protocol HID interfaces and poll their reports.
+        hid(
+            ring,
+            &Endpoint0 {
+                slot,
+                speed,
+                context,
+                input,
+                output,
+                transfers,
+                buffer,
+            },
+            &mut next_trb,
+        );
         [
             0,
             u32::from(vendor) << 16 | u32::from(product),
@@ -511,3 +532,408 @@ unsafe fn control_in(
         }
     }
 }
+
+/// The addressed device's slot, contexts and endpoint 0 transfer ring.
+struct Endpoint0 {
+    slot: u32,
+    speed: u32,
+    /// Size of one context entry (32 or 64 bytes).
+    context: usize,
+    input: usize,
+    output: usize,
+    transfers: usize,
+    /// Scratch buffer of at least 256 bytes.
+    buffer: usize,
+}
+
+/// A boot-protocol HID interface's interrupt IN endpoint.
+#[derive(Clone, Copy, Default)]
+struct HidEndpoint {
+    interface: u8,
+    protocol: u8,
+    address: u8,
+    max_packet: u16,
+    interval: u8,
+}
+
+/// Finds up to two boot keyboard or mouse interrupt IN endpoints in a
+/// configuration descriptor. Returns the configuration value and the count.
+fn parse_hid(config: &[u8], found: &mut [HidEndpoint; 2]) -> (u8, usize) {
+    let value = config.get(5).copied().unwrap_or(1);
+    let mut count = 0;
+    let (mut interface, mut boot_protocol) = (0, 0);
+    let mut at = 0;
+    while at + 2 <= config.len() {
+        let (length, kind) = (usize::from(config[at]), config[at + 1]);
+        if length < 2 || at + length > config.len() {
+            break;
+        }
+        match kind {
+            4 if length >= 9 => {
+                interface = config[at + 2];
+                // Class 3 (HID), subclass 1 (boot), protocol 1 keyboard or 2 mouse.
+                boot_protocol = if config[at + 5] == 3 && config[at + 6] == 1 {
+                    config[at + 7]
+                } else {
+                    0
+                };
+            }
+            5 if length >= 7 && boot_protocol != 0 && count < 2 => {
+                let address = config[at + 2];
+                if address & 0x80 != 0 && config[at + 3] & 3 == 3 {
+                    found[count] = HidEndpoint {
+                        interface,
+                        protocol: boot_protocol,
+                        address,
+                        max_packet: u16::from_le_bytes([config[at + 4], config[at + 5]]),
+                        interval: config[at + 6],
+                    };
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+        at += length;
+    }
+    (value, count)
+}
+
+/// Runs one control transfer on endpoint 0 and returns its completion code
+/// (1 or 13 mean success, 0 means timeout). `request` is bmRequestType,
+/// bRequest and wValue; `index_length` is wIndex and wLength. A data stage
+/// moves `length` bytes to or from `buffer`.
+///
+/// # Safety
+/// As [`control_in`]; the ring needs room for up to three more TRBs.
+unsafe fn control(
+    ring: &mut CommandRing,
+    device: &Endpoint0,
+    next_trb: &mut usize,
+    request: u32,
+    index_length: u32,
+    length: u32,
+    input: bool,
+) -> u32 {
+    // SAFETY: Per the function contract.
+    unsafe {
+        let setup = device.transfers + *next_trb * 16;
+        let transfer_type = match (length, input) {
+            (0, _) => 0,
+            (_, true) => 3,
+            (_, false) => 2,
+        };
+        write_volatile(setup as *mut u32, request);
+        write_volatile((setup + 4) as *mut u32, index_length);
+        write_volatile((setup + 8) as *mut u32, 8);
+        write_volatile(
+            (setup + 12) as *mut u32,
+            TRB_TYPE_SETUP | 1 << 6 | transfer_type << 16 | TRB_CYCLE,
+        );
+        let mut next = setup + 16;
+        if length > 0 {
+            write_volatile(next as *mut u64, device.buffer as u64);
+            write_volatile((next + 8) as *mut u32, length);
+            write_volatile(
+                (next + 12) as *mut u32,
+                TRB_TYPE_DATA | u32::from(input) << 16 | TRB_CYCLE,
+            );
+            next += 16;
+        }
+        // The status stage runs the other way from the data stage; without a data
+        // stage it is IN.
+        let status_in = length == 0 || !input;
+        write_volatile((next + 8) as *mut u32, 0);
+        write_volatile(
+            (next + 12) as *mut u32,
+            TRB_TYPE_STATUS | 1 << 5 | u32::from(status_in) << 16 | TRB_CYCLE,
+        );
+        *next_trb += (next - setup) / 16 + 1;
+        write_volatile((ring.doorbells + device.slot as usize * 4) as *mut u32, 1);
+        loop {
+            let Some((status, control)) = ring.next_event() else {
+                return 0;
+            };
+            if control >> 10 & 0x3f == TRB_TYPE_TRANSFER_EVENT {
+                return status >> 24;
+            }
+        }
+    }
+}
+
+/// One interrupt IN endpoint's transfer ring: 15 Normal TRBs and a Link TRB.
+struct InterruptRing {
+    base: usize,
+    buffers: usize,
+    dci: u32,
+    max_packet: usize,
+    enqueue: usize,
+    cycle: u32,
+}
+
+impl InterruptRing {
+    /// Queues one Normal TRB for the next report and returns nothing; the caller
+    /// rings the doorbell.
+    ///
+    /// # Safety
+    /// The ring and buffer memory must be valid.
+    unsafe fn queue(&mut self) {
+        // SAFETY: Per the function contract.
+        unsafe {
+            let trb = self.base + self.enqueue * 16;
+            write_volatile(trb as *mut u64, (self.buffers + self.enqueue * 64) as u64);
+            write_volatile((trb + 8) as *mut u32, self.max_packet as u32);
+            // Normal TRB, interrupt on completion, interrupt on short packet.
+            write_volatile(
+                (trb + 12) as *mut u32,
+                1 << 10 | 1 << 5 | 1 << 2 | self.cycle,
+            );
+            self.enqueue += 1;
+            if self.enqueue == RING_TRBS - 1 {
+                // Link TRB back to the start, toggling the cycle bit.
+                let link = self.base + self.enqueue * 16;
+                write_volatile(link as *mut u64, self.base as u64);
+                write_volatile((link + 12) as *mut u32, TRB_TYPE_LINK | 2 | self.cycle);
+                self.enqueue = 0;
+                self.cycle ^= 1;
+            }
+        }
+    }
+}
+
+fn hex_byte(byte: u8) {
+    let digits = b"0123456789abcdef";
+    let pair = [
+        digits[usize::from(byte >> 4)],
+        digits[usize::from(byte & 15)],
+    ];
+    if let Ok(text) = core::str::from_utf8(&pair) {
+        serial(text);
+    }
+}
+
+/// Configures the device's boot-protocol HID interfaces, then prints the
+/// reports they send for a bounded time.
+///
+/// # Safety
+/// The device must be addressed with endpoint 0's ring at `device.transfers`.
+unsafe fn hid(ring: &mut CommandRing, device: &Endpoint0, next_trb: &mut usize) {
+    // SAFETY: Per the function contract; offsets follow xHCI 1.1 section 6.
+    unsafe {
+        // Read the 9-byte configuration header, then the whole descriptor.
+        let got = control(
+            ring,
+            device,
+            next_trb,
+            0x80 | 6 << 8 | 0x0200 << 16,
+            9 << 16,
+            9,
+            true,
+        );
+        if got != 1 && got != 13 {
+            return;
+        }
+        let total = usize::from(read_volatile((device.buffer + 2) as *const u16)).min(250);
+        let got = control(
+            ring,
+            device,
+            next_trb,
+            0x80 | 6 << 8 | 0x0200 << 16,
+            (total as u32) << 16,
+            total as u32,
+            true,
+        );
+        if got != 1 && got != 13 {
+            return;
+        }
+        let mut config = [0u8; 250];
+        for (index, byte) in config.iter_mut().enumerate().take(total) {
+            *byte = read_volatile((device.buffer + index) as *const u8);
+        }
+        let mut found = [HidEndpoint::default(); 2];
+        let (value, count) = parse_hid(&config[..total], &mut found);
+        if count == 0 {
+            return;
+        }
+        serial("hid endpoints=");
+        serial_hex(count as u64);
+        for endpoint in &found[..count] {
+            serial(" proto=");
+            serial_hex(u64::from(endpoint.protocol));
+            serial(" ep=");
+            serial_hex(u64::from(endpoint.address));
+        }
+        serial("\r\n");
+
+        // SET_CONFIGURATION.
+        if control(
+            ring,
+            device,
+            next_trb,
+            u32::from(value) << 16 | 9 << 8,
+            0,
+            0,
+            false,
+        ) & !12
+            != 1
+        {
+            serial("hid set-configuration failed\r\n");
+            return;
+        }
+
+        // Configure Endpoint: one interrupt IN endpoint context per interface.
+        let (Some(rings), Some(buffers)) =
+            (dma(2 * RING_TRBS * 16, 64), dma(2 * RING_TRBS * 64, 64))
+        else {
+            return;
+        };
+        let mut queues = [
+            InterruptRing {
+                base: rings,
+                buffers,
+                dci: 0,
+                max_packet: 0,
+                enqueue: 0,
+                cycle: 1,
+            },
+            InterruptRing {
+                base: rings + RING_TRBS * 16,
+                buffers: buffers + RING_TRBS * 64,
+                dci: 0,
+                max_packet: 0,
+                enqueue: 0,
+                cycle: 1,
+            },
+        ];
+        let mut highest = 1;
+        let mut add = 1u32;
+        for (endpoint, queue) in found[..count].iter().zip(queues.iter_mut()) {
+            // Device context index: endpoint number times two, plus one for IN.
+            queue.dci = u32::from(endpoint.address & 15) * 2 + 1;
+            queue.max_packet = usize::from(endpoint.max_packet & 0x7ff).min(64);
+            add |= 1 << queue.dci;
+            highest = highest.max(queue.dci);
+            // Interval is an exponent of 125 microseconds: milliseconds for full
+            // and low speed need converting, high speed already counts them.
+            let interval = if device.speed == 3 {
+                u32::from(endpoint.interval.max(1)) - 1
+            } else {
+                let eighths = u32::from(endpoint.interval.max(1)) * 8;
+                (32 - eighths.leading_zeros())
+                    .saturating_sub(1)
+                    .clamp(3, 10)
+            };
+            let context = device.input + (queue.dci as usize + 1) * device.context;
+            for word in 0..8 {
+                write_volatile((context + word * 4) as *mut u32, 0);
+            }
+            write_volatile(context as *mut u32, interval << 16);
+            write_volatile(
+                (context + 4) as *mut u32,
+                3 << 1 | 7 << 3 | (queue.max_packet as u32) << 16,
+            );
+            write_volatile((context + 8) as *mut u64, queue.base as u64 | 1);
+            write_volatile(
+                (context + 16) as *mut u32,
+                queue.max_packet as u32 | (queue.max_packet as u32) << 16,
+            );
+        }
+        // Slot context: current values with the new highest endpoint index.
+        for word in 0..device.context / 4 {
+            let current = read_volatile((device.output + word * 4) as *const u32);
+            write_volatile(
+                (device.input + device.context + word * 4) as *mut u32,
+                current,
+            );
+        }
+        let slot_word = (device.input + device.context) as *mut u32;
+        write_volatile(
+            slot_word,
+            read_volatile(slot_word) & 0x07ff_ffff | highest << 27,
+        );
+        write_volatile(device.input as *mut u32, 0);
+        write_volatile((device.input + 4) as *mut u32, add);
+        match ring.submit(
+            device.input as u64,
+            TRB_TYPE_CONFIGURE_ENDPOINT | device.slot << 24,
+        ) {
+            Some((code, _)) if code >> 24 == 1 => {}
+            Some((code, _)) => {
+                serial("hid configure-endpoint code=");
+                serial_hex(u64::from(code >> 24));
+                serial("\r\n");
+                return;
+            }
+            None => {
+                serial("hid configure-endpoint timeout\r\n");
+                return;
+            }
+        }
+
+        // SET_PROTOCOL(boot) for each interface: class request, interface recipient.
+        for endpoint in &found[..count] {
+            let result = control(
+                ring,
+                device,
+                next_trb,
+                0x21 | 0x0b << 8,
+                u32::from(endpoint.interface),
+                0,
+                false,
+            );
+            if result & !12 != 1 {
+                serial("hid set-protocol failed\r\n");
+            }
+        }
+
+        // Queue every report buffer and start polling.
+        for queue in &mut queues[..count] {
+            for _ in 0..RING_TRBS - 2 {
+                queue.queue();
+            }
+            write_volatile(
+                (ring.doorbells + device.slot as usize * 4) as *mut u32,
+                queue.dci,
+            );
+        }
+        serial("hid ready\r\n");
+        let (mut reports, mut idle) = (0u32, 0u32);
+        // Bounded wait: each timeout is a long spin, so this lasts a while.
+        while idle < 40 && reports < 200 {
+            let Some((status, control)) = ring.next_event() else {
+                idle += 1;
+                continue;
+            };
+            if control >> 10 & 0x3f != TRB_TYPE_TRANSFER_EVENT {
+                continue;
+            }
+            let dci = control >> 16 & 0x1f;
+            let Some(queue) = queues[..count].iter_mut().find(|queue| queue.dci == dci) else {
+                continue;
+            };
+            reports += 1;
+            let length = (queue.max_packet as u32).saturating_sub(status & 0xff_ffff);
+            serial("hid dci=");
+            hex_byte(dci as u8);
+            serial(" report=");
+            // The event's parameter holds the TRB address; its index selects the buffer.
+            let parameter = ring.last_parameter;
+            let index = (parameter as usize).wrapping_sub(queue.base) / 16;
+            let buffer = queue.buffers + index.min(RING_TRBS - 2) * 64;
+            for offset in 0..length.min(8) as usize {
+                hex_byte(read_volatile((buffer + offset) as *const u8));
+            }
+            serial("\r\n");
+            // Replace the consumed buffer and tell the controller.
+            queue.queue();
+            write_volatile(
+                (ring.doorbells + device.slot as usize * 4) as *mut u32,
+                queue.dci,
+            );
+        }
+        serial("hid reports=");
+        serial_hex(u64::from(reports));
+        serial("\r\n");
+    }
+}
+
+const TRB_TYPE_CONFIGURE_ENDPOINT: u32 = 12 << 10;

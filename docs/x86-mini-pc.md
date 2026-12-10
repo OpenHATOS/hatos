@@ -180,3 +180,31 @@ than one ring entry in flight, and a socket interface for userspace.
   cover. `kernel/.cargo/config.toml` links the UEFI kernel at 0x10000000. Cargo
   reads that file from the working directory, so build from `kernel/`.
 - **Next.** HID boot keyboard and mouse input (the injector enumerates; configuring it and polling its interrupt endpoint is next), an IP stack on the igc driver, and a display path are needed before HATOS userspace or COSMIC can run on it.
+
+### Build for the mini PC and what is verified
+
+The physical-hardware code is behind the `x86-hardware` Cargo feature, so the
+QEMU builds are unchanged. Build from `kernel/` (Cargo reads `.cargo/config.toml`
+from the working directory, which sets the 0x10000000 link base):
+
+```sh
+N=build/x86-rust-kernel/netboot
+CARGO_TARGET_DIR=$N/target HATOS_INITRAMFS_CPIO=$N/initramfs.cpio \
+  cargo build --locked --release --target x86_64-unknown-uefi -p hatos-kernel \
+  --features x86-hardware --bin hatos-kernel-x86
+```
+
+The branch merges the native multi-process x86 kernel (fork, exec, clone, epoll,
+futex, Unix sockets, device files, VirtIO GPU scanout; baseline `0b22d8d` from
+`x86/issue-351-cosmic-shell`). That work was verified under QEMU only. The
+hardware files are `fb.rs` (GOP text console), `pcicfg.rs` (raw PCI config
+access; the upstream `pci.rs` is VirtIO-only), `xhci.rs`, `igc.rs` and
+`hwprobe.rs` (boot-time inventory).
+
+| Requirement | State on the mini PC |
+| --- | --- |
+| HID reports | The xHCI driver enumerates the injector (verified). Set Configuration, boot protocol, Configure Endpoint and interrupt polling are written and compile, but have **not been run on the hardware**. |
+| Network stack | The igc driver sends a DHCPDISCOVER and receives the offer (verified). No request/ACK, ARP, UDP or TCP. `smoltcp` is already a kernel dependency and is the planned stack. |
+| Display path | Text console on the GOP framebuffer (verified). The native kernel's GOP scanout path has not been tried on this machine. |
+| Multi-process ABI | Merged from the native work. Not yet booted on the mini PC: the merged kernel has only been built for it and run under QEMU. |
+
