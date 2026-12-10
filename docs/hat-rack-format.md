@@ -221,6 +221,7 @@ just rack-package --id notes --version 1.2.0 \
 Combine app archives into an offline bundle with the host catalog publisher.
 Use an Ed25519 PEM key and the desired UTC expiry as Unix seconds. Signing
 runs on the publishing host and is separate from app build automation.
+The publisher uses OpenSSL and supplies the opened key through standard input.
 
 ```sh
 just rack-catalog --repository hatos --revision 1 --expires-unix 1893456000 \

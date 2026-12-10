@@ -57,18 +57,21 @@ def unique_fields(pairs):
 
 
 def sign(key, catalog, directory):
-    public = subprocess.check_output(
-        ["openssl", "pkey", "-in", str(key), "-pubout", "-outform", "DER"],
-        stdin=subprocess.DEVNULL,
-    )
-    if not public.startswith(ED25519_SPKI_HEADER) or len(public) != len(ED25519_SPKI_HEADER) + 32:
-        raise ValueError("the signing key must use Ed25519")
     message = directory / "message"
     message.write_bytes(SIGNATURE_PREFIX + catalog)
-    signature = subprocess.check_output(
-        ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(message)],
-        stdin=subprocess.DEVNULL,
-    )
+    with key.open("rb") as private_key:
+        public = subprocess.check_output(
+            ["openssl", "pkey", "-in", "/dev/stdin", "-pubout", "-outform", "DER"],
+            stdin=private_key,
+        )
+        if not public.startswith(ED25519_SPKI_HEADER) or len(public) != len(ED25519_SPKI_HEADER) + 32:
+            raise ValueError("the signing key must use Ed25519")
+        private_key.seek(0)
+        signature = subprocess.check_output(
+            ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin", "-in", "message"],
+            stdin=private_key,
+            cwd=directory,
+        )
     if len(signature) != 64:
         raise ValueError("invalid Ed25519 signature length")
     return signature

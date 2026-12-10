@@ -88,7 +88,7 @@ class RackPackTests(unittest.TestCase):
     def test_catalog_binds_package_bytes_and_is_reproducible(self):
         result = self.pack()
         self.assertEqual(result.returncode, 0, result.stderr)
-        key = self.root / "key.pem"
+        key = self.root / "-publisher-key.pem"
         public = self.root / "public.pem"
         subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", key], check=True)
         subprocess.run(["openssl", "pkey", "-in", key, "-pubout", "-out", public], check=True)
@@ -96,11 +96,11 @@ class RackPackTests(unittest.TestCase):
         command = [
             sys.executable, str(SCRIPTS / "rack-catalog.py"), "--repository", "test",
             "--revision", "1", "--expires-unix", "1893456000",
-            "--key", str(key), "--output", str(output), str(self.output),
+            f"--key={key.name}", "--output", str(output), str(self.output),
         ]
-        subprocess.run(command, check=True)
+        subprocess.run(command, cwd=self.root, check=True)
         first = output.read_bytes()
-        subprocess.run(command, check=True)
+        subprocess.run(command, cwd=self.root, check=True)
         self.assertEqual(output.read_bytes(), first)
 
         digest = hashlib.sha256(self.output.read_bytes()).hexdigest()
@@ -123,7 +123,7 @@ class RackPackTests(unittest.TestCase):
              "-in", message_file, "-sigfile", signature_file],
             check=True, capture_output=True,
         )
-        rejected = subprocess.run(command + [str(self.output)], capture_output=True, check=False)
+        rejected = subprocess.run(command + [str(self.output)], cwd=self.root, capture_output=True, check=False)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn(b"duplicate release identity", rejected.stderr)
         self.assertEqual(output.read_bytes(), first)
