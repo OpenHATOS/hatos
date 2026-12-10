@@ -392,14 +392,11 @@ fn write_damage(
                 memory.write_all_at(&bytes[span], (buffer_offset + start) as u64)?;
             } else {
                 converted.clear();
-                converted.extend(pixels[span.start / 2..span.end / 2].iter().map(|&pixel| {
-                    let red = u32::from(pixel >> 11);
-                    let green = u32::from(pixel >> 5 & 63);
-                    let blue = u32::from(pixel & 31);
-                    ((red << 3 | red >> 2) << 16)
-                        | ((green << 2 | green >> 4) << 8)
-                        | (blue << 3 | blue >> 2)
-                }));
+                converted.extend(
+                    pixels[span.start / 2..span.end / 2]
+                        .iter()
+                        .map(|&pixel| rgb565_to_xrgb8888(pixel)),
+                );
                 memory.write_all_at(
                     bytemuck::cast_slice(converted),
                     (buffer_offset + start * 2) as u64,
@@ -429,6 +426,15 @@ pub fn run(shell: Shell, app_id: &str) -> io::Result<()> {
     run_connected(shell, app_id, &runtime, UnixStream::connect(socket)?)
 }
 
+/// Expands one RGB565 pixel to XRGB8888, replicating the high bits so that
+/// full-scale channels stay full scale.
+fn rgb565_to_xrgb8888(pixel: u16) -> u32 {
+    let red = u32::from(pixel >> 11);
+    let green = u32::from(pixel >> 5 & 63);
+    let blue = u32::from(pixel & 31);
+    ((red << 3 | red >> 2) << 16) | ((green << 2 | green >> 4) << 8) | (blue << 3 | blue >> 2)
+}
+
 fn shared_buffer(runtime: &std::path::Path) -> io::Result<File> {
     #[cfg(target_os = "linux")]
     match nix::sys::memfd::memfd_create(c"hatos-ui", nix::sys::memfd::MFdFlags::MFD_CLOEXEC) {
@@ -436,7 +442,12 @@ fn shared_buffer(runtime: &std::path::Path) -> io::Result<File> {
         Err(nix::errno::Errno::ENOSYS) => {}
         Err(error) => return Err(error.into()),
     }
+    unlinked_buffer(runtime)
+}
 
+/// Creates the buffer as a file in the runtime directory and unlinks it, for
+/// kernels without `memfd_create`.
+fn unlinked_buffer(runtime: &std::path::Path) -> io::Result<File> {
     let path = runtime.join(format!("buffer-{}", std::process::id()));
     let memory = OpenOptions::new()
         .read(true)
@@ -526,6 +537,31 @@ fn run_connected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb565_expands_to_full_scale_xrgb8888() {
+        assert_eq!(rgb565_to_xrgb8888(0), 0);
+        assert_eq!(rgb565_to_xrgb8888(0xffff), 0x00ff_ffff);
+        assert_eq!(rgb565_to_xrgb8888(0xf800), 0x00ff_0000);
+        assert_eq!(rgb565_to_xrgb8888(0x07e0), 0x0000_ff00);
+        assert_eq!(rgb565_to_xrgb8888(0x001f), 0x0000_00ff);
+        assert_eq!(rgb565_to_xrgb8888(0x8410), 0x0084_8284);
+    }
+
+    #[test]
+    fn unlinked_buffer_is_writable_and_leaves_no_file() {
+        use std::os::unix::fs::FileExt;
+
+        let runtime = std::env::temp_dir().join(format!("hatos-ui-buffer-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        let memory = unlinked_buffer(&runtime).unwrap();
+        memory.write_all_at(b"pixels", 0).unwrap();
+        let mut read = [0; 6];
+        memory.read_exact_at(&mut read, 0).unwrap();
+        assert_eq!(&read, b"pixels");
+        assert_eq!(std::fs::read_dir(&runtime).unwrap().count(), 0);
+        std::fs::remove_dir(&runtime).unwrap();
+    }
 
     #[test]
     fn launcher_presents_and_accepts_input_over_wayland() {
