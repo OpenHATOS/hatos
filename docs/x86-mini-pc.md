@@ -147,6 +147,14 @@ controller is waiting on the device. Always resetting the port first, a longer
 wait, a 64-byte endpoint 0, and three attempts (a fresh port reset, ring and
 slot context each time, with a long delay between) did not change this: the
 third attempt reports the same result as the first. Port
+
+The Linux fallback kernel cannot enumerate this device either, on a clean
+power cycle with the injector freshly reset: `usb 1-4: device descriptor
+read/64, error -110`, then `device not accepting address`, then `unable to
+enumerate USB device`. So the failure is not a Rust-kernel bug. The injector's
+USB side is not answering on the mini PC right now, although it worked under
+Linux earlier in the bring-up. Replug its native USB cable on the mini PC side
+(or try another cable or port) before debugging the kernel any further. Port
 status-change events arrive first and must be skipped. There is no USB device
 enumeration, NIC or GPU driver yet.
 
