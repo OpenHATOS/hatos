@@ -1,0 +1,104 @@
+use std::io::Write;
+
+use ed25519_dalek::{Signer, SigningKey};
+use flate2::{Compression, write::GzEncoder};
+use sha2::{Digest, Sha256};
+
+const TARGET: &str = "x86_64-unknown-linux-musl";
+const SIGNATURE_PREFIX: &[u8] = b"HATOS-RACK-CATALOG\0";
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn append(archive: &mut Vec<u8>, name: &str, contents: &[u8]) {
+    let mut header = [0; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    header[100..107].copy_from_slice(b"0000644");
+    header[124..135].copy_from_slice(format!("{:011o}", contents.len()).as_bytes());
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..265].copy_from_slice(b"ustar\0\x30\x30");
+    let checksum = header.iter().map(|value| u32::from(*value)).sum::<u32>();
+    header[148..154].copy_from_slice(format!("{checksum:06o}").as_bytes());
+    header[154] = 0;
+    archive.extend_from_slice(&header);
+    archive.extend_from_slice(contents);
+    archive.resize(archive.len().next_multiple_of(512), 0);
+}
+
+pub fn bundle(key: &SigningKey, revision: u64, version: &str, expires: u64) -> Vec<u8> {
+    bundle_with_base(key, revision, version, expires, 1)
+}
+
+pub fn bundle_with_base(
+    key: &SigningKey,
+    revision: u64,
+    version: &str,
+    expires: u64,
+    max_base: u32,
+) -> Vec<u8> {
+    let mut tar = Vec::new();
+    let mut app = [0; 132];
+    app[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    app[16] = 2;
+    app[18] = 62;
+    app[20] = 1;
+    app[24..32].copy_from_slice(&0x0040_0078_u64.to_le_bytes());
+    app[32] = 64;
+    app[52] = 64;
+    app[54] = 56;
+    app[56] = 1;
+    app[64] = 1;
+    app[68] = 5;
+    let size = u64::try_from(app.len())
+        .expect("fixture size")
+        .to_le_bytes();
+    app[80..88].copy_from_slice(&0x0040_0000_u64.to_le_bytes());
+    app[96..104].copy_from_slice(&size);
+    app[104..112].copy_from_slice(&size);
+    app[112..120].copy_from_slice(&4096_u64.to_le_bytes());
+    // Linux x86-64 exit(0).
+    app[120..132].copy_from_slice(&[0xb8, 60, 0, 0, 0, 0xbf, 0, 0, 0, 0, 0x0f, 0x05]);
+    let manifest = serde_json::json!({
+        "schema_version": 1, "id": "sample", "version": version, "revision": 0,
+        "target": TARGET, "base_api": {"min": 1, "max": max_base},
+        "files": [{"path": "sample", "sha256": digest(&app), "size": app.len(), "mode": "0755"}],
+        "entry_points": {"cli": [{"name": "sample", "executable": "sample"}],
+            "wayland": {"name": "Sample", "executable": "sample"}},
+        "source_revision": "test", "licenses": "MIT"
+    });
+    append(&mut tar, "manifest.json", manifest.to_string().as_bytes());
+    let payload_header = tar.len();
+    append(&mut tar, "payload/sample", &app);
+    let header = &mut tar[payload_header..payload_header + 512];
+    header[100..107].copy_from_slice(b"0000755");
+    header[148..156].fill(b' ');
+    let sum = header.iter().map(|byte| u32::from(*byte)).sum::<u32>();
+    header[148..154].copy_from_slice(format!("{sum:06o}").as_bytes());
+    header[154] = 0;
+    tar.resize(tar.len() + 1024, 0);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&tar).expect("fixture package bytes");
+    let payload = encoder.finish().expect("finish fixture package");
+    let package_digest = digest(&payload);
+    let catalog = serde_json::json!({
+        "schema_version": 1, "repository": "test", "revision": revision, "expires_unix": expires,
+        "releases": [{
+            "id": "sample", "version": version, "revision": 0, "target": TARGET,
+            "base_api": {"min": 1, "max": max_base}, "size": payload.len(), "sha256": package_digest
+        }]
+    })
+    .to_string();
+    let signature = key.sign(&[SIGNATURE_PREFIX, catalog.as_bytes()].concat());
+    let mut outer = Vec::new();
+    append(&mut outer, "catalog.json", catalog.as_bytes());
+    append(&mut outer, "catalog.sig", &signature.to_bytes());
+    append(
+        &mut outer,
+        &format!("packages/{package_digest}.tar.gz"),
+        &payload,
+    );
+    outer.resize(outer.len() + 1024, 0);
+    outer
+}

@@ -67,6 +67,7 @@ pub struct State {
     pub app_title: String,
     pub session_pid: String,
     pub entries: Vec<AppEntry>,
+    pub(crate) rack_apps: Vec<hatos_rack::WaylandApp>,
     pub readings: Vec<Gauge>,
     pub terminal: TerminalView,
     pub note: Content<Renderer>,
@@ -124,6 +125,7 @@ impl State {
                 .map_or("Applications", |app| app.name)
                 .into(),
             session_pid: String::new(),
+            rack_apps: Vec::new(),
             entries: desktop_entries
                 .into_iter()
                 .map(|app| {

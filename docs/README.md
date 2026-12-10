@@ -23,6 +23,7 @@ current limits.
 | Provision and recover Pi boot files over Ethernet | [U-Boot Ethernet](uboot-network.md) |
 | Look up a host or guest command | [Command reference](commands.md) |
 | Understand the boot chain and crate boundaries | [Architecture](architecture.md) |
+| Implement packages for optional HATOS apps | [Hat Rack v1 format](hat-rack-format.md) |
 | Add a Rust application or reusable library | [Creating crates](creating-crates.md) |
 | Change the GUI or Wayland protocol path | [GUI and Wayland development](gui-wayland.md) |
 | Add or interpret a system reading | [Telemetry](telemetry.md) |

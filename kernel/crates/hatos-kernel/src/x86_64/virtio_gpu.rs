@@ -10,10 +10,11 @@ use core::{
     sync::atomic::{AtomicBool, Ordering, fence},
 };
 
-use super::pci::{GpuTransport, Region};
+use super::{
+    pci::VirtioTransport,
+    virtio_pci::{Aperture, QueueAddresses, Registers, wait},
+};
 
-const PAGE_SIZE: u64 = 4096;
-const APERTURE: u64 = 510 << 30;
 const QUEUE_SIZE: u16 = 2;
 const GET_DISPLAY_INFO: u32 = 0x0100;
 const OK_DISPLAY_INFO: u32 = 0x1101;
@@ -23,55 +24,12 @@ pub(super) const HEIGHT: usize = 480;
 const RESOURCE: u32 = 1;
 static mut PIXELS: [u32; WIDTH * HEIGHT] = [0; WIDTH * HEIGHT];
 
-#[repr(C, align(4096))]
-struct Tables([u64; 1024]);
+static mut TABLES: Aperture = Aperture::new();
 
-static mut TABLES: Tables = Tables([0; 1024]);
-
-pub(super) struct Registers {
-    common: u64,
-    notify: u64,
-    notify_length: u32,
-    notify_multiplier: u32,
-    device: u64,
-}
-
-fn aperture_page(pages: *mut u64, region: Region, slot: usize) -> Option<u64> {
-    let offset = region.base % PAGE_SIZE;
-    if offset + u64::from(region.length) > PAGE_SIZE || !offset.is_multiple_of(4) {
-        return None;
-    }
-    let physical = region.base - offset;
-    if physical >= 1 << 52 {
-        return None;
-    }
-    // SAFETY: Each slot is a distinct entry in this supervisor-only MMIO table.
-    unsafe { pages.add(slot).write(physical | (1 << 63) | 0x1b) };
-    Some(APERTURE + slot as u64 * PAGE_SIZE + offset)
-}
-
-/// Map the three register regions before installing the kernel's page tables.
-pub(super) unsafe fn map(root: *mut u64, transport: &GpuTransport) -> Option<Registers> {
-    let tables = addr_of_mut!(TABLES).cast::<u64>();
-    // The desktop profile identity-maps kernel memory above 4 GiB.
-    if tables.addr() + size_of::<Tables>() > super::user::USER_BASE {
-        return None;
-    }
-    // SAFETY: The caller owns the boot tables and leaves this PDPT slot unused.
-    let pages = unsafe { tables.add(512) };
-    let mapped = Registers {
-        common: aperture_page(pages, transport.common, 0)?,
-        notify: aperture_page(pages, transport.notify, 1)?,
-        notify_length: transport.notify.length,
-        notify_multiplier: transport.notify_multiplier,
-        device: aperture_page(pages, transport.device, 2)?,
-    };
-    // SAFETY: These entries link the valid, aligned supervisor page tables.
-    unsafe {
-        tables.write(pages as u64 | 3);
-        root.add(512 + 510).write(tables as u64 | 3);
-    }
-    Some(mapped)
+/// Map the GPU register regions before installing the kernel's page tables.
+pub(super) unsafe fn map(root: *mut u64, transport: &VirtioTransport) -> Option<Registers> {
+    // SAFETY: The caller owns the boot tables. The GPU exclusively owns slot 510.
+    unsafe { Aperture::map(addr_of_mut!(TABLES), root, 510, transport) }
 }
 
 #[repr(C)]
@@ -127,87 +85,22 @@ static mut QUEUE: ControlQueue = ControlQueue {
     response: [0; 102],
 };
 
-fn wait(mut ready: impl FnMut() -> bool) -> bool {
-    let Ok(start) = super::clock::gettime(1) else {
-        return false;
-    };
-    for _ in 0..32_000_000 {
-        if ready() {
-            return true;
-        }
-        if super::clock::gettime(1).is_ok_and(|now| now[0] > start[0] + 1) {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    false
-}
-
 fn configure(registers: &Registers) -> Option<u64> {
-    let base = registers.common;
-    let status = (base + 20) as *mut u8;
-    let get16 = |offset| {
-        // SAFETY: The common capability covers the aligned register.
-        unsafe { read_volatile((base + offset) as *const u16) }
-    };
-    let put16 = |offset, value| {
-        // SAFETY: The common capability covers the aligned writable register.
-        unsafe { write_volatile((base + offset) as *mut u16, value) };
-    };
-    let put32 = |offset, value| {
-        // SAFETY: The common capability covers the aligned writable register.
-        unsafe { write_volatile((base + offset) as *mut u32, value) };
-    };
-    let dma_address = |offset, ptr: u64| {
-        let [low, high] = [ptr & u64::from(u32::MAX), ptr >> 32];
-        put32(offset, u32::try_from(low).unwrap_or(0));
-        put32(offset + 4, u32::try_from(high).unwrap_or(0));
-    };
-    // SAFETY: Register pointers address mapped PCI memory. The queue is
-    // identity-mapped RAM below 4 GiB, reserved exclusively for this device,
-    // and not released while it is available for DMA.
-    unsafe {
-        write_volatile(status, 0);
-        if !wait(|| read_volatile(status) == 0) {
-            return None;
-        }
-        write_volatile(status, 3);
-        put32(0, 1);
-        if read_volatile((base + 4) as *const u32) & 1 == 0 {
-            return None;
-        }
-        put32(8, 0);
-        put32(12, 0);
-        put32(8, 1);
-        put32(12, 1);
-        write_volatile(status, 11);
-        if read_volatile(status) & 8 == 0 {
-            return None;
-        }
-        put16(22, 0);
-        if get16(24) < QUEUE_SIZE {
-            return None;
-        }
-        let offset = u32::from(get16(30)).checked_mul(registers.notify_multiplier)?;
-        if !offset.is_multiple_of(2) || offset.checked_add(2)? > registers.notify_length {
-            return None;
-        }
-        let queue = addr_of_mut!(QUEUE);
-        // VirtIO uses 64-bit physical addresses for identity-mapped buffers.
-        if queue.addr() + size_of::<ControlQueue>() > super::user::USER_BASE {
-            return None;
-        }
-        let descriptors = addr_of_mut!((*queue).descriptors);
-        let available = addr_of_mut!((*queue).available);
-        let used = addr_of_mut!((*queue).used);
-        put16(24, QUEUE_SIZE);
-        dma_address(32, descriptors as u64);
-        dma_address(40, available as u64);
-        dma_address(48, used as u64);
-        put16(28, 1);
-        write_volatile(status, 15);
-        Some(registers.notify + u64::from(offset))
+    let queue = addr_of_mut!(QUEUE);
+    if queue.addr() + size_of::<ControlQueue>() > super::user::USER_BASE {
+        return None;
     }
+    // SAFETY: The static control queue is identity-mapped memory reserved for the GPU.
+    let addresses = unsafe {
+        QueueAddresses {
+            descriptors: addr_of_mut!((*queue).descriptors) as u64,
+            available: addr_of_mut!((*queue).available) as u64,
+            used: addr_of_mut!((*queue).used) as u64,
+        }
+    };
+    registers
+        .configure(QUEUE_SIZE, &addresses, 0)
+        .map(|(notify, _)| notify)
 }
 
 // A session owns the next available-ring index. Stop using the DMA buffers
@@ -416,7 +309,6 @@ pub(super) fn report_display(registers: &Registers, identity: super::pci::Identi
         return;
     }
     super::serial("HATOS x86 VirtIO GPU display probe failed\r\n");
-    // SAFETY: This is the mapped device status register. The static buffers
-    // remain allocated even if the device takes time to finish resetting.
-    unsafe { write_volatile((registers.common + 20) as *mut u8, 0) };
+    // The static buffers remain allocated while the device resets.
+    registers.reset();
 }

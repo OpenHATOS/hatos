@@ -16,7 +16,9 @@ any time.
 `just build-x86-linux` builds the pinned Linux submodule with
 [`config/qemu-x86-64.config`](../config/qemu-x86-64.config) and static
 `x86_64-unknown-linux-musl` HATOS userspace. The shared Linux guest manifest
-feeds the boot initramfs and the ext4 root volume. The script writes `boot.efi`,
+feeds the boot initramfs and the ext4 root volume, including the
+[Hat Rack app manager](hat-rack-format.md#application-generation-commands).
+The script writes `boot.efi`,
 `root.ext4`, and `data.ext4` to `build/x86-linux/`. The VM runner packages
 the EFI stub at `EFI/BOOT/BOOTX64.EFI` and attaches the root and data volumes
 on a separate GPT disk through virtio-blk.
@@ -33,6 +35,39 @@ directories on the device and runtime RAM filesystems. It also mounts
 `devpts`, unlocks a pseudo-terminal, exchanges bytes in both directions,
 and checks slave EOF after master close. The fixture verifies the x86-64
 `stat` layout for regular files, symbolic links, and open descriptors.
+It checks `statfs` and `fstatfs` on bounded tmpfs, regular-file `lseek`,
+and file permission changes through `fchmod`. It also checks empty-directory
+removal through `rmdir` and `unlinkat`, including refusal of nonempty
+directories and invalid flags. The x86 mapping smoke exercises private ELF
+segments with the legacy loader flags and anonymous mappings with the stack
+hint used by glibc. The native thread entry point accepts the Linux pthread
+flags used by musl and glibc, including the optional legacy detached flag.
+The native x86 kernel supports nonblocking POSIX byte-range locks on
+regular files through `F_GETLK` and `F_SETLK`. Its UEFI smoke checks
+cross-process visibility, contention, and release when the owner closes
+another descriptor for the same file.
+Set `HATOS_X86_SMOKE_VIRTIO_BLOCK=1` when running
+`just smoke-x86-rust-uefi` to include a disposable VirtIO block device.
+The kernel reads a fixture marker, writes it to a second sector, flushes
+the device, and reads it back. The smoke also checks the backing file on
+the host. The block probe can run alongside the VirtIO GPU probe.
+The native x86 desktop uses RAM-backed volumes by default. To persist Rack
+and user data in QEMU, create a disposable ext4 image and boot with it.
+
+```sh
+mkdir -p build
+cargo run --locked --release -p hatos-image -- build-volume --data-layout config/data-layout --out build/x86-data.ext4
+just run-x86-rust-persistent build/x86-data.ext4
+```
+
+The kernel mounts the VirtIO disk at `/data` and uses its `home` and `var`
+directories at `/home` and `/var`. This places the default Rack store and
+application data on disk. The root filesystem still comes from the initramfs.
+For apps that exceed the stock kernel's private memory window, such as
+RustyWX, use `just run-x86-rust-persistent-large build/x86-data.ext4`.
+It uses the desktop memory profile and assigns the VM 20 GiB of RAM.
+The raw block probe and the ext4 mount use separate boots. The stock desktop
+smoke opened Notes with an ext4 disk attached.
 The fixture also sets and reads back runtime directory permissions and
 exercises pathname Unix datagrams with bounded queues and nonblocking
 receives. It checks directory iteration and directory-relative file

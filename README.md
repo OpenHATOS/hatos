@@ -390,6 +390,10 @@ the Iced launcher underneath.
 
 ## 🧱 Architecture
 
+Hat Rack manages optional apps in writable storage outside the immutable base.
+The [v1 package and offline catalog format](docs/hat-rack-format.md) defines
+the contract for the builder and installer.
+
 ```text
 HATOS Rust Kernel (EL1) [or Linux fallback]
   └─ hatos-init (PID 1): core mounts, units, dependencies, targets
@@ -450,6 +454,34 @@ per app and sends input only to the foreground app. See the
 
 ## ⚠️ Limits
 
+- Hat Rack has an x86-64 musl host package builder and offline catalog publisher.
+  The x86-64 staging workflow includes `rack`. Signed import, installation,
+  CLI launch, removal and generation rollback passed a two-boot Tuido test
+  in the x86-64 Linux QEMU guest. A packaged Iced fixture also rendered
+  after a normal launcher selection. The Fedora-built RustyWX package also
+  rendered through the launcher using its private runtime. The native x86-64
+  Rust kernel also verified packaged Tuido service startup and todo
+  persistence on native ext4 across a VM stop and reboot.
+  The native VirtIO block smoke verified reads, writes, and flushes on a
+  disposable image. Native x86 QEMU can also opt into journaled ext4 for
+  its Rack store and user data. Run `just smoke-rack-x86-native` to verify
+  the CLI lifecycle over two boots. The native desktop smoke opened Notes
+  with that disk attached. Rack also cleaned an interrupted staging tree
+  on native ext4. RustyWX verified on native ext4 after reboot.
+  It exceeds the stock kernel's private memory window. The Ubuntu package
+  rendered under the 20 GiB QEMU profile exposed by
+  `just run-x86-rust-persistent-large`. The hosted Ubuntu packaging workflows
+  remain unverified.
+  Use `rack verify` to check
+  installed payloads against their retained package archives and
+  `rack --plan gc` to preview cleanup of interrupted staging.
+  A saved transaction plan can be checked at apply time with `--expect-plan`.
+  `rack history` reports the effective generation and any fallback reason.
+  Use `rack --json` for versioned output in scripts.
+  Packaged apps can declare a data schema to block incompatible older
+  launches after rollback. Run `just smoke-rack-x86 --accel tcg` to exercise
+  the Wayland launch and rollback guard in QEMU.
+  See the [package format and builder](docs/hat-rack-format.md).
 - The opt-in Pi 3 B A/B updater supports signed releases, offline-root key delegation and operator-triggered HTTPS fetch, trial, confirmation and rollback. The client budgets download time from the signed release size. Physical Pi testing covered HTTPS fetch, confirmation and watchdog fallback ([system updates](docs/system-updates.md)).
 - Unicode-capable journal regex matching keeps the guest `hatosctl` at about
   1.18 MB stripped; its size-focused build disables regex acceleration, so
