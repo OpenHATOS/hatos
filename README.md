@@ -193,8 +193,8 @@ is based on System76 COSMIC Store and uses signed offline Hat Rack catalogs.
 Native x86 userspace supports alternate signal stacks and can use
 `mkdir -p` through existing system directories. The kernel exposes pending
 control, alarm, and child-exit signals through `signalfd` and `signalfd4`.
-COSMIC lock and unlock still require guest session registration and PAM
-verification.
+Native x86 userspace can query process session IDs with `getsid`. COSMIC lock
+and unlock still require guest session registration and PAM verification.
 Set `HATOS_X86_RUST_DATA=1` when building the COSMIC image and launch with
 `--data-disk` to persist home and Hat Rack data on an ext4 VM disk. Use
 `rack launch <id>` to start an installed Hat Rack Wayland app from that session.

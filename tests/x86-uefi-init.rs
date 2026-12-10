@@ -1339,8 +1339,15 @@ fn test_console_session(fd: i32) -> bool {
             let child = syscall(57);
             if child == 0 {
                 let denied = ioctl(fd, 0x540e, 0_u32) == -1 && *__errno_location() == 1;
+                let pid = getpid();
                 let passed = denied
-                    && syscall(112) == i64::from(getpid())
+                    && syscall(124, 0_i32) == 1
+                    && syscall(112) == i64::from(pid)
+                    && syscall(124, 0_i32) == i64::from(pid)
+                    && syscall(124, pid) == i64::from(pid)
+                    && syscall(124, 1_i32) == 1
+                    && syscall(124, -1_i32) == -1
+                    && *__errno_location() == 3
                     && ioctl(fd, 0x540e, 0_u32) == 0;
                 syscall(231, i32::from(!passed));
                 return false;

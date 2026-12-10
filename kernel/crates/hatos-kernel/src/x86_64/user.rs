@@ -825,11 +825,19 @@ pub(super) fn current_pid() -> i32 {
     unsafe { ACTIVE.tgid }
 }
 
-fn getpgid(pid: i32) -> i64 {
+fn process_group_or_session(number: u64, argument: u64) -> i64 {
+    let pid = if number == 111 { 0 } else { pid_arg(argument) };
+    let value = |identity: Identity| {
+        i64::from(if number == 124 {
+            identity.session
+        } else {
+            identity.group
+        })
+    };
     // SAFETY: The process records belong to the synchronous dispatcher.
     unsafe {
         if pid == 0 || pid == ACTIVE.pid {
-            return i64::from(ACTIVE.group);
+            return value(ACTIVE);
         }
         if pid == 1 {
             return 1;
@@ -838,13 +846,18 @@ fn getpgid(pid: i32) -> i64 {
             .iter()
             .map(|task| task.context.id)
             .chain(
+                (*addr_of_mut!(VFORK_PARENT))
+                    .iter()
+                    .map(|context| context.id),
+            )
+            .chain(
                 (*addr_of_mut!(EXITED_CHILDREN))
                     .iter()
                     .flatten()
                     .map(|child| child.id),
             )
             .find(|id| id.pid == pid)
-            .map_or(-errno::ESRCH, |id| i64::from(id.group))
+            .map_or(-errno::ESRCH, value)
     }
 }
 
@@ -4383,9 +4396,8 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         61 => wait_child(frame),
         62 => kill_task(pid_arg(args[0]), None, pid_arg(args[1])).unwrap_or_else(|error| error),
         109 => setpgid(pid_arg(args[0]), pid_arg(args[1])),
-        111 => getpgid(0),
+        111 | 121 | 124 => process_group_or_session(number, args[0]),
         112 => setsid(),
-        121 => getpgid(pid_arg(args[0])),
         60 | 231 => exit_task(frame, args[0], number == 231),
         202 => futex(frame).unwrap_or_else(|error| error),
         158 if args[0] == 0x1002 && user_buffer(args[1], 8, false).is_some() => {
