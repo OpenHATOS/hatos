@@ -18,7 +18,9 @@ pub(super) const HEAP_BYTES: usize = if cfg!(feature = "x86-desktop-memory") {
 };
 pub(super) const HEAP_PAGES: usize = HEAP_BYTES / 4096;
 
-pub(super) const HEAP_ARENAS: usize = if cfg!(feature = "x86-desktop-memory") {
+pub(super) const HEAP_ARENAS: usize = if cfg!(feature = "x86-cosmic-memory") {
+    50
+} else if cfg!(feature = "x86-desktop-memory") {
     22
 } else {
     1
@@ -57,9 +59,9 @@ unsafe impl GlobalAlloc for Allocator {
 static ALLOCATOR: Allocator = Allocator(UnsafeCell::new([const { Heap::empty() }; HEAP_ARENAS]));
 
 /// Initialize the arenas with disjoint writable ranges of `HEAP_BYTES` each.
-pub(super) unsafe fn init(bases: [u64; HEAP_ARENAS]) {
+pub(super) unsafe fn init(bases: &[u64; HEAP_ARENAS]) {
     // SAFETY: The caller supplies and exclusively owns the mapped range.
-    for (heap, base) in unsafe { &mut *ALLOCATOR.0.get() }.iter_mut().zip(bases) {
+    for (heap, &base) in unsafe { &mut *ALLOCATOR.0.get() }.iter_mut().zip(bases) {
         // SAFETY: Each base starts one disjoint reserved arena.
         unsafe { heap.init(base as *mut u8, HEAP_BYTES) };
     }

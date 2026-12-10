@@ -64,9 +64,14 @@ def verify_virtio_scanout(qmp: Path, screenshot: Path) -> None:
 
 def main():
     virtio_gpu = os.environ.get("HATOS_X86_SMOKE_VIRTIO_GPU") == "1"
-    desktop_memory = os.environ.get("HATOS_X86_SMOKE_DESKTOP_MEMORY") == "1"
-    kernel_feature = "x86-desktop-memory" if desktop_memory else "x86-uefi"
-    memory = "20480" if desktop_memory else "1536"
+    cosmic_memory = os.environ.get("HATOS_X86_SMOKE_COSMIC_MEMORY") == "1"
+    desktop_memory = cosmic_memory or os.environ.get("HATOS_X86_SMOKE_DESKTOP_MEMORY") == "1"
+    if cosmic_memory:
+        kernel_feature, memory = "x86-cosmic-memory", "45056"
+    elif desktop_memory:
+        kernel_feature, memory = "x86-desktop-memory", "20480"
+    else:
+        kernel_feature, memory = "x86-uefi", "1536"
     machine = "q35,accel=tcg"
     if desktop_memory:
         machine += ",max-ram-below-4g=3328M"

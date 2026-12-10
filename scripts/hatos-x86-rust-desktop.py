@@ -27,7 +27,7 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False):
         kernel = BUILD / "boot.efi"
     machine = "q35,accel=kvm,max-ram-below-4g=3328M" if cosmic else "q35,accel=tcg"
     cpu = "host" if cosmic else "max"
-    memory = "20480" if cosmic else "1536"
+    memory = "45056" if cosmic else "1536"
     video = ["-vga", "none", "-device", "virtio-vga"] if cosmic else ["-vga", "std"]
     name = "HATOS COSMIC VM" if cosmic else "HATOS Desktop"
     esp = scratch / "esp.raw"

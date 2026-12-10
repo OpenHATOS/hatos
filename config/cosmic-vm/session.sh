@@ -8,6 +8,7 @@ export LIBSEAT_BACKEND=seatd
 export LP_NUM_THREADS=1
 export RAYON_NUM_THREADS=1
 export ICED_BACKEND=tiny-skia
+export LIBGL_ALWAYS_SOFTWARE=1
 uid=$(/bin/busybox id -u)
 if [ "$uid" != 1001 ]; then
     printf 'HATOS COSMIC session proof received unexpected UID %s\n' "$uid" >&2

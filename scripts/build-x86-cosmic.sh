@@ -30,7 +30,7 @@ done
 export CARGO_TARGET_DIR=$out/kernel-target
 export HATOS_INITRAMFS_CPIO=$stage/root.cpio
 cargo build --locked --manifest-path kernel/Cargo.toml --release --target x86_64-unknown-uefi \
-    -p hatos-kernel --features x86-desktop-memory --bin hatos-kernel-x86
+    -p hatos-kernel --features x86-cosmic-memory --bin hatos-kernel-x86
 cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/hatos-kernel-x86.efi" "$stage/boot.efi"
 mv -f -- "$stage/boot.efi" "$out/boot.efi"
 printf 'COSMIC VM image is available in %s\n' "$out/boot.efi"

@@ -180,7 +180,9 @@ maps them into each process.
 `just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
 The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
 uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
-payload, including Compose tables for the en_US.UTF-8 greeter and session. Build with
+payload, including Compose tables for the en_US.UTF-8 greeter and session.
+The COSMIC VM reserves 44 GiB of guest RAM to accommodate the panel applets.
+Build with
 `HATOS_COSMIC_EDITOR_PROOF=1` to verify graphical login
 and a byte-for-byte save in COSMIC Text Editor. The x86 kernel supports passing
 Unix listeners and pipe descriptors for COSMIC panel applets. Empty, zero-timeout

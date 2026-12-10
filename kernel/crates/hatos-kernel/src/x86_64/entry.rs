@@ -162,7 +162,7 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             serial("\r\n");
             // SAFETY: Firmware reserved this page range. Interrupts are masked
             // and the same range stays accessible in the kernel's identity map.
-            unsafe { heap::init(heap_addresses) };
+            unsafe { heap::init(&heap_addresses) };
 
             ps2::init();
             enter_kernel(framebuffer);

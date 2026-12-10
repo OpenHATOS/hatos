@@ -16,7 +16,9 @@ use kernel_core::{
     elf::ElfImage,
 };
 
-pub(super) const USER_BASE: usize = if cfg!(feature = "x86-desktop-memory") {
+pub(super) const USER_BASE: usize = if cfg!(feature = "x86-cosmic-memory") {
+    16 * FOUR_GIB
+} else if cfg!(feature = "x86-desktop-memory") {
     8 * FOUR_GIB
 } else {
     FOUR_GIB

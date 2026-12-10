@@ -257,12 +257,19 @@ This smoke uses 20 GiB of guest RAM and verifies the x86 Linux ABI fixture
 under the larger memory map. Set `HATOS_X86_SMOKE_VIRTIO_GPU=1` as well
 to verify the VirtIO scanout when the kernel can be loaded above 4 GiB.
 
+Set `HATOS_X86_SMOKE_COSMIC_MEMORY=1` to run the same ABI fixture under the
+COSMIC VM memory profile.
+
 ### COSMIC login and editor VM
 
 The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
 system bus, account daemon, and greetd. It uses Alpine x86-64 packages for
 COSMIC, Mesa, PAM, seatd, and D-Bus. QEMU runs with KVM, OVMF, a VirtIO GPU,
-20 GiB of RAM, and networking disabled. The image creates a disposable local
+44 GiB of guest RAM, and networking disabled. The `x86-cosmic-memory` build
+uses a 64 GiB supervisor identity map and 50 allocator arenas to accommodate
+the panel’s applet processes. The desktop session uses Mesa software rendering.
+QEMU backs guest pages as they are touched, so the guest RAM setting is larger
+than the measured host resident footprint. The image creates a disposable local
 user and prompts for a password during the build. The guest image stores
 the salted password hash. For unattended builds, supply a single password
 line on standard input.
