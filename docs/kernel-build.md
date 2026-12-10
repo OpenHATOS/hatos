@@ -104,7 +104,8 @@ kernels that support it. The launcher falls back to an unlinked runtime file
 when the syscall is unavailable. It sizes and writes the buffer with
 `ftruncate` and `pwrite64`. The stock compositor reads it through `pread64`. The client uses RGB565
 when the compositor advertises it and converts damaged rows to XRGB8888
-for compositors that offer only the standard formats.
+for compositors that offer only the standard formats. Two shared buffers let
+the client submit a new frame while the compositor holds the previous one.
 Timer waits spin on the calibrated counter in this single-task VM path.
 The x86 devtmpfs exposes `/dev/tty1` and `/dev/console` over COM1, plus
 `/dev/null`. The serial tty accepts text mode and translated keyboard mode.
@@ -362,8 +363,21 @@ The native kernel mounts the disk at `/data` and binds its home and var
 directories at `/home` and `/var`. COSMIC startup provisions
 `/home/cosmic` with guest UID and GID 1001. The data-enabled image is
 `boot-data.efi`. Hat Rack’s CLI is included in the base guest payload.
-Connecting its catalog and package operations to COSMIC Store is tracked in
-[#356](https://github.com/OpenHATOS/hatos/issues/356).
+The optional HATOS COSMIC Store probe is based on System76 COSMIC Store
+Epoch 1.0.15, modified for signed offline Hat Rack catalogs. Build it with
+Podman and stage it in the persistent COSMIC guest:
+
+```sh
+bash scripts/build-cosmic-store.sh
+HATOS_COSMIC_ROOT="$payload" HATOS_X86_RUST_DATA=1 \
+    HATOS_COSMIC_STORE_BIN=build/x86-cosmic/store/hatos-cosmic-store-probe \
+    just build-x86-cosmic
+```
+
+Set up a trusted catalog for the COSMIC user before launching
+**HATOS COSMIC Store**. The VM test verified install, open, upgrade and removal
+against a signed fixture. Interactive search and navigation remain under
+qualification in [#356](https://github.com/OpenHATOS/hatos/issues/356).
 
 The image stages the Files applet that COSMIC Session starts at login. It also
 bundles COSMIC Files, Terminal, Text Editor, and Player with their desktop

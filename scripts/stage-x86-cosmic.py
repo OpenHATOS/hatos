@@ -19,6 +19,7 @@ def main():
     parser.add_argument("stage", type=Path)
     parser.add_argument("--editor-proof", action="store_true")
     parser.add_argument("--persistent-data", action="store_true")
+    parser.add_argument("--store-binary", type=Path)
     args = parser.parse_args()
     alpine = args.alpine.resolve(strict=True)
     stage = args.stage.resolve(strict=True)
@@ -124,6 +125,13 @@ def main():
                 source.write_text(desktop.replace("Exec=cosmic-player", "Exec=hatos-cosmic-player", 1))
                 file("/usr/bin/hatos-cosmic-player", config / "start-player.sh", "755")
             file(f"/usr/share/applications/{entry.name}", source)
+
+    if args.store_binary is not None:
+        file("/usr/bin/hatos-cosmic-store-probe", args.store_binary.resolve(), "755")
+        file("/usr/share/applications/org.hatos.CosmicStore.desktop",
+             config / "store/org.hatos.CosmicStore.desktop")
+        file("/usr/share/licenses/hatos-cosmic-store-probe/LICENSE",
+             ROOT / "config/licenses/hatos-cosmic-store.txt")
 
     for path, name in {
         "/etc/hatos/units/cosmic-probe.target": "cosmic-probe.target",

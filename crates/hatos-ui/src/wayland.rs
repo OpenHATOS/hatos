@@ -35,7 +35,7 @@ struct Client {
     surface: Option<wl_surface::WlSurface>,
     configured: bool,
     active: bool,
-    frame: FrameState,
+    frames: [FrameState; 2],
     modifiers: crate::display::Modifiers,
     pointer: Point,
     telemetry: hatos_otel::Telemetry,
@@ -252,17 +252,17 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
         }
     }
 }
-impl Dispatch<wl_buffer::WlBuffer, ()> for Client {
+impl Dispatch<wl_buffer::WlBuffer, usize> for Client {
     fn event(
         state: &mut Self,
         _: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
-        (): &(),
+        slot: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            state.frame = FrameState::Available;
+            state.frames[*slot] = FrameState::Available;
         }
     }
 }
@@ -295,8 +295,17 @@ fn run_loop(
     mut queue: wayland_client::EventQueue<Client>,
     mut state: Client,
     memory: &File,
-    buffer: &wl_buffer::WlBuffer,
+    buffers: &[wl_buffer::WlBuffer; 2],
+    buffer_size: usize,
 ) -> io::Result<()> {
+    let mut last_presented = None;
+    let mut converted = Vec::new();
+    let full_damage = [hatos_graphics::Rect {
+        x: 0,
+        y: 0,
+        width: 1024,
+        height: 768,
+    }];
     loop {
         queue.dispatch_pending(&mut state).map_err(wayland_error)?;
         if let Some(guard) = connection.prepare_read() {
@@ -311,21 +320,35 @@ fn run_loop(
         let now = Instant::now();
         let update_start_ns = hatos_otel::monotonic_ns();
         state.shell.poll(now, state.active, state.activation_epoch);
-        if frame_ready(state.configured, state.frame, state.active)
+        if (state.active || last_presented.is_none())
+            && let Some(slot) = state
+                .frames
+                .iter()
+                .position(|&frame| frame_ready(state.configured, frame, state.active))
             && let Some(surface) = &state.surface
         {
             let damage = state.shell.frame();
             let render_end_ns = hatos_otel::monotonic_ns();
+            // A different slot may contain an older frame. Initialize it
+            // from the complete canvas before attaching it.
+            let transfer = if !damage.is_empty() && last_presented != Some(slot) {
+                &full_damage[..]
+            } else {
+                &damage[..]
+            };
             if write_damage(
                 memory,
                 surface,
                 state.shell.pixels(),
-                &damage,
+                transfer,
                 state.shm_format == wl_shm::Format::Rgb565,
+                slot * buffer_size,
+                &mut converted,
             )? {
-                surface.attach(Some(buffer), 0, 0);
+                surface.attach(Some(&buffers[slot]), 0, 0);
                 surface.commit();
-                state.frame = FrameState::InFlight;
+                state.frames[slot] = FrameState::InFlight;
+                last_presented = Some(slot);
                 let commit_ns = hatos_otel::monotonic_ns();
                 let answered = state
                     .latency
@@ -353,6 +376,8 @@ fn write_damage(
     pixels: &[u16],
     damage: &[hatos_graphics::Rect],
     rgb565: bool,
+    buffer_offset: usize,
+    converted: &mut Vec<u32>,
 ) -> io::Result<bool> {
     let bytes: &[u8] = bytemuck::cast_slice(pixels);
     let mut damaged = false;
@@ -364,26 +389,21 @@ fn write_damage(
         if let Some((rect, span)) = damage_span(x, y, width, height) {
             let start = span.start;
             if rgb565 {
-                memory.write_all_at(&bytes[span], start as u64)?;
+                memory.write_all_at(&bytes[span], (buffer_offset + start) as u64)?;
             } else {
-                let mut expanded = [0_u32; 1024];
-                for (row, source) in pixels[span.start / 2..span.end / 2]
-                    .as_chunks::<1024>()
-                    .0
-                    .iter()
-                    .enumerate()
-                {
-                    for (target, &pixel) in expanded.iter_mut().zip(source) {
-                        let red = u32::from(pixel >> 11);
-                        let green = u32::from(pixel >> 5 & 63);
-                        let blue = u32::from(pixel & 31);
-                        *target = ((red << 3 | red >> 2) << 16)
-                            | ((green << 2 | green >> 4) << 8)
-                            | (blue << 3 | blue >> 2);
-                    }
-                    let offset = start * 2 + row * 4096;
-                    memory.write_all_at(bytemuck::cast_slice(&expanded), offset as u64)?;
-                }
+                converted.clear();
+                converted.extend(pixels[span.start / 2..span.end / 2].iter().map(|&pixel| {
+                    let red = u32::from(pixel >> 11);
+                    let green = u32::from(pixel >> 5 & 63);
+                    let blue = u32::from(pixel & 31);
+                    ((red << 3 | red >> 2) << 16)
+                        | ((green << 2 | green >> 4) << 8)
+                        | (blue << 3 | blue >> 2)
+                }));
+                memory.write_all_at(
+                    bytemuck::cast_slice(converted),
+                    (buffer_offset + start * 2) as u64,
+                )?;
             }
             surface.damage_buffer(
                 x,
@@ -448,7 +468,7 @@ fn run_connected(
         surface: None,
         configured: false,
         active: false,
-        frame: FrameState::Initial,
+        frames: [FrameState::Initial; 2],
         modifiers: crate::display::Modifiers::default(),
         pointer: Point::default(),
         telemetry: hatos_otel::Telemetry::init_from_proc_for_app("hatos-ui", app_id),
@@ -484,12 +504,23 @@ fn run_connected(
         (4096, wl_shm::Format::Xrgb8888)
     };
     let size = stride * 768;
-    memory.set_len(u64::try_from(size).expect("positive buffer size"))?;
-    let pool = shm.create_pool(memory.as_fd(), size, &q, ());
-    let buffer = pool.create_buffer(0, 1024, 768, stride, format, &q, ());
+    let pool_size = size * 2;
+    memory.set_len(u64::try_from(pool_size).expect("positive pool size"))?;
+    let pool = shm.create_pool(memory.as_fd(), pool_size, &q, ());
+    let buffers = [
+        pool.create_buffer(0, 1024, 768, stride, format, &q, 0_usize),
+        pool.create_buffer(size, 1024, 768, stride, format, &q, 1_usize),
+    ];
     pool.destroy();
     state.surface = Some(surface);
-    run_loop(&connection, queue, state, &memory, &buffer)
+    run_loop(
+        &connection,
+        queue,
+        state,
+        &memory,
+        &buffers,
+        usize::try_from(size).expect("positive buffer size"),
+    )
 }
 
 #[cfg(test)]

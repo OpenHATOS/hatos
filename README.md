@@ -182,6 +182,8 @@ The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
 uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
 payload, including Compose tables for the en_US.UTF-8 greeter and session.
 The image bundles COSMIC Files, Terminal, Text Editor, and Player.
+The [optional HATOS COSMIC Store probe](docs/kernel-build.md#cosmic-login-and-editor-vm)
+is based on System76 COSMIC Store and uses signed offline Hat Rack catalogs.
 Native x86 userspace supports alternate signal stacks and can use
 `mkdir -p` through existing system directories.
 Set `HATOS_X86_RUST_DATA=1` when building the COSMIC image and launch with
@@ -189,7 +191,8 @@ Set `HATOS_X86_RUST_DATA=1` when building the COSMIC image and launch with
 `rack launch <id>` to start an installed Hat Rack Wayland app from that session.
 HATOS UI uses anonymous memory files for Wayland buffers where supported and
 falls back to files in the runtime directory on older kernels. Its Wayland
-client supports compositors that offer only the standard XRGB8888 format. The Player
+client supports the standard XRGB8888 format and can redraw while the
+compositor holds the previous frame. The Player
 payload includes GStreamer deinterlacing and audio effects and runs Player
 with Mesa software OpenGL. The x86 kernel detects the QEMU VirtIO sound
 transport and verifies that QEMU can prepare and release a stereo PCM stream

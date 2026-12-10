@@ -1,6 +1,7 @@
 """Check the COSMIC image manifest with a minimal Alpine payload."""
 import importlib.util
 from io import StringIO
+from itertools import product
 from pathlib import Path
 from shutil import copytree
 import tempfile
@@ -17,11 +18,16 @@ SPEC.loader.exec_module(STAGER)
 
 
 class CosmicManifestTests(unittest.TestCase):
-    def test_desktop_resources_and_opt_in_editor_proof(self):
+    def test_desktop_resources_and_optional_components(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             config = root / "config/cosmic-vm"
             copytree(ROOT / "config/cosmic-vm", config)
+            license_file = root / "config/licenses/hatos-cosmic-store.txt"
+            license_file.parent.mkdir()
+            license_file.touch()
+            store_binary = root / "hatos-cosmic-store-probe"
+            store_binary.touch()
             stage = root / "build/x86-cosmic/stage.test"
             stage.mkdir(mode=0o700, parents=True)
             base = root / "build/x86-linux/stage/guest.list"
@@ -66,14 +72,16 @@ class CosmicManifestTests(unittest.TestCase):
             default = alpine / background
             default.parent.mkdir(parents=True)
             default.write_text(f'(source: Path("/{wallpaper}"))')
-            for proof in (False, True):
-                with self.subTest(proof=proof):
+            for proof, store in product((False, True), repeat=2):
+                with self.subTest(proof=proof, store=store):
                     if proof:
-                        (alpine / wallpaper).parent.mkdir(parents=True)
+                        (alpine / wallpaper).parent.mkdir(parents=True, exist_ok=True)
                         (alpine / wallpaper).touch()
                     args = ["stage-x86-cosmic.py", str(alpine), str(stage)]
                     if proof:
                         args.append("--editor-proof")
+                    if store:
+                        args.extend(("--store-binary", str(store_binary)))
                     with (
                         patch.object(STAGER, "ROOT", root),
                         patch("sys.argv", args),
@@ -115,3 +123,9 @@ class CosmicManifestTests(unittest.TestCase):
                     self.assertIn("/usr/share/applications/com.system76.CosmicSettings.desktop", entries)
                     self.assertNotIn("/usr/share/applications/com.system76.CosmicMissing.desktop", entries)
                     self.assertEqual("/usr/bin/hatos-verify-cosmic-editor" in entries, proof)
+                    for entry in (
+                        "/usr/bin/hatos-cosmic-store-probe",
+                        "/usr/share/applications/org.hatos.CosmicStore.desktop",
+                        "/usr/share/licenses/hatos-cosmic-store-probe/LICENSE",
+                    ):
+                        self.assertEqual(entry in entries, store)

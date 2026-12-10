@@ -14,6 +14,9 @@ trap 'rm -r -- "$stage"' EXIT
 binaries=(init)
 stage_args=()
 image=boot.efi
+if [[ -n ${HATOS_COSMIC_STORE_BIN:-} ]]; then
+    stage_args+=(--store-binary "$HATOS_COSMIC_STORE_BIN")
+fi
 if [[ ${HATOS_X86_RUST_DATA:-0} == 1 ]]; then
     stage_args+=(--persistent-data)
     image=boot-data.efi
