@@ -182,7 +182,8 @@ maps them into each process.
 The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
 uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
 payload, including Compose tables for the en_US.UTF-8 greeter and session.
-The image bundles COSMIC Files, Terminal, Text Editor, and Player.
+The image bundles COSMIC Files, Terminal, Text Editor, and Player, with the
+shared MIME database and COSMIC desktop associations.
 The [optional HATOS COSMIC Store probe](docs/kernel-build.md#cosmic-login-and-editor-vm)
 is based on System76 COSMIC Store and uses signed offline Hat Rack catalogs.
 Native x86 userspace supports alternate signal stacks and can use

@@ -6,5 +6,5 @@ RUN cc -Wall -Wextra -Werror -shared -fPIC -O2 /src/gst-hatos-pcm.c \
 
 FROM docker.io/library/alpine:3.24.4
 RUN apk add --no-cache cosmic-session cosmic-edit cosmic-files cosmic-player cosmic-term mesa-dri-gallium mesa-egl font-dejavu eudev seatd dbus greetd \
-    xdg-desktop-portal xdg-desktop-portal-cosmic && apk info -v | sort > /cosmic-package-versions
+    shared-mime-info xdg-desktop-portal xdg-desktop-portal-cosmic && apk info -v | sort > /cosmic-package-versions
 COPY --from=pcm-builder /libgsthatospcm.so /usr/lib/gstreamer-1.0/libgsthatospcm.so

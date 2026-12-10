@@ -112,6 +112,10 @@ class CosmicManifestTests(unittest.TestCase):
                         player_entry.read_text(),
                     )
                     for component in (
+                        "/usr/share/mime/globs2",
+                        "/usr/share/mime/magic",
+                        "/usr/share/mime/mime.cache",
+                        "/usr/share/applications/cosmic-mimeapps.list",
                         "/usr/libexec/xdg-desktop-portal",
                         "/usr/libexec/xdg-desktop-portal-cosmic",
                         "/usr/libexec/xdg-permission-store",

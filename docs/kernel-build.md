@@ -365,6 +365,8 @@ The native kernel mounts the disk at `/data` and binds its home and var
 directories at `/home` and `/var`. It checks for aged ext4 journal
 transactions about once a second at syscall entry. The default journal
 commit interval is five seconds. Use `fsync` for immediate durability.
+The payload stages the shared MIME database and COSMIC desktop associations
+used by Files to identify documents and select an application.
 COSMIC startup provisions
 `/home/cosmic` with guest UID and GID 1001. The data-enabled image is
 `boot-data.efi`. Hat Rack’s CLI is included in the base guest payload.

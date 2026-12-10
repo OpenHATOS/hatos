@@ -158,6 +158,16 @@
 /usr/libexec/xdg-permission-store usr/libexec/xdg-permission-store 755
 /usr/sbin/greetd usr/sbin/greetd 755
 /usr/sbin/unix_chkpwd usr/sbin/unix_chkpwd 755
+/usr/share/applications/cosmic-mimeapps.list usr/share/applications/cosmic-mimeapps.list 644
+/usr/share/mime/aliases usr/share/mime/aliases 644
+/usr/share/mime/generic-icons usr/share/mime/generic-icons 644
+/usr/share/mime/globs usr/share/mime/globs 644
+/usr/share/mime/globs2 usr/share/mime/globs2 644
+/usr/share/mime/icons usr/share/mime/icons 644
+/usr/share/mime/magic usr/share/mime/magic 644
+/usr/share/mime/mime.cache usr/share/mime/mime.cache 644
+/usr/share/mime/subclasses usr/share/mime/subclasses 644
+/usr/share/mime/types usr/share/mime/types 644
 /usr/share/applications/com.system76.CosmicEdit.desktop usr/share/applications/com.system76.CosmicEdit.desktop 644
 /usr/share/dbus-1/services/com.system76.CosmicStatusNotifierWatcher.service usr/share/dbus-1/services/com.system76.CosmicStatusNotifierWatcher.service 644
 /usr/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service usr/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service 644
