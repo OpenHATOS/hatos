@@ -15,6 +15,7 @@
 /usr/bin/cosmic-notifications usr/bin/cosmic-notifications 755
 /usr/bin/cosmic-osd usr/bin/cosmic-osd 755
 /usr/bin/cosmic-panel usr/bin/cosmic-panel 755
+/usr/bin/cosmic-player usr/bin/cosmic-player 755
 /usr/bin/cosmic-randr usr/bin/cosmic-randr 755
 /usr/bin/cosmic-session usr/bin/cosmic-session 755
 /usr/bin/cosmic-settings usr/bin/cosmic-settings 755
@@ -31,6 +32,21 @@
 /usr/lib/dri/kms_swrast_dri.so usr/lib/dri/kms_swrast_dri.so 755
 /usr/lib/dri/swrast_dri.so usr/lib/dri/swrast_dri.so 755
 /usr/lib/gbm/dri_gbm.so usr/lib/gbm/dri_gbm.so 755
+/usr/lib/gstreamer-1.0/libgstapp.so usr/lib/gstreamer-1.0/libgstapp.so 755
+/usr/lib/gstreamer-1.0/libgstaudioconvert.so usr/lib/gstreamer-1.0/libgstaudioconvert.so 755
+/usr/lib/gstreamer-1.0/libgstaudioresample.so usr/lib/gstreamer-1.0/libgstaudioresample.so 755
+/usr/lib/gstreamer-1.0/libgstautodetect.so usr/lib/gstreamer-1.0/libgstautodetect.so 755
+/usr/lib/gstreamer-1.0/libgstcoreelements.so usr/lib/gstreamer-1.0/libgstcoreelements.so 755
+/usr/lib/gstreamer-1.0/libgstmatroska.so usr/lib/gstreamer-1.0/libgstmatroska.so 755
+/usr/lib/gstreamer-1.0/libgstogg.so usr/lib/gstreamer-1.0/libgstogg.so 755
+/usr/lib/gstreamer-1.0/libgstplayback.so usr/lib/gstreamer-1.0/libgstplayback.so 755
+/usr/lib/gstreamer-1.0/libgstsubparse.so usr/lib/gstreamer-1.0/libgstsubparse.so 755
+/usr/lib/gstreamer-1.0/libgsttypefindfunctions.so usr/lib/gstreamer-1.0/libgsttypefindfunctions.so 755
+/usr/lib/gstreamer-1.0/libgstvideoconvertscale.so usr/lib/gstreamer-1.0/libgstvideoconvertscale.so 755
+/usr/lib/gstreamer-1.0/libgstvolume.so usr/lib/gstreamer-1.0/libgstvolume.so 755
+/usr/lib/gstreamer-1.0/libgstvorbis.so usr/lib/gstreamer-1.0/libgstvorbis.so 755
+/usr/lib/gstreamer-1.0/libgstvpx.so usr/lib/gstreamer-1.0/libgstvpx.so 755
+/usr/lib/gstreamer-1.0/libgstwavparse.so usr/lib/gstreamer-1.0/libgstwavparse.so 755
 /usr/lib/libEGL.so.1 usr/lib/libEGL.so.1 755
 /usr/lib/libFLAC.so.12 usr/lib/libFLAC.so.12 755
 /usr/lib/libGLESv2.so.2 usr/lib/libGLESv2.so.2 755
@@ -43,6 +59,7 @@
 /usr/lib/libasyncns.so.0 usr/lib/libasyncns.so.0 755
 /usr/lib/libblkid.so.1 usr/lib/libblkid.so.1 755
 /usr/lib/libbsd.so.0 usr/lib/libbsd.so.0 755
+/usr/lib/libbz2.so.1 usr/lib/libbz2.so.1 755
 /usr/lib/libcap.so.2 usr/lib/libcap.so.2 755
 /usr/lib/libdbus-1.so.3 usr/lib/libdbus-1.so.3 755
 /usr/lib/libdisplay-info.so.3 usr/lib/libdisplay-info.so.3 755
@@ -62,6 +79,15 @@
 /usr/lib/libglib-2.0.so.0 usr/lib/libglib-2.0.so.0 755
 /usr/lib/libgmodule-2.0.so.0 usr/lib/libgmodule-2.0.so.0 755
 /usr/lib/libgobject-2.0.so.0 usr/lib/libgobject-2.0.so.0 755
+/usr/lib/libgstallocators-1.0.so.0 usr/lib/libgstallocators-1.0.so.0 755
+/usr/lib/libgstapp-1.0.so.0 usr/lib/libgstapp-1.0.so.0 755
+/usr/lib/libgstaudio-1.0.so.0 usr/lib/libgstaudio-1.0.so.0 755
+/usr/lib/libgstbase-1.0.so.0 usr/lib/libgstbase-1.0.so.0 755
+/usr/lib/libgstpbutils-1.0.so.0 usr/lib/libgstpbutils-1.0.so.0 755
+/usr/lib/libgstreamer-1.0.so.0 usr/lib/libgstreamer-1.0.so.0 755
+/usr/lib/libgstriff-1.0.so.0 usr/lib/libgstriff-1.0.so.0 755
+/usr/lib/libgsttag-1.0.so.0 usr/lib/libgsttag-1.0.so.0 755
+/usr/lib/libgstvideo-1.0.so.0 usr/lib/libgstvideo-1.0.so.0 755
 /usr/lib/libinput.so.10 usr/lib/libinput.so.10 755
 /usr/lib/libintl.so.8 usr/lib/libintl.so.8 755
 /usr/lib/liblzma.so.5 usr/lib/liblzma.so.5 755
@@ -72,6 +98,7 @@
 /usr/lib/libmtdev.so.1 usr/lib/libmtdev.so.1 755
 /usr/lib/libogg.so.0 usr/lib/libogg.so.0 755
 /usr/lib/libopus.so.0 usr/lib/libopus.so.0 755
+/usr/lib/liborc-0.4.so.0 usr/lib/liborc-0.4.so.0 755
 /usr/lib/libpam.so.0 usr/lib/libpam.so.0 755
 /usr/lib/libpam_misc.so.0 usr/lib/libpam_misc.so.0 755
 /usr/lib/libpciaccess.so.0 usr/lib/libpciaccess.so.0 755
@@ -85,6 +112,7 @@
 /usr/lib/libudev.so.1 usr/lib/libudev.so.1 755
 /usr/lib/libvorbis.so.0 usr/lib/libvorbis.so.0 755
 /usr/lib/libvorbisenc.so.2 usr/lib/libvorbisenc.so.2 755
+/usr/lib/libvpx.so.11 usr/lib/libvpx.so.11 755
 /usr/lib/libwayland-client.so.0 usr/lib/libwayland-client.so.0 755
 /usr/lib/libwayland-egl.so.1 usr/lib/libwayland-egl.so.1 755
 /usr/lib/libwayland-server.so.0 usr/lib/libwayland-server.so.0 755
@@ -102,6 +130,7 @@
 /usr/lib/libzstd.so.1 usr/lib/libzstd.so.1 755
 /usr/lib/pulseaudio/libpulsecommon-17.0.so usr/lib/pulseaudio/libpulsecommon-17.0.so 755
 /usr/lib/security/pam_unix.so usr/lib/security/pam_unix.so 755
+/usr/libexec/gstreamer-1.0/gst-plugin-scanner usr/libexec/gstreamer-1.0/gst-plugin-scanner 755
 /usr/sbin/greetd usr/sbin/greetd 755
 /usr/sbin/unix_chkpwd usr/sbin/unix_chkpwd 755
 /usr/share/applications/com.system76.CosmicEdit.desktop usr/share/applications/com.system76.CosmicEdit.desktop 644

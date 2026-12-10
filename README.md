@@ -181,8 +181,8 @@ maps them into each process.
 The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
 uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
 payload, including Compose tables for the en_US.UTF-8 greeter and session.
-The image bundles COSMIC Files, Terminal, and Text Editor. Interactive shells
-can seek in x86 RAM files such as their command history. PTY seeks return
+The image bundles COSMIC Files, Terminal, Text Editor, and Player. Interactive
+shells can seek in x86 RAM files such as their command history. PTY seeks return
 `ESPIPE`. The x86 PTY sends Ctrl+C to the foreground process group when
 terminal signal processing is enabled, including when the foreground command
 is sleeping. The image uses a solid background when the upstream wallpaper is missing.
