@@ -1086,6 +1086,13 @@ via Flint captures (`bench.sh hdmi`), audible non-static room audio via the C920
 microphone (`bench.sh audio` RMS delta and zero-crossing rate), and zero MMAL
 errors in `/proc/video`.
 
+## Cargo dependency audits
+
+The workspace lockfile uses the RustSec-patched P-521 and ECDSA releases.
+The review deltas are recorded in `supply-chain/audits.toml`.
+`cargo audit --file Cargo.lock` checks the resolved userspace dependencies.
+`cargo vet --locked` checks the recorded audits and exemptions.
+
 ## Snyk dependency and code scan
 
 ```sh

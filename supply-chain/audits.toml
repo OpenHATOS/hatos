@@ -1,4 +1,14 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.ecdsa]]
+who = "Codex (OpenHATOS dependency review)"
+criteria = "safe-to-deploy"
+delta = "0.17.0 -> 0.17.1"
+notes = "Reviewed the published source and manifest delta. The changes correct digest conversion for signing, verification, and recovery, add input validation and tests, and require the already locked elliptic-curve release. The package adds no build script, network access, or new runtime dependency."
+
+[[audits.p521]]
+who = "Codex (OpenHATOS dependency review)"
+criteria = "safe-to-deploy"
+delta = "0.14.0 -> 0.14.1"
+notes = "Reviewed the published source and manifest delta. The patch requires the corrected ecdsa release and the already locked elliptic-curve release. Other changes cover feature-gated imports, documentation, and test vectors. The package adds no new build script or runtime dependency."
