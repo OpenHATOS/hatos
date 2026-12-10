@@ -17,7 +17,7 @@ use serde::Deserialize;
 const USAGE: &str = "usage: rack [--store PATH] [--trust FILE] [--base-api-file FILE] [--plan]
     import <bundle> | list | install <id>[@<version>] | upgrade [<id>]
     remove <id> | rollback [<generation>] | run <command> [<args>...]
-    search [<substring>] | info <id> | history | verify [<id>]";
+    search [<substring>] | info <id> | history | verify [<id>] | gc";
 const STORE: &str = "/var/lib/hatos/rack";
 const TRUST: &str = "/etc/local/rack/trust.json";
 const BASE_API: &str = "/etc/hatos/app-api";
@@ -148,6 +148,12 @@ fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> 
         }
     };
     match command.as_str() {
+        "gc" => {
+            require_end(&mut args)?;
+            let paths = hatos_rack::gc(&store, plan_only)?;
+            serde_json::to_writer_pretty(&mut output, &paths).map_err(io::Error::other)?;
+            return writeln!(output);
+        }
         "import" if !plan_only => {
             let bundle = args.next().ok_or_else(usage)?;
             require_end(&mut args)?;

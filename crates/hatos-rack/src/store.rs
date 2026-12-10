@@ -92,7 +92,7 @@ struct Delta {
     pinned_version: Option<String>,
 }
 
-fn read_optional<T: for<'a> Deserialize<'a>>(path: &Path) -> io::Result<Option<T>> {
+fn read_state(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -103,9 +103,13 @@ fn read_optional<T: for<'a> Deserialize<'a>>(path: &Path) -> io::Result<Option<T
     if bytes.len() as u64 > STATE_LIMIT {
         return Err(invalid("generation state exceeds its size limit"));
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(io::Error::other)
+    Ok(Some(bytes))
+}
+
+fn read_optional<T: for<'a> Deserialize<'a>>(path: &Path) -> io::Result<Option<T>> {
+    read_state(path)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::other))
+        .transpose()
 }
 
 fn active(store: &Path) -> io::Result<Active> {
@@ -119,7 +123,12 @@ fn generation(store: &Path, id: Option<&str>) -> io::Result<Generation> {
     if !is_digest(id) {
         return Err(invalid("invalid generation identifier"));
     }
-    read_optional(&store.join("generations").join(id))?.ok_or_else(|| invalid("missing generation"))
+    let bytes = read_state(&store.join("generations").join(id))?
+        .ok_or_else(|| invalid("missing generation"))?;
+    if hex::encode(Sha256::digest(&bytes)) != id {
+        return Err(invalid("generation differs from its content digest"));
+    }
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
 fn compatible(release: &Release, base_api: u32) -> bool {
@@ -204,28 +213,128 @@ pub struct RetainedGeneration {
 /// Returns errors reading the generation directory or a generation record.
 pub fn history(store: &Path, base_api: u32) -> io::Result<Vec<RetainedGeneration>> {
     let active = active(store)?;
-    let entries = match fs::read_dir(store.join("generations")) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
     let mut retained = Vec::new();
+    for id in retained_generation_ids(store)? {
+        let generation = generation(store, Some(&id))?;
+        retained.push(RetainedGeneration {
+            active: active.current.as_deref() == Some(&id),
+            previous: active.previous.as_deref() == Some(&id),
+            compatible: eligible(&generation, base_api),
+            id,
+        });
+    }
+    Ok(retained)
+}
+
+pub(crate) fn rack_directory(path: &Path) -> io::Result<Option<fs::ReadDir>> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => fs::read_dir(path).map(Some),
+        Ok(_) => Err(invalid("expected a Rack store directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn retained_generation_ids(store: &Path) -> io::Result<BTreeSet<String>> {
+    let directory = store.join("generations");
+    let mut retained = BTreeSet::new();
+    let Some(entries) = rack_directory(&directory)? else {
+        return Ok(retained);
+    };
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let Some(id) = name.to_str().filter(|id| is_digest(id)) else {
             continue;
         };
-        let generation = generation(store, Some(id))?;
-        retained.push(RetainedGeneration {
-            id: id.to_owned(),
-            active: active.current.as_deref() == Some(id),
-            previous: active.previous.as_deref() == Some(id),
-            compatible: eligible(&generation, base_api),
-        });
+        if !entry.file_type()?.is_file() {
+            return Err(invalid("expected a regular generation record"));
+        }
+        retained.insert(id.to_owned());
     }
-    retained.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     Ok(retained)
+}
+
+/// Collect abandoned staging directories and extracted payloads without a generation reference.
+///
+/// Every retained generation and archive referenced by a catalog remains available.
+///
+/// # Errors
+/// Returns an error if the store cannot be locked, read, or safely cleaned.
+pub fn gc(store: &Path, plan_only: bool) -> io::Result<Vec<PathBuf>> {
+    let root = match store.symlink_metadata() {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    if !root.is_dir() {
+        return Err(invalid("expected a Rack store directory"));
+    }
+    let _lock = if plan_only {
+        let lock = match File::open(store.join("writer.lock")) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        lock.lock_shared()?;
+        lock
+    } else {
+        writer_lock(store)?
+    };
+    let active = active(store)?;
+    let retained = retained_generation_ids(store)?;
+    if active
+        .current
+        .iter()
+        .chain(&active.previous)
+        .any(|id| !retained.contains(id))
+    {
+        return Err(invalid("active or previous generation is missing"));
+    }
+    let mut referenced = BTreeSet::new();
+    for id in retained {
+        let record = generation(store, Some(&id))?;
+        referenced.extend(record.apps.into_values().map(|app| app.release.sha256));
+    }
+    let catalog = crate::catalog::catalog_references(store)?;
+    let mut candidates = Vec::new();
+    for area in ["archives", "objects"] {
+        let directory = store.join(area);
+        let Some(entries) = rack_directory(&directory)? else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let staging = name.strip_prefix(".tmp").is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
+            let kind = entry.file_type()?;
+            let orphan = is_digest(name) && !referenced.contains(name);
+            let abandoned = (staging || (orphan && area == "objects")) && kind.is_dir();
+            let obsolete =
+                orphan && area == "archives" && kind.is_file() && !catalog.contains(name);
+            if abandoned || obsolete {
+                candidates.push((Path::new(area).join(name), kind.is_dir()));
+            }
+        }
+    }
+    candidates.sort();
+    if !plan_only {
+        for (relative, is_dir) in &candidates {
+            let path = store.join(relative);
+            if *is_dir {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+            if let Some(parent) = path.parent() {
+                File::open(parent)?.sync_all()?;
+            }
+        }
+    }
+    Ok(candidates.into_iter().map(|(path, _)| path).collect())
 }
 
 fn resolve(releases: &[Release], id: &str, pin: Option<&str>, base: u32) -> io::Result<Release> {
@@ -511,13 +620,7 @@ pub fn apply(
     change: Change<'_>,
 ) -> io::Result<Plan> {
     fs::create_dir_all(store)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(store.join("writer.lock"))?;
-    lock.lock()?;
+    let _lock = writer_lock(store)?;
     let mut plan = make_plan(store, source, base, change)?;
     if plan.changes.is_empty()
         && plan
@@ -557,6 +660,17 @@ pub fn apply(
     let bytes = serde_json::to_vec(&active).map_err(io::Error::other)?;
     store_file(store, &store.join("active.json"), &bytes)?;
     Ok(plan)
+}
+
+fn writer_lock(store: &Path) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(store.join("writer.lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 /// Resolve a package executable and working directory from a single effective generation.

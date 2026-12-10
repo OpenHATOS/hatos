@@ -175,6 +175,41 @@ pub(crate) fn accepted_catalog(
     Ok((state.catalog, state.digest))
 }
 
+pub(crate) fn catalog_references(store: &Path) -> io::Result<BTreeSet<String>> {
+    let mut digests = BTreeSet::new();
+    let Some(entries) = crate::store::rack_directory(&store.join("catalogs"))? else {
+        return Ok(digests);
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(repository) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| is_id(id))
+        else {
+            continue;
+        };
+        if !entry.file_type()?.is_file() {
+            return Err(invalid("expected a regular catalog record"));
+        }
+        let state = accepted_state(&entry.path())?
+            .ok_or_else(|| invalid("accepted catalog record is missing"))?;
+        if state.catalog.repository != repository {
+            return Err(invalid(
+                "accepted catalog repository differs from record name",
+            ));
+        }
+        for release in state.catalog.releases {
+            if !is_digest(&release.sha256) {
+                return Err(invalid("invalid accepted package digest"));
+            }
+            digests.insert(release.sha256);
+        }
+    }
+    Ok(digests)
+}
+
 fn verify_catalog(
     archive: &mut Archive<impl Read>,
     repository: &str,
@@ -534,7 +569,7 @@ mod tests {
     #[test]
     fn activates_upgrades_removes_and_restores_generations() -> io::Result<()> {
         use crate::{
-            Change, Source, apply, installed, plan, resolve_command, verify, wayland_apps,
+            Change, Source, apply, gc, installed, plan, resolve_command, verify, wayland_apps,
         };
         let temp = tempfile::tempdir()?;
         let store = temp.path();
@@ -569,6 +604,24 @@ mod tests {
         apply(store, Some(&source), 1, Change::Upgrade(None))?;
         assert_eq!(installed(store, 1)?[0].release.version, "1.1.0");
         assert!(v1.is_file(), "earlier payload must remain available");
+        let abandoned = store.join("objects").join("f".repeat(64));
+        let obsolete = store.join("archives").join("f".repeat(64));
+        let staging = store.join("archives/.tmpAbc123");
+        fs::create_dir(&abandoned)?;
+        fs::write(&obsolete, [])?;
+        fs::create_dir(&staging)?;
+        let corrupt = store.join("generations").join("e".repeat(64));
+        fs::write(&corrupt, b"{\"apps\":{}}\n")?;
+        assert!(gc(store, false).is_err());
+        assert!(abandoned.is_dir() && staging.is_dir());
+        fs::remove_file(corrupt)?;
+        let preview = gc(store, true)?;
+        assert_eq!(preview.len(), 3);
+        assert!(abandoned.is_dir() && staging.is_dir() && obsolete.is_file());
+        assert_eq!(gc(store, false)?, preview);
+        assert!(!abandoned.exists() && !staging.exists() && !obsolete.exists());
+        assert_eq!(gc(store, false)?, Vec::<std::path::PathBuf>::new());
+        assert!(v1.is_file());
         let wayland_v2 = wayland_apps(store, 1)?.remove(0);
         assert_ne!(wayland_v2.digest, wayland_v1.digest);
         apply(store, None, 1, Change::Rollback(None))?;

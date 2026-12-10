@@ -10,7 +10,7 @@ pub use catalog::{BaseApi, Catalog, Release, import};
 pub use package::{CliEntry, EntryPoints, WaylandEntry, extract};
 
 pub use store::{
-    Change, Installed, Plan, RetainedGeneration, Source, apply, history, installed, plan,
+    Change, Installed, Plan, RetainedGeneration, Source, apply, gc, history, installed, plan,
     resolve_command, verify,
 };
 

@@ -308,6 +308,13 @@ record, then checks the installed manifest, entry points, and each payload
 file's size, mode, and digest. It reports missing or unexpected files and
 leaves the installation untouched.
 
+`rack --plan gc` lists the store-relative paths eligible for cleanup.
+`rack gc` removes interrupted staging directories, extracted objects that no
+generation references, and cached archives referenced by neither a retained
+generation nor an accepted catalog. Both commands take the store lock and
+validate the retained generation records before selecting any objects.
+Every retained generation stays available for rollback.
+
 The static x86-64 build passed a two-boot QEMU test with the Linux kernel.
 The guest installed Tuido from a signed bundle with the base mounted read-only,
 added a todo, and read it back after reboot and again after removal and rollback.
@@ -323,4 +330,4 @@ fixture with keyboard input. The compositor logged the package digest and
 process ID and focused the Wayland surface. The captured frame showed the
 fixture's Console prompt. RustyWX's static build still requires a compatible
 Wayland backend. Native Rust-kernel verification, app-data schema checks,
-and garbage collection remain in development.
+and generation pruning remain in development.
