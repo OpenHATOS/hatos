@@ -42,6 +42,18 @@ class ExchangeTests(unittest.TestCase):
         self.assertFalse(hid.sync(FakeSerial([]), attempts=3))
 
 
+class RunLinesTests(unittest.TestCase):
+    def test_wait_line_is_not_sent(self):
+        ser = FakeSerial([b"OK\r\n"])
+        self.assertEqual(hid.run_lines(ser, ["WAIT 0", "KEY a"]), 0)
+        self.assertEqual(ser.written, [b"KEY a\n"])
+
+    def test_sleep_line_is_not_sent(self):
+        ser = FakeSerial([b"OK\r\n"])
+        self.assertEqual(hid.run_lines(ser, ["SLEEP 0", "KEY a"]), 0)
+        self.assertEqual(ser.written, [b"KEY a\n"])
+
+
 class TimeoutTests(unittest.TestCase):
     def test_short_commands_use_the_base_timeout(self):
         self.assertEqual(hid.timeout_for("PING"), 1.0)

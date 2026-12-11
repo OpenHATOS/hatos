@@ -2860,6 +2860,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-installer"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "hatos-logd"
 version = "0.1.0"
 dependencies = [

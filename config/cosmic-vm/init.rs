@@ -168,15 +168,36 @@ fn prepare_devices_and_directories() -> io::Result<()> {
         }
     }
     fs::create_dir_all("/run/udev/data")?;
-    for (minor, class) in [
-        (64, "E:ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1"),
-        (65, "E:ID_INPUT_MOUSE=1"),
-    ] {
+    // HATOS: classify input devices from /proc instead of assuming QEMU's two
+    // devices at event0 and event1. Real hardware has extra input devices.
+    // The native Rust kernel has no such file; fall back to its fixed PS/2 layout.
+    let devices = fs::read_to_string("/proc/bus/input/devices").unwrap_or_else(|_| {
+        "H: Handlers=kbd event0\n\nB: REL=3\nH: Handlers=event1\n".to_owned()
+    });
+    for block in devices.split("\n\n") {
+        let Some(event) = block
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("event"))
+            .and_then(|number| number.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let class = if block.contains(" kbd") || block.contains("=kbd") {
+            "E:ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1"
+        } else if block.contains("REL=") {
+            "E:ID_INPUT_MOUSE=1"
+        } else {
+            continue;
+        };
         fs::write(
-            format!("/run/udev/data/c13:{minor}"),
+            format!("/run/udev/data/c13:{}", 64 + event),
             format!("I:1\nE:ID_INPUT=1\n{class}\nE:ID_SEAT=seat0\nG:seat\nQ:seat\nV:1\n"),
         )?;
     }
+    let _ = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("for ev in /dev/input/event*; do /bin/busybox cat \"$ev\" >/dev/null 2>&1 & done")
+        .spawn();
     for (path, uid, gid, mode) in [
         (c"/run/cosmic-greeter", 1000, 1000, 0o700),
         (c"/run/user/1001", 1001, 1001, 0o700),
@@ -189,6 +210,44 @@ fn prepare_devices_and_directories() -> io::Result<()> {
         fs::set_permissions(name, fs::Permissions::from_mode(mode))?;
         // SAFETY: These paths are fixed NUL-terminated strings.
         if unsafe { chown(path.as_ptr(), uid, gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    grant_device_access("/dev/input", "event", 104, 0o660)?;
+    for name in ["card0", "renderD128"] {
+        let path = format!("/dev/dri/{name}");
+        if Path::new(&path).exists() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
+            let path = std::ffi::CString::new(path).unwrap();
+            // SAFETY: The CString is NUL-terminated and names an existing device.
+            if unsafe { chown(path.as_ptr(), 0, 27) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn grant_device_access(
+    directory: &str,
+    prefix: &str,
+    gid: u32,
+    mode: u32,
+) -> io::Result<()> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(prefix) {
+            continue;
+        }
+        let path = entry.path();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: The CString is NUL-terminated and names an existing device.
+        if unsafe { chown(path.as_ptr(), 0, gid) } != 0 {
             return Err(io::Error::last_os_error());
         }
     }

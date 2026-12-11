@@ -31,8 +31,8 @@ case-insensitive. Every command gets one reply line.
 | `RELEASE` | Release all keys, modifiers, and buttons | `OK` |
 
 `<name>` is one printable ASCII character (`a`, `A`, `!`), or `enter`, `esc`, `tab`,
-`space`, `backspace`, `up`, `down`, `left`, `right`, `f1` to `f12`, and the modifiers
-`ctrl`, `shift`, `alt`, `gui`. Commands other than `TYPE` ignore extra whitespace.
+`space`, `backspace`, `up`, `down`, `left`, `right`, `capslock`, `numlock`,
+`scrolllock`, `f1` to `f12`, and the modifiers `ctrl`, `shift`, `alt`, `gui`. Commands other than `TYPE` ignore extra whitespace.
 `TYPE` types everything after the single space that follows it, including leading
 and trailing spaces (only the line ending is dropped). `KEY` and `TYPE` leave keys and
 modifiers that were already held (`DOWN shift`, then `KEY A`) held. `UP` releases the

@@ -18,8 +18,8 @@ stated.
 | Memory | 16 GiB DDR4-3200 (BIOS); Linux reports 15,705,916 kB usable (Verified). |
 | Storage | One NVMe drive, `nvme0n1`, about 477 GiB, with three partitions (about 600 MiB, 2 GiB, 474 GiB). It holds an existing Fedora install (Verified). Tests must not write to it. |
 | Ethernet | Two NICs: Intel I225-V `1C:83:41:32:15:0F` (driver `igc`) and a second NIC `1C:83:41:32:15:10` (type Not verified). |
-| Wi-Fi / Bluetooth | `wlan0` exists (not configured). Realtek Bluetooth radio `0bda:c821`. |
-| Audio | C-Media USB audio device `0d8c:0014`. |
+| Wi-Fi / Bluetooth | Realtek RTL8821CE at `0000:03:00.0` (`10ec:c821`). The Linux fallback's `rtw88_8821ce` driver and firmware load and expose `wlan0` (Verified 2026-12-11). Realtek Bluetooth radio `0bda:c821`. |
+| Audio | C-Media USB audio device `0d8c:0014`, and the AMD HDMI HDA (`HD-Audio Generic`, HDMI 0–3). A kernel with `config/x86-sound.config` exposes both (`aplay -l`). |
 | USB | Four xHCI controllers. The HID injector (below) is on a rear port of 05:00.3 (`usb 1-3` or `usb 1-4` depending on the port). |
 | Serial | No COM1 cable. Kernels that only print to the legacy serial port show nothing on screen. |
 
@@ -75,6 +75,77 @@ Alpine's BusyBox, so use `/proc`, `/sys` and `ip -4 a`.
 COSMIC also runs on this machine on the HATOS Rust kernel. See
 [COSMIC on the HATOS Rust kernel](#cosmic-on-the-hatos-rust-kernel-verified-2026-12-10).
 
+## Wi-Fi on the Linux fallback (verified 2026-12-11)
+
+The RTL8821CE is `0000:03:00.0`, `10ec:c821`. A Linux fallback kernel built with
+`config/x86-wifi.config` loads the driver and firmware:
+
+```text
+rtw88_8821ce 0000:03:00.0: Firmware version 24.11.0, H2C version 12
+/sys/class/ieee80211/phy0
+/sys/class/net/wlan0
+```
+
+The guest initramfs needs `wpa_supplicant`, `iw`, `libnl3`, `pcsc-lite-libs`
+and the OpenSSL 3 libraries. The verified sequence:
+
+```sh
+iw dev wlan0 set type managed
+iw dev wlan0 scan                 # HatchNet at 5180 MHz, -32 dBm
+wpa_supplicant -B -i wlan0 -c /tmp/wpa.conf -Dnl80211
+udhcpc -i wlan0                   # lease 192.168.1.56 from 192.168.1.1
+```
+
+The SSID and PSK come from the SOPS `HATCHNET_SSID` and `HATCHNET_PASS` values;
+do not commit them. With both wired links down, `wget
+http://192.168.1.199:8099/marker` returned `HATOS-MARKER-1797016573-24547` and
+the HTTP server logged source `192.168.1.56` (Verified).
+
+Kernel build for the COSMIC Linux image:
+
+```sh
+grep -v '^CONFIG_CMDLINE=' config/qemu-x86-64.config > /tmp/linux.config
+grep -v '^CONFIG_CMDLINE=' config/x86-64-netboot.config >> /tmp/linux.config
+cat config/x86-64-cosmic.config config/x86-wifi.config >> /tmp/linux.config
+printf 'CONFIG_EXTRA_FIRMWARE_DIR="%s"\n' "$PWD/config/firmware" >> /tmp/linux.config
+make -C linux O="$PWD/build/x86-wifi/kernel" ARCH=x86 \
+    KCONFIG_ALLCONFIG=/tmp/linux.config allnoconfig
+make -C linux O="$PWD/build/x86-wifi/kernel" ARCH=x86 -j"$(nproc)" bzImage
+```
+
+The built-in `CONFIG_CMDLINE` must not set `hatos.target`: the iPXE script sets
+`hatos.target=cosmic-ssh.target`, and the built-in command line is appended.
+`scripts/build-x86-netboot.sh` applies `config/x86-wifi.config` and embeds the
+vendored firmware.
+
+## Sound on the Linux fallback (verified 2026-12-11)
+
+A kernel built with `config/x86-sound.config` loads both codecs:
+
+```text
+card 0: Generic [HD-Audio Generic], device 3: HDMI 0 [HDMI 0]
+card 0: Generic [HD-Audio Generic], device 7: HDMI 1 [HDMI 1]
+card 0: Generic [HD-Audio Generic], device 8: HDMI 2 [HDMI 2]
+card 0: Generic [HD-Audio Generic], device 9: HDMI 3 [HDMI 3]
+card 2: Device [USB Audio Device], device 0: USB Audio [USB Audio]
+```
+
+`aplay -D hw:0,3 /tmp/tone.wav` plays a 440 Hz WAV on every HDMI PCM without an
+error. Capturing the HDMI audio through the CA-FLINT4KP-PRO USB audio device
+(`arecord -D hw:0,0`) stayed at the noise floor (RMS 0.8, peak 4) for every PCM:
+all `eld#0.*` entries report `monitor_present 0` and `eld_valid 0`, so the
+capture sink advertises no audio and the GPU does not send an audio stream.
+Audible HDMI audio is Not verified; it needs a monitor or sink that supplies an
+ELD (or an `snd-aloop` loopback, which is not enabled).
+
+Speaker output is verified. The C-Media USB audio on card 2 drives the front
+headphone jack; with the `Speaker` control at 85%, `aplay -D hw:2,0
+/tmp/tone.wav` (440 Hz) was recorded by the Kudzu webcam microphone at RMS
+-6.6 dBFS, peak 0.0 dBFS, dominant 440 Hz (tonality 94494x).
+
+The guest needs `alsa-utils` and `alsa-lib` (`aplay`, `speaker-test`, `amixer`,
+`libasound.so.2`); they are not in the COSMIC payload yet.
+
 ## COSMIC on the HATOS Rust kernel (verified 2026-12-10)
 
 The x86-64 Rust kernel booted the Alpine COSMIC payload on this machine over
@@ -126,6 +197,18 @@ no VirtIO devices takes the same display and input paths.
   result on this machine cannot be seen without serial access.
 - Do not repartition or write to the NVMe drive without the owner's approval.
 - The Flint shows only what the firmware or OS draws to HDMI.
+- **HID input works on the mini PC (Verified 2026-12-11).** The injector's boot
+  reports are valid: `/dev/hidraw*` read `00 00 53 00 00 00 00 00` for a Num Lock
+  press, evdev emitted `EV_KEY` code 69, and typing through the injector logged
+  in at the COSMIC greeter as `cosmic`, ran `uname -a` in COSMIC Terminal, and
+  typed into and saved COSMIC Text Editor (`/home/cosmic/hatos.txt` became
+  `HATOSbefore`). The earlier "no evdev events" result was a
+  harness error: the helper read stdin to end-of-file before opening the port,
+  so its "delayed" keys reset the injector only at the end; the guest shell has
+  no `timeout`; and the `dd | od` output was read before `od` flushed. The helper
+  now has `--delay` and `WAIT`, and its unit tests cover them. A reset still
+  removes the event node the compositor holds, so make the new node writable by
+  `seat` and let the compositor (re)open it before the first key.
 
 ## COSMIC on the mini PC (verified 2026-12-10)
 
@@ -151,8 +234,9 @@ Things that broke on real hardware and how they were fixed:
   nothing typed. The init must classify devices from `/proc/bus/input/devices`.
   This change is only in a local scratch copy of `init.rs`; it still has to be
   merged into the VM image sources.
-- **HID injector.** Opening the serial port resets the ESP32, so use one
-  long-lived process that holds the port.
+- **HID injector.** Opening the serial port resets the ESP32. Put all commands
+  for one action in one helper run and use `--delay`/`WAIT` to order them around
+  the reset and the compositor restart.
   The ESP32 keeps power from its UART cable when the mini PC is off, and its
   firmware can stay stuck after the mini PC power cycles: `STATUS` still says
   `usb=configured`, but every key or mouse command answers `usb write timeout`.

@@ -49,8 +49,11 @@ done < "$stage/guest.list"
 python3 scripts/order-initramfs-manifest.py "$stage/guest.list" "$stage/guest-ordered.list"
 python3 scripts/pack-initramfs.py "$stage/guest-ordered.list" "$stage/full.cpio"
 grep -v '^CONFIG_CMDLINE=' config/qemu-x86-64.config > "$stage/linux.config"
-cat config/x86-64-netboot.config >> "$stage/linux.config"
-printf 'CONFIG_INITRAMFS_SOURCE="%s/full.cpio"\n' "$stage" >> "$stage/linux.config"
+{
+  cat config/x86-64-netboot.config config/x86-wifi.config config/x86-sound.config
+  printf 'CONFIG_EXTRA_FIRMWARE_DIR="%s"\n' "$root/config/firmware"
+  printf 'CONFIG_INITRAMFS_SOURCE="%s/full.cpio"\n' "$stage"
+} >> "$stage/linux.config"
 make -C linux O="$out/kernel" ARCH=x86 KCONFIG_ALLCONFIG="$stage/linux.config" allnoconfig
 make -C linux O="$out/kernel" ARCH=x86 -j"${JOBS:-8}" bzImage
 cp "$out/kernel/arch/x86/boot/bzImage" "$out/hatos-netboot.efi.tmp"
