@@ -154,7 +154,12 @@ static MOUSE_REQUESTS: StaticCell<HidRequests> = StaticCell::new();
 
 #[embassy_executor::task]
 async fn usb_task(mut usb: UsbDevice<'static, OtgDriver>) -> ! {
-    usb.run().await
+    loop {
+        usb.run_until_suspend().await;
+        if usb.remote_wakeup().await.is_err() {
+            usb.wait_resume().await;
+        }
+    }
 }
 
 async fn write_all(uart: &mut Uart<'static, esp_hal::Async>, mut data: &[u8]) {
@@ -183,6 +188,7 @@ async fn main(spawner: Spawner) {
     config.serial_number = Some("0001");
     config.max_power = 100;
     config.max_packet_size_0 = 64;
+    config.supports_remote_wakeup = true;
 
     let mut builder = Builder::new(
         driver,

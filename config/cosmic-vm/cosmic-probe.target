@@ -1,2 +1,2 @@
-description = "Native COSMIC service probe"
-requires = ["cosmic-probe.service"]
+description = "Native COSMIC desktop"
+requires = ["cosmic-probe.service", "network.service", "sshd.service"]
