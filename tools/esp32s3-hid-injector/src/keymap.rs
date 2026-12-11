@@ -12,6 +12,9 @@ const NAMED: &[(&str, u8, u8)] = &[
     ("left", 0x50, 0),
     ("down", 0x51, 0),
     ("up", 0x52, 0),
+    ("capslock", 0x39, 0),
+    ("numlock", 0x53, 0),
+    ("scrolllock", 0x47, 0),
     ("ctrl", 0, 0x01),
     ("shift", 0, 0x02),
     ("alt", 0, 0x04),
@@ -126,6 +129,9 @@ mod tests {
         assert_eq!(keycode("shift"), Some((0, 0x02)));
         assert_eq!(keycode("alt"), Some((0, 0x04)));
         assert_eq!(keycode("gui"), Some((0, 0x08)));
+        assert_eq!(keycode("capslock"), Some((0x39, 0)));
+        assert_eq!(keycode("numlock"), Some((0x53, 0)));
+        assert_eq!(keycode("scrolllock"), Some((0x47, 0)));
     }
 
     #[test]

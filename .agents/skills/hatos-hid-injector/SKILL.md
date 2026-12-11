@@ -22,6 +22,19 @@ On a Linux host (tested on Kudzu) the injector also enumerates and `STATUS` read
 **Typing into Kudzu's own desktop goes to the focused window, so do not send text
 there without asking the user.**
 
+**Status on the x86-64 mini PC (Linux, verified 2026-12-11):** the injector's boot
+reports are valid and reach the Linux input stack: `/dev/hidraw*` returns
+`00 00 53 00 00 00 00 00` for Num Lock press and evdev emits `EV_KEY` code 69.
+Typing through the injector logged in at the COSMIC greeter as `cosmic`, ran
+`uname -a` in COSMIC Terminal, and typed into COSMIC Text Editor. A reset also
+removes the input node the compositor holds, so before the keys arrive the host
+must let the compositor open the **new** node: chown it to `root:seat` during the
+`--delay` window and restart the greeter/compositor (or make the node seat-owned
+before the compositor starts). A single run then keeps working for the whole
+session because the compositor holds the node across the `WAIT` gaps. On the mini
+PC, `event0` is USB audio; find the injector keyboard by its
+`/proc/bus/input/devices` name, not its index.
+
 ## Wiring
 
 - UART/flash: ESP32-S3 UART port (CH340) to Kudzu, `/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0`.
@@ -32,21 +45,24 @@ there without asking the user.**
 Use the helper. **Every run resets the board** (opening the CH340 port does that), so
 the injector's USB device disappears and re-enumerates on the target, and any held
 key is lost. Put all commands for one action in one run, and use `--wait-usb S` to wait
-until the target has configured the device. The helper waits out boot text, sends each
-line, prints each reply, and exits 1 on `ERR`, a missing reply, no answer to `PING`, or
-a `--wait-usb` timeout:
+until the target has configured the device. `--delay S` sleeps after that wait, which
+lets the host finish opening the new device before the first key. `WAIT S` (or
+`SLEEP S`) sleeps between lines in the same run; it is never sent to the firmware.
+The helper waits out boot text, sends each line, prints each reply, and exits 1 on
+`ERR`, a missing reply, no answer to `PING`, or a `--wait-usb` timeout:
 
 ```sh
 .agents/skills/hatos-hid-injector/scripts/hid.py PING STATUS
 .agents/skills/hatos-hid-injector/scripts/hid.py --wait-usb 15 "KEY shift" "MOUSE 1 0"
 .agents/skills/hatos-hid-injector/scripts/hid.py "KEY enter" "TYPE hello" "MOUSE 20 -10" "CLICK left"
+.agents/skills/hatos-hid-injector/scripts/hid.py --wait-usb 20 --delay 15 "TYPE hatos" "KEY enter" "WAIT 16" "KEY gui"
 echo "KEY a" | .agents/skills/hatos-hid-injector/scripts/hid.py -
 ```
 
 | Command | Effect |
 | --- | --- |
 | `PING` / `STATUS` | `PONG` / `STATUS usb=configured\|unconfigured\|suspended` |
-| `KEY <name>` | Press and release. Names: one ASCII character, `enter`, `esc`, `tab`, `space`, `backspace`, arrows, `f1` to `f12`, `ctrl`, `shift`, `alt`, `gui` |
+| `KEY <name>` | Press and release. Names: one ASCII character, `enter`, `esc`, `tab`, `space`, `backspace`, arrows, `capslock`, `numlock`, `scrolllock`, `f1` to `f12`, `ctrl`, `shift`, `alt`, `gui` |
 | `DOWN <name>` / `UP <name>` | Hold or release. `UP` releases the modifier the name implies: pair `DOWN A` with `UP A` or `UP shift`, not `UP a`. `KEY` and `TYPE` leave already-held keys held |
 | `TYPE <text>` | Printable ASCII only, everything after one space (leading and trailing spaces included). A bad character gives `ERR unmappable <index>` and types nothing |
 | `MOUSE <dx> <dy>` | Relative motion, each axis at most 32767 in absolute value; split into steps of at most 127 |

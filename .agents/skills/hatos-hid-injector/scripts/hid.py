@@ -83,6 +83,10 @@ def run_lines(ser, lines):
     """Run each line in order; stop at the first missing reply."""
     status = 0
     for line in lines:
+        kind, _, rest = line.partition(" ")
+        if kind.upper() in ("WAIT", "SLEEP"):
+            time.sleep(float(rest.strip() or 0))
+            continue
         reply = exchange(ser, line)
         if reply is None:
             print(f"{line}: no reply")
@@ -110,6 +114,8 @@ def main(argv=None):
     ap.add_argument("--timeout", type=float, default=1.0, help="reply timeout in seconds")
     ap.add_argument("--wait-usb", type=float, default=0.0, metavar="S",
                     help="wait up to S seconds for the target to configure the USB device")
+    ap.add_argument("--delay", type=float, default=0.0, metavar="S",
+                    help="sleep S seconds after the USB device is configured, before sending lines")
     ap.add_argument("lines", nargs="+", help="command lines, or - to read stdin")
     args = ap.parse_args(argv)
     lines = []
@@ -125,6 +131,8 @@ def main(argv=None):
         if args.wait_usb > 0 and not wait_usb(ser, args.wait_usb):
             print(f"usb not configured after {args.wait_usb:g} s", file=sys.stderr)
             return 1
+        if args.delay > 0:
+            time.sleep(args.delay)
         return run_lines(ser, lines)
     finally:
         ser.close()

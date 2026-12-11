@@ -138,6 +138,11 @@ capture sink advertises no audio and the GPU does not send an audio stream.
 Audible HDMI audio is Not verified; it needs a monitor or sink that supplies an
 ELD (or an `snd-aloop` loopback, which is not enabled).
 
+Speaker output is verified. The C-Media USB audio on card 2 drives the front
+headphone jack; with the `Speaker` control at 85%, `aplay -D hw:2,0
+/tmp/tone.wav` (440 Hz) was recorded by the Kudzu webcam microphone at RMS
+-6.6 dBFS, peak 0.0 dBFS, dominant 440 Hz (tonality 94494x).
+
 The guest needs `alsa-utils` and `alsa-lib` (`aplay`, `speaker-test`, `amixer`,
 `libasound.so.2`); they are not in the COSMIC payload yet.
 
@@ -192,6 +197,17 @@ no VirtIO devices takes the same display and input paths.
   result on this machine cannot be seen without serial access.
 - Do not repartition or write to the NVMe drive without the owner's approval.
 - The Flint shows only what the firmware or OS draws to HDMI.
+- **HID input works on the mini PC (Verified 2026-12-11).** The injector's boot
+  reports are valid: `/dev/hidraw*` read `00 00 53 00 00 00 00 00` for a Num Lock
+  press, evdev emitted `EV_KEY` code 69, and typing through the injector logged
+  in at the COSMIC greeter as `cosmic`, ran `uname -a` in COSMIC Terminal, and
+  filled COSMIC Text Editor. The earlier "no evdev events" result was a
+  harness error: the helper read stdin to end-of-file before opening the port,
+  so its "delayed" keys reset the injector only at the end; the guest shell has
+  no `timeout`; and the `dd | od` output was read before `od` flushed. The helper
+  now has `--delay` and `WAIT`, and its unit tests cover them. A reset still
+  removes the event node the compositor holds, so make the new node writable by
+  `seat` and let the compositor (re)open it before the first key.
 
 ## COSMIC on the mini PC (verified 2026-12-10)
 
@@ -217,8 +233,9 @@ Things that broke on real hardware and how they were fixed:
   nothing typed. The init must classify devices from `/proc/bus/input/devices`.
   This change is only in a local scratch copy of `init.rs`; it still has to be
   merged into the VM image sources.
-- **HID injector.** Opening the serial port resets the ESP32, so use one
-  long-lived process that holds the port.
+- **HID injector.** Opening the serial port resets the ESP32. Put all commands
+  for one action in one helper run and use `--delay`/`WAIT` to order them around
+  the reset and the compositor restart.
   The ESP32 keeps power from its UART cable when the mini PC is off, and its
   firmware can stay stuck after the mini PC power cycles: `STATUS` still says
   `usb=configured`, but every key or mouse command answers `usb write timeout`.
