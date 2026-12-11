@@ -226,7 +226,7 @@ extern "C" fn main(
     if !test_pty() || !test_user_pty() {
         return 10;
     }
-    if !test_datagram() || !test_datagram_pair(2) || !test_datagram_pair(5) || !test_blocking_datagram() || !test_socket_shutdown() || !test_proc_exe() {
+    if !test_datagram() || !test_datagram_pair(2) || !test_datagram_pair(5) || !test_blocking_datagram() || !test_socket_shutdown() || !test_proc_exe() || !test_uname() {
         return 12;
     }
     if !test_directory() || !test_remove_directory() || !test_record_locks() {
@@ -538,6 +538,27 @@ fn test_proc_exe() -> bool {
     unsafe {
         syscall(89, c"/proc/self/exe".as_ptr(), buffer.as_mut_ptr(), buffer.len()) == 5
             && &buffer[..5] == b"/init"
+    }
+}
+
+fn test_uname() -> bool {
+    let mut name = [0xff_u8; 390];
+    let field = |name: &[u8; 390], index: usize, text: &[u8]| {
+        let field = &name[index * 65..(index + 1) * 65];
+        field[..text.len()] == *text && field[text.len()] == 0
+    };
+    // SAFETY: The buffer holds a complete `struct utsname`. The null and
+    // read-only kernel addresses must be rejected without a write.
+    unsafe {
+        syscall(63, name.as_mut_ptr()) == 0
+            && field(&name, 0, b"HATOS")
+            && field(&name, 1, b"hatos")
+            && field(&name, 2, b"0.1.0-hatos-rust")
+            && field(&name, 3, b"HATOS-kernel 0.1.0 (x86_64-rust)")
+            && field(&name, 4, b"x86_64")
+            && field(&name, 5, b"")
+            && syscall(63, ptr::null_mut::<u8>()) == -1
+            && *__errno_location() == 14
     }
 }
 
