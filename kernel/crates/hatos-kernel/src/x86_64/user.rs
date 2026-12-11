@@ -2183,23 +2183,26 @@ pub(super) fn interrupt_pty_group(session: i32, group: u32) -> bool {
     if group == 0 {
         return false;
     }
-    let eligible = |id: &Identity| {
-        id.session == session && id.group.cast_unsigned() == group && id.pid == id.tgid
-    };
+    let eligible = |id: &Identity| id.session == session && id.group.cast_unsigned() == group;
+    let mut signalled: Vec<i32> = Vec::new();
     // SAFETY: This runs synchronously during PTY input without dispatching or switching tasks.
     unsafe {
         let active = &mut *addr_of_mut!(ACTIVE);
-        if eligible(active) {
-            active.pending_control |= control_mask(SIGINT);
-        }
-        for task in &mut *addr_of_mut!(RUNNABLE) {
-            let id = &mut task.context.id;
-            if eligible(id) {
+        let targets = core::iter::once(active).chain(
+            (*addr_of_mut!(RUNNABLE))
+                .iter_mut()
+                .map(|task| &mut task.context.id),
+        );
+        for id in targets {
+            // One live recipient per process: a leaderless process must still
+            // receive the terminal interrupt on a surviving thread.
+            if eligible(id) && !signalled.contains(&id.tgid) {
                 id.pending_control |= control_mask(SIGINT);
+                signalled.push(id.tgid);
             }
         }
     }
-    true
+    !signalled.is_empty()
 }
 
 fn pending_control_signal() -> Option<u8> {

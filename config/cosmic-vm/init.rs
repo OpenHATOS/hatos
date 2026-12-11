@@ -138,8 +138,17 @@ fn run_desktop() -> io::Result<()> {
             .args(["-c", "/etc/greetd/config.toml"])
             .env("PATH", "/usr/bin:/usr/sbin:/bin:/sbin"),
     )?;
-    let status = children.0[greeter].wait()?;
-    Err(io::Error::other(format!("greetd exited with {status}")))
+    loop {
+        if let Some(status) = children.0[session].try_wait()? {
+            return Err(io::Error::other(format!(
+                "COSMIC session service exited with {status}"
+            )));
+        }
+        if let Some(status) = children.0[greeter].try_wait()? {
+            return Err(io::Error::other(format!("greetd exited with {status}")));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
 }
 
 fn dbus_request(arguments: &[&str]) -> io::Result<std::process::Output> {

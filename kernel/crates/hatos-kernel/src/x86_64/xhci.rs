@@ -307,6 +307,7 @@ unsafe fn start_and_noop(base: usize, operational: usize, device: &mut [u32; 3])
             ring,
             devices: [None; MAX_PORTS],
             memory: [None; MAX_PORTS],
+            quarantined: [false; MAX_PORTS],
             due: [0; MAX_PORTS],
             scanned: 0,
         };
@@ -1135,6 +1136,8 @@ struct Controller {
     ring: CommandRing,
     devices: [Option<HidDevice>; MAX_PORTS],
     memory: [Option<Memory>; MAX_PORTS],
+    /// Ports whose slot memory must not be reused until a controller reset.
+    quarantined: [bool; MAX_PORTS],
     /// Monotonic millisecond time at which a newly connected port is enumerated
     /// (0: nothing pending).
     due: [i64; MAX_PORTS],
@@ -1149,6 +1152,9 @@ impl Controller {
     /// # Safety
     /// The controller must be running.
     unsafe fn enumerate(&mut self, port: usize) -> [u32; 3] {
+        if port < MAX_PORTS && self.quarantined[port] {
+            return [13, 0, 0];
+        }
         // SAFETY: Per the function contract.
         unsafe {
             let Some((status, control)) = self.ring.submit(0, TRB_TYPE_ENABLE_SLOT) else {
@@ -1182,7 +1188,7 @@ impl Controller {
             );
             self.devices[port] = hid_device;
             if hid_device.is_none() {
-                self.release(slot);
+                self.release(slot, port);
             }
             result
         }
@@ -1192,11 +1198,17 @@ impl Controller {
     ///
     /// # Safety
     /// The controller must be running.
-    unsafe fn release(&mut self, slot: u32) {
+    unsafe fn release(&mut self, slot: u32, port: usize) {
         // SAFETY: Per the function contract; `slot` indexes the 256-entry DCBAA.
-        unsafe {
-            let _ = self.ring.submit(0, TRB_TYPE_DISABLE_SLOT | slot << 24);
-            write_volatile((self.dcbaa + slot as usize * 8) as *mut u64, 0);
+        let completion = unsafe { self.ring.submit(0, TRB_TYPE_DISABLE_SLOT | slot << 24) };
+        let disabled = completion.is_some_and(|(status, _)| status >> 24 == 1);
+        if disabled {
+            // SAFETY: The controller confirmed it stopped using the slot.
+            unsafe { write_volatile((self.dcbaa + slot as usize * 8) as *mut u64, 0) };
+        } else if port < MAX_PORTS {
+            // Without a matching completion the controller may still use the
+            // slot's context and rings; keep them until a controller reset.
+            self.quarantined[port] = true;
         }
     }
 
@@ -1225,7 +1237,7 @@ impl Controller {
                     write_volatile(portsc, value & PORT_PRESERVE | PORT_POWER | PORT_CHANGES);
                     if let Some(device) = self.devices[port].take() {
                         serial("xhci: HID device removed\r\n");
-                        self.release(device.slot);
+                        self.release(device.slot, port);
                     }
                     self.due[port] = if value & PORT_CONNECTED != 0 {
                         now + DEBOUNCE_MS
