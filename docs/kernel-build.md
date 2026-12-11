@@ -276,7 +276,9 @@ Poll and ppoll check descriptor readiness and reschedule cooperatively while
 waiting. The x86 ppoll path accepts a timespec and a null temporary signal mask.
 The x86 UEFI smoke also checks nonblocking event counters and monotonic
 one-shot timers through epoll. The nested epoll fixture checks repeated writes
-to an unread event counter. The x86 RAM
+to an unread event counter. `uname` reports system name `HATOS`, node name
+`hatos`, release `0.1.0-hatos-rust` and machine `x86_64`; the node name is
+fixed because `sethostname` is not implemented. The x86 RAM
 filesystem also supports advisory locks and reading symlink targets. The
 inotify smoke covers entry creation, watch removal, and edge-triggered epoll
 readiness after the first event is drained. The x86

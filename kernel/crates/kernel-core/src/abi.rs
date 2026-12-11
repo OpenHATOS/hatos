@@ -722,6 +722,53 @@ impl Default for UtsName {
     }
 }
 
+impl UtsName {
+    /// System name reported by every HATOS kernel.
+    pub const SYSNAME: &'static str = "HATOS";
+    /// Node name reported until userspace sets one.
+    pub const NODENAME: &'static str = "hatos";
+    /// Kernel release reported by every HATOS kernel.
+    pub const RELEASE: &'static str = "0.1.0-hatos-rust";
+
+    /// Identity of a HATOS kernel built for `machine` (for example `x86_64`).
+    #[must_use]
+    pub fn hatos(version: &str, machine: &str) -> Self {
+        let mut uts = Self::default();
+        Self::set_field(&mut uts.sysname, Self::SYSNAME);
+        Self::set_field(&mut uts.nodename, Self::NODENAME);
+        Self::set_field(&mut uts.release, Self::RELEASE);
+        Self::set_field(&mut uts.version, version);
+        Self::set_field(&mut uts.machine, machine);
+        uts
+    }
+
+    /// Copy `text` into a field, cut to 64 bytes so the field stays NUL-terminated.
+    pub fn set_field(field: &mut [u8; 65], text: &str) {
+        let bytes = text.as_bytes();
+        let length = bytes.len().min(64);
+        field.fill(0);
+        field[..length].copy_from_slice(&bytes[..length]);
+    }
+
+    /// The structure as the bytes `uname` copies to userspace.
+    #[must_use]
+    pub fn as_bytes(&self) -> [u8; 390] {
+        let mut bytes = [0; 390];
+        let fields = [
+            &self.sysname,
+            &self.nodename,
+            &self.release,
+            &self.version,
+            &self.machine,
+            &self.domainname,
+        ];
+        for (index, field) in fields.into_iter().enumerate() {
+            bytes[index * 65..(index + 1) * 65].copy_from_slice(field);
+        }
+        bytes
+    }
+}
+
 /// `struct iovec` for `readv` / `writev`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -1007,5 +1054,33 @@ mod tests {
         assert_eq!(mremap::MAYMOVE, 1);
         assert_eq!(mremap::FIXED, 2);
         assert_eq!(mremap::DONTUNMAP, 4);
+    }
+
+    #[test]
+    fn uts_name_reports_the_hatos_identity() {
+        let uts = UtsName::hatos("HATOS-kernel test", "x86_64");
+        let bytes = uts.as_bytes();
+        let field = |index: usize| {
+            let field = &bytes[index * 65..(index + 1) * 65];
+            let end = field.iter().position(|&byte| byte == 0).unwrap();
+            core::str::from_utf8(&field[..end]).unwrap()
+        };
+        assert_eq!(field(0), "HATOS");
+        assert_eq!(field(1), "hatos");
+        assert_eq!(field(2), "0.1.0-hatos-rust");
+        assert_eq!(field(3), "HATOS-kernel test");
+        assert_eq!(field(4), "x86_64");
+        assert_eq!(field(5), "");
+    }
+
+    #[test]
+    fn uts_name_field_is_cut_and_stays_terminated() {
+        let mut field = [0xff; 65];
+        UtsName::set_field(&mut field, core::str::from_utf8(&[b'a'; 80]).unwrap());
+        assert_eq!(field[..64], [b'a'; 64]);
+        assert_eq!(field[64], 0);
+        UtsName::set_field(&mut field, "b");
+        assert_eq!(&field[..2], b"b\0");
+        assert!(field[2..].iter().all(|&byte| byte == 0));
     }
 }
