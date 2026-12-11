@@ -602,19 +602,8 @@ fn sys_rt_tgsigqueueinfo(proc_arg: u64, thread_arg: u64, sig: u64, info_va: u64)
     sched::queue_siginfo(proc_id, Some(thread_id), sig_u32, info).map_or_else(|e| e, |()| 0)
 }
 
-fn write_uts_field(dst: &mut [u8; 65], text: &str) {
-    let bytes = text.as_bytes();
-    let n = bytes.len().min(64);
-    dst[..n].copy_from_slice(&bytes[..n]);
-}
-
 fn sys_uname(buf_va: u64) -> i64 {
-    let mut uts = UtsName::default();
-    write_uts_field(&mut uts.sysname, "HATOS");
-    write_uts_field(&mut uts.nodename, "hatos");
-    write_uts_field(&mut uts.release, "0.1.0-hatos-rust");
-    write_uts_field(&mut uts.version, crate::KERNEL_VERSION);
-    write_uts_field(&mut uts.machine, "aarch64");
+    let uts = UtsName::hatos(crate::KERNEL_VERSION, "aarch64");
     uaccess::write_pod(buf_va, &uts).map_or_else(|e| e, |()| 0)
 }
 

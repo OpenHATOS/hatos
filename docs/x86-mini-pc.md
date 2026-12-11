@@ -111,8 +111,10 @@ What the hardware build does differently from the VM build:
 - **Memory.** The frame pool comes from the firmware memory map (16 GiB here).
 
 Known gaps on this machine: no network stack, no storage (the NVMe drive is
-not touched, and the session is not persistent), no sound, one CPU, 800x600
-only, and `uname` fails in the terminal.
+not touched, and the session is not persistent), no sound, one CPU, and
+800x600 only. `uname` failed in the terminal in the verified build. It is
+implemented since and prints a full line in COSMIC Terminal in the VM; it has
+not been rechecked on this machine.
 
 Test the hardware build in QEMU first. A VM with `-vga none -device
 VGA,xres=800,yres=600 -device qemu-xhci -device usb-kbd -device usb-mouse` and

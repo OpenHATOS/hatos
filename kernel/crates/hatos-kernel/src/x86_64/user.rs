@@ -4444,6 +4444,19 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     }
 }
 
+/// Version text that `uname` reports.
+const KERNEL_VERSION: &str = "HATOS-kernel 0.1.0 (x86_64-rust)";
+
+fn uname(address: u64) -> i64 {
+    let bytes = kernel_core::abi::UtsName::hatos(KERNEL_VERSION, "x86_64").as_bytes();
+    let Some(output) = user_buffer(address, bytes.len(), true) else {
+        return -errno::EFAULT;
+    };
+    // SAFETY: The checked user range is writable for the complete structure.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+    0
+}
+
 fn notification_call(number: u64, args: [u64; 6]) -> Result<i64, i64> {
     match number {
         282 | 289 => signalfd_call(number, args),
@@ -4528,6 +4541,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         32 => super::fs::fcntl(args[0], kernel_core::abi::fcntl::F_DUPFD, 0),
         33 => super::fs::dup2(args[0], args[1]),
         39 => i64::from(current_pid()),
+        63 => uname(args[0]),
         186 => i64::from(current_tid()),
         // SAFETY: Parent identity changes only at a syscall boundary.
         110 => i64::from(unsafe { ACTIVE.parent }),
