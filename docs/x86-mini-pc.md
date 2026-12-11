@@ -18,7 +18,7 @@ stated.
 | Memory | 16 GiB DDR4-3200 (BIOS); Linux reports 15,705,916 kB usable (Verified). |
 | Storage | One NVMe drive, `nvme0n1`, about 477 GiB, with three partitions (about 600 MiB, 2 GiB, 474 GiB). It holds an existing Fedora install (Verified). Tests must not write to it. |
 | Ethernet | Two NICs: Intel I225-V `1C:83:41:32:15:0F` (driver `igc`) and a second NIC `1C:83:41:32:15:10` (type Not verified). |
-| Wi-Fi / Bluetooth | `wlan0` exists (not configured). Realtek Bluetooth radio `0bda:c821`. |
+| Wi-Fi / Bluetooth | Realtek RTL8821CE at `0000:03:00.0` (`10ec:c821`). The Linux fallback's `rtw88_8821ce` driver and firmware load and expose `wlan0` (Verified 2026-12-11). Realtek Bluetooth radio `0bda:c821`. |
 | Audio | C-Media USB audio device `0d8c:0014`. |
 | USB | Four xHCI controllers. The HID injector (below) is on a rear port of 05:00.3 (`usb 1-3` or `usb 1-4` depending on the port). |
 | Serial | No COM1 cable. Kernels that only print to the legacy serial port show nothing on screen. |
@@ -74,6 +74,49 @@ Alpine's BusyBox, so use `/proc`, `/sys` and `ip -4 a`.
 
 COSMIC also runs on this machine on the HATOS Rust kernel. See
 [COSMIC on the HATOS Rust kernel](#cosmic-on-the-hatos-rust-kernel-verified-2026-12-10).
+
+## Wi-Fi on the Linux fallback (verified 2026-12-11)
+
+The RTL8821CE is `0000:03:00.0`, `10ec:c821`. A Linux fallback kernel built with
+`config/x86-wifi.config` loads the driver and firmware:
+
+```text
+rtw88_8821ce 0000:03:00.0: Firmware version 24.11.0, H2C version 12
+/sys/class/ieee80211/phy0
+/sys/class/net/wlan0
+```
+
+The guest initramfs needs `wpa_supplicant`, `iw`, `libnl3`, `pcsc-lite-libs`
+and the OpenSSL 3 libraries. The verified sequence:
+
+```sh
+iw dev wlan0 set type managed
+iw dev wlan0 scan                 # HatchNet at 5180 MHz, -32 dBm
+wpa_supplicant -B -i wlan0 -c /tmp/wpa.conf -Dnl80211
+udhcpc -i wlan0                   # lease 192.168.1.56 from 192.168.1.1
+```
+
+The SSID and PSK come from the SOPS `HATCHNET_SSID` and `HATCHNET_PASS` values;
+do not commit them. With both wired links down, `wget
+http://192.168.1.199:8099/marker` returned `HATOS-MARKER-1797016573-24547` and
+the HTTP server logged source `192.168.1.56` (Verified).
+
+Kernel build for the COSMIC Linux image:
+
+```sh
+grep -v '^CONFIG_CMDLINE=' config/qemu-x86-64.config > /tmp/linux.config
+grep -v '^CONFIG_CMDLINE=' config/x86-64-netboot.config >> /tmp/linux.config
+cat config/x86-64-cosmic.config config/x86-wifi.config >> /tmp/linux.config
+printf 'CONFIG_EXTRA_FIRMWARE_DIR="%s"\n' "$PWD/config/firmware" >> /tmp/linux.config
+make -C linux O="$PWD/build/x86-wifi/kernel" ARCH=x86 \
+    KCONFIG_ALLCONFIG=/tmp/linux.config allnoconfig
+make -C linux O="$PWD/build/x86-wifi/kernel" ARCH=x86 -j"$(nproc)" bzImage
+```
+
+The built-in `CONFIG_CMDLINE` must not set `hatos.target`: the iPXE script sets
+`hatos.target=cosmic-ssh.target`, and the built-in command line is appended.
+`scripts/build-x86-netboot.sh` applies `config/x86-wifi.config` and embeds the
+vendored firmware.
 
 ## COSMIC on the HATOS Rust kernel (verified 2026-12-10)
 
