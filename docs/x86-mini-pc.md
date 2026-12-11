@@ -19,7 +19,7 @@ stated.
 | Storage | One NVMe drive, `nvme0n1`, about 477 GiB, with three partitions (about 600 MiB, 2 GiB, 474 GiB). It holds an existing Fedora install (Verified). Tests must not write to it. |
 | Ethernet | Two NICs: Intel I225-V `1C:83:41:32:15:0F` (driver `igc`) and a second NIC `1C:83:41:32:15:10` (type Not verified). |
 | Wi-Fi / Bluetooth | Realtek RTL8821CE at `0000:03:00.0` (`10ec:c821`). The Linux fallback's `rtw88_8821ce` driver and firmware load and expose `wlan0` (Verified 2026-12-11). Realtek Bluetooth radio `0bda:c821`. |
-| Audio | C-Media USB audio device `0d8c:0014`. |
+| Audio | C-Media USB audio device `0d8c:0014`, and the AMD HDMI HDA (`HD-Audio Generic`, HDMI 0–3). A kernel with `config/x86-sound.config` exposes both (`aplay -l`). |
 | USB | Four xHCI controllers. The HID injector (below) is on a rear port of 05:00.3 (`usb 1-3` or `usb 1-4` depending on the port). |
 | Serial | No COM1 cable. Kernels that only print to the legacy serial port show nothing on screen. |
 
@@ -117,6 +117,29 @@ The built-in `CONFIG_CMDLINE` must not set `hatos.target`: the iPXE script sets
 `hatos.target=cosmic-ssh.target`, and the built-in command line is appended.
 `scripts/build-x86-netboot.sh` applies `config/x86-wifi.config` and embeds the
 vendored firmware.
+
+## Sound on the Linux fallback (verified 2026-12-11)
+
+A kernel built with `config/x86-sound.config` loads both codecs:
+
+```text
+card 0: Generic [HD-Audio Generic], device 3: HDMI 0 [HDMI 0]
+card 0: Generic [HD-Audio Generic], device 7: HDMI 1 [HDMI 1]
+card 0: Generic [HD-Audio Generic], device 8: HDMI 2 [HDMI 2]
+card 0: Generic [HD-Audio Generic], device 9: HDMI 3 [HDMI 3]
+card 2: Device [USB Audio Device], device 0: USB Audio [USB Audio]
+```
+
+`aplay -D hw:0,3 /tmp/tone.wav` plays a 440 Hz WAV on every HDMI PCM without an
+error. Capturing the HDMI audio through the CA-FLINT4KP-PRO USB audio device
+(`arecord -D hw:0,0`) stayed at the noise floor (RMS 0.8, peak 4) for every PCM:
+all `eld#0.*` entries report `monitor_present 0` and `eld_valid 0`, so the
+capture sink advertises no audio and the GPU does not send an audio stream.
+Audible HDMI audio is Not verified; it needs a monitor or sink that supplies an
+ELD (or an `snd-aloop` loopback, which is not enabled).
+
+The guest needs `alsa-utils` and `alsa-lib` (`aplay`, `speaker-test`, `amixer`,
+`libasound.so.2`); they are not in the COSMIC payload yet.
 
 ## COSMIC on the HATOS Rust kernel (verified 2026-12-10)
 
