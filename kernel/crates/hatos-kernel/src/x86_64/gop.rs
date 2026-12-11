@@ -5,6 +5,7 @@
 )]
 
 use core::{arch::asm, ptr};
+use kernel_core::gop::{ModeCandidate, ModePolicy, ModeSelector, is_supported_xrgb8888};
 
 #[repr(C)]
 struct Guid {
@@ -58,33 +59,105 @@ pub(super) struct Framebuffer {
     pub length: u32,
 }
 
-pub(super) fn discover(system_table: *const usize) -> Option<Framebuffer> {
+pub(super) fn discover(system_table: *const usize, policy: ModePolicy) -> Option<Framebuffer> {
     type LocateProtocol =
         unsafe extern "efiapi" fn(*const Guid, *const u8, *mut *const Protocol) -> usize;
+    type FreePool = unsafe extern "efiapi" fn(*const u8) -> usize;
+    type QueryMode =
+        unsafe extern "efiapi" fn(*const Protocol, u32, *mut usize, *mut *const ModeInfo) -> usize;
+    type SetMode = unsafe extern "efiapi" fn(*const Protocol, u32) -> usize;
+
     let mut gop = ptr::null();
-    // SAFETY: The caller supplies the live EFI system table. LocateProtocol is
-    // slot 37 after the header and returns an interface for the specified GUID.
-    let (mode, info) = unsafe {
+    // SAFETY: The caller supplies the live EFI system table. FreePool is slot 6
+    // (index 9) and LocateProtocol is slot 37 (index 40) after the 24-byte header.
+    let (free_pool, gop_ref) = unsafe {
         let boot_services = system_table.add(12).read() as *const usize;
+        let free_pool = core::mem::transmute::<usize, FreePool>(boot_services.add(9).read());
         let locate = core::mem::transmute::<usize, LocateProtocol>(boot_services.add(40).read());
         if locate(&raw const GOP_GUID, ptr::null(), &raw mut gop) != 0 {
             return None;
         }
-        let mode = gop.as_ref()?.mode.as_ref()?;
+        (free_pool, gop.as_ref()?)
+    };
+    let mode = unsafe { gop_ref.mode.as_ref()? };
+    let previous = mode.current;
+
+    if policy != ModePolicy::Firmware {
+        // SAFETY: `gop_ref` points to a live EFI_GRAPHICS_OUTPUT_PROTOCOL.
+        let (query_mode, set_mode) = unsafe {
+            (
+                core::mem::transmute::<usize, QueryMode>(gop_ref.query_mode),
+                core::mem::transmute::<usize, SetMode>(gop_ref.set_mode),
+            )
+        };
+        let mut selector = ModeSelector::new(policy);
+        for index in 0..mode.available {
+            let mut info_size = 0;
+            let mut info_ptr = ptr::null();
+            // SAFETY: `info_size` and `info_ptr` are valid writable outputs.
+            let status = unsafe { query_mode(gop, index, &raw mut info_size, &raw mut info_ptr) };
+            if !info_ptr.is_null() {
+                if status == 0 && info_size >= size_of::<ModeInfo>() {
+                    // SAFETY: `query_mode` succeeded and reported at least `ModeInfo` bytes.
+                    let info = unsafe { &*info_ptr };
+                    selector.consider(ModeCandidate {
+                        index,
+                        width: info.width,
+                        height: info.height,
+                        pixels_per_scanline: info.pixels_per_scanline,
+                        format: info.format,
+                        masks: info.masks,
+                    });
+                }
+                // SAFETY: `QueryMode` allocated `info_ptr` from the EFI boot pool.
+                let _ = unsafe { free_pool(info_ptr.cast::<u8>()) };
+            }
+        }
+        if let Some(target) = selector.finish() {
+            super::serial("HATOS x86 GOP: modes=");
+            super::serial_hex(u64::from(mode.available));
+            super::serial(" selected=");
+            super::serial_hex(u64::from(target));
+            super::serial("\r\n");
+            if target != previous {
+                // SAFETY: `target` is a valid mode index reported by `QueryMode`.
+                if unsafe { set_mode(gop, target) } == 0
+                    && let Some(fb) = validate_current(gop_ref)
+                {
+                    return Some(fb);
+                }
+                // SAFETY: Restore the original firmware mode if the selected one failed.
+                let _ = unsafe { set_mode(gop, previous) };
+            }
+        }
+    }
+
+    validate_current(gop_ref)
+}
+
+fn validate_current(gop_ref: &Protocol) -> Option<Framebuffer> {
+    // SAFETY: `gop_ref` points to a live EFI_GRAPHICS_OUTPUT_PROTOCOL.
+    let (mode, info) = unsafe {
+        let mode = gop_ref.mode.as_ref()?;
         if mode.info_size < size_of::<ModeInfo>() {
             return None;
         }
         (mode, mode.info.as_ref()?)
     };
-    let xrgb8888 = info.format == 1
-        || (info.format == 2 && info.masks == [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000]);
+    let candidate = ModeCandidate {
+        index: mode.current,
+        width: info.width,
+        height: info.height,
+        pixels_per_scanline: info.pixels_per_scanline,
+        format: info.format,
+        masks: info.masks,
+    };
+    if !is_supported_xrgb8888(candidate) {
+        return None;
+    }
     let pitch = info.pixels_per_scanline.checked_mul(4)?;
     let length = pitch.checked_mul(info.height)?;
-    if !xrgb8888
-        || !(1..=4096).contains(&info.width)
-        || !(1..=4096).contains(&info.height)
-        || info.pixels_per_scanline < info.width
-        || usize::try_from(length).ok()? > mode.framebuffer_size
+    if usize::try_from(length).ok()? > mode.framebuffer_size
         || mode.framebuffer_base == 0
         || !mode.framebuffer_base.is_multiple_of(4096)
         || mode.framebuffer_base.checked_add(u64::from(length))? > super::user::USER_BASE as u64

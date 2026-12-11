@@ -13,6 +13,7 @@ pub mod ext2;
 pub mod ext4;
 pub mod fat32;
 pub mod frame;
+pub mod gop;
 pub mod hid;
 pub mod jbd2;
 pub mod jobctl;
