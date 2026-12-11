@@ -1216,7 +1216,7 @@ impl Controller {
     ///
     /// # Safety
     /// The controller must be running.
-    unsafe fn scan_ports(&mut self, now: i64) {
+    unsafe fn scan_ports(&mut self, now: i64, controller_index: usize) {
         if now - self.scanned < SCAN_INTERVAL_MS {
             return;
         }
@@ -1237,6 +1237,7 @@ impl Controller {
                     write_volatile(portsc, value & PORT_PRESERVE | PORT_POWER | PORT_CHANGES);
                     if let Some(device) = self.devices[port].take() {
                         serial("xhci: HID device removed\r\n");
+                        super::ps2::remove_usb((controller_index * 16 + port) as u8);
                         self.release(device.slot, port);
                     }
                     self.due[port] = if value & PORT_CONNECTED != 0 {
@@ -1305,7 +1306,7 @@ impl Controller {
     ///
     /// # Safety
     /// The controller must be running.
-    unsafe fn drain(&mut self, sink: &mut dyn FnMut(u8, &[u8])) {
+    unsafe fn drain(&mut self, sink: &mut dyn FnMut(u8, u8, &[u8])) {
         for _ in 0..16 {
             // SAFETY: The rings belong to this running controller.
             unsafe {
@@ -1330,11 +1331,16 @@ impl Controller {
                     continue;
                 }
                 let (slot, dci) = (control >> 24, control >> 16 & 0x1f);
-                let Some(device) = self
-                    .devices
-                    .iter_mut()
-                    .flatten()
-                    .find(|device| device.slot == slot)
+                let Some((port, device)) =
+                    self.devices
+                        .iter_mut()
+                        .enumerate()
+                        .find_map(|(port, device)| {
+                            device
+                                .as_mut()
+                                .filter(|device| device.slot == slot)
+                                .map(|device| (port, device))
+                        })
                 else {
                     continue;
                 };
@@ -1359,7 +1365,7 @@ impl Controller {
                     for (offset, byte) in report[..length].iter_mut().enumerate() {
                         *byte = read_volatile((buffer + offset) as *const u8);
                     }
-                    sink(protocol, &report[..length]);
+                    sink(port as u8, protocol, &report[..length]);
                 } else {
                     // A failed transfer (the device went away, or the endpoint
                     // halted) is not queued again; a reconnect starts over.
@@ -1394,17 +1400,22 @@ pub(super) fn live() -> bool {
 
 /// Passes each completed HID report's boot protocol (1 keyboard, 2 mouse) and
 /// bytes to `sink`, and enumerates devices that connected since the last call.
-pub(super) fn poll_hid(sink: &mut dyn FnMut(u8, &[u8])) {
+pub(super) fn poll_hid(sink: &mut dyn FnMut(u8, u8, &[u8])) {
     let now = super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC)
         .map_or(0, |[seconds, nanoseconds]| {
             seconds * 1000 + nanoseconds / 1_000_000
         });
     // SAFETY: One vCPU owns the controllers and their rings.
-    for controller in unsafe { (*CONTROLLERS.0.get()).iter_mut().flatten() } {
+    for (controller_index, controller) in
+        unsafe { (*CONTROLLERS.0.get()).iter_mut().flatten() }.enumerate()
+    {
+        let base = (controller_index * 16) as u8;
         // SAFETY: Stored controllers are running.
         unsafe {
-            controller.drain(sink);
-            controller.scan_ports(now);
+            controller.drain(&mut |port, protocol, report| {
+                sink(base.saturating_add(port), protocol, report);
+            });
+            controller.scan_ports(now, controller_index);
         }
     }
 }
