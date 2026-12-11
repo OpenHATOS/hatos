@@ -313,6 +313,36 @@ than one ring entry in flight, and a socket interface for userspace.
   images at their preferred base, which the kernel's 4 GiB identity map does not
   cover. `kernel/.cargo/config.toml` links the UEFI kernel at 0x10000000. Cargo
   reads that file from the working directory, so build from `kernel/`.
+### NVMe driver (#386)
+
+`x86_64/nvme.rs` drives the mini PC's NVMe controller (`1d97:2263`, 01:00.0)
+through BAR0. It resets the controller, creates the admin queue and one I/O
+queue pair, identifies the controller and namespace, and implements 512-byte
+sector reads, writes and flushes as a `kernel_core::block::BlockDevice`.
+Bring-up identifies the controller and namespace without touching the media.
+
+`hatos.nvme-data=1` in `/etc/hatos/x86-cmdline` selects the NVMe disk as the
+persistent `/data` volume. The kernel verifies the GPT header and entry-array
+checksums, then mounts only the partition named `hatos-data` with the Linux
+filesystem type GUID. The mini PC's existing Fedora partitions have no such
+name, so nothing else is mounted. `/data/home` and `/data/var` are bound over
+`/home` and `/var` as with the VirtIO data volume.
+
+The QEMU check builds a disposable 64 MiB NVMe disk in the installed layout
+and boots the hardware build with that command line:
+
+```sh
+just smoke-x86-rust-nvme
+```
+
+It asserts the `/data` mount, then the `/init` fixture writes a file, calls
+`fsync` (which commits the ext4 journal and flushes the block device), reads
+the file back and removes it. The volume uses the pinned ext4 profile
+(`config/mke2fs.conf`, `config/ext4-features.conf`); the kernel refuses
+features it does not implement, including `64bit`, `csum_seed`, `dir_index`
+and `resize_inode`. Not written: interrupts (commands are polled), more than
+one I/O queue pair, the backup GPT, and any partition other than `hatos-data`.
+
 - **Next.** HID boot keyboard and mouse input (the injector enumerates; configuring it and polling its interrupt endpoint is next), an IP stack on the igc driver, and a display path are needed before HATOS userspace or COSMIC can run on it.
 
 ### Build for the mini PC and what is verified
@@ -338,6 +368,7 @@ access; the upstream `pci.rs` is VirtIO-only), `xhci.rs`, `igc.rs` and
 | Requirement | State on the mini PC |
 | --- | --- |
 | HID reports | Verified: the xHCI driver enumerates the injector, including after an injector reset, and its keyboard and mouse reports drive the COSMIC session. |
+| Storage | The NVMe driver identifies the controller and namespace; with `hatos.nvme-data=1` it mounts the `hatos-data` GPT partition read/write and flushes journal commits. Verified in QEMU (`just smoke-x86-rust-nvme`); the mini PC check is read-only identification until the installer creates the partition. |
 | Network stack | The igc driver sends a DHCPDISCOVER and receives the offer (verified). No request/ACK, ARP, UDP or TCP. `smoltcp` is already a kernel dependency and is the planned stack. |
 | Display path | Verified: text console and DRM scanout on the GOP framebuffer at 800x600. No mode setting and no GPU driver. |
 | Multi-process ABI | Verified by the COSMIC session above. |

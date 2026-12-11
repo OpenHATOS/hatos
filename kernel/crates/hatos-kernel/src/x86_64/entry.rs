@@ -14,6 +14,8 @@ use alloc::vec;
 
 #[path = "clock.rs"]
 mod clock;
+#[path = "disk.rs"]
+mod disk;
 #[cfg(feature = "x86-hardware")]
 #[path = "fb.rs"]
 mod fb;
@@ -38,6 +40,9 @@ mod inotify;
 mod lazy;
 #[path = "notify.rs"]
 mod notify;
+#[cfg(feature = "x86-hardware")]
+#[path = "nvme.rs"]
+mod nvme;
 #[path = "pci.rs"]
 mod pci;
 #[cfg(feature = "x86-hardware")]
@@ -347,24 +352,31 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         }
 
         if probe_block || persistent_data {
-            let (device, registers) = block
-                .as_ref()
-                .zip(block_registers)
-                .unwrap_or_else(|| fail("VirtIO block fixture transport missing"));
-            device.0.enable_memory_dma();
-            if probe_block {
-                virtio_block::probe(&registers)
-                    .unwrap_or_else(|| fail("VirtIO block fixture failed"));
-                serial("HATOS x86 VirtIO block read/write/flush: PASS\r\n");
-            } else {
-                let disk = virtio_block::Device::open(&registers)
-                    .unwrap_or_else(|| fail("could not initialize VirtIO data device"));
-                if let Err(error) = fs::mount_data(disk) {
-                    serial("HATOS x86 ext4 /data mount errno=");
-                    serial_hex(error.unsigned_abs());
-                    fail("could not mount the VirtIO data volume");
+            if let Some((device, registers)) = block.as_ref().zip(block_registers) {
+                device.0.enable_memory_dma();
+                if probe_block {
+                    virtio_block::probe(&registers)
+                        .unwrap_or_else(|| fail("VirtIO block fixture failed"));
+                    serial("HATOS x86 VirtIO block read/write/flush: PASS\r\n");
+                } else {
+                    let data = virtio_block::Device::open(&registers)
+                        .unwrap_or_else(|| fail("could not initialize VirtIO data device"));
+                    mount_data(disk::Device::Virtio(data));
                 }
-                serial("HATOS x86 ext4 /data mounted\r\n");
+            } else {
+                #[cfg(feature = "x86-hardware")]
+                if persistent_data && nvme_data_selected() {
+                    let disk = nvme::Device::open()
+                        .unwrap_or_else(|| fail("could not initialize the NVMe data device"));
+                    let data = disk::Device::Nvme(disk)
+                        .data_partition()
+                        .unwrap_or_else(|| fail("no HATOS data partition on the NVMe disk"));
+                    mount_data(data);
+                } else {
+                    fail("data block device missing");
+                }
+                #[cfg(not(feature = "x86-hardware"))]
+                fail("data block device missing");
             }
         }
         if let Some((device, registers)) = transport.as_ref().zip(probe) {
@@ -386,6 +398,24 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     serial_hex(active as u64);
     serial("\r\n");
     user::enter(program)
+}
+
+/// Mounts the persistent data volume or stops the boot.
+fn mount_data(device: disk::Device) {
+    if let Err(error) = fs::mount_data(device) {
+        serial("HATOS x86 ext4 /data mount errno=");
+        serial_hex(error.unsigned_abs());
+        fail("could not mount the data volume");
+    }
+    serial("HATOS x86 ext4 /data mounted\r\n");
+}
+
+/// Whether the kernel command line selects the NVMe disk for `/data`.
+#[cfg(feature = "x86-hardware")]
+fn nvme_data_selected() -> bool {
+    early_cmdline()
+        .split(|byte| byte.is_ascii_whitespace())
+        .any(|arg| arg == b"hatos.nvme-data=1")
 }
 
 fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool, bool, bool) {
@@ -419,7 +449,7 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool,
         display::request_gop();
     }
     let block = probe(b"hatos.virtio-block-probe=1");
-    let persistent = probe(b"hatos.virtio-data=1");
+    let persistent = probe(b"hatos.virtio-data=1") || probe(b"hatos.nvme-data=1");
     if block && persistent {
         fail("select the VirtIO probe or the persistent data mount");
     }

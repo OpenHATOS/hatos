@@ -4,14 +4,13 @@ use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 use core::cell::RefCell;
 use kernel_core::{
     abi::{Stat, StatFs, errno, file_mode},
-    block::BlockDevice,
     cred::{Credentials, ID_UNCHANGED},
     ext4::{Error, Ext4Fs, MountOptions, ROOT_INO, WriteTime},
     mount::{FsId, FsQuery, NodeKind, VnodeKey},
     vfs::{DirEntry, MemFs},
 };
 
-use super::{clock, user, virtio_block::Device};
+use super::{clock, disk::Device, user};
 
 pub(super) enum Volume {
     Memory(MemFs),
@@ -46,11 +45,9 @@ fn parent_entry<'a>(fs: &mut Ext4Fs<Device>, path: &'a str) -> Result<(u32, &'a 
 }
 
 impl Volume {
-    pub(super) fn ext4(device: Device) -> Result<Self, i64> {
-        let options = MountOptions::parse(device.read_only(), "").map_err(Error::errno)?;
-        Ext4Fs::mount(device, options)
-            .map(|fs| Self::Ext4(Box::new(RefCell::new(fs))))
-            .map_err(Error::errno)
+    pub(super) fn ext4(device: Device) -> Result<Self, Error> {
+        let options = MountOptions::parse(device.read_only(), "").map_err(|error| error)?;
+        Ext4Fs::mount(device, options).map(|fs| Self::Ext4(Box::new(RefCell::new(fs))))
     }
 
     pub(super) fn memory_mut(&mut self) -> Result<&mut MemFs, i64> {

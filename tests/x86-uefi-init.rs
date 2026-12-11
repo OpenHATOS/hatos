@@ -43,6 +43,53 @@ unsafe extern "C" {
     fn setegid(gid: u32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     fn write(fd: i32, data: *const u8, length: usize) -> isize;
+    fn unlink(path: *const core::ffi::c_char) -> i32;
+}
+
+/// Reports the step that failed through the exit code and reports false.
+fn fail(code: i32) -> bool {
+    // The caller maps a false result to a fixed exit code; keep the detail.
+    REPORTED.store(code, Ordering::Relaxed);
+    false
+}
+
+static REPORTED: AtomicI32 = AtomicI32::new(0);
+
+/// Writes through the NVMe data volume, commits and flushes the journal, reads
+/// the file back and removes it.
+fn test_nvme_data() -> bool {
+    const O_RDWR: i32 = 2;
+    const O_CREAT: i32 = 0o100;
+    const O_TRUNC: i32 = 0o1000;
+    let payload = b"hatos-nvme-data";
+    // SAFETY: The paths are static C strings and the buffer is live.
+    unsafe {
+        let path = c"/data/nvme-check".as_ptr();
+        let fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
+        if fd < 0 {
+            return fail(60);
+        }
+        if write(fd, payload.as_ptr(), payload.len()) != payload.len() as isize {
+            return fail(61);
+        }
+        // fsync commits the journal and flushes the block device.
+        if syscall(74, fd) != 0 || close(fd) != 0 {
+            return fail(62);
+        }
+        let fd = open(path, 0);
+        if fd < 0 {
+            return fail(63);
+        }
+        let mut read_back = [0_u8; 15];
+        let length = read(fd, read_back.as_mut_ptr(), read_back.len());
+        if close(fd) != 0 || length != payload.len() as isize || &read_back != payload {
+            return fail(64);
+        }
+        if unlink(path) != 0 {
+            return fail(65);
+        }
+        true
+    }
 }
 
 fn test_pcm() -> bool {
@@ -177,10 +224,17 @@ extern "C" fn main(
         let mut flags = line.split(u8::is_ascii_whitespace).filter(|arg| !arg.is_empty());
         flags.next() == Some(b"hatos.target=console.target")
             && flags.all(|arg| matches!(arg, b"hatos.virtio-gpu-probe=1" | b"hatos.virtio-block-probe=1"
-                | b"hatos.virtio-sound-probe=1" | b"hatos.pcm-fixture=1"))
+                | b"hatos.virtio-sound-probe=1" | b"hatos.pcm-fixture=1" | b"hatos.nvme-data=1"))
     }) || unsafe { close(fd) } != 0
     {
         return 6;
+    }
+    if command.is_some_and(|line| {
+        line.split(u8::is_ascii_whitespace)
+            .any(|arg| arg == b"hatos.nvme-data=1")
+    }) && !test_nvme_data()
+    {
+        return REPORTED.load(Ordering::Relaxed).max(60);
     }
     // SAFETY: Mount and mkdir arguments are static C strings.
     unsafe {

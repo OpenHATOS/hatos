@@ -255,7 +255,9 @@ repeat events. The PS/2 mouse publishes relative motion and button events at
 `/dev/input/event1`. The compositor accepts both relative motion and absolute
 tablet coordinates. Procfs defaults to `hatos.target=console.target`. Add a UTF-8
 `/etc/hatos/x86-cmdline` file to the initramfs to supply a different boot
-command line, for example `hatos.target=graphical.target`. Syscall entry saves the user stack
+command line, for example `hatos.target=graphical.target`. On the hardware
+build, `hatos.nvme-data=1` mounts the `hatos-data` GPT partition of the NVMe
+disk as `/data`. Syscall entry saves the user stack
 pointer, return address, flags, arguments, and preserved integer registers
 in a frame. Floating-point state is saved separately.
 

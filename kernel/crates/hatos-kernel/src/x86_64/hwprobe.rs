@@ -2,7 +2,7 @@
 //! inventory, xHCI controllers (USB) and the Intel igc Ethernet controller.
 //! Enabled by the `x86-hardware` feature, which the mini PC image uses.
 
-use super::{igc, pcicfg, serial, serial_hex, xhci};
+use super::{igc, nvme, pcicfg, serial, serial_hex, xhci};
 
 pub(super) fn run() {
     pcicfg::scan(|found| {
@@ -43,6 +43,17 @@ pub(super) fn run() {
                 serial_hex(u64::from(word));
                 serial(" ");
             }
+            serial("\r\n");
+        }
+        if let Some(sectors) = nvme::probe(found) {
+            serial("nvme ");
+            serial_hex(
+                u64::from(found.bus) << 8
+                    | u64::from(found.device) << 3
+                    | u64::from(found.function),
+            );
+            serial(" sectors=");
+            serial_hex(sectors);
             serial("\r\n");
         }
         if let Some(report) = igc::probe(found) {
