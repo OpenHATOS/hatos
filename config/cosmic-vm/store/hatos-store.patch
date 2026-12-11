@@ -317,7 +317,7 @@ index 4135703..127e204 100644
      {
          for (backend_name, user) in [
 diff --git a/src/main.rs b/src/main.rs
-index 6efd182..53beb65 100644
+index 6efd182..6babd72 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -284,6 +284,7 @@ pub enum Message {
@@ -372,7 +372,7 @@ index 6efd182..53beb65 100644
  
                          std::thread::spawn(move || {
                              tokio::runtime::Builder::new_current_thread()
-@@ -558,6 +573,28 @@ impl App {
+@@ -558,6 +573,33 @@ impl App {
          self.pending_operations.insert(id, (operation, 0.0));
      }
  
@@ -382,26 +382,31 @@ index 6efd182..53beb65 100644
 +        let backend = self.backends.get(&BackendName::HatRack).cloned();
 +        self.operation(operation.clone());
 +        log::info!("starting offline Hat Rack transaction {id}");
-+        let result = backend
-+            .ok_or_else(|| "Hat Rack is unavailable".to_owned())
-+            .and_then(|backend| {
-+                backend
-+                    .operation(&operation, Box::new(|_| {}))
-+                    .map_err(|error| error.to_string())
-+            });
-+        self.handle_update(match result {
-+            Ok(()) => {
-+                log::info!("finished offline Hat Rack transaction {id}");
-+                Message::PendingComplete(id)
-+            }
-+            Err(error) => Message::PendingError(id, error),
-+        })
++        Task::perform(
++            async move {
++                tokio::task::spawn_blocking(move || {
++                    let backend = backend.ok_or_else(|| "Hat Rack is unavailable".to_owned())?;
++                    backend
++                        .operation(&operation, Box::new(|_| {}))
++                        .map_err(|error| error.to_string())
++                })
++                .await
++                .map_err(|error| error.to_string())?
++            },
++            move |result| match result {
++                Ok(()) => {
++                    log::info!("finished offline Hat Rack transaction {id}");
++                    cosmic::Action::App(Message::PendingComplete(id))
++                }
++                Err(error) => cosmic::Action::App(Message::PendingError(id, error)),
++            },
++        )
 +    }
 +
      fn generic_search<F: Fn(&AppId, &AppInfo, bool) -> Option<i64> + Send + Sync>(
          apps: &Apps,
          backends: &Backends,
-@@ -706,45 +743,37 @@ impl App {
+@@ -706,45 +748,37 @@ impl App {
      fn categories(&self, categories: &'static [Category]) -> Task<Message> {
          let apps = self.apps.clone();
          let backends = self.backends.clone();
@@ -478,7 +483,7 @@ index 6efd182..53beb65 100644
      }
  
      fn search_explore_page(
-@@ -825,12 +854,30 @@ impl App {
+@@ -825,12 +859,30 @@ impl App {
          }
      }
  
@@ -510,7 +515,7 @@ index 6efd182..53beb65 100644
              log::info!("start batched search for all explore pages");
              let overall_start = Instant::now();
              let mut all_results = HashMap::new();
-@@ -857,6 +904,14 @@ impl App {
+@@ -857,6 +909,14 @@ impl App {
                  overall_start.elapsed()
              );
              Some(Message::AllExploreResults(all_results, cached))
@@ -525,7 +530,7 @@ index 6efd182..53beb65 100644
          })
      }
  
-@@ -866,17 +921,10 @@ impl App {
+@@ -866,17 +926,10 @@ impl App {
              None => return Task::none(),
          };
          let backends = self.backends.clone();
@@ -547,7 +552,7 @@ index 6efd182..53beb65 100644
      }
  
      fn load_category_icons(&self, categories: &'static [Category]) -> Task<Message> {
-@@ -885,17 +933,10 @@ impl App {
+@@ -885,17 +938,10 @@ impl App {
              _ => return Task::none(),
          };
          let backends = self.backends.clone();
@@ -569,7 +574,7 @@ index 6efd182..53beb65 100644
      }
  
      fn load_installed_icons(&self) -> Task<Message> {
-@@ -904,17 +945,10 @@ impl App {
+@@ -904,17 +950,10 @@ impl App {
              None => return Task::none(),
          };
          let backends = self.backends.clone();
@@ -591,7 +596,7 @@ index 6efd182..53beb65 100644
      }
  
      fn load_search_icons(&self, input: String) -> Task<Message> {
-@@ -923,17 +957,10 @@ impl App {
+@@ -923,17 +962,10 @@ impl App {
              _ => return Task::none(),
          };
          let backends = self.backends.clone();
@@ -613,7 +618,7 @@ index 6efd182..53beb65 100644
      }
  
      fn load_icons_for_results(
-@@ -970,30 +997,23 @@ impl App {
+@@ -970,30 +1002,23 @@ impl App {
      fn installed_results(&self) -> Task<Message> {
          let apps = self.apps.clone();
          let backends = self.backends.clone();
@@ -661,7 +666,7 @@ index 6efd182..53beb65 100644
      }
  
      fn search(&self) -> Task<Message> {
-@@ -1041,62 +1061,54 @@ impl App {
+@@ -1041,62 +1066,54 @@ impl App {
          };
          let apps = self.apps.clone();
          let backends = self.backends.clone();
@@ -771,7 +776,7 @@ index 6efd182..53beb65 100644
      }
  
      fn select(
-@@ -1161,6 +1173,29 @@ impl App {
+@@ -1161,6 +1178,35 @@ impl App {
          )
      }
  
@@ -782,7 +787,13 @@ index 6efd182..53beb65 100644
 +            let mut backend = backend::hat_rack::HatRack::new()?;
 +            backend::Backend::load_caches(&mut backend, false)?;
 +            let installed = backend::Backend::installed(&backend)?;
-+            let updates = backend::Backend::updates(&backend)?;
++            let updates = match backend::Backend::updates(&backend) {
++                Ok(updates) => updates,
++                Err(error) => {
++                    log::warn!("could not plan Hat Rack updates: {error}");
++                    Vec::new()
++                }
++            };
 +            let backend: Arc<dyn backend::Backend> = Arc::new(backend);
 +            Ok((backend, installed, updates))
 +        };
@@ -801,7 +812,7 @@ index 6efd182..53beb65 100644
      fn update_backends(&mut self, refresh: bool) -> Task<Message> {
          let locale = self.locale.clone();
  
-@@ -1226,134 +1261,124 @@ impl App {
+@@ -1226,134 +1272,124 @@ impl App {
          let backends = self.backends.clone();
          let installed = self.installed.clone();
  
@@ -1037,7 +1048,7 @@ index 6efd182..53beb65 100644
      }
  
      fn update_backend_installed(
-@@ -1991,7 +2016,8 @@ impl Application for App {
+@@ -1991,7 +2027,8 @@ impl Application for App {
      type Message = Message;
  
      /// The unique application ID to supply to the window manager.
@@ -1047,7 +1058,7 @@ index 6efd182..53beb65 100644
  
      fn core(&self) -> &Core {
          &self.core
-@@ -2105,7 +2131,10 @@ impl Application for App {
+@@ -2105,7 +2142,10 @@ impl Application for App {
              }
          }
  
@@ -1059,7 +1070,7 @@ index 6efd182..53beb65 100644
          (app, command)
      }
  
-@@ -2742,6 +2771,9 @@ impl Application for App {
+@@ -2742,6 +2782,9 @@ impl Application for App {
          }
  
          for (id, (op, _)) in self.pending_operations.iter() {
