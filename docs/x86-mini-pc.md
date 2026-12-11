@@ -201,7 +201,8 @@ no VirtIO devices takes the same display and input paths.
   reports are valid: `/dev/hidraw*` read `00 00 53 00 00 00 00 00` for a Num Lock
   press, evdev emitted `EV_KEY` code 69, and typing through the injector logged
   in at the COSMIC greeter as `cosmic`, ran `uname -a` in COSMIC Terminal, and
-  filled COSMIC Text Editor. The earlier "no evdev events" result was a
+  typed into and saved COSMIC Text Editor (`/home/cosmic/hatos.txt` became
+  `HATOSbefore`). The earlier "no evdev events" result was a
   harness error: the helper read stdin to end-of-file before opening the port,
   so its "delayed" keys reset the injector only at the end; the guest shell has
   no `timeout`; and the `dd | od` output was read before `od` flushed. The helper

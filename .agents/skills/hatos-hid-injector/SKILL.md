@@ -26,7 +26,7 @@ there without asking the user.**
 reports are valid and reach the Linux input stack: `/dev/hidraw*` returns
 `00 00 53 00 00 00 00 00` for Num Lock press and evdev emits `EV_KEY` code 69.
 Typing through the injector logged in at the COSMIC greeter as `cosmic`, ran
-`uname -a` in COSMIC Terminal, and typed into COSMIC Text Editor. A reset also
+`uname -a` in COSMIC Terminal, and typed into and saved COSMIC Text Editor. A reset also
 removes the input node the compositor holds, so before the keys arrive the host
 must let the compositor open the **new** node: chown it to `root:seat` during the
 `--delay` window and restart the greeter/compositor (or make the node seat-owned
