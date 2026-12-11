@@ -116,15 +116,46 @@ impl MemFile {
         }
         let mut refresh = false;
         if size > capacity {
+            // Only pages that already hold a frame need copying; absent pages
+            // read as zero in the replacement. Reject a resize whose copy
+            // cannot fit beside the source frames instead of halting later.
+            let mut walker = super::lazy::Walker::new();
+            let mut present: u64 = 0;
+            if let Some(current) = &self.backing {
+                // SAFETY: The retained bytes lie inside the live allocation.
+                let source = unsafe { current.base().as_ptr() };
+                let mut offset = 0;
+                while offset < self.length {
+                    // SAFETY: The page-aligned offset lies inside the file.
+                    if walker.lookup(unsafe { source.add(offset) }).is_some() {
+                        present += 1;
+                    }
+                    offset += PAGE;
+                }
+            }
+            let (total, used) = super::lazy::usage();
+            if present != 0 && used.saturating_add(present) > total {
+                return Err(-errno::ENOMEM);
+            }
             let replacement = Allocation::new(size)?;
             if let Some(current) = &self.backing {
-                // SAFETY: Distinct live allocations cover the retained file bytes.
+                // SAFETY: Distinct live allocations cover the retained file
+                // bytes; absent source pages are already zero.
                 unsafe {
-                    ptr::copy_nonoverlapping(
-                        current.base().as_ptr(),
-                        replacement.base.as_ptr(),
-                        self.length,
-                    );
+                    let source = current.base().as_ptr();
+                    let destination = replacement.base.as_ptr();
+                    let mut offset = 0;
+                    while offset < self.length {
+                        let count = (self.length - offset).min(PAGE);
+                        if let Some((physical, _)) = walker.lookup(source.add(offset)) {
+                            ptr::copy_nonoverlapping(
+                                physical as *const u8,
+                                destination.add(offset),
+                                count,
+                            );
+                        }
+                        offset += PAGE;
+                    }
                 }
                 refresh = Rc::strong_count(current) > 1;
                 current.allocation.replace(replacement);
@@ -134,17 +165,28 @@ impl MemFile {
                     writable_maps: Cell::new(0),
                 }));
             }
-        } else if let Some(backing) = &self.backing {
-            let start = length.min(self.length);
-            let end = length.max(self.length);
-            // SAFETY: The old and new file sizes fit within the allocation.
+        } else if let Some(backing) = &self.backing
+            && length > self.length
+        {
+            // Zero only pages that hold a frame; absent pages already read as
+            // zero, and touching them would fault in frames for a sparse grow.
+            // SAFETY: The grown bytes lie inside the live allocation.
             unsafe {
-                backing
-                    .base()
-                    .as_ptr()
-                    .add(start)
-                    .write_bytes(0, end - start);
-            };
+                let source = backing.base().as_ptr();
+                let mut walker = super::lazy::Walker::new();
+                let mut offset = self.length & !(PAGE - 1);
+                while offset < length {
+                    if let Some((physical, _)) = walker.lookup(source.add(offset)) {
+                        let from = self.length.max(offset);
+                        ptr::write_bytes(
+                            (physical as *mut u8).add(from - offset),
+                            0,
+                            length - from,
+                        );
+                    }
+                    offset += PAGE;
+                }
+            }
         }
         self.length = length;
         Ok(refresh)
