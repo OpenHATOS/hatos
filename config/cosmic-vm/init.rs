@@ -168,14 +168,29 @@ fn prepare_devices_and_directories() -> io::Result<()> {
         }
     }
     fs::create_dir_all("/run/udev/data")?;
-    for minor in 64..=71 {
-        let class = match minor {
-            64 | 70 => "E:ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1",
-            65 | 71 => "E:ID_INPUT_MOUSE=1",
-            _ => "E:ID_INPUT_KEY=1",
+    // HATOS: classify input devices from /proc instead of assuming QEMU's two
+    // devices at event0 and event1. Real hardware has extra input devices.
+    // The native Rust kernel has no such file; fall back to its fixed PS/2 layout.
+    let devices = fs::read_to_string("/proc/bus/input/devices").unwrap_or_else(|_| {
+        "H: Handlers=kbd event0\n\nB: REL=3\nH: Handlers=event1\n".to_owned()
+    });
+    for block in devices.split("\n\n") {
+        let Some(event) = block
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("event"))
+            .and_then(|number| number.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let class = if block.contains(" kbd") || block.contains("=kbd") {
+            "E:ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1"
+        } else if block.contains("REL=") {
+            "E:ID_INPUT_MOUSE=1"
+        } else {
+            continue;
         };
         fs::write(
-            format!("/run/udev/data/c13:{minor}"),
+            format!("/run/udev/data/c13:{}", 64 + event),
             format!("I:1\nE:ID_INPUT=1\n{class}\nE:ID_SEAT=seat0\nG:seat\nQ:seat\nV:1\n"),
         )?;
     }
