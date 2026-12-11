@@ -85,6 +85,15 @@ fn initramfs() -> &'static [u8] {
     &[]
 }
 
+fn early_cmdline() -> &'static [u8] {
+    for entry in kernel_core::cpio::iter(initramfs()).flatten() {
+        if entry.path.trim_start_matches('/') == "etc/hatos/x86-cmdline" {
+            return entry.data;
+        }
+    }
+    &[]
+}
+
 const INVALID_PARAMETER: usize = (1 << 63) | 2;
 const FOUR_GIB: usize = 1 << 32;
 const IDENTITY_DIRECTORIES: usize = user::USER_BASE >> 30;
@@ -163,7 +172,13 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
     }
 
     clock::init(system_table);
-    let framebuffer = gop::discover(system_table);
+    let default_policy = if cfg!(feature = "x86-hardware") {
+        kernel_core::gop::ModePolicy::Largest
+    } else {
+        kernel_core::gop::ModePolicy::Firmware
+    };
+    let policy = kernel_core::gop::parse_mode_policy(early_cmdline(), default_policy);
+    let framebuffer = gop::discover(system_table, policy);
     // SAFETY: OVMF supplies a valid system table whose BootServices pointer is at
     // byte 96. Boot services are still running.
     #[cfg(feature = "x86-hardware")]
