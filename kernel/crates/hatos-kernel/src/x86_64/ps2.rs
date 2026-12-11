@@ -16,6 +16,8 @@ const AUXILIARY: u8 = 0x20;
 const BAD_DATA: u8 = 0xc0;
 const POLL_LIMIT: usize = 100_000;
 const QUEUE_LIMIT: usize = 256;
+/// One source for the PS/2 devices plus one per xHCI port on four controllers.
+const SOURCES: usize = 1 + 4 * 16;
 const EXTENDED_KEYS: [(u8, u16); 18] = [
     (0x1c, 96),
     (0x1d, 97),
@@ -53,7 +55,8 @@ struct Keyboard {
     extended: bool,
     usb_seen: bool,
     skip: u8,
-    down: [bool; 128],
+    sources: [[bool; 128]; SOURCES],
+    active: [bool; SOURCES],
     queue: VecDeque<InputEvent>,
 }
 
@@ -62,7 +65,8 @@ struct Pointer {
     usb_seen: bool,
     packet: [u8; 3],
     length: usize,
-    buttons: u8,
+    buttons: [u8; SOURCES],
+    active: [bool; SOURCES],
     queue: VecDeque<InputEvent>,
 }
 
@@ -88,7 +92,8 @@ static DEVICE: Device = Device(UnsafeCell::new(Controller {
         extended: false,
         usb_seen: false,
         skip: 0,
-        down: [false; 128],
+        sources: [[false; 128]; SOURCES],
+        active: [false; SOURCES],
         queue: VecDeque::new(),
     },
     pointer: Pointer {
@@ -96,7 +101,8 @@ static DEVICE: Device = Device(UnsafeCell::new(Controller {
         usb_seen: false,
         packet: [0; 3],
         length: 0,
-        buttons: 0,
+        buttons: [0; SOURCES],
+        active: [false; SOURCES],
         queue: VecDeque::new(),
     },
 }));
@@ -262,19 +268,16 @@ impl Input {
         poll(controller);
         match self {
             Self::Keyboard => {
-                for (index, _) in controller
-                    .keyboard
-                    .down
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, down)| **down)
-                {
-                    set_bit(output, u16::try_from(index).unwrap());
+                for (index, down) in controller.keyboard.aggregate().iter().enumerate() {
+                    if *down {
+                        set_bit(output, u16::try_from(index).unwrap());
+                    }
                 }
             }
             Self::Pointer => {
+                let buttons = controller.pointer.aggregate_buttons();
                 for (index, code) in BUTTON_CODES.into_iter().enumerate() {
-                    if controller.pointer.buttons & (1 << index) != 0 {
+                    if buttons & (1 << index) != 0 {
                         set_bit(output, code);
                     }
                 }
@@ -355,25 +358,80 @@ impl Keyboard {
             return;
         };
         let pressed = byte & 0x80 == 0;
-        let was_down = core::mem::replace(&mut self.down[usize::from(code)], pressed);
-        let value = if pressed && was_down {
-            2
-        } else {
-            i32::from(pressed)
-        };
+        let was_down = self.sources[0][usize::from(code)];
         let timestamp = timestamp();
-        enqueue(
-            &mut self.queue,
-            &[InputEvent::new(timestamp, ev_type::EV_KEY, code, value)],
-            timestamp,
-        );
+        let mut down = self.sources[0];
+        down[usize::from(code)] = pressed;
+        self.apply(0, down, timestamp);
+        if pressed && was_down {
+            // Auto-repeat keeps the key down but still emits a value-2 event.
+            enqueue(
+                &mut self.queue,
+                &[InputEvent::new(timestamp, ev_type::EV_KEY, code, 2)],
+                timestamp,
+            );
+        }
+    }
+
+    /// Pressed keys aggregated over every keyboard source.
+    fn aggregate(&self) -> [bool; 128] {
+        let mut all = [false; 128];
+        for (index, down) in self.sources.iter().enumerate() {
+            if self.active[index] {
+                for (code, pressed) in down.iter().enumerate() {
+                    all[code] |= *pressed;
+                }
+            }
+        }
+        all
+    }
+
+    /// Replaces one source's pressed state and emits transitions of the
+    /// aggregate, so one source cannot release a key another still holds.
+    fn apply(&mut self, source: usize, down: [bool; 128], timestamp: u64) {
+        if source >= SOURCES {
+            return;
+        }
+        let old = self.aggregate();
+        self.active[source] = true;
+        self.sources[source] = down;
+        let now = self.aggregate();
+        for code in 1..128u16 {
+            if old[usize::from(code)] != now[usize::from(code)] {
+                enqueue(
+                    &mut self.queue,
+                    &[InputEvent::new(
+                        timestamp,
+                        ev_type::EV_KEY,
+                        code,
+                        i32::from(now[usize::from(code)]),
+                    )],
+                    timestamp,
+                );
+            }
+        }
+    }
+
+    /// Forgets a disconnected source and releases keys it alone held.
+    fn release_source(&mut self, source: usize, timestamp: u64) {
+        if source >= SOURCES {
+            return;
+        }
+        let mut empty = [false; 128];
+        if !self.active[source] {
+            return;
+        }
+        self.apply(source, empty, timestamp);
+        self.active[source] = false;
+        self.sources[source] = empty;
+        empty.fill(false);
     }
 }
 
 impl Keyboard {
     /// Applies an 8-byte USB boot keyboard report: modifiers, reserved byte,
     /// then up to six pressed usages.
-    fn usb_report(&mut self, report: &[u8]) {
+    fn usb_report(&mut self, source: usize, report: &[u8]) {
         if report.len() < 8 {
             return;
         }
@@ -393,22 +451,7 @@ impl Keyboard {
                 now[usize::from(code)] = true;
             }
         }
-        let timestamp = timestamp();
-        for code in 1..128u16 {
-            let down = now[usize::from(code)];
-            if core::mem::replace(&mut self.down[usize::from(code)], down) != down {
-                enqueue(
-                    &mut self.queue,
-                    &[InputEvent::new(
-                        timestamp,
-                        ev_type::EV_KEY,
-                        code,
-                        i32::from(down),
-                    )],
-                    timestamp,
-                );
-            }
-        }
+        self.apply(source, now, timestamp());
     }
 }
 
@@ -422,7 +465,7 @@ fn key_supported(code: u8) -> bool {
 
 impl Pointer {
     /// Applies a USB boot mouse report: buttons, then signed X and Y deltas.
-    fn usb_report(&mut self, report: &[u8]) {
+    fn usb_report(&mut self, source: usize, report: &[u8]) {
         if report.len() < 3 {
             return;
         }
@@ -441,23 +484,10 @@ impl Pointer {
                 count += 1;
             }
         }
-        let buttons = report[0] & 7;
-        for (bit, code) in BUTTON_CODES.into_iter().enumerate() {
-            let mask = 1 << bit;
-            if (self.buttons ^ buttons) & mask != 0 {
-                events[count] = InputEvent::new(
-                    timestamp,
-                    ev_type::EV_KEY,
-                    code,
-                    i32::from(buttons & mask != 0),
-                );
-                count += 1;
-            }
-        }
-        self.buttons = buttons;
         if count != 0 {
             enqueue(&mut self.queue, &events[..count], timestamp);
         }
+        self.apply_buttons(source, report[0] & 7, timestamp);
     }
 
     fn consume(&mut self, byte: u8) {
@@ -501,23 +531,52 @@ impl Pointer {
                 count += 1;
             }
         }
-        let buttons = status & 7;
-        for (bit, code) in BUTTON_CODES.into_iter().enumerate() {
-            let mask = 1 << bit;
-            if (self.buttons ^ buttons) & mask != 0 {
-                events[count] = InputEvent::new(
-                    timestamp,
-                    ev_type::EV_KEY,
-                    code,
-                    i32::from(buttons & mask != 0),
-                );
-                count += 1;
-            }
-        }
-        self.buttons = buttons;
         if count != 0 {
             enqueue(&mut self.queue, &events[..count], timestamp);
         }
+        self.apply_buttons(0, status & 7, timestamp);
+    }
+
+    fn aggregate_buttons(&self) -> u8 {
+        let mut buttons = 0;
+        for (index, value) in self.buttons.iter().enumerate() {
+            if self.active[index] {
+                buttons |= *value;
+            }
+        }
+        buttons
+    }
+
+    fn apply_buttons(&mut self, source: usize, buttons: u8, timestamp: u64) {
+        if source >= SOURCES {
+            return;
+        }
+        let old = self.aggregate_buttons();
+        self.active[source] = true;
+        self.buttons[source] = buttons;
+        let now = self.aggregate_buttons();
+        let mut events = [InputEvent::default(); 3];
+        let mut count = 0;
+        for (bit, code) in BUTTON_CODES.into_iter().enumerate() {
+            let mask = 1 << bit;
+            if (old ^ now) & mask != 0 {
+                events[count] =
+                    InputEvent::new(timestamp, ev_type::EV_KEY, code, i32::from(now & mask != 0));
+                count += 1;
+            }
+        }
+        if count != 0 {
+            enqueue(&mut self.queue, &events[..count], timestamp);
+        }
+    }
+
+    fn release_buttons(&mut self, source: usize, timestamp: u64) {
+        if source >= SOURCES || !self.active[source] {
+            return;
+        }
+        self.apply_buttons(source, 0, timestamp);
+        self.active[source] = false;
+        self.buttons[source] = 0;
     }
 }
 
@@ -542,9 +601,13 @@ pub(super) fn attach_usb() {
 
 fn poll(controller: &mut Controller) {
     #[cfg(feature = "x86-hardware")]
-    super::xhci::poll_hid(&mut |protocol, report| match protocol {
-        1 => controller.keyboard.usb_report(report),
-        2 => controller.pointer.usb_report(report),
+    super::xhci::poll_hid(&mut |source, protocol, report| match protocol {
+        1 => controller
+            .keyboard
+            .usb_report(usize::from(source) + 1, report),
+        2 => controller
+            .pointer
+            .usb_report(usize::from(source) + 1, report),
         _ => {}
     });
     for _ in 0..32 {
@@ -564,6 +627,16 @@ fn poll(controller: &mut Controller) {
             controller.keyboard.consume(byte);
         }
     }
+}
+
+/// Releases keys and buttons held by the removed xHCI device.
+pub(super) fn remove_usb(source: u8) {
+    let index = usize::from(source) + 1;
+    let timestamp = timestamp();
+    // SAFETY: The synchronous dispatcher owns the input queues.
+    let controller = unsafe { &mut *DEVICE.0.get() };
+    controller.keyboard.release_source(index, timestamp);
+    controller.pointer.release_buttons(index, timestamp);
 }
 
 pub(super) fn ready(input: Input) -> bool {

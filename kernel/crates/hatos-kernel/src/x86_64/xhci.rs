@@ -4,7 +4,7 @@
 //! kernel's identity map covers that range (uncached above 3 GiB).
 use super::pcicfg::{self as pci, Function};
 use super::{serial, serial_hex};
-use alloc::alloc::Layout;
+use alloc::{alloc::Layout, collections::VecDeque};
 use core::ptr::{read_volatile, write_volatile};
 
 const CLASS_XHCI: u32 = 0x0c_0330;
@@ -285,6 +285,7 @@ unsafe fn start_and_noop(base: usize, operational: usize, device: &mut [u32; 3])
             dequeue: 0,
             cycle: 1,
             last_parameter: 0,
+            deferred: VecDeque::new(),
         };
         let Some((status, _)) = ring.submit(0, TRB_TYPE_NOOP) else {
             write_volatile(
@@ -307,6 +308,7 @@ unsafe fn start_and_noop(base: usize, operational: usize, device: &mut [u32; 3])
             ring,
             devices: [None; MAX_PORTS],
             memory: [None; MAX_PORTS],
+            quarantined: [false; MAX_PORTS],
             due: [0; MAX_PORTS],
             scanned: 0,
         };
@@ -338,7 +340,6 @@ unsafe fn start_and_noop(base: usize, operational: usize, device: &mut [u32; 3])
 }
 
 /// Single-segment command ring and event ring state for polled command use.
-#[derive(Clone, Copy)]
 struct CommandRing {
     commands: usize,
     events: usize,
@@ -353,6 +354,8 @@ struct CommandRing {
     cycle: u32,
     /// First two words of the most recent event TRB (a transfer event's TRB address).
     last_parameter: u64,
+    /// HID completions consumed by a synchronous wait, for the next drain.
+    deferred: VecDeque<(u64, u32, u32)>,
 }
 
 impl CommandRing {
@@ -415,6 +418,10 @@ impl CommandRing {
                     && self.last_parameter == slot as u64
                 {
                     return Some((status, event_control));
+                }
+                if event_control >> 10 & 0x3f == TRB_TYPE_TRANSFER_EVENT {
+                    self.deferred
+                        .push_back((self.last_parameter, status, event_control));
                 }
             }
         }
@@ -654,12 +661,17 @@ unsafe fn control_in(
             let Some((status, control)) = ring.next_event() else {
                 return 0;
             };
-            // Only endpoint 0 of this slot; another device's report is dropped.
+            // Only endpoint 0 of this slot; another device's report is kept
+            // for the next drain instead of losing its requeue step.
             if control >> 10 & 0x3f == TRB_TYPE_TRANSFER_EVENT
                 && control >> 24 == slot
                 && control >> 16 & 0x1f == 1
             {
                 return status >> 24;
+            }
+            if control >> 10 & 0x3f == TRB_TYPE_TRANSFER_EVENT {
+                ring.deferred
+                    .push_back((ring.last_parameter, status, control));
             }
         }
     }
@@ -793,6 +805,10 @@ unsafe fn control(
                 && control >> 16 & 0x1f == 1
             {
                 return status >> 24;
+            }
+            if control >> 10 & 0x3f == TRB_TYPE_TRANSFER_EVENT {
+                ring.deferred
+                    .push_back((ring.last_parameter, status, control));
             }
         }
     }
@@ -1135,6 +1151,8 @@ struct Controller {
     ring: CommandRing,
     devices: [Option<HidDevice>; MAX_PORTS],
     memory: [Option<Memory>; MAX_PORTS],
+    /// Ports whose slot memory must not be reused until a controller reset.
+    quarantined: [bool; MAX_PORTS],
     /// Monotonic millisecond time at which a newly connected port is enumerated
     /// (0: nothing pending).
     due: [i64; MAX_PORTS],
@@ -1149,6 +1167,9 @@ impl Controller {
     /// # Safety
     /// The controller must be running.
     unsafe fn enumerate(&mut self, port: usize) -> [u32; 3] {
+        if port < MAX_PORTS && self.quarantined[port] {
+            return [13, 0, 0];
+        }
         // SAFETY: Per the function contract.
         unsafe {
             let Some((status, control)) = self.ring.submit(0, TRB_TYPE_ENABLE_SLOT) else {
@@ -1182,7 +1203,7 @@ impl Controller {
             );
             self.devices[port] = hid_device;
             if hid_device.is_none() {
-                self.release(slot);
+                self.release(slot, port);
             }
             result
         }
@@ -1192,11 +1213,17 @@ impl Controller {
     ///
     /// # Safety
     /// The controller must be running.
-    unsafe fn release(&mut self, slot: u32) {
+    unsafe fn release(&mut self, slot: u32, port: usize) {
         // SAFETY: Per the function contract; `slot` indexes the 256-entry DCBAA.
-        unsafe {
-            let _ = self.ring.submit(0, TRB_TYPE_DISABLE_SLOT | slot << 24);
-            write_volatile((self.dcbaa + slot as usize * 8) as *mut u64, 0);
+        let completion = unsafe { self.ring.submit(0, TRB_TYPE_DISABLE_SLOT | slot << 24) };
+        let disabled = completion.is_some_and(|(status, _)| status >> 24 == 1);
+        if disabled {
+            // SAFETY: The controller confirmed it stopped using the slot.
+            unsafe { write_volatile((self.dcbaa + slot as usize * 8) as *mut u64, 0) };
+        } else if port < MAX_PORTS {
+            // Without a matching completion the controller may still use the
+            // slot's context and rings; keep them until a controller reset.
+            self.quarantined[port] = true;
         }
     }
 
@@ -1204,7 +1231,7 @@ impl Controller {
     ///
     /// # Safety
     /// The controller must be running.
-    unsafe fn scan_ports(&mut self, now: i64) {
+    unsafe fn scan_ports(&mut self, now: i64, controller_index: usize) {
         if now - self.scanned < SCAN_INTERVAL_MS {
             return;
         }
@@ -1225,7 +1252,8 @@ impl Controller {
                     write_volatile(portsc, value & PORT_PRESERVE | PORT_POWER | PORT_CHANGES);
                     if let Some(device) = self.devices[port].take() {
                         serial("xhci: HID device removed\r\n");
-                        self.release(device.slot);
+                        super::ps2::remove_usb((controller_index * 16 + port) as u8);
+                        self.release(device.slot, port);
                     }
                     self.due[port] = if value & PORT_CONNECTED != 0 {
                         now + DEBOUNCE_MS
@@ -1293,7 +1321,85 @@ impl Controller {
     ///
     /// # Safety
     /// The controller must be running.
-    unsafe fn drain(&mut self, sink: &mut dyn FnMut(u8, &[u8])) {
+    /// Delivers one event to the HID queues and requeues the request.
+    ///
+    /// # Safety
+    /// The controller must be running.
+    unsafe fn deliver(
+        &mut self,
+        parameter: u64,
+        status: u32,
+        control: u32,
+        sink: &mut dyn FnMut(u8, u8, &[u8]),
+    ) {
+        if control >> 10 & 0x3f != TRB_TYPE_TRANSFER_EVENT {
+            return;
+        }
+        let (slot, dci) = (control >> 24, control >> 16 & 0x1f);
+        let Some((port, device)) =
+            self.devices
+                .iter_mut()
+                .enumerate()
+                .find_map(|(port, device)| {
+                    device
+                        .as_mut()
+                        .filter(|device| device.slot == slot)
+                        .map(|device| (port, device))
+                })
+        else {
+            return;
+        };
+        let count = device.count;
+        let Some(index) = device.queues[..count]
+            .iter()
+            .position(|queue| queue.dci == dci)
+        else {
+            return;
+        };
+        let protocol = device.protocols[index];
+        let queue = &mut device.queues[index];
+        // Completion code 1 is success and 13 a short packet.
+        if matches!(status >> 24, 1 | 13) {
+            let length = queue
+                .max_packet
+                .saturating_sub((status & 0xff_ffff) as usize)
+                .min(8);
+            let entry = (parameter as usize).wrapping_sub(queue.base) / 16;
+            let buffer = queue.buffers + entry.min(RING_TRBS - 2) * 64;
+            let mut report = [0u8; 8];
+            for (offset, byte) in report[..length].iter_mut().enumerate() {
+                // SAFETY: The buffer belongs to this running transfer ring.
+                *byte = unsafe { read_volatile((buffer + offset) as *const u8) };
+            }
+            sink(port as u8, protocol, &report[..length]);
+        } else {
+            // A failed transfer (the device went away, or the endpoint
+            // halted) is not queued again; a reconnect starts over.
+            serial("xhci: transfer failed code=");
+            serial_hex(u64::from(status >> 24));
+            serial(" dci=");
+            serial_hex(u64::from(dci));
+            serial("\r\n");
+            return;
+        }
+        // SAFETY: The request ring belongs to this running controller.
+        unsafe { queue.queue() };
+        // SAFETY: The doorbell array belongs to this running controller.
+        unsafe {
+            write_volatile((self.ring.doorbells + slot as usize * 4) as *mut u32, dci);
+        }
+    }
+
+    /// Drains completions consumed by earlier synchronous waits and completed
+    /// HID reports without waiting.
+    ///
+    /// # Safety
+    /// The controller must be running.
+    unsafe fn drain(&mut self, sink: &mut dyn FnMut(u8, u8, &[u8])) {
+        while let Some((parameter, status, control)) = self.ring.deferred.pop_front() {
+            // SAFETY: Per the function contract.
+            unsafe { self.deliver(parameter, status, control, sink) };
+        }
         for _ in 0..16 {
             // SAFETY: The rings belong to this running controller.
             unsafe {
@@ -1314,52 +1420,7 @@ impl Controller {
                     ring.erdp as *mut u64,
                     (ring.events + ring.dequeue * 16) as u64 | 8,
                 );
-                if control >> 10 & 0x3f != TRB_TYPE_TRANSFER_EVENT {
-                    continue;
-                }
-                let (slot, dci) = (control >> 24, control >> 16 & 0x1f);
-                let Some(device) = self
-                    .devices
-                    .iter_mut()
-                    .flatten()
-                    .find(|device| device.slot == slot)
-                else {
-                    continue;
-                };
-                let count = device.count;
-                let Some(index) = device.queues[..count]
-                    .iter()
-                    .position(|queue| queue.dci == dci)
-                else {
-                    continue;
-                };
-                let protocol = device.protocols[index];
-                let queue = &mut device.queues[index];
-                // Completion code 1 is success and 13 a short packet.
-                if matches!(status >> 24, 1 | 13) {
-                    let length = queue
-                        .max_packet
-                        .saturating_sub((status & 0xff_ffff) as usize)
-                        .min(8);
-                    let entry = (parameter as usize).wrapping_sub(queue.base) / 16;
-                    let buffer = queue.buffers + entry.min(RING_TRBS - 2) * 64;
-                    let mut report = [0u8; 8];
-                    for (offset, byte) in report[..length].iter_mut().enumerate() {
-                        *byte = read_volatile((buffer + offset) as *const u8);
-                    }
-                    sink(protocol, &report[..length]);
-                } else {
-                    // A failed transfer (the device went away, or the endpoint
-                    // halted) is not queued again; a reconnect starts over.
-                    serial("xhci: transfer failed code=");
-                    serial_hex(u64::from(status >> 24));
-                    serial(" dci=");
-                    serial_hex(u64::from(dci));
-                    serial("\r\n");
-                    continue;
-                }
-                queue.queue();
-                write_volatile((ring.doorbells + slot as usize * 4) as *mut u32, dci);
+                self.deliver(parameter, status, control, sink);
             }
         }
     }
@@ -1382,17 +1443,22 @@ pub(super) fn live() -> bool {
 
 /// Passes each completed HID report's boot protocol (1 keyboard, 2 mouse) and
 /// bytes to `sink`, and enumerates devices that connected since the last call.
-pub(super) fn poll_hid(sink: &mut dyn FnMut(u8, &[u8])) {
+pub(super) fn poll_hid(sink: &mut dyn FnMut(u8, u8, &[u8])) {
     let now = super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC)
         .map_or(0, |[seconds, nanoseconds]| {
             seconds * 1000 + nanoseconds / 1_000_000
         });
     // SAFETY: One vCPU owns the controllers and their rings.
-    for controller in unsafe { (*CONTROLLERS.0.get()).iter_mut().flatten() } {
+    for (controller_index, controller) in
+        unsafe { (*CONTROLLERS.0.get()).iter_mut().flatten() }.enumerate()
+    {
+        let base = (controller_index * 16) as u8;
         // SAFETY: Stored controllers are running.
         unsafe {
-            controller.drain(sink);
-            controller.scan_ports(now);
+            controller.drain(&mut |port, protocol, report| {
+                sink(base.saturating_add(port), protocol, report);
+            });
+            controller.scan_ports(now, controller_index);
         }
     }
 }
