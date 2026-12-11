@@ -17,6 +17,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("alpine", type=Path)
     parser.add_argument("stage", type=Path)
+    parser.add_argument("--editor-proof", action="store_true")
+    parser.add_argument("--persistent-data", action="store_true")
+    parser.add_argument("--store-binary", type=Path)
     args = parser.parse_args()
     alpine = args.alpine.resolve(strict=True)
     stage = args.stage.resolve(strict=True)
@@ -42,13 +45,13 @@ def main():
         directory(str(Path(path).parent))
         entries[path] = f"dir {path} {mode} {owner}"
 
-    def file(path, source, mode="644"):
+    def file(path, source, mode="644", owner="0 0"):
         if not source.is_file():
             raise FileNotFoundError(f"Missing COSMIC payload file: {source}")
         if any(char.isspace() for char in str(source)):
             raise ValueError("The initramfs manifest requires source paths without whitespace")
         directory(str(Path(path).parent))
-        entries[path] = f"file {path} {source} {mode} 0 0"
+        entries[path] = f"file {path} {source} {mode} {owner}"
 
     def symlink(path, destination):
         directory(str(Path(path).parent))
@@ -65,9 +68,25 @@ def main():
             path, relative, mode = line.split()
             file(path, payload_file(alpine / relative), mode)
 
+    pcm_path = "/usr/lib/gstreamer-1.0/libgsthatospcm.so"
+    pcm_plugin = alpine / pcm_path.lstrip("/")
+    if pcm_plugin.is_file():
+        file(pcm_path, payload_file(pcm_plugin), "755")
+        file("/usr/share/licenses/hatos-pcm/LICENSE", ROOT / "LICENSE-MIT")
+
+    notification_daemon = alpine / "usr/bin/hatos-cosmic-notifications"
+    if notification_daemon.is_file():
+        file("/usr/bin/hatos-cosmic-notifications", payload_file(notification_daemon), "755")
+        launcher = alpine / "usr/libexec/hatos-cosmic-notifications-launcher"
+        file("/usr/bin/cosmic-notifications", payload_file(launcher), "755")
+        file("/usr/share/licenses/hatos-cosmic-notifications/LICENSE",
+             ROOT / "config/licenses/hatos-cosmic-notifications.txt")
+
     for tree in (
-        "/usr/share/X11/xkb", "/usr/share/xkeyboard-config-2",
+        "/usr/share/X11/xkb", "/usr/share/X11/locale", "/usr/share/xkeyboard-config-2",
         "/usr/share/fonts", "/etc/fonts", "/usr/share/libinput",
+        "/usr/share/cosmic", "/usr/share/icons", "/usr/lib/pop-launcher",
+        "/usr/share/backgrounds/cosmic",
     ):
         root = alpine / tree.lstrip("/")
         items = [root] if root.is_symlink() else [root, *sorted(root.rglob("*"))]
@@ -80,6 +99,20 @@ def main():
             elif item.is_file():
                 file(path, payload_file(item))
 
+    actions_name = "/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/system_actions"
+    actions = payload_file(alpine / actions_name.lstrip("/")).read_text()
+    if actions.count('LockScreen: "loginctl lock-session"') != 1:
+        parser.error("unexpected upstream COSMIC lock shortcut")
+    lock_actions = stage / "system_actions"
+    lock_actions.write_text(actions.replace(
+        'LockScreen: "loginctl lock-session"', 'LockScreen: "/bin/sh /usr/bin/hatos-cosmic-lock"'
+    ))
+    file(actions_name, lock_actions)
+
+    default_wallpaper = "/usr/share/backgrounds/cosmic/orion_nebula_nasa_heic0601a.jpg"
+    if default_wallpaper not in entries:
+        file("/usr/share/cosmic/com.system76.CosmicBackground/v1/all", config / "background.ron")
+
     for path in ("/home/cosmic", "/home/cosmic/.config", "/home/cosmic/.local",
                  "/home/cosmic/.local/share"):
         directory(path, "700", "1001 1001")
@@ -87,9 +120,38 @@ def main():
         "/bin/sh": "/bin/busybox",
         "/usr/bin/env": "/bin/busybox",
         "/lib/libc.musl-x86_64.so.1": "/lib/ld-musl-x86_64.so.1",
-        "/usr/bin/cosmic-applet-time": "/usr/bin/cosmic-applets",
     }.items():
         symlink(path, target)
+
+    applets = alpine / "usr/bin"
+    for entry in sorted(applets.glob("cosmic-*")):
+        if entry.is_symlink() and os.readlink(entry) == "/usr/bin/cosmic-applets":
+            symlink(f"/usr/bin/{entry.name}", "/usr/bin/cosmic-applets")
+
+    applications = alpine / "usr/share/applications"
+    for entry in sorted(applications.glob("com.system76.Cosmic*.desktop")):
+        source = payload_file(entry)
+        desktop = source.read_text()
+        command = next(
+            (line.removeprefix("Exec=").split() for line in desktop.splitlines()
+             if line.startswith("Exec=")),
+            [],
+        )
+        if command and f"/usr/bin/{command[0]}" in entries:
+            if entry.name == "com.system76.CosmicPlayer.desktop" and command[0] == "cosmic-player":
+                source = stage / entry.name
+                source.write_text(desktop.replace(
+                    "Exec=cosmic-player", "Exec=/bin/sh /usr/bin/hatos-cosmic-player", 1,
+                ))
+                file("/usr/bin/hatos-cosmic-player", config / "start-player.sh", "755")
+            file(f"/usr/share/applications/{entry.name}", source)
+
+    if args.store_binary is not None:
+        file("/usr/bin/hatos-cosmic-store-probe", args.store_binary.resolve(), "755")
+        file("/usr/share/applications/org.hatos.CosmicStore.desktop",
+             config / "store/org.hatos.CosmicStore.desktop")
+        file("/usr/share/licenses/hatos-cosmic-store-probe/LICENSE",
+             ROOT / "config/licenses/hatos-cosmic-store.txt")
 
     for path, name in {
         "/etc/hatos/units/cosmic-probe.target": "cosmic-probe.target",
@@ -97,18 +159,28 @@ def main():
         "/etc/hatos/x86-cmdline": "x86-cmdline",
         "/etc/greetd/config.toml": "greetd.toml",
         "/etc/pam.d/greetd": "pam-greetd",
+        "/etc/pam.d/cosmic-greeter": "pam-locker",
+        "/usr/share/dbus-1/system.d/org.freedesktop.login1.conf": "session-bus.conf",
         "/etc/login.defs": "login.defs",
         "/usr/share/wayland-sessions/cosmic.desktop": "cosmic.desktop",
     }.items():
         file(path, config / name)
+    if args.persistent_data:
+        cmdline = stage / "x86-cmdline"
+        cmdline.write_text((config / "x86-cmdline").read_text().strip() + " hatos.virtio-data=1\n")
+        file("/etc/hatos/x86-cmdline", cmdline)
     for path, name in {
         "/etc/greetd/start-greeter.sh": "start-greeter.sh",
+        "/usr/bin/hatos-cosmic-lock": "lock-session.sh",
         "/usr/bin/hatos-cosmic-session": "session.sh",
         "/usr/bin/hatos-cosmic-session-body": "session-body.sh",
     }.items():
         file(path, config / name, "755")
     file("/bin/hatos-cosmic-probe", stage / "init", "755")
-    file("/usr/bin/hatos-verify-cosmic-editor", stage / "verify-editor", "755")
+    file("/usr/bin/hatos-cosmic-session-service", stage / "session-service", "755")
+    file("/usr/sbin/unix_chkpwd", payload_file(alpine / "usr/sbin/unix_chkpwd"), "2755", "0 42")
+    if args.editor_proof:
+        file("/usr/bin/hatos-verify-cosmic-editor", stage / "verify-editor", "755")
 
     if sys.stdin.isatty():
         password = getpass("Password for the disposable COSMIC guest: ")
@@ -125,7 +197,7 @@ def main():
     shadow.write_text(f"root:!:{day}:0:99999:7:::\n"
                       f"cosmic-greeter:!:{day}:0:99999:7:::\n"
                       f"cosmic:{shadow_hash}:{day}:0:99999:7:::\n")
-    file("/etc/shadow", shadow, "600")
+    file("/etc/shadow", shadow, "640", "0 42")
     for name in ("passwd", "group"):
         file(f"/etc/{name}", config / name)
     machine_id = stage / "machine-id"

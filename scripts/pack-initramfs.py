@@ -6,6 +6,9 @@ import sys
 from pathlib import Path
 
 
+PAGE = 4096
+
+
 def align4(buf: bytearray) -> None:
     rem = len(buf) % 4
     if rem:
@@ -33,6 +36,12 @@ def write_entry(
         f"{0:08x}{0:08x}{rdev_major:08x}{rdev_minor:08x}"
         f"{len(name_bytes):08x}{0:08x}"
     ).encode("ascii")
+    if len(data) >= PAGE:
+        # Start the data on a page boundary so the x86-64 kernel can map the
+        # file's pages in place. Zero words between entries are padding.
+        start = len(out) + len(header) + len(name_bytes)
+        start += -start % 4
+        out.extend(b"\0" * (-start % PAGE))
     out.extend(header)
     out.extend(name_bytes)
     align4(out)

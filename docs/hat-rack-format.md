@@ -289,6 +289,7 @@ rack info tuido
 rack --plan install tuido
 rack install tuido
 rack run tuido --help
+rack launch tuido
 rack remove tuido
 rack rollback
 ```
@@ -325,7 +326,11 @@ and a `result` object.
 
 `info` reports the effective installed entry in `selected`, or `null`
 when the app is absent. `list` includes any fallback reason in the selection.
-Errors use stderr and the exit status. `rack run` hands control to the
+Errors use stderr and the exit status. `rack launch <id>` resolves an
+installed Wayland entry from the effective generation. It runs from the
+package payload directory in the caller’s graphical session and passes
+the app’s persistent data directory in `HATOS_APP_DATA_DIR`.
+`rack run` hands control to the
 application and accepts the application's own output options after the command name.
 
 `search` prints sorted app IDs with a release compatible with the running base.

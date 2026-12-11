@@ -9,7 +9,7 @@ use alloc::{
     rc::Rc,
 };
 use core::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ptr::{self, NonNull},
 };
 use kernel_core::abi::{errno, open_flags};
@@ -21,29 +21,35 @@ const SEAL_GROW: u32 = 4;
 const SEAL_WRITE: u32 = 8;
 const SEAL_FUTURE_WRITE: u32 = 16;
 
-struct Backing {
+struct Allocation {
     base: NonNull<u8>,
     layout: Layout,
+}
+
+impl Allocation {
+    fn new(size: usize) -> Result<Self, i64> {
+        let layout = Layout::from_size_align(size, PAGE).map_err(|_| -errno::ENOMEM)?;
+        // SAFETY: The caller requested a nonempty, page-rounded layout.
+        let base = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(-errno::ENOMEM)?;
+        Ok(Self { base, layout })
+    }
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        // SAFETY: The allocation has no references once its last owner drops.
+        unsafe { dealloc(self.base.as_ptr(), self.layout) };
+    }
+}
+
+struct Backing {
+    allocation: RefCell<Allocation>,
     writable_maps: Cell<usize>,
 }
 
 impl Backing {
-    fn new(size: usize) -> Result<Rc<Self>, i64> {
-        let layout = Layout::from_size_align(size, PAGE).map_err(|_| -errno::ENOMEM)?;
-        // SAFETY: The caller requested a nonempty, page-rounded layout.
-        let base = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(-errno::ENOMEM)?;
-        Ok(Rc::new(Self {
-            base,
-            layout,
-            writable_maps: Cell::new(0),
-        }))
-    }
-}
-
-impl Drop for Backing {
-    fn drop(&mut self) {
-        // SAFETY: The allocation has no references once its last owner drops.
-        unsafe { dealloc(self.base.as_ptr(), self.layout) };
+    fn base(&self) -> NonNull<u8> {
+        self.allocation.borrow().base
     }
 }
 
@@ -54,7 +60,7 @@ pub(super) struct Lease {
 
 impl Lease {
     pub(super) fn base(&self) -> u64 {
-        self.backing.base.as_ptr() as u64
+        self.backing.base().as_ptr() as u64
     }
 }
 
@@ -88,7 +94,8 @@ impl MemFile {
         }
     }
 
-    pub(super) fn resize(&mut self, length: usize) -> Result<(), i64> {
+    // Return whether live page tables need to be refreshed after relocation.
+    pub(super) fn resize(&mut self, length: usize, from_truncate: bool) -> Result<bool, i64> {
         if (length < self.length && self.seals & SEAL_SHRINK != 0)
             || (length > self.length && self.seals & SEAL_GROW != 0)
         {
@@ -100,34 +107,47 @@ impl MemFile {
         let capacity = self
             .backing
             .as_ref()
-            .map_or(0, |backing| backing.layout.size());
+            .map_or(0, |backing| backing.allocation.borrow().layout.size());
         if let Some(current) = &self.backing
             && Rc::strong_count(current) > 1
-            && (length < self.length || size > capacity)
+            && (length < self.length || size > capacity && !from_truncate)
         {
             return Err(-errno::EBUSY);
         }
+        let mut refresh = false;
         if size > capacity {
-            let replacement = Backing::new(size)?;
+            let replacement = Allocation::new(size)?;
             if let Some(current) = &self.backing {
                 // SAFETY: Distinct live allocations cover the retained file bytes.
                 unsafe {
                     ptr::copy_nonoverlapping(
-                        current.base.as_ptr(),
+                        current.base().as_ptr(),
                         replacement.base.as_ptr(),
                         self.length,
                     );
-                };
+                }
+                refresh = Rc::strong_count(current) > 1;
+                current.allocation.replace(replacement);
+            } else {
+                self.backing = Some(Rc::new(Backing {
+                    allocation: RefCell::new(replacement),
+                    writable_maps: Cell::new(0),
+                }));
             }
-            self.backing = Some(replacement);
         } else if let Some(backing) = &self.backing {
             let start = length.min(self.length);
             let end = length.max(self.length);
             // SAFETY: The old and new file sizes fit within the allocation.
-            unsafe { backing.base.as_ptr().add(start).write_bytes(0, end - start) };
+            unsafe {
+                backing
+                    .base()
+                    .as_ptr()
+                    .add(start)
+                    .write_bytes(0, end - start);
+            };
         }
         self.length = length;
-        Ok(())
+        Ok(refresh)
     }
 
     pub(super) fn read_at(&self, offset: usize, output: &mut [u8]) -> usize {
@@ -138,7 +158,7 @@ impl MemFile {
             // SAFETY: Both ranges are valid; the caller may supply an alias.
             unsafe {
                 ptr::copy(
-                    backing.base.as_ptr().add(offset),
+                    backing.base().as_ptr().add(offset),
                     output.as_mut_ptr(),
                     count,
                 );
@@ -174,14 +194,14 @@ impl MemFile {
         };
         let end = offset.checked_add(input.len()).ok_or(-errno::EFBIG)?;
         if end > self.length {
-            self.resize(end)?;
+            self.resize(end, false)?;
         }
         let backing = self.backing.as_ref().ok_or(-errno::EIO)?;
         // SAFETY: The file allocation covers the requested range. copy handles aliases.
         unsafe {
             ptr::copy(
                 input.as_ptr(),
-                backing.base.as_ptr().add(offset),
+                backing.base().as_ptr().add(offset),
                 input.len(),
             );
         };

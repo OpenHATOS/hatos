@@ -162,8 +162,9 @@ on AArch64 and x86-64.
 
 `just smoke-x86-rust-uefi` boots the experimental x86-64 Rust kernel in a
 single-vCPU OVMF VM and runs a static musl fixture as PID 1. The fixture
-checks serial console and null-device I/O, anonymous memory mapping, heap growth, vectored writes, descriptor polling and epoll, CPU random bytes, signal masks, the initial RAM-backed mounts,
-file metadata and permissions, a Unix98 pseudo-terminal round trip, and a
+checks serial console and null-device I/O, anonymous memory mapping, heap growth, vectored reads and writes, descriptor polling and epoll, CPU random bytes, signal masks, the initial RAM-backed mounts,
+file metadata and permissions, repeated edge-triggered epoll wakeups on an
+unread event counter, a Unix98 pseudo-terminal round trip, and a
 pathname Unix datagram exchange. It also covers Unix stream pairs and pathname listeners with peer credentials and file-descriptor passing, anonymous
 pipes, descriptor duplication and redirection, working directories, directory reads, RAM file writes, resizing, positioned reads and writes, rename and unlink, clock queries and
 timer waits, and the no-child wait result. A successful child exec releases its vfork parent and schedules the child cooperatively. Child exec can load a musl interpreter and map shared libraries. Services can spawn and reap their own children. The x86 scheduler supports
@@ -174,15 +175,73 @@ OVMF framebuffer modes during boot and exposes a supported mode as `/dev/fb0`.
 The QEMU PS/2 keyboard and relative mouse are available through evdev. An opt-in
 [x86 desktop memory profile](docs/kernel-build.md#x86-desktop-memory-profile)
 provides larger private process windows for experimental sessions and supports
-VirtIO GPU buffers above 4 GiB.
+VirtIO GPU buffers above 4 GiB. The x86 kernel sizes its memory from the UEFI
+memory map and maps a page of RAM when it is first touched, so a process uses
+only the memory it writes. Files in the boot archive are shared copy-on-write.
 `just run-x86-rust-desktop` opens the stock desktop.
 `just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
 The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
 uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
-payload. The VM test verifies graphical login and a byte-for-byte save in
-COSMIC Text Editor.
+payload, including Compose tables for the en_US.UTF-8 greeter and session.
+The image bundles COSMIC Files, Terminal, Text Editor, and Player, with the
+shared MIME database, COSMIC desktop associations, and Alpine Git for
+Text Editor’s local project tools. The guest includes `notify-send` for
+checking notifications from a COSMIC session. The image uses a HATOS
+adaptation of System76 COSMIC Notifications Epoch 1.0.15 for the
+notification center on the VM.
+The [optional HATOS COSMIC Store probe](docs/kernel-build.md#cosmic-login-and-editor-vm)
+is based on System76 COSMIC Store and uses signed offline Hat Rack catalogs.
+One persistent x86-64 VM image exercised all five apps under HATOS PID 1.
+The run verified a Files-to-Edit save after reboot, Player playback and
+subtitles, and the signed Store install, launch, upgrade, and removal workflow.
+See the [test results and limits](docs/kernel-build.md#cosmic-vm-qualification).
+Native x86 userspace supports alternate signal stacks and can use
+`mkdir -p` through existing system directories. The kernel exposes pending
+control, alarm, and child-exit signals through `signalfd` and `signalfd4`.
+Native x86 userspace can query process session IDs with `getsid` and set the
+`no_new_privs` process flag. The kernel supports set-group-ID execution for
+root-owned, protected programs on the boot RAM filesystem. The COSMIC image
+uses a root-owned session service for screen locking and Alpine PAM for
+unlocking. The standard GTK image passed Super+Escape, password unlock,
+logout, seat release, and a second login. The power-menu lock was verified in
+the native diagnostic guest. Failed graphical startup opens a serial
+recovery shell. See [#351](https://github.com/OpenHATOS/hatos/issues/351).
+Set `HATOS_X86_RUST_DATA=1` when building the COSMIC image and launch with
+`--data-disk` to persist home and Hat Rack data on an ext4 VM disk. Use
+`rack launch <id>` to start an installed Hat Rack Wayland app from that session.
+HATOS UI uses anonymous memory files for Wayland buffers where supported and
+falls back to files in the runtime directory on older kernels. Its Wayland
+client supports the standard XRGB8888 format and can redraw while the
+compositor holds the previous frame. The Player
+payload includes GStreamer subtitle rendering, deinterlacing, and audio effects
+and runs Player
+with Mesa software OpenGL. Its desktop entry runs the setup script through
+`/bin/sh`. The x86 kernel detects the QEMU VirtIO sound
+transport and verifies that QEMU can prepare and release a stereo PCM stream
+during boot. The opt-in sound smoke test sends a test tone and checks QEMU’s
+WAV recording. The COSMIC payload includes a GStreamer sink that sends Player
+audio to `/dev/hatos-pcm` when QEMU audio is enabled. Playback qualification is tracked in [#376](https://github.com/OpenHATOS/hatos/issues/376). Interactive
+shells can seek in x86 RAM files such as their command history. PTY seeks return
+`ESPIPE`. The x86 PTY sends Ctrl+C to the foreground process group when
+terminal signal processing is enabled, including when the foreground command
+is sleeping. The image uses a solid background when the upstream wallpaper is missing.
+The COSMIC VM uses 8 GiB of guest RAM and allows 512 descriptors per
+process to accommodate the panel applets.
+Build with
+`HATOS_COSMIC_EDITOR_PROOF=1` to verify graphical login
+and a byte-for-byte save in COSMIC Text Editor. The x86 kernel supports passing
+Unix listeners, connected streams, and pipe descriptors for COSMIC panel applets. Empty, zero-timeout
+polls let other runnable tasks make progress. The image includes the D-Bus
+activation file for the COSMIC system tray watcher. The x86 kernel supports
+futex requeue operations used by musl condition variables and lets other
+tasks run during repeated clock reads. The ELF startup stack carries the
+process credentials that musl uses to determine secure-execution mode. The x86
+Unix socket send path validates the sender credentials used by GDBus. The COSMIC
+VM mounts procfs so same-user services can open a live process’s root directory.
+The image includes the COSMIC desktop portal for native app file dialogs.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
+The justfile sets `RUSTC_WRAPPER` to `sccache` when it is on `PATH` (install it with `cargo binstall sccache`); an existing `RUSTC_WRAPPER` takes precedence, and `RUSTC_WRAPPER= just ...` turns it off. The wrapper applies to `just` recipes and the scripts they call, not to bare `cargo` commands. CI caches both Cargo workspaces (`.` and `kernel/`) with `Swatinem/rust-cache`. The dev profile uses `debug = "line-tables-only"` (backtraces keep file and line, but debuggers lose variable info), and the userspace workspace also uses `split-debuginfo = "unpacked"`. Release profiles are unchanged. Not done: a faster cross linker for `aarch64-unknown-linux-musl` (needs `lld` or `mold` installed) and a reduced-optimization local release profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
 licences listed in [deny.toml](deny.toml). It excludes the GPLv3 family by
 owner policy. HATOS-owned crates are exempt when marked
@@ -258,7 +317,8 @@ presents a guest-written framebuffer using legacy modesetting. The card
 reports dumb-buffer support and one primary plane with XRGB8888 and ARGB8888 support. Backing buffers
 can include padded rows and be shared through PRIME DMA-BUF descriptors.
 A process can map multiple graphics buffers at once. Anonymous memfd files
-support shared mappings and seals for Wayland clients. Thread-heavy
+support shared mappings, growth through `ftruncate` while mapped, and seals
+for Wayland clients. Thread-heavy
 processes can start child processes while scheduler capacity remains. The
 x86 RAM filesystem supports file sync and directory-relative rename for
 application save paths.
@@ -464,7 +524,9 @@ per app and sends input only to the foreground app. See the
   persistence on native ext4 across a VM stop and reboot.
   The native VirtIO block smoke verified reads, writes, and flushes on a
   disposable image. Native x86 QEMU can also opt into journaled ext4 for
-  its Rack store and user data. Run `just smoke-rack-x86-native` to verify
+  its Rack store and user data. The native kernel checks for aged journal
+  transactions during guest activity and reports file renames to inotify
+  watchers. Run `just smoke-rack-x86-native` to verify
   the CLI lifecycle over two boots. The native desktop smoke opened Notes
   with that disk attached. Rack also cleaned an interrupted staging tree
   on native ext4. RustyWX verified on native ext4 after reboot.
@@ -643,6 +705,10 @@ upstream.
   `hatos-russh` is based on russh 0.65.4 but modified (Apache-2.0)
 - [FFF](https://github.com/dmtrKovalenko/fff) by Dmitriy Kovalenko and contributors:
   `hatos-ff-search` is based on `fff-search` 0.11.1-nightly.f9760ac but modified (MIT)
+- [System76 COSMIC Notifications](https://github.com/pop-os/cosmic-notifications)
+  Epoch 1.0.15 (GPLv3), adapted as HATOS COSMIC Notifications. The
+  [downstream changes](config/cosmic-vm/notifications/HATOS-CHANGES.md)
+  describe the longer startup handshake.
 - [gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`) by Sebastian Thiel and contributors:
   pure Rust Git used by `hff` and `hgit` (MIT OR Apache-2.0), unmodified
 - [ureq](https://github.com/algesten/ureq), [rustls](https://github.com/rustls/rustls), and [rustls-rustcrypto](https://github.com/RustCrypto/rustls-rustcrypto): unmodified pure Rust HTTP and TLS dependencies (MIT OR Apache-2.0; rustls also ISC)

@@ -30,11 +30,12 @@ struct Client {
     activation_epoch: u64,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
+    shm_format: wl_shm::Format,
     wm: Option<xdg_wm_base::XdgWmBase>,
     surface: Option<wl_surface::WlSurface>,
     configured: bool,
     active: bool,
-    frame: FrameState,
+    frames: [FrameState; 2],
     modifiers: crate::display::Modifiers,
     pointer: Point,
     telemetry: hatos_otel::Telemetry,
@@ -251,23 +252,39 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
         }
     }
 }
-impl Dispatch<wl_buffer::WlBuffer, ()> for Client {
+impl Dispatch<wl_buffer::WlBuffer, usize> for Client {
     fn event(
         state: &mut Self,
         _: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
-        (): &(),
+        slot: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            state.frame = FrameState::Available;
+            state.frames[*slot] = FrameState::Available;
         }
     }
 }
 wayland_client::delegate_noop!(Client: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(Client: ignore wl_surface::WlSurface);
-wayland_client::delegate_noop!(Client: ignore wl_shm::WlShm);
+impl Dispatch<wl_shm::WlShm, ()> for Client {
+    fn event(
+        state: &mut Self,
+        _: &wl_shm::WlShm,
+        event: wl_shm::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_shm::Event::Format {
+            format: wayland_client::WEnum::Value(wl_shm::Format::Rgb565),
+        } = event
+        {
+            state.shm_format = wl_shm::Format::Rgb565;
+        }
+    }
+}
 wayland_client::delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
 fn wayland_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("Wayland: {error}"))
@@ -278,8 +295,17 @@ fn run_loop(
     mut queue: wayland_client::EventQueue<Client>,
     mut state: Client,
     memory: &File,
-    buffer: &wl_buffer::WlBuffer,
+    buffers: &[wl_buffer::WlBuffer; 2],
+    buffer_size: usize,
 ) -> io::Result<()> {
+    let mut last_presented = None;
+    let mut converted = Vec::new();
+    let full_damage = [hatos_graphics::Rect {
+        x: 0,
+        y: 0,
+        width: 1024,
+        height: 768,
+    }];
     loop {
         queue.dispatch_pending(&mut state).map_err(wayland_error)?;
         if let Some(guard) = connection.prepare_read() {
@@ -294,15 +320,35 @@ fn run_loop(
         let now = Instant::now();
         let update_start_ns = hatos_otel::monotonic_ns();
         state.shell.poll(now, state.active, state.activation_epoch);
-        if frame_ready(state.configured, state.frame, state.active)
+        if (state.active || last_presented.is_none())
+            && let Some(slot) = state
+                .frames
+                .iter()
+                .position(|&frame| frame_ready(state.configured, frame, state.active))
             && let Some(surface) = &state.surface
         {
             let damage = state.shell.frame();
             let render_end_ns = hatos_otel::monotonic_ns();
-            if write_damage(memory, surface, state.shell.pixels(), &damage)? {
-                surface.attach(Some(buffer), 0, 0);
+            // A different slot may contain an older frame. Initialize it
+            // from the complete canvas before attaching it.
+            let transfer = if !damage.is_empty() && last_presented != Some(slot) {
+                &full_damage[..]
+            } else {
+                &damage[..]
+            };
+            if write_damage(
+                memory,
+                surface,
+                state.shell.pixels(),
+                transfer,
+                state.shm_format == wl_shm::Format::Rgb565,
+                slot * buffer_size,
+                &mut converted,
+            )? {
+                surface.attach(Some(&buffers[slot]), 0, 0);
                 surface.commit();
-                state.frame = FrameState::InFlight;
+                state.frames[slot] = FrameState::InFlight;
+                last_presented = Some(slot);
                 let commit_ns = hatos_otel::monotonic_ns();
                 let answered = state
                     .latency
@@ -329,6 +375,9 @@ fn write_damage(
     surface: &wl_surface::WlSurface,
     pixels: &[u16],
     damage: &[hatos_graphics::Rect],
+    rgb565: bool,
+    buffer_offset: usize,
+    converted: &mut Vec<u32>,
 ) -> io::Result<bool> {
     let bytes: &[u8] = bytemuck::cast_slice(pixels);
     let mut damaged = false;
@@ -339,7 +388,20 @@ fn write_damage(
         let height = u32::try_from(rect.height).unwrap_or(u32::MAX);
         if let Some((rect, span)) = damage_span(x, y, width, height) {
             let start = span.start;
-            memory.write_all_at(&bytes[span], start as u64)?;
+            if rgb565 {
+                memory.write_all_at(&bytes[span], (buffer_offset + start) as u64)?;
+            } else {
+                converted.clear();
+                converted.extend(
+                    pixels[span.start / 2..span.end / 2]
+                        .iter()
+                        .map(|&pixel| rgb565_to_xrgb8888(pixel)),
+                );
+                memory.write_all_at(
+                    bytemuck::cast_slice(converted),
+                    (buffer_offset + start * 2) as u64,
+                )?;
+            }
             surface.damage_buffer(
                 x,
                 y,
@@ -364,6 +426,38 @@ pub fn run(shell: Shell, app_id: &str) -> io::Result<()> {
     run_connected(shell, app_id, &runtime, UnixStream::connect(socket)?)
 }
 
+/// Expands one RGB565 pixel to XRGB8888, replicating the high bits so that
+/// full-scale channels stay full scale.
+fn rgb565_to_xrgb8888(pixel: u16) -> u32 {
+    let red = u32::from(pixel >> 11);
+    let green = u32::from(pixel >> 5 & 63);
+    let blue = u32::from(pixel & 31);
+    ((red << 3 | red >> 2) << 16) | ((green << 2 | green >> 4) << 8) | (blue << 3 | blue >> 2)
+}
+
+fn shared_buffer(runtime: &std::path::Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    match nix::sys::memfd::memfd_create(c"hatos-ui", nix::sys::memfd::MFdFlags::MFD_CLOEXEC) {
+        Ok(fd) => return Ok(File::from(fd)),
+        Err(nix::errno::Errno::ENOSYS) => {}
+        Err(error) => return Err(error.into()),
+    }
+    unlinked_buffer(runtime)
+}
+
+/// Creates the buffer as a file in the runtime directory and unlinks it, for
+/// kernels without `memfd_create`.
+fn unlinked_buffer(runtime: &std::path::Path) -> io::Result<File> {
+    let path = runtime.join(format!("buffer-{}", std::process::id()));
+    let memory = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    std::fs::remove_file(path)?;
+    Ok(memory)
+}
+
 fn run_connected(
     shell: Shell,
     app_id: &str,
@@ -380,11 +474,12 @@ fn run_connected(
         activation_epoch: 0,
         compositor: None,
         shm: None,
+        shm_format: wl_shm::Format::Xrgb8888,
         wm: None,
         surface: None,
         configured: false,
         active: false,
-        frame: FrameState::Initial,
+        frames: [FrameState::Initial; 2],
         modifiers: crate::display::Modifiers::default(),
         pointer: Point::default(),
         telemetry: hatos_otel::Telemetry::init_from_proc_for_app("hatos-ui", app_id),
@@ -392,6 +487,8 @@ fn run_connected(
         app: Box::leak(app_id.to_owned().into_boxed_str()),
         activating: false,
     };
+    queue.roundtrip(&mut state).map_err(wayland_error)?;
+    // The first roundtrip binds wl_shm. The second receives its formats.
     queue.roundtrip(&mut state).map_err(wayland_error)?;
     let compositor = state
         .compositor
@@ -411,24 +508,60 @@ fn run_connected(
     top.set_title(format!("HATOS {app_id}"));
     top.set_app_id(format!("org.hatos.{app_id}"));
     surface.commit();
-    let path = runtime.join(format!("buffer-{}", std::process::id()));
-    let memory = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    std::fs::remove_file(path)?;
-    memory.set_len(1024 * 768 * 2)?;
-    let pool = shm.create_pool(memory.as_fd(), 1024 * 768 * 2, &q, ());
-    let buffer = pool.create_buffer(0, 1024, 768, 2048, wl_shm::Format::Rgb565, &q, ());
+    let memory = shared_buffer(runtime)?;
+    let (stride, format) = if state.shm_format == wl_shm::Format::Rgb565 {
+        (2048, wl_shm::Format::Rgb565)
+    } else {
+        (4096, wl_shm::Format::Xrgb8888)
+    };
+    let size = stride * 768;
+    let pool_size = size * 2;
+    memory.set_len(u64::try_from(pool_size).expect("positive pool size"))?;
+    let pool = shm.create_pool(memory.as_fd(), pool_size, &q, ());
+    let buffers = [
+        pool.create_buffer(0, 1024, 768, stride, format, &q, 0_usize),
+        pool.create_buffer(size, 1024, 768, stride, format, &q, 1_usize),
+    ];
     pool.destroy();
     state.surface = Some(surface);
-    run_loop(&connection, queue, state, &memory, &buffer)
+    run_loop(
+        &connection,
+        queue,
+        state,
+        &memory,
+        &buffers,
+        usize::try_from(size).expect("positive buffer size"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb565_expands_to_full_scale_xrgb8888() {
+        assert_eq!(rgb565_to_xrgb8888(0), 0);
+        assert_eq!(rgb565_to_xrgb8888(0xffff), 0x00ff_ffff);
+        assert_eq!(rgb565_to_xrgb8888(0xf800), 0x00ff_0000);
+        assert_eq!(rgb565_to_xrgb8888(0x07e0), 0x0000_ff00);
+        assert_eq!(rgb565_to_xrgb8888(0x001f), 0x0000_00ff);
+        assert_eq!(rgb565_to_xrgb8888(0x8410), 0x0084_8284);
+    }
+
+    #[test]
+    fn unlinked_buffer_is_writable_and_leaves_no_file() {
+        use std::os::unix::fs::FileExt;
+
+        let runtime = std::env::temp_dir().join(format!("hatos-ui-buffer-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        let memory = unlinked_buffer(&runtime).unwrap();
+        memory.write_all_at(b"pixels", 0).unwrap();
+        let mut read = [0; 6];
+        memory.read_exact_at(&mut read, 0).unwrap();
+        assert_eq!(&read, b"pixels");
+        assert_eq!(std::fs::read_dir(&runtime).unwrap().count(), 0);
+        std::fs::remove_dir(&runtime).unwrap();
+    }
 
     #[test]
     fn launcher_presents_and_accepts_input_over_wayland() {

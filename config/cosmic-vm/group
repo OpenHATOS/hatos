@@ -7,3 +7,4 @@ messagebus:x:103:messagebus
 seat:x:104:cosmic,cosmic-greeter
 cosmic-greeter:x:1000:
 cosmic:x:1001:
+shadow:x:42:

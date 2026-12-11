@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from hatos_launch import qmp_request
+from hatos_launch import finalize_qemu_wav, qmp_request
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/x86-rust-desktop"
@@ -31,12 +31,13 @@ def firmware_images():
     raise FileNotFoundError(f"no matching OVMF code and variables images in {OVMF}")
 
 
-def boot(directory, scratch, graphical, *, kernel=None, cosmic=False, data_disk=None, desktop_memory=False):
+def boot(directory, scratch, graphical, *, kernel=None, cosmic=False,
+         data_disk=None, desktop_memory=False, audio=None):
     if kernel is None:
         kernel = BUILD / "boot.efi"
-    machine = "q35,accel=kvm,max-ram-below-4g=3328M" if cosmic else "q35,accel=tcg"
+    machine = "q35,accel=kvm,max-ram-below-4g=3328M" if cosmic else "q35,accel=tcg,max-ram-below-4g=3328M" if desktop_memory else "q35,accel=tcg"
     cpu = "host" if cosmic else "max"
-    memory = "20480" if cosmic or desktop_memory else "1536"
+    memory = "8192" if cosmic else "4096" if desktop_memory else "1536"
     video = ["-vga", "none", "-device", "virtio-vga"] if cosmic else ["-vga", "std"]
     name = "HATOS COSMIC VM" if cosmic else "HATOS Desktop"
     esp = scratch / "esp.raw"
@@ -55,6 +56,14 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False, data_disk=
             "-drive", f"if=none,id=data,format=raw,cache=writeback,file={qemu_path(data_disk)}",
             "-device", "virtio-blk-pci,drive=data,disable-legacy=on",
         ))
+    audio_args = []
+    if audio == "wav":
+        recording = qemu_path(directory / "virtio-sound.wav")
+        audio_args.extend(("-audiodev", f"wav,id=cosmic-audio,path={recording},out.frequency=48000"))
+    elif audio == "pipewire":
+        audio_args.extend(("-audiodev", "pipewire,id=cosmic-audio"))
+    if audio_args:
+        audio_args.extend(("-device", "virtio-sound-pci,audiodev=cosmic-audio,streams=1"))
     # Fixed QEMU executable, no shell, and comma-escaped filenames.
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
     return subprocess.Popen([
@@ -67,7 +76,7 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False, data_disk=
         "-drive", f"if=pflash,format=raw,file={qemu_path(variables)}",
         "-drive", f"if=none,id=efi,format=raw,file={qemu_path(esp)}",
         "-device", "ide-hd,drive=efi,bootindex=0",
-        *storage,
+        *storage, *audio_args,
     ], cwd=ROOT)
 
 
@@ -158,15 +167,18 @@ def main():
     parser.add_argument("--cosmic", action="store_true")
     parser.add_argument("--data-disk", type=Path, help="Ext4 data image for the native guest")
     parser.add_argument("--desktop-memory", action="store_true", help="Use the 20 GiB persistent desktop profile")
+    parser.add_argument("--audio", choices=("wav", "pipewire"))
     args = parser.parse_args()
+    if args.audio and not args.cosmic:
+        parser.error("--audio requires --cosmic")
     if args.cosmic and args.smoke:
         parser.error("the COSMIC file test runs in an interactive guest")
     build = ROOT / "build/x86-cosmic" if args.cosmic else BUILD
     data_disk = args.data_disk.resolve() if args.data_disk else None
-    if data_disk is not None and (args.cosmic or not data_disk.is_file()):
-        parser.error("--data-disk requires a regular ext4 image and the stock desktop")
-    if args.desktop_memory and data_disk is None:
-        parser.error("--desktop-memory requires --data-disk")
+    if data_disk is not None and not data_disk.is_file():
+        parser.error("--data-disk requires a regular ext4 image")
+    if args.desktop_memory and (args.cosmic or data_disk is None):
+        parser.error("--desktop-memory requires a stock desktop with --data-disk")
     image = "boot-data.efi" if data_disk else "boot.efi"
     if args.desktop_memory:
         image = "boot-data-desktop-memory.efi"
@@ -176,14 +188,17 @@ def main():
         if args.desktop_memory:
             parser.error("run just run-x86-rust-persistent-large with the ext4 image")
         if data_disk:
-            parser.error("build the data-enabled guest with HATOS_X86_RUST_DATA=1 just build-x86-rust-desktop")
+            parser.error(f"build the data-enabled guest with HATOS_X86_RUST_DATA=1 just {recipe}")
         parser.error(f"run just {recipe} first")
     directory = Path(tempfile.mkdtemp(prefix="guest-", dir=build))
     print(f"VM artifacts: {directory}", flush=True)
     with tempfile.TemporaryDirectory(prefix="hatos-x86-desktop-") as temporary:
         scratch = Path(temporary)
-        vm = boot(directory, scratch, graphical=not args.smoke, kernel=kernel, cosmic=args.cosmic,
-                  data_disk=data_disk, desktop_memory=args.desktop_memory)
+        vm = boot(
+            directory, scratch, graphical=not args.smoke, kernel=kernel,
+            cosmic=args.cosmic, data_disk=data_disk, desktop_memory=args.desktop_memory,
+            audio=args.audio,
+        )
         try:
             if args.smoke:
                 verify_desktop(vm, directory, scratch / "qmp")
@@ -198,6 +213,10 @@ def main():
                 except subprocess.TimeoutExpired:
                     vm.kill()
                     vm.wait()
+            if args.audio == "wav":
+                recording = directory / "virtio-sound.wav"
+                if recording.is_file():
+                    finalize_qemu_wav(recording)
 
 
 if __name__ == "__main__":

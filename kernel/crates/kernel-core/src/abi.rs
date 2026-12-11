@@ -51,6 +51,7 @@ pub mod errno {
     pub const ENOBUFS: i64 = 105;
     pub const EISCONN: i64 = 106;
     pub const ENOTCONN: i64 = 107;
+    pub const ETOOMANYREFS: i64 = 109;
     pub const ETIMEDOUT: i64 = 110;
     pub const ECONNREFUSED: i64 = 111;
     pub const EINPROGRESS: i64 = 115;
@@ -387,6 +388,7 @@ pub mod sock {
     pub const SO_RCVTIMEO: u64 = 20;
     pub const SO_SNDTIMEO: u64 = 21;
     pub const SCM_RIGHTS: i32 = 1;
+    pub const SCM_CREDENTIALS: i32 = 2;
     pub const MSG_CTRUNC: i32 = 0x8;
     pub const MSG_DONTWAIT: u64 = 0x40;
     pub const MSG_WAITFORONE: u64 = 0x1_0000;

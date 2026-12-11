@@ -270,7 +270,7 @@ pub(super) fn display_buffer(buffer: &super::drm::Buffer) -> Option<()> {
     // inside the ioctl, and the previous DMA command has completed.
     unsafe {
         let session = (&mut *addr_of_mut!(SESSION)).as_mut()?;
-        if session.stalled {
+        if session.stalled || buffer.pitch() != WIDTH * 4 {
             return None;
         }
         core::ptr::copy_nonoverlapping(

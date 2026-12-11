@@ -31,6 +31,10 @@ smoltcp = { version = "0.13.1", default-features = false, features = [
     "auto-icmp-echo-reply",
 ] }
 
+# Keep dev builds light: line tables give backtraces without full DWARF.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 panic = "abort"
 lto = true

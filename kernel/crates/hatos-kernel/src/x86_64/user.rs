@@ -7,16 +7,19 @@ use alloc::{
 };
 use core::{
     arch::{asm, naked_asm},
+    mem::MaybeUninit,
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
-use kernel_core::abi::clock_id;
+use kernel_core::abi::{auxv, clock_id};
 use kernel_core::{
-    abi::{CMsgHdr, IoVec, MsgHdr, StatFs, errno, sock},
+    abi::{CMsgHdr, IoVec, MsgHdr, StatFs, UCred, errno, sock},
     elf::ElfImage,
 };
 
+/// Start of the user window and end of the identity map, so also the highest
+/// physical address the kernel can use: 256 GiB for the desktop profiles.
 pub(super) const USER_BASE: usize = if cfg!(feature = "x86-desktop-memory") {
-    8 * FOUR_GIB
+    64 * FOUR_GIB
 } else {
     FOUR_GIB
 };
@@ -68,13 +71,58 @@ static mut NEXT_MAPPING: usize = 0;
 static mut PROGRAM_BREAK: usize = BRK_BASE;
 static mut CLEAR_CHILD_TID: u64 = 0;
 
+/// Allocates PID 1's image from the heap.
 #[cfg(feature = "x86-desktop-memory")]
-pub(super) unsafe fn install_initial_backing(address: *mut u8) {
-    // SAFETY: Firmware reserved a disjoint writable range of USER_SIZE bytes.
+pub(super) fn allocate_initial_backing() {
+    let layout = core::alloc::Layout::from_size_align(USER_SIZE, PAGE_SIZE)
+        .unwrap_or_else(|_| fail("invalid user image layout"));
+    // SAFETY: The layout is not empty. ELF loading initializes the image pages
+    // and stack before installing user mappings.
     unsafe {
-        address.write_bytes(0, USER_SIZE);
+        let address = alloc::alloc::alloc(layout);
+        if address.is_null() {
+            fail("could not reserve initial userspace");
+        }
         INITIAL_BACKING = address;
     }
+}
+
+/// The user page-table entry for a backing page: empty until the page has a
+/// frame, so the first access faults and `page_fault_handler` fills it in.
+fn user_entry(walker: &mut super::lazy::Walker, pointer: *const u8, flags: u64) -> u64 {
+    if flags == 0 {
+        return 0;
+    }
+    // A shared file page stays read-only until a write fault copies it.
+    walker.lookup(pointer).map_or(0, |(physical, shared)| {
+        physical | if shared { flags & !WRITE } else { flags }
+    })
+}
+
+/// Makes `length` bytes of kernel memory read as zero, releasing whole
+/// demand-paged pages. Pages of the active user image that lose their frame
+/// leave the user page tables too.
+///
+/// # Safety
+/// The range must be writable memory that no reference covers.
+unsafe fn zero_backing(pointer: *mut u8, length: usize) {
+    let backing = active_backing() as usize;
+    // SAFETY: Per the function contract. The user tables and backing belong to
+    // the active task on this CPU.
+    unsafe {
+        super::lazy::zero(pointer, length, |page| {
+            if !USER_PAGES.is_null() && (backing..backing + USER_SIZE).contains(&page) {
+                let offset = page - backing;
+                USER_PAGES.add(offset / PAGE_SIZE).write(0);
+                asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
+            }
+        });
+    }
+}
+
+/// Installs the active image's pages in the user window.
+pub(super) fn refresh() {
+    refresh_user_pages();
 }
 
 pub(super) fn load(elf: &[u8]) -> Entry {
@@ -109,9 +157,6 @@ fn validate_image(elf: &[u8], base: usize, end: usize) -> Result<ElfImage, i64> 
 
 fn install_image(elf: &[u8], image: &ElfImage, interpreter: Option<(&[u8], &ElfImage)>) {
     let backing = active_backing();
-    if backing as usize + USER_SIZE > USER_BASE {
-        fail("user backing image outside the identity map");
-    }
     let rights = addr_of_mut!(RIGHTS).cast::<u64>();
     // SAFETY: The dispatcher exclusively owns the active page rights table.
     unsafe {
@@ -125,9 +170,7 @@ fn install_image(elf: &[u8], image: &ElfImage, interpreter: Option<(&[u8], &ElfI
     // SAFETY: Image ranges are below the stack. Only this CPU modifies the
     // active rights table and allocation cursor.
     unsafe {
-        backing
-            .add(USER_SIZE - STACK_SIZE)
-            .write_bytes(0, STACK_SIZE);
+        zero_backing(backing.add(USER_SIZE - STACK_SIZE), STACK_SIZE);
         for index in (USER_SIZE - STACK_SIZE) / PAGE_SIZE..PAGE_COUNT {
             rights.add(index).write(PRESENT | USER_ACCESS | WRITE | NX);
         }
@@ -156,7 +199,7 @@ fn populate_segments(elf: &[u8], image: &ElfImage, backing: *mut u8, rights: *mu
                 let page = rights.add(index);
                 let previous = page.read();
                 if previous == 0 {
-                    backing.add(index * PAGE_SIZE).write_bytes(0, PAGE_SIZE);
+                    zero_backing(backing.add(index * PAGE_SIZE), PAGE_SIZE);
                 }
                 let mut flags = PRESENT | USER_ACCESS;
                 if segment.write || previous & WRITE != 0 {
@@ -196,12 +239,13 @@ fn initial_stack(
         (USER_BASE + cursor) as u64
     };
     let filename = push(path);
-    let mut words = Vec::with_capacity(3 + argv.len() + env.len() + 16);
+    let mut words = Vec::with_capacity(3 + argv.len() + env.len() + 26);
     words.push(argv.len() as u64);
     words.extend(argv.iter().map(|arg| push(arg)));
     words.push(0);
     words.extend(env.iter().map(|arg| push(arg)));
     words.push(0);
+    let credentials = current_credentials();
     words.extend([
         3,
         image.phdr_vaddr,
@@ -215,8 +259,16 @@ fn initial_stack(
         interpreter.map_or(0, |loader| loader.load_bias),
         9,
         image.entry,
-        23,
-        0,
+        auxv::AT_UID,
+        u64::from(credentials.uid),
+        auxv::AT_EUID,
+        u64::from(credentials.euid),
+        auxv::AT_GID,
+        u64::from(credentials.gid),
+        auxv::AT_EGID,
+        u64::from(credentials.egid),
+        auxv::AT_SECURE,
+        u64::from(credentials.uid != credentials.euid || credentials.gid != credentials.egid),
         31,
         filename,
     ]);
@@ -244,16 +296,19 @@ fn refresh_user_pages() {
     // SAFETY: This runs after paging initialization. The only active userspace
     // mappings correspond to these backing pages and per-page permissions.
     unsafe {
+        let mut walker = super::lazy::Walker::new();
         for page in 0..PAGE_COUNT {
             let flags = rights.add(page).read();
-            let entry = if flags == 0 {
-                0
-            } else {
-                backing.add(page * PAGE_SIZE) as u64 | flags
-            };
+            let entry = user_entry(&mut walker, backing.add(page * PAGE_SIZE), flags);
             USER_PAGES.add(page).write(entry);
         }
-        // Reloading CR3 invalidates all non-global entries for the replaced image.
+    }
+    flush_user_translations();
+}
+
+fn flush_user_translations() {
+    // SAFETY: Reload the current CR3 on the sole CPU after changing user mappings.
+    unsafe {
         asm!("mov {root}, cr3", "mov cr3, {root}",
             root = out(reg) _, options(nostack, preserves_flags));
     }
@@ -277,12 +332,15 @@ pub(super) unsafe fn map(root: *mut u64) {
                 .add(index)
                 .write(pages.add(index * 512) as u64 | 7);
         }
+        let mut walker = super::lazy::Walker::new();
         for page in 0..PAGE_COUNT {
             let flags = rights.add(page).read();
             if flags != 0 {
-                pages
-                    .add(page)
-                    .write(backing.add(page * PAGE_SIZE) as u64 | flags);
+                pages.add(page).write(user_entry(
+                    &mut walker,
+                    backing.add(page * PAGE_SIZE),
+                    flags,
+                ));
             }
         }
     }
@@ -319,7 +377,12 @@ fn gate(handler: unsafe extern "C" fn()) -> [u64; 2] {
     ]
 }
 
-pub(super) fn enter(program: Entry) -> ! {
+/// Loads the kernel's GDT, TSS and IDT, and reloads the segment registers so
+/// exception handlers can return.
+///
+/// # Safety
+/// The kernel's page tables must be active and interrupts masked.
+pub(super) unsafe fn install_descriptors() {
     let gdt = addr_of_mut!(GDT).cast::<u64>();
     let tss = addr_of_mut!(TSS).cast::<u8>();
     let idt = addr_of_mut!(IDT).cast::<[u64; 2]>();
@@ -333,13 +396,8 @@ pub(super) fn enter(program: Entry) -> ! {
     };
     let base = tss as u64;
     let tss_low = 0x67 | ((base & 0x00ff_ffff) << 16) | (0x89 << 40) | ((base & 0xff00_0000) << 32);
-    serial("HATOS x86 kernel: entering ring-3 ELF at ");
-    serial_hex(program.instruction);
-    serial("\r\n");
-
     // SAFETY: All descriptor objects and the ring-0 stack live in the mapped
-    // EFI image. Interrupts remain disabled. Only the known test ELF is mapped
-    // at user privilege. The single CPU uses a dedicated syscall stack.
+    // EFI image. The far return reloads CS with the kernel code selector.
     unsafe {
         gdt.add(1).write(0x00af_9a00_0000_ffff);
         gdt.add(2).write(0x00cf_9200_0000_ffff);
@@ -354,9 +412,39 @@ pub(super) fn enter(program: Entry) -> ! {
         idt.add(6).write(gate(no_code_fault));
         idt.add(13).write(gate(protection_fault));
         idt.add(14).write(gate(page_fault));
-        asm!("lgdt [{}]", "lidt [{}]", in(reg) &raw const gdtr, in(reg) &raw const idtr, options(readonly, nostack));
+        asm!(
+            "lgdt [{gdtr}]",
+            "lidt [{idtr}]",
+            "push 8",
+            "lea {scratch}, [rip + 2f]",
+            "push {scratch}",
+            "retfq",
+            "2:",
+            "mov {scratch:e}, 0x10",
+            "mov ss, {scratch:e}",
+            "mov ds, {scratch:e}",
+            "mov es, {scratch:e}",
+            gdtr = in(reg) &raw const gdtr,
+            idtr = in(reg) &raw const idtr,
+            scratch = out(reg) _,
+        );
         asm!("ltr ax", in("ax") 0x28_u16, options(nostack));
-        write_msr(0xc000_0081, (0x10 << 48) | (8 << 32));
+    }
+}
+
+pub(super) fn enter(program: Entry) -> ! {
+    serial("HATOS x86 kernel: entering ring-3 ELF at ");
+    serial_hex(program.instruction);
+    serial("\r\n");
+
+    // SAFETY: `install_descriptors` ran. Interrupts remain disabled. Only the
+    // known test ELF is mapped at user privilege. The single CPU uses a
+    // dedicated syscall stack.
+    unsafe {
+        // SYSRET takes CS and SS from bits 48 to 63 plus 16 and 8. AMD CPUs load
+        // that SS selector as written, so it carries RPL 3 here: an exception
+        // from ring 3 then saves a selector IRETQ accepts.
+        write_msr(0xc000_0081, (0x13 << 48) | (8 << 32));
         write_msr(0xc000_0082, syscall_entry as *const () as u64);
         write_msr(0xc000_0084, 0x700);
         asm!(
@@ -410,11 +498,14 @@ struct Identity {
     group: i32,
     session: i32,
     parent_death_signal: u8,
+    no_new_privileges: bool,
     pending_control: u64,
+    control_senders: [(i32, u32); CONTROL_SIGNALS.len()],
     nofile: [u64; 2],
 }
 
 const CONTROL_SIGNALS: [u8; 5] = [1, 2, 6, 15, 34];
+const SIGINT: u8 = 2;
 const SIGKILL: u8 = 9;
 
 fn control_mask(signal: u8) -> u64 {
@@ -427,11 +518,61 @@ const CHILD_MASK: u64 = 1 << (SIGCHLD - 1);
 const ALARM_MASK: u64 = 1 << (SIGALRM - 1);
 const SECONDS_NS: i128 = 1_000_000_000;
 
+const SA_ONSTACK: u64 = 0x0800_0000;
+const SS_ONSTACK: u32 = 1;
+const SS_DISABLE: u32 = 2;
+const SS_AUTODISARM: u32 = 0x8000_0000;
+const MIN_SIGNAL_STACK: u64 = 2048;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SignalStack {
+    base: u64,
+    flags: u32,
+    padding: u32,
+    size: u64,
+}
+
+impl SignalStack {
+    const DISABLED: Self = Self {
+        base: 0,
+        flags: SS_DISABLE,
+        padding: 0,
+        size: 0,
+    };
+
+    fn contains(self, stack: u64) -> bool {
+        stack > self.base && stack - self.base <= self.size
+    }
+
+    fn status(mut self, stack: u64) -> Self {
+        if self.flags & SS_AUTODISARM == 0 && self.contains(stack) {
+            self.flags |= SS_ONSTACK;
+        }
+        self
+    }
+
+    fn frame_address(self, current: u64, flags: u64) -> Option<u64> {
+        let on_alternate = self.contains(current);
+        let switch = flags & SA_ONSTACK != 0 && self.size != 0 && !on_alternate;
+        let top = if switch {
+            self.base.checked_add(self.size)?
+        } else {
+            current.checked_sub(128)?
+        };
+        // Return address, 304-byte ucontext and 128-byte siginfo.
+        // Align for a userspace call and preserve the current stack's red zone.
+        let stack = (top.checked_sub(440)? & !15).checked_sub(8)?;
+        (!(switch || on_alternate) || self.contains(stack)).then_some(stack)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SignalReturn {
     frame: SyscallFrame,
     floating_point: FloatingPointState,
     mask: u64,
+    signal_stack: SignalStack,
     result: i64,
     stack: u64,
 }
@@ -444,6 +585,7 @@ struct UserSignals {
     child_exit: Option<ChildNotification>,
     deadline: Option<i128>,
     saved: Option<SignalReturn>,
+    stack: SignalStack,
 }
 
 #[derive(Clone, Copy)]
@@ -460,6 +602,7 @@ static mut SIGNALS: UserSignals = UserSignals {
     child_exit: None,
     deadline: None,
     saved: None,
+    stack: SignalStack::DISABLED,
 };
 
 #[derive(Clone, Copy)]
@@ -474,7 +617,7 @@ struct Context {
     sigpipe: [u64; 4],
     signals: UserSignals,
     saved_sigbus: [u64; 4],
-    poll_deadline: Option<i128>,
+    wait_deadline: Option<i128>,
     readiness_restart: bool,
     futex: Option<FutexWait>,
 }
@@ -482,7 +625,7 @@ struct Context {
 type SharedMappings = BTreeMap<usize, super::gop::Mapping>;
 
 struct Image {
-    memory: Option<Vec<u8>>,
+    memory: Option<Vec<MaybeUninit<u8>>>,
     rights: Vec<u64>,
     mapping_floor: usize,
     next_mapping: usize,
@@ -504,10 +647,12 @@ static mut ACTIVE: Identity = Identity {
     group: 1,
     session: 1,
     parent_death_signal: 0,
+    no_new_privileges: false,
     pending_control: 0,
+    control_senders: [(0, 0); CONTROL_SIGNALS.len()],
     nofile: [super::fs::FD_LIMIT; 2],
 };
-static mut ACTIVE_MEMORY: Option<Vec<u8>> = None;
+static mut ACTIVE_MEMORY: Option<Vec<MaybeUninit<u8>>> = None;
 static mut SHARED_MAPPINGS: SharedMappings = BTreeMap::new();
 static mut VFORK_PARENT: Option<Context> = None;
 static mut RUNNABLE: VecDeque<Task> = VecDeque::new();
@@ -515,7 +660,7 @@ static mut NEXT_PID: i32 = 2;
 static mut SIGNAL_MASK: u64 = 0;
 static mut SIGPIPE_ACTION: [u64; 4] = [0; 4];
 static mut SIGBUS_ACTION: [u64; 4] = [0; 4];
-static mut POLL_DEADLINE: Option<i128> = None;
+static mut WAIT_DEADLINE: Option<i128> = None;
 static mut READINESS_RESTART: bool = false;
 
 #[derive(Clone, Copy)]
@@ -541,7 +686,9 @@ const PROCESS_SLOTS: usize = if cfg!(feature = "x86-desktop-memory") {
 } else {
     32
 };
-const RUNNABLE_LIMIT: usize = if cfg!(feature = "x86-desktop-memory") {
+const RUNNABLE_LIMIT: usize = if cfg!(feature = "x86-cosmic-memory") {
+    512
+} else if cfg!(feature = "x86-desktop-memory") {
     256
 } else {
     64
@@ -563,7 +710,7 @@ fn active_backing() -> *mut u8 {
                 }
             },
             |memory| {
-                let p = memory.as_mut_ptr();
+                let p = memory.as_mut_ptr().cast::<u8>();
                 p.add(p.align_offset(PAGE_SIZE))
             },
         )
@@ -575,7 +722,8 @@ fn new_image() -> Result<Image, i64> {
     memory
         .try_reserve_exact(USER_SIZE + PAGE_SIZE)
         .map_err(|_| -errno::ENOMEM)?;
-    memory.resize(USER_SIZE + PAGE_SIZE, 0);
+    // ELF loading, mmap and brk initialize pages before exposing them.
+    memory.resize(USER_SIZE + PAGE_SIZE, MaybeUninit::uninit());
     let mut rights = Vec::new();
     rights
         .try_reserve_exact(PAGE_COUNT)
@@ -614,9 +762,17 @@ fn exchange_image(image: &mut Image) {
     refresh_user_pages();
 }
 
+pub(super) fn refresh_shared_pages() {
+    // SAFETY: ftruncate runs exclusively on the CPU that owns these mappings.
+    let mappings = unsafe { &*addr_of_mut!(SHARED_MAPPINGS) };
+    update_shared_pages(mappings, true);
+    flush_user_translations();
+}
+
 fn update_shared_pages(mappings: &SharedMappings, install: bool) {
     for (&offset, mapping) in mappings {
-        super::gop::set_mapping(offset, mapping.length, install.then_some(mapping));
+        // SAFETY: The caller reloads CR3 before the task resumes or accesses a user mapping.
+        unsafe { super::gop::write_mapping(offset, mapping.length, install.then_some(mapping)) };
     }
 }
 
@@ -635,12 +791,14 @@ fn reset_exec_address_space() {
             }
         }
         SIGNALS.saved = None;
+        SIGNALS.stack = SignalStack::DISABLED;
         if SIGBUS_ACTION[0] > 1 {
             SIGBUS_ACTION = [0; 4];
         }
         &mut *addr_of_mut!(SHARED_MAPPINGS)
     };
     update_shared_pages(shared, false);
+    flush_user_translations();
     shared.clear();
 }
 
@@ -660,7 +818,7 @@ fn save_context(frame: &SyscallFrame, result: i64) -> Context {
             sigpipe: SIGPIPE_ACTION,
             signals: SIGNALS,
             saved_sigbus: SIGBUS_ACTION,
-            poll_deadline: POLL_DEADLINE,
+            wait_deadline: WAIT_DEADLINE,
             readiness_restart: READINESS_RESTART,
             futex: FUTEX_WAIT,
         }
@@ -677,7 +835,7 @@ fn restore_context(frame: &mut SyscallFrame, context: &Context) -> i64 {
         SIGNAL_MASK = context.signal_mask;
         SIGPIPE_ACTION = context.sigpipe;
         SIGNALS = context.signals;
-        POLL_DEADLINE = context.poll_deadline;
+        WAIT_DEADLINE = context.wait_deadline;
         READINESS_RESTART = context.readiness_restart;
         FUTEX_WAIT = context.futex;
         write_msr(0xc000_0100, context.fs_base);
@@ -741,11 +899,19 @@ pub(super) fn current_pid() -> i32 {
     unsafe { ACTIVE.tgid }
 }
 
-fn getpgid(pid: i32) -> i64 {
+fn process_group_or_session(number: u64, argument: u64) -> i64 {
+    let pid = if number == 111 { 0 } else { pid_arg(argument) };
+    let value = |identity: Identity| {
+        i64::from(if number == 124 {
+            identity.session
+        } else {
+            identity.group
+        })
+    };
     // SAFETY: The process records belong to the synchronous dispatcher.
     unsafe {
         if pid == 0 || pid == ACTIVE.pid {
-            return i64::from(ACTIVE.group);
+            return value(ACTIVE);
         }
         if pid == 1 {
             return 1;
@@ -754,13 +920,18 @@ fn getpgid(pid: i32) -> i64 {
             .iter()
             .map(|task| task.context.id)
             .chain(
+                (*addr_of_mut!(VFORK_PARENT))
+                    .iter()
+                    .map(|context| context.id),
+            )
+            .chain(
                 (*addr_of_mut!(EXITED_CHILDREN))
                     .iter()
                     .flatten()
                     .map(|child| child.id),
             )
             .find(|id| id.pid == pid)
-            .map_or(-errno::ESRCH, |id| i64::from(id.group))
+            .map_or(-errno::ESRCH, value)
     }
 }
 
@@ -804,11 +975,24 @@ fn setpgid(pid: i32, group: i32) -> i64 {
 // VT 1 is the only graphical console on the x86 guest.
 static mut CONSOLE_SESSION: Option<i32> = None;
 
+pub(super) fn current_terminal_session() -> (i32, bool) {
+    // SAFETY: Only the dispatcher updates the active identity and console owner.
+    unsafe { (ACTIVE.session, CONSOLE_SESSION == Some(ACTIVE.session)) }
+}
+
 fn claim_console(fd: u64, force: u64) -> Result<i64, i64> {
-    super::fs::require_virtual_console(fd)?;
     // SAFETY: The synchronous dispatcher exclusively owns the console session.
     unsafe {
         let caller = ACTIVE;
+        let can_claim = caller.tgid == caller.session && CONSOLE_SESSION != Some(caller.session);
+        match super::fs::claim_pty(fd, caller.session, caller.group, can_claim) {
+            Err(error) if error == -errno::ENOTTY => {}
+            result => return result,
+        }
+        super::fs::require_virtual_console(fd)?;
+        if super::fs::session_has_pty(caller.session) {
+            return Err(-errno::EPERM);
+        }
         let owner = CONSOLE_SESSION;
         if owner == Some(caller.session) {
             return Ok(0);
@@ -873,15 +1057,30 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         let next = NEXT_PID.checked_add(1).ok_or(-errno::EAGAIN)?;
         runnable.try_reserve(1).map_err(|_| -errno::ENOMEM)?;
         let mut image = new_image()?;
-        let memory = image.memory.as_mut().ok_or(-errno::ENOMEM)?.as_mut_ptr();
+        let memory = image
+            .memory
+            .as_mut()
+            .ok_or(-errno::ENOMEM)?
+            .as_mut_ptr()
+            .cast::<u8>();
         let target = memory.add(memory.align_offset(PAGE_SIZE));
         let source = active_backing();
         let rights = addr_of_mut!(RIGHTS).cast::<u64>();
         copy_nonoverlapping(rights, image.rights.as_mut_ptr(), PAGE_COUNT);
+        let mut walker = super::lazy::Walker::new();
         for (page, &flags) in image.rights.iter().enumerate() {
             if flags != 0 {
                 let offset = page * PAGE_SIZE;
-                copy_nonoverlapping(source.add(offset), target.add(offset), PAGE_SIZE);
+                // A parent page without a frame reads as zero, and so does the
+                // child's once any stale frame is released.
+                match walker.lookup(source.add(offset)) {
+                    // A shared file page stays shared with the child.
+                    Some((physical, true)) if super::lazy::alias(target.add(offset), physical) => {}
+                    Some(_) => {
+                        copy_nonoverlapping(source.add(offset), target.add(offset), PAGE_SIZE);
+                    }
+                    None => super::lazy::zero(target.add(offset), PAGE_SIZE, |_| {}),
+                }
             }
         }
         image.mapping_floor = MAPPING_FLOOR;
@@ -897,11 +1096,12 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         context.signals.deadline = None;
         context.signals.child_exit = None;
         context.id.pending_control = 0;
+        context.id.control_senders = [(0, 0); CONTROL_SIGNALS.len()];
         context.id.tgid = pid;
         context.id.parent = ACTIVE.tgid;
         context.clear_child_tid = 0;
         context.futex = None;
-        context.poll_deadline = None;
+        context.wait_deadline = None;
         super::fs::queue_child(pid)?;
         runnable.push_back(Task {
             context,
@@ -942,11 +1142,13 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
         context.id.parent_death_signal = 0;
         context.signals.deadline = None;
         context.signals.child_exit = None;
+        context.signals.stack = SignalStack::DISABLED;
         context.id.pending_control = 0;
+        context.id.control_senders = [(0, 0); CONTROL_SIGNALS.len()];
         context.frame.stack = stack;
         context.fs_base = tls;
         context.clear_child_tid = child_tid;
-        context.poll_deadline = None;
+        context.wait_deadline = None;
         context.futex = None;
         parent_tid.cast::<i32>().write_unaligned(tid);
         runnable.push_back(Task {
@@ -993,11 +1195,12 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             parent: previous.tgid,
             parent_death_signal: 0,
             pending_control: 0,
+            control_senders: [(0, 0); CONTROL_SIGNALS.len()],
             ..previous
         };
         SIGNALS.deadline = None;
         NEXT_PID = next;
-        POLL_DEADLINE = None;
+        WAIT_DEADLINE = None;
         CLEAR_CHILD_TID = 0;
         FUTEX_WAIT = None;
     }
@@ -1030,6 +1233,28 @@ fn new_vfork_image() -> Result<Image, i64> {
     Ok(image)
 }
 
+fn load_interpreter(
+    image: &ElfImage,
+    elf: &[u8],
+) -> Result<Option<(super::fs::Executable, ElfImage)>, i64> {
+    let Some(path) = image.interpreter(elf) else {
+        return Ok(None);
+    };
+    let base = usize::try_from(image.highest_vaddr)
+        .map_err(|_| -errno::ENOEXEC)?
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(-errno::ENOEXEC)?;
+    let end = USER_BASE + BRK_BASE;
+    let room = end.checked_sub(base).ok_or(-errno::ENOEXEC)?;
+    let path = core::str::from_utf8(&path[..path.len() - 1]).map_err(|_| -errno::ENOEXEC)?;
+    let interpreter = super::fs::executable(path, room)?;
+    let loader = validate_image(&interpreter.bytes, base, end)?;
+    if loader.interpreter(&interpreter.bytes).is_some() {
+        return Err(-errno::ENOEXEC);
+    }
+    Ok(Some((interpreter, loader)))
+}
+
 fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     // SAFETY: Only this dispatcher changes the runnable queue and identities.
     let threaded = unsafe {
@@ -1051,28 +1276,20 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     let env: Vec<&str> = env.iter().map(String::as_str).collect();
-    let (elf, executable) = super::fs::read_program(&path, USER_SIZE)?;
+    let (program, executable) = super::fs::read_program(&path, USER_SIZE)?;
+    let elf = program.bytes;
     let image = validate_image(&elf, USER_BASE, USER_BASE + BRK_BASE)?;
-    let interpreter = if let Some(path) = image.interpreter(&elf) {
-        let base = usize::try_from(image.highest_vaddr)
-            .map_err(|_| -errno::ENOEXEC)?
-            .checked_next_multiple_of(PAGE_SIZE)
-            .ok_or(-errno::ENOEXEC)?;
-        let end = USER_BASE + BRK_BASE;
-        let room = end.checked_sub(base).ok_or(-errno::ENOEXEC)?;
-        let path = core::str::from_utf8(&path[..path.len() - 1]).map_err(|_| -errno::ENOEXEC)?;
-        let bytes = super::fs::executable(path, room)?;
-        let loader = validate_image(&bytes, base, end)?;
-        if loader.interpreter(&bytes).is_some() {
-            return Err(-errno::ENOEXEC);
-        }
-        Some((bytes, loader))
-    } else {
-        None
-    };
+    let interpreter = load_interpreter(&image, &elf)?;
+    let set_group = program.set_group.filter(|_| {
+        // SAFETY: Exec is the sole dispatcher operating on this identity.
+        !unsafe { ACTIVE.no_new_privileges }
+            && interpreter
+                .as_ref()
+                .is_none_or(|(loader, _)| loader.trusted)
+    });
     let interpreter = interpreter
         .as_ref()
-        .map(|(bytes, image)| (bytes.as_slice(), image));
+        .map(|(loader, image)| (loader.bytes.as_slice(), image));
 
     // Allocate a private image before changing the vfork shared mapping.
     // SAFETY: Only syscall dispatch on this CPU can change the parent context.
@@ -1089,6 +1306,16 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         reset_exec_address_space();
         install_image(&elf, &image, interpreter);
         refresh_user_pages();
+        // As on Linux, every exec copies the effective IDs to the saved IDs,
+        // so a program cannot regain an identity its caller dropped before exec.
+        let mut credentials = ACTIVE.credentials;
+        if let Some(group) = set_group {
+            credentials.egid = group;
+            credentials.fsgid = group;
+        }
+        credentials.suid = credentials.euid;
+        credentials.sgid = credentials.egid;
+        install_credentials(&credentials);
         let entry = initial_stack(
             &image,
             interpreter.map(|(_, image)| image),
@@ -1115,7 +1342,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         FLOATING_POINT_STATE = state;
         CLEAR_CHILD_TID = 0;
         FUTEX_WAIT = None;
-        POLL_DEADLINE = None;
+        WAIT_DEADLINE = None;
         write_msr(0xc000_0100, 0);
     }
     super::fs::finish_exec(executable);
@@ -1150,16 +1377,31 @@ fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
         if CONSOLE_SESSION == Some(exiting) {
             CONSOLE_SESSION = None;
         }
+        if ACTIVE.session == exiting {
+            super::fs::release_pty_session(exiting);
+        }
         let parent_pid = ACTIVE.parent;
         let notice = ChildNotification {
             pid: exiting,
             uid: ACTIVE.credentials.uid,
             status,
         };
-        for task in &mut *addr_of_mut!(RUNNABLE) {
-            if task.context.id.pid == parent_pid && task.context.signals.child_action[0] > 1 {
-                task.context.signals.child_exit.get_or_insert(notice);
-            }
+        let runnable = &mut *addr_of_mut!(RUNNABLE);
+        let eligible = |task: &&mut Task| {
+            task.context.id.tgid == parent_pid
+                && (task.context.signals.child_action[0] > 1
+                    || task.context.signal_mask & CHILD_MASK != 0)
+        };
+        let receiver = runnable
+            .iter_mut()
+            .filter(eligible)
+            .find(|task| task.context.signal_mask & CHILD_MASK == 0);
+        if let Some(task) = receiver {
+            task.context.signals.child_exit.get_or_insert(notice);
+        } else if let Some(task) = runnable.iter_mut().find(eligible) {
+            task.context.signals.child_exit.get_or_insert(notice);
+        }
+        for task in runnable {
             if task.context.id.parent == exiting {
                 task.context.id.parent = 1;
                 task.context.id.pending_control |=
@@ -1497,6 +1739,7 @@ const MAP_SHARED: u64 = 1;
 const MAP_PRIVATE: u64 = 2;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
+const MAP_NORESERVE: u64 = 0x4000;
 // Linux ignores these legacy mapping hints. The glibc loader still uses them.
 const MAP_DENYWRITE: u64 = 0x0800;
 const MAP_EXECUTABLE: u64 = 0x1000;
@@ -1531,6 +1774,7 @@ fn aligned_page_range(address: u64, length: usize) -> Option<core::ops::Range<us
 unsafe fn set_user_pages(range: core::ops::Range<usize>, flags: u64) {
     let rights = addr_of_mut!(RIGHTS).cast::<u64>();
     let backing = active_backing();
+    let mut walker = super::lazy::Walker::new();
     for offset in range.step_by(PAGE_SIZE) {
         let page = offset / PAGE_SIZE;
         // SAFETY: The caller bounded the range and only this CPU changes these tables.
@@ -1538,7 +1782,7 @@ unsafe fn set_user_pages(range: core::ops::Range<usize>, flags: u64) {
             rights.add(page).write(flags);
             USER_PAGES
                 .add(page)
-                .write(backing.add(offset) as u64 | flags);
+                .write(user_entry(&mut walker, backing.add(offset), flags));
             asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
         }
     }
@@ -1576,6 +1820,8 @@ fn munmap(address: u64, length: u64) -> Result<i64, i64> {
         if range.start < MAPPING_FLOOR || range.end > BRK_BASE {
             return Err(-errno::EINVAL);
         }
+        // Return the frames to the pool; a later mapping starts from zero.
+        zero_backing(active_backing().add(range.start), range.len());
         set_user_pages(range, 0);
     }
     Ok(0)
@@ -1627,17 +1873,45 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
     // SAFETY: The task owns the full destination range. pread returns before
     // touching it if the regular file or descriptor cannot be read.
     unsafe {
-        let output = core::slice::from_raw_parts_mut(active_backing().add(range.start), size);
-        let populated = if flags & MAP_ANONYMOUS == 0 {
-            let count = super::fs::pread(fd, output, file_offset);
+        let backing = active_backing();
+        let start = backing.add(range.start);
+        if flags & MAP_ANONYMOUS != 0 {
+            zero_backing(start, size);
+        } else {
+            // Initialize holes before creating the slice passed to pread.
+            // Leave existing pages intact if a fixed file mapping fails.
+            let page_rights = addr_of_mut!(RIGHTS).cast::<u64>();
+            for offset in range.clone().step_by(PAGE_SIZE) {
+                if page_rights.add(offset / PAGE_SIZE).read() == 0 {
+                    zero_backing(backing.add(offset), PAGE_SIZE);
+                }
+            }
+            // Whole pages of a file in the boot archive are mapped in place and
+            // shared; a write gives the page a private copy.
+            let mut shared = 0;
+            if let Some(bytes) = super::fs::archive_file(fd)
+                && file_offset.is_multiple_of(PAGE_SIZE)
+                && bytes.as_ptr().addr().is_multiple_of(PAGE_SIZE)
+            {
+                let whole =
+                    bytes.len().saturating_sub(file_offset).min(size) / PAGE_SIZE * PAGE_SIZE;
+                while shared < whole
+                    && super::lazy::alias(
+                        start.add(shared),
+                        bytes.as_ptr().add(file_offset + shared) as u64,
+                    )
+                {
+                    shared += PAGE_SIZE;
+                }
+            }
+            let output = core::slice::from_raw_parts_mut(start.add(shared), size - shared);
+            let count = super::fs::pread(fd, output, file_offset + shared);
             if count < 0 {
                 return Err(count);
             }
-            usize::try_from(count).map_err(|_| -errno::EIO)?
-        } else {
-            0
-        };
-        output[populated..].fill(0);
+            let populated = usize::try_from(count).map_err(|_| -errno::EIO)?;
+            output[populated..].fill(0);
+        }
         if !fixed {
             NEXT_MAPPING = NEXT_MAPPING.max(range.end);
         }
@@ -1647,19 +1921,22 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
 }
 
 fn mmap(arguments: &[u64; 6]) -> i64 {
-    let [hint, length, protection, flags, fd, offset] = *arguments;
+    // The backing is already accounted for in the fixed per-process window.
+    let mut arguments = *arguments;
+    arguments[3] &= !MAP_NORESERVE;
+    let [hint, length, protection, flags, fd, offset] = arguments;
     if hint == 0 && matches!(protection, 1 | 3) && flags == MAP_SHARED {
         match map_framebuffer(fd, length, protection == 3, offset) {
             Err(error) if error == -errno::ENODEV && protection == 1 => {
                 // Read-only file consumers can use a snapshot of the RAM file.
-                let mut snapshot = *arguments;
+                let mut snapshot = arguments;
                 snapshot[3] = MAP_PRIVATE;
                 return private_mmap(&snapshot).unwrap_or_else(|error| error);
             }
             result => return result.unwrap_or_else(|error| error),
         }
     }
-    private_mmap(arguments).unwrap_or_else(|error| error)
+    private_mmap(&arguments).unwrap_or_else(|error| error)
 }
 
 fn mprotect(address: u64, length: u64, protection: u64) -> Result<i64, i64> {
@@ -1706,12 +1983,11 @@ fn brk(address: u64) -> i64 {
             } else {
                 0
             };
-            let entry = if flags == 0 {
-                0
-            } else {
-                backing.add(offset).write_bytes(0, PAGE_SIZE);
-                backing.add(offset) as u64 | flags
-            };
+            // Growing: the new page reads as zero. Shrinking: the page's
+            // frame goes back to the pool. Either way the page has no frame
+            // afterwards, and the first access gives it one.
+            zero_backing(backing.add(offset), PAGE_SIZE);
+            let entry = user_entry(&mut super::lazy::Walker::new(), backing.add(offset), flags);
             rights.add(page).write(flags);
             USER_PAGES.add(page).write(entry);
             asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
@@ -1867,6 +2143,7 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
         return Err(-errno::EOPNOTSUPP);
     }
     let caller = current_credentials();
+    let sender = (current_pid(), caller.uid);
     let same_group_thread = thread.is_some() && pid == current_pid();
     let matches = |id: &Identity| {
         if let Some(thread) = thread {
@@ -1892,9 +2169,37 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
         {
             return Err(-errno::EPERM);
         }
+        if let Some(index) = control_index(signal)
+            && target.pending_control & control_mask(signal) == 0
+        {
+            target.control_senders[index] = sender;
+        }
         target.pending_control |= control_mask(signal);
     }
     Ok(0)
+}
+
+pub(super) fn interrupt_pty_group(session: i32, group: u32) -> bool {
+    if group == 0 {
+        return false;
+    }
+    let eligible = |id: &Identity| {
+        id.session == session && id.group.cast_unsigned() == group && id.pid == id.tgid
+    };
+    // SAFETY: This runs synchronously during PTY input without dispatching or switching tasks.
+    unsafe {
+        let active = &mut *addr_of_mut!(ACTIVE);
+        if eligible(active) {
+            active.pending_control |= control_mask(SIGINT);
+        }
+        for task in &mut *addr_of_mut!(RUNNABLE) {
+            let id = &mut task.context.id;
+            if eligible(id) {
+                id.pending_control |= control_mask(SIGINT);
+            }
+        }
+    }
+    true
 }
 
 fn pending_control_signal() -> Option<u8> {
@@ -1906,6 +2211,113 @@ fn pending_control_signal() -> Option<u8> {
     CONTROL_SIGNALS.into_iter().find(|&signal| {
         saved.is_none() && pending & control_mask(signal) != 0 && mask & control_mask(signal) == 0
     })
+}
+
+pub(super) fn pending_signals(watched: u64) -> u64 {
+    // SAFETY: The dispatcher owns the current task's pending signals.
+    let (control, child, deadline) =
+        unsafe { (ACTIVE.pending_control, SIGNALS.child_exit, SIGNALS.deadline) };
+    let alarm = deadline.is_some_and(|end| monotonic_ns().is_ok_and(|now| now >= end));
+    (control | (u64::from(child.is_some()) * CHILD_MASK) | (u64::from(alarm) * ALARM_MASK))
+        & watched
+}
+
+pub(super) fn read_signals(watched: u64, output: &mut [u8]) -> Result<usize, i64> {
+    const RECORD_SIZE: usize = 128;
+    if output.len() < RECORD_SIZE {
+        return Err(-errno::EINVAL);
+    }
+    let mut bytes = 0;
+    for record in output.as_chunks_mut::<RECORD_SIZE>().0 {
+        let pending = pending_signals(watched);
+        if pending == 0 {
+            break;
+        }
+        let signal = u8::try_from(pending.trailing_zeros() + 1).unwrap();
+        // SAFETY: Reads consume only signals belonging to the current task.
+        let (code, pid, uid, status) = unsafe {
+            if signal == SIGCHLD {
+                let notice = SIGNALS.child_exit.unwrap();
+                SIGNALS.child_exit = None;
+                let info = signal_info(signal, Some(notice));
+                (info[2], info[4], info[5], info[6])
+            } else if signal == SIGALRM {
+                SIGNALS.deadline = None;
+                (128, 0, 0, 0)
+            } else {
+                ACTIVE.pending_control &= !control_mask(signal);
+                let index = control_index(signal).unwrap();
+                let (pid, uid) = ACTIVE.control_senders[index];
+                ACTIVE.control_senders[index] = (0, 0);
+                (if pid == 0 { 128 } else { 0 }, pid.cast_unsigned(), uid, 0)
+            }
+        };
+        record.fill(0);
+        for (offset, value) in [
+            (0, u32::from(signal)),
+            (8, code),
+            (12, pid),
+            (16, uid),
+            (40, status),
+        ] {
+            record[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        bytes += RECORD_SIZE;
+    }
+    if bytes == 0 {
+        Err(-errno::EAGAIN)
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn signalfd_call(number: u64, [fd, address, size, flags, ..]: [u64; 6]) -> Result<i64, i64> {
+    if size != 8 {
+        return Err(-errno::EINVAL);
+    }
+    let pointer = user_buffer(address, 8, false).ok_or(-errno::EFAULT)?;
+    // SAFETY: The entire kernel signal mask was validated for reading.
+    let mask = unsafe { pointer.cast::<u64>().read_unaligned() };
+    let mask = mask & !control_mask(SIGKILL) & !control_mask(19);
+    super::fs::signalfd(pid_arg(fd), mask, if number == 282 { 0 } else { flags })
+}
+
+fn sigaltstack(new: u64, old: u64, stack: u64) -> Result<i64, i64> {
+    // SAFETY: The dispatcher exclusively owns the active thread's signal state.
+    let current = unsafe { SIGNALS.stack }.status(stack);
+    let next = if new == 0 {
+        None
+    } else {
+        let input = user_buffer(new, size_of::<SignalStack>(), false).ok_or(-errno::EFAULT)?;
+        // SAFETY: The complete userspace record is readable.
+        let mut input = unsafe { input.cast::<SignalStack>().read_unaligned() };
+        if current.flags & SS_ONSTACK != 0 {
+            return Err(-errno::EPERM);
+        }
+        let flags = input.flags & !SS_AUTODISARM;
+        match flags {
+            SS_DISABLE => input = SignalStack::DISABLED,
+            0 | SS_ONSTACK => {
+                if input.size < MIN_SIGNAL_STACK {
+                    return Err(-errno::ENOMEM);
+                }
+                input.flags &= SS_AUTODISARM;
+                input.padding = 0;
+            }
+            _ => return Err(-errno::EINVAL),
+        }
+        Some(input)
+    };
+    if old != 0 {
+        let output = user_buffer(old, size_of::<SignalStack>(), true).ok_or(-errno::EFAULT)?;
+        // SAFETY: The complete userspace record is writable.
+        unsafe { output.cast::<SignalStack>().write_unaligned(current) };
+    }
+    if let Some(next) = next {
+        // SAFETY: The dispatcher owns the active thread's signal configuration.
+        unsafe { SIGNALS.stack = next };
+    }
+    Ok(0)
 }
 
 fn sigaction(args: &[u64; 6]) -> i64 {
@@ -1968,8 +2380,18 @@ fn sigaction(args: &[u64; 6]) -> i64 {
                     }
                 }
             }
-            if signal == u64::from(SIGCHLD) && action[0] <= 1 {
-                SIGNALS.child_exit = None;
+            if signal == u64::from(SIGCHLD) {
+                if action[0] <= 1 {
+                    SIGNALS.child_exit = None;
+                }
+                for task in &mut *addr_of_mut!(RUNNABLE) {
+                    if task.context.id.tgid == ACTIVE.tgid {
+                        task.context.signals.child_action = action;
+                        if action[0] <= 1 {
+                            task.context.signals.child_exit = None;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2041,6 +2463,9 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             (SIGNALS.alarm_action, None)
         } else {
             ACTIVE.pending_control &= !control_mask(signal);
+            if let Some(index) = control_index(signal) {
+                ACTIVE.control_senders[index] = (0, 0);
+            }
             (
                 control_index(signal).map_or([0; 4], |index| SIGNALS.control_actions[index]),
                 None,
@@ -2058,16 +2483,18 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
     if user_buffer(handler, 1, false).is_none() || user_buffer(restorer, 1, false).is_none() {
         return Err(11);
     }
-    // Linux x86-64 rt_sigframe: return address, 304-byte ucontext and 128-byte siginfo.
-    // Leave the ABI red zone intact and align the stack as if called from userspace.
-    let stack = (frame.stack.checked_sub(128 + 440).ok_or(11)? & !15)
-        .checked_sub(8)
-        .ok_or(11)?;
+    // SAFETY: The dispatcher owns the active thread's signal configuration.
+    let alternate = unsafe { SIGNALS.stack };
+    let stack = alternate.frame_address(frame.stack, flags).ok_or(11)?;
     let output = user_buffer(stack, 440, true).ok_or(11)?;
     // SAFETY: The complete user frame is writable. Register and mask state is owned by this CPU.
     unsafe {
         output.write_bytes(0, 440);
         output.cast::<u64>().write_unaligned(restorer);
+        output
+            .add(24)
+            .cast::<SignalStack>()
+            .write_unaligned(alternate.status(frame.stack));
         let registers = [
             frame.args[4],
             frame.args[5],
@@ -2105,9 +2532,13 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             frame: *frame,
             floating_point: FLOATING_POINT_STATE,
             mask: SIGNAL_MASK,
+            signal_stack: alternate,
             result,
             stack,
         });
+        if alternate.flags & SS_AUTODISARM != 0 {
+            SIGNALS.stack = SignalStack::DISABLED;
+        }
         SIGNAL_MASK = (SIGNAL_MASK | mask | (1 << (signal - 1))) & !((1 << 8) | (1 << 18));
         if flags & 0x8000_0000 != 0 {
             if signal == SIGCHLD {
@@ -2138,6 +2569,7 @@ fn return_from_signal(frame: &mut SyscallFrame) -> i64 {
         *frame = saved.frame;
         FLOATING_POINT_STATE = saved.floating_point;
         SIGNAL_MASK = saved.mask;
+        SIGNALS.stack = saved.signal_stack;
         saved.result
     }
 }
@@ -2191,8 +2623,7 @@ struct PollFd {
 }
 
 fn monotonic_ns() -> Result<i128, i64> {
-    super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC)
-        .map(|[seconds, nanos]| i128::from(seconds) * 1_000_000_000 + i128::from(nanos))
+    super::clock::time_ns(clock_id::CLOCK_MONOTONIC)
 }
 
 #[expect(
@@ -2230,7 +2661,13 @@ fn poll_task(frame: &mut SyscallFrame, number: u64) -> Result<i64, i64> {
         if let Some(result) =
             readiness_wait(frame, i64::try_from(number).unwrap_or(7), duration, ready)?
         {
-            return Ok(result);
+            // A client that repeatedly polls with no timeout must let the
+            // processes that can produce its events run.
+            return Ok(if ready == 0 && duration == Some(0) {
+                schedule(frame, result)
+            } else {
+                result
+            });
         }
         core::hint::spin_loop();
     }
@@ -2245,18 +2682,18 @@ fn readiness_wait(
     // SAFETY: Deadline and queue belong to the active syscall dispatcher.
     unsafe {
         if ready != 0 || duration == Some(0) {
-            POLL_DEADLINE = None;
+            WAIT_DEADLINE = None;
             return Ok(Some(ready));
         }
         if alarm_due() || child_signal_due() || pending_control_signal().is_some() {
-            POLL_DEADLINE = None;
+            WAIT_DEADLINE = None;
             return Err(-errno::EINTR);
         }
         if let Some(duration) = duration {
             let now = monotonic_ns()?;
-            let deadline = (*addr_of_mut!(POLL_DEADLINE)).get_or_insert(now + duration);
+            let deadline = (*addr_of_mut!(WAIT_DEADLINE)).get_or_insert(now + duration);
             if now >= *deadline {
-                POLL_DEADLINE = None;
+                WAIT_DEADLINE = None;
                 return Ok(Some(0));
             }
         }
@@ -2338,56 +2775,85 @@ fn epoll_wait_task(number: u64, frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
 }
 
-fn writev(fd: u64, address: u64, count: u64) -> i64 {
+struct IoVectors {
+    ranges: Vec<(*mut u8, usize)>,
+    length: usize,
+}
+
+fn io_vectors(address: u64, count: u64, writable: bool) -> Result<IoVectors, i64> {
     const IOV_MAX: u64 = 1024;
     if count > IOV_MAX {
-        return -errno::EINVAL;
+        return Err(-errno::EINVAL);
     }
-    let count = usize::try_from(count).unwrap_or(0);
-    if count == 0 {
-        return super::fs::write(fd, &[]);
-    }
-    let vector_bytes = size_of::<[u64; 2]>();
-    let Some(vectors) = user_buffer(address, count * vector_bytes, false) else {
-        return -errno::EFAULT;
-    };
-    let mut total = 0_usize;
-    // SAFETY: The validated iovec table remains unchanged during dispatch.
-    let vector = |index: usize| unsafe {
-        vectors
-            .add(index * vector_bytes)
-            .cast::<[u64; 2]>()
-            .read_unaligned()
-    };
-    for index in 0..count {
-        let [base, size] = vector(index);
-        let Ok(size) = usize::try_from(size) else {
-            return -errno::EINVAL;
-        };
-        if size != 0 && user_buffer(base, size, false).is_none() {
-            return -errno::EFAULT;
-        }
-        let Some(next) = total.checked_add(size).filter(|size| *size <= USER_SIZE) else {
-            return -errno::EINVAL;
-        };
-        total = next;
-    }
-    let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(total).is_err() {
-        return -errno::ENOMEM;
-    }
-    for index in 0..count {
-        let [base, size] = vector(index);
-        if size != 0 {
-            let size = usize::try_from(size).unwrap_or(0);
-            let Some(input) = user_buffer(base, size, false) else {
-                return -errno::EFAULT;
+    let mut ranges = Vec::new();
+    let mut length = 0_usize;
+    if count != 0 {
+        let count = usize::try_from(count).map_err(|_| -errno::EINVAL)?;
+        let vector_bytes = size_of::<[u64; 2]>();
+        let vectors = user_buffer(address, count * vector_bytes, false).ok_or(-errno::EFAULT)?;
+        ranges
+            .try_reserve_exact(count)
+            .map_err(|_| -errno::ENOMEM)?;
+        for index in 0..count {
+            // SAFETY: Each entry lies inside the validated iovec table.
+            let [base, size] = unsafe {
+                vectors
+                    .add(index * vector_bytes)
+                    .cast::<[u64; 2]>()
+                    .read_unaligned()
             };
-            // SAFETY: The checked iovec range is readable for size bytes.
-            bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(input, size) });
+            let size = usize::try_from(size).map_err(|_| -errno::EINVAL)?;
+            if size != 0 {
+                let data = user_buffer(base, size, writable).ok_or(-errno::EFAULT)?;
+                length = length
+                    .checked_add(size)
+                    .filter(|size| *size <= USER_SIZE)
+                    .ok_or(-errno::EINVAL)?;
+                ranges.push((data, size));
+            }
         }
     }
-    super::fs::write(fd, &bytes)
+    Ok(IoVectors { ranges, length })
+}
+
+fn writev(fd: u64, address: u64, count: u64) -> Result<i64, i64> {
+    let IoVectors { ranges, length } = io_vectors(address, count, false)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| -errno::ENOMEM)?;
+    for (data, size) in ranges {
+        // SAFETY: Each range was validated as readable for this dispatch.
+        bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(data, size) });
+    }
+    Ok(super::fs::write(fd, &bytes))
+}
+
+fn readv(fd: u64, address: u64, count: u64) -> Result<i64, i64> {
+    let IoVectors { ranges, length } = io_vectors(address, count, true)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| -errno::ENOMEM)?;
+    bytes.resize(length, 0);
+    // Read once so a datagram or other record is consumed only once.
+    let result = super::fs::read(fd, &mut bytes);
+    if result > 0 {
+        let received = usize::try_from(result).map_err(|_| -errno::EOVERFLOW)?;
+        let mut start = 0;
+        for (data, size) in ranges {
+            let end = start + size.min(received - start);
+            // SAFETY: The destination is a validated user range, distinct from the kernel buffer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes[start..end].as_ptr(), data, end - start);
+            };
+            start = end;
+            if start == received {
+                break;
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn file_offset(offset: u64) -> Result<usize, i64> {
@@ -2395,21 +2861,27 @@ fn file_offset(offset: u64) -> Result<usize, i64> {
     usize::try_from(signed).map_err(|_| -errno::EINVAL)
 }
 
-fn read_task(frame: &mut SyscallFrame) -> i64 {
+fn read_task(number: i64, frame: &mut SyscallFrame) -> i64 {
     loop {
-        let result = file_io(0, &frame.args);
-        if result != -errno::EAGAIN || !super::fs::blocking_pipe_reader(frame.args[0]) {
+        let [fd, address, count, ..] = frame.args;
+        let result = if number == 19 {
+            readv(fd, address, count).unwrap_or_else(|error| error)
+        } else {
+            file_io(0, &frame.args)
+        };
+        if result != -errno::EAGAIN || !super::fs::blocking_reader(frame.args[0]) {
             return result;
         }
         if alarm_due() || child_signal_due() || pending_control_signal().is_some() {
             return -errno::EINTR;
         }
         // SAFETY: Only this CPU can schedule x86 tasks.
-        if unsafe {
-            (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty()
-        } {
-            frame.instruction -= 2;
-            return schedule(frame, 0);
+        unsafe {
+            if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
+                READINESS_RESTART = true;
+                frame.instruction -= 2;
+                return schedule(frame, number);
+            }
         }
         core::hint::spin_loop();
     }
@@ -2534,6 +3006,61 @@ fn virtual_console_ioctl(fd: u64, request: u32, arg: u64) -> Result<i64, i64> {
     Ok(0)
 }
 
+fn pty_foreground(fd: u64, address: u64, query: bool) -> Result<i64, i64> {
+    let (session, _) = current_terminal_session();
+    let buffer = user_buffer(address, 4, query).ok_or(-errno::EFAULT)?;
+    if query {
+        let group = super::fs::pty_foreground(fd, session, None)?;
+        // SAFETY: The user range was checked for a writable process group ID.
+        unsafe { buffer.cast::<u32>().write_unaligned(group) };
+    } else {
+        // SAFETY: The checked input contains a single process group ID.
+        let group = unsafe { buffer.cast::<i32>().read_unaligned() };
+        if group <= 0 {
+            return Err(-errno::EINVAL);
+        }
+        // SAFETY: The synchronous dispatcher owns the current and queued identities.
+        let owner = unsafe {
+            if ACTIVE.group == group {
+                Some(ACTIVE.session)
+            } else {
+                (*addr_of_mut!(RUNNABLE))
+                    .iter()
+                    .find(|task| task.context.id.group == group)
+                    .map(|task| task.context.id.session)
+            }
+        }
+        .ok_or(-errno::ESRCH)?;
+        if owner != session {
+            return Err(-errno::EPERM);
+        }
+        super::fs::pty_foreground(fd, session, Some(group.cast_unsigned()))?;
+    }
+    Ok(0)
+}
+
+fn pty_attributes(fd: u64, request: u32, address: u64) -> Result<i64, i64> {
+    use kernel_core::abi::{Termios, WinSize};
+    fn attributes<T: Copy>(value: &mut T, address: u64, query: bool) -> Result<i64, i64> {
+        let buffer = user_buffer(address, size_of::<T>(), query).ok_or(-errno::EFAULT)?;
+        // SAFETY: The user range contains the ABI value and is writable for queries.
+        unsafe {
+            if query {
+                buffer.cast::<T>().write_unaligned(*value);
+            } else {
+                *value = buffer.cast::<T>().read_unaligned();
+            }
+        }
+        Ok(0)
+    }
+
+    super::fs::pty_pair(fd, |pair| match request {
+        0x5401..=0x5404 => attributes::<Termios>(&mut pair.termios, address, request == 0x5401),
+        0x5413 | 0x5414 => attributes::<WinSize>(&mut pair.winsize, address, request == 0x5413),
+        _ => Err(-errno::ENOTTY),
+    })
+}
+
 fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
     let [a, b, c, d, ..] = request.to_le_bytes();
     let request = u32::from_le_bytes([a, b, c, d]);
@@ -2582,6 +3109,13 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
             let value = unsafe { input.cast::<u32>().read_unaligned() };
             super::fs::pty_ioctl(fd, request, value).map_or_else(|error| error, |_| 0)
         }
+        0x5401..=0x5404 | 0x5413 | 0x5414 => {
+            pty_attributes(fd, request, address).unwrap_or_else(|error| error)
+        }
+        0x5441 => super::fs::open_pty_peer(fd, address).unwrap_or_else(|error| error),
+        0x540f | 0x5410 => {
+            pty_foreground(fd, address, request == 0x540f).unwrap_or_else(|error| error)
+        }
         0x540e => claim_console(fd, address).unwrap_or_else(|error| error),
         0x4b3a | 0x4b45 => super::fs::console_ioctl(fd, request, address),
         0x5602 | 0x5603 | 0x5606 | 0x5607 | 0x560f => {
@@ -2601,7 +3135,7 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
 
 const UNIX_ADDRESS_BYTES: usize = 110;
 
-fn unix_path(address: u64, length: u64) -> Result<alloc::string::String, i64> {
+fn unix_name(address: u64, length: u64) -> Result<Vec<u8>, i64> {
     let length = usize::try_from(length).map_err(|_| -22)?;
     if !(3..=UNIX_ADDRESS_BYTES).contains(&length) {
         return Err(-22);
@@ -2612,16 +3146,23 @@ fn unix_path(address: u64, length: u64) -> Result<alloc::string::String, i64> {
     if bytes[..2] != 1_u16.to_le_bytes() {
         return Err(-97);
     }
-    let path = bytes[2..]
-        .split(|byte| *byte == 0)
-        .next()
-        .unwrap_or_default();
-    if path.is_empty() {
-        return Err(-95); // Abstract addresses are outside this pathname implementation.
+    let name = &bytes[2..];
+    if name[0] == 0 {
+        return Ok(name.to_vec());
     }
-    core::str::from_utf8(path)
-        .map(alloc::string::String::from)
-        .map_err(|_| -22)
+    let end = name
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(name.len());
+    Ok(name[..end].to_vec())
+}
+
+fn unix_path(address: u64, length: u64) -> Result<String, i64> {
+    let name = unix_name(address, length)?;
+    if name.first() == Some(&0) {
+        return Err(-errno::EOPNOTSUPP);
+    }
+    String::from_utf8(name).map_err(|_| -errno::EINVAL)
 }
 
 fn accept_socket(fd: u64, address: u64, address_len: u64, flags: u64) -> i64 {
@@ -2663,6 +3204,39 @@ fn accept_socket(fd: u64, address: u64, address_len: u64, flags: u64) -> i64 {
 pub(super) fn current_credentials() -> kernel_core::cred::Credentials {
     // SAFETY: The current identity is owned by the synchronous syscall dispatcher.
     unsafe { ACTIVE.credentials }
+}
+
+pub(super) fn check_process_root_access(pid: i32) -> Result<(), i64> {
+    let leader = |identity: &Identity| identity.pid == pid && identity.tgid == pid;
+    // SAFETY: The synchronous dispatcher exclusively owns live task identities.
+    let target = unsafe {
+        let active = &*addr_of_mut!(ACTIVE);
+        if leader(active) {
+            Some(active)
+        } else {
+            (*addr_of_mut!(VFORK_PARENT))
+                .as_ref()
+                .map(|parent| &parent.id)
+                .filter(|identity| leader(identity))
+                .or_else(|| {
+                    (*addr_of_mut!(RUNNABLE))
+                        .iter()
+                        .find(|task| leader(&task.context.id))
+                        .map(|task| &task.context.id)
+                })
+        }
+    }
+    .ok_or(-errno::ENOENT)?
+    .credentials;
+    let caller = current_credentials();
+    if caller.euid == 0
+        || ([target.uid, target.euid, target.suid] == [caller.fsuid; 3]
+            && [target.gid, target.egid, target.sgid] == [caller.fsgid; 3])
+    {
+        Ok(())
+    } else {
+        Err(-errno::EACCES)
+    }
 }
 
 fn socket_credentials() -> kernel_core::abi::UCred {
@@ -2711,7 +3285,7 @@ fn credentials_query(number: u64, [first, second, third, ..]: [u64; 6]) -> Resul
     Ok(0)
 }
 
-fn parent_death_prctl([option, value, ..]: [u64; 6]) -> Result<i64, i64> {
+fn process_prctl([option, value, third, fourth, fifth, _]: [u64; 6]) -> Result<i64, i64> {
     match option {
         1 => {
             let signal = pid_arg(value);
@@ -2732,6 +3306,19 @@ fn parent_death_prctl([option, value, ..]: [u64; 6]) -> Result<i64, i64> {
                     .cast::<i32>()
                     .write_unaligned(i32::from(ACTIVE.parent_death_signal));
             };
+        }
+        38 | 39 => {
+            if third != 0 || fourth != 0 || fifth != 0 || value != u64::from(option == 38) {
+                return Err(-errno::EINVAL);
+            }
+            // SAFETY: This flag belongs to the current task and can only be set.
+            unsafe {
+                if option == 38 {
+                    ACTIVE.no_new_privileges = true;
+                } else {
+                    return Ok(i64::from(ACTIVE.no_new_privileges));
+                }
+            }
         }
         _ => return Err(-errno::ENOSYS),
     }
@@ -2819,7 +3406,7 @@ fn message_vectors(message: &MsgHdr, writable: bool) -> Result<(UserBuffers, usi
     Ok((buffers, total.min(MAX_MESSAGE_BYTES)))
 }
 
-fn message_rights(message: &MsgHdr) -> Result<Vec<i32>, i64> {
+fn message_descriptors(message: &MsgHdr) -> Result<Vec<i32>, i64> {
     let mut descriptors = Vec::new();
     let length = usize::try_from(message.msg_controllen).map_err(|_| -errno::EINVAL)?;
     if length == 0 {
@@ -2838,17 +3425,38 @@ fn message_rights(message: &MsgHdr) -> Result<Vec<i32>, i64> {
         if size < header || size > length - offset || !(size - header).is_multiple_of(4) {
             return Err(-errno::EINVAL);
         }
-        if u64::try_from(record.cmsg_level) != Ok(sock::SOL_SOCKET)
-            || record.cmsg_type != sock::SCM_RIGHTS
-        {
+        if u64::try_from(record.cmsg_level) != Ok(sock::SOL_SOCKET) {
             return Err(-errno::EOPNOTSUPP);
         }
-        for byte in (header..size).step_by(4) {
-            if descriptors.len() == MAX_RIGHTS {
-                return Err(-errno::EINVAL);
+        match record.cmsg_type {
+            sock::SCM_RIGHTS => {
+                for byte in (header..size).step_by(4) {
+                    if descriptors.len() == MAX_RIGHTS {
+                        return Err(-errno::EINVAL);
+                    }
+                    // SAFETY: The complete i32 falls within the validated control record.
+                    descriptors
+                        .push(unsafe { input.add(offset + byte).cast::<i32>().read_unaligned() });
+                }
             }
-            // SAFETY: The complete i32 falls within the validated control record.
-            descriptors.push(unsafe { input.add(offset + byte).cast::<i32>().read_unaligned() });
+            sock::SCM_CREDENTIALS => {
+                if size - header != size_of::<UCred>() {
+                    return Err(-errno::EINVAL);
+                }
+                // SAFETY: The validated record covers a complete ucred.
+                let supplied =
+                    unsafe { input.add(offset + header).cast::<UCred>().read_unaligned() };
+                let own = current_credentials();
+                if supplied.pid != current_pid()
+                    || ![own.uid, own.euid, own.suid].contains(&supplied.uid)
+                    || ![own.gid, own.egid, own.sgid].contains(&supplied.gid)
+                {
+                    return Err(-errno::EPERM);
+                }
+                // Linux only delivers these records to receivers using SO_PASSCRED.
+                // This kernel exposes connection credentials through SO_PEERCRED.
+            }
+            _ => return Err(-errno::EOPNOTSUPP),
         }
         offset += size.next_multiple_of(8).min(length - offset);
     }
@@ -2865,7 +3473,7 @@ fn send_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
     if message.msg_name != 0 {
         return Err(-errno::EOPNOTSUPP);
     }
-    let descriptors = message_rights(&message)?;
+    let descriptors = message_descriptors(&message)?;
     let (vectors, length) = message_vectors(&message, false)?;
     let mut bytes = Vec::with_capacity(length);
     for (pointer, size) in vectors {
@@ -2989,21 +3597,30 @@ fn uevent_bind(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
     super::fs::uevent_bind(fd, [pid, groups], u32::try_from(current_pid()).unwrap_or(0))
 }
 
-fn uevent_name(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
-    let [pid, groups] = super::fs::uevent_address(fd).ok_or(-errno::ENOTSOCK)?;
+fn socket_name(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
+    // A full pathname may require an extra byte for its trailing NUL.
+    let mut name = [0_u8; UNIX_ADDRESS_BYTES + 1];
+    let actual = if let Some([pid, groups]) = super::fs::uevent_address(fd) {
+        name[..4].copy_from_slice(&16_u32.to_ne_bytes());
+        name[4..8].copy_from_slice(&pid.to_ne_bytes());
+        name[8..12].copy_from_slice(&groups.to_ne_bytes());
+        12
+    } else {
+        super::fs::unix_socket_name(fd, &mut name)?
+    };
     let amount = user_buffer(length, 4, true)
         .ok_or(-errno::EFAULT)?
         .cast::<[u8; 4]>();
-    let words = [16_u32, pid, groups];
+    let actual = u32::try_from(actual).map_err(|_| -errno::EOVERFLOW)?;
     // SAFETY: The checked socklen_t may be unaligned.
-    let count = u32::from_ne_bytes(unsafe { amount.read() }).min(12) as usize;
+    let count = u32::from_ne_bytes(unsafe { amount.read() }).min(actual) as usize;
     if count != 0 {
         let output = user_buffer(address, count, true).ok_or(-errno::EFAULT)?;
-        // SAFETY: The initialized sockaddr and checked guest destination cover count bytes.
-        unsafe { copy_nonoverlapping(words.as_ptr().cast::<u8>(), output, count) };
+        // SAFETY: Both ranges cover the copied prefix of the socket address.
+        unsafe { copy_nonoverlapping(name.as_ptr(), output, count) };
     }
-    // SAFETY: The socklen_t was validated before copying.
-    unsafe { amount.write(12_u32.to_ne_bytes()) };
+    // SAFETY: The socklen_t was validated before copying the address.
+    unsafe { amount.write(actual.to_ne_bytes()) };
     Ok(0)
 }
 
@@ -3022,7 +3639,7 @@ fn unix_socket_call(number: u64, args: &[u64; 6]) -> i64 {
     let [fd, address, length, flags, ..] = *args;
     match number {
         41 => super::fs::socket(fd, address, length),
-        42 => unix_path(address, length).map_or_else(
+        42 => unix_name(address, length).map_or_else(
             |error| error,
             |path| super::fs::connect(fd, &path, socket_credentials()),
         ),
@@ -3030,10 +3647,10 @@ fn unix_socket_call(number: u64, args: &[u64; 6]) -> i64 {
         49 if super::fs::uevent_address(fd).is_some() => {
             uevent_bind(fd, address, length).unwrap_or_else(|error| error)
         }
-        51 => uevent_name(fd, address, length).unwrap_or_else(|error| error),
+        51 => socket_name(fd, address, length).unwrap_or_else(|error| error),
         54 => uevent_option(args).unwrap_or_else(|error| error),
         49 => {
-            unix_path(address, length).map_or_else(|error| error, |path| super::fs::bind(fd, &path))
+            unix_name(address, length).map_or_else(|error| error, |path| super::fs::bind(fd, &path))
         }
         50 => super::fs::listen(fd, pid_arg(address), socket_credentials()),
         55 => getsockopt(args).unwrap_or_else(|error| error),
@@ -3314,16 +3931,20 @@ fn clock_gettime(clock: u64, address: u64) -> i64 {
     0
 }
 
-fn clock_sleep(clock: u64, flags: u64, request: u64) -> i64 {
-    if flags & !1 != 0 {
-        return -22;
+fn read_clock(frame: &mut SyscallFrame) -> i64 {
+    const READS_PER_YIELD: u32 = 64;
+    static READ_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+    let result = clock_gettime(frame.args[0], frame.args[1]);
+    // Clock polling loops must let peers run, even when they never block.
+    if READ_COUNT
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1)
+        .is_multiple_of(READS_PER_YIELD)
+    {
+        return schedule(frame, result);
     }
-    let Some(input) = user_buffer(request, size_of::<[i64; 2]>(), false) else {
-        return -14;
-    };
-    // SAFETY: The validated user range contains both timespec fields.
-    let request = unsafe { input.cast::<[i64; 2]>().read_unaligned() };
-    super::clock::sleep(clock, flags == 1, request).map_or_else(|error| error, |()| 0)
+    result
 }
 
 fn getrandom(address: u64, length: u64, flags: u64) -> i64 {
@@ -3392,13 +4013,58 @@ fn wake_futex(address: u64, limit: u32, bitset: u32) -> u32 {
     count
 }
 
+fn requeue_futex(
+    source: u64,
+    destination: u64,
+    wake_limit: i32,
+    move_limit: i32,
+    comparison: Option<(*const u8, u32)>,
+) -> Result<i64, i64> {
+    if !destination.is_multiple_of(4) || wake_limit < 0 || move_limit < 0 {
+        return Err(-errno::EINVAL);
+    }
+    user_buffer(destination, 4, false).ok_or(-errno::EFAULT)?;
+    if let Some((word, expected)) = comparison {
+        // SAFETY: The caller validated the source word and the CPU owns dispatch.
+        if unsafe { word.cast::<u32>().read_unaligned() } != expected {
+            return Err(-errno::EAGAIN);
+        }
+    }
+    let woken = wake_futex(source, wake_limit.unsigned_abs(), u32::MAX);
+    let mut moved = 0;
+    // SAFETY: The sole dispatcher owns the run queue throughout wake and requeue.
+    unsafe {
+        for task in &mut *addr_of_mut!(RUNNABLE) {
+            if moved == move_limit {
+                break;
+            }
+            if task.context.id.tgid == ACTIVE.tgid
+                && let Some(wait) = &mut task.context.futex
+                && wait.address == source
+                && !wait.woken
+            {
+                wait.address = destination;
+                moved += 1;
+            }
+        }
+    }
+    Ok(i64::from(woken) + i64::from(moved))
+}
+
 fn futex_clock(clock: u64) -> Result<i128, i64> {
     let [seconds, nanos] = super::clock::gettime(clock)?;
     Ok(i128::from(seconds) * 1_000_000_000 + i128::from(nanos))
 }
 
 fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
-    let [address, operation, value, timeout, _, requested_mask] = frame.args;
+    let [
+        address,
+        operation,
+        value,
+        timeout,
+        destination,
+        requested_mask,
+    ] = frame.args;
     if !address.is_multiple_of(4) {
         return Err(-errno::EINVAL);
     }
@@ -3425,7 +4091,19 @@ fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
     };
     match command {
         1 | 10 => return Ok(i64::from(wake_futex(address, value, bitset))),
+        3 | 4 => {
+            return requeue_futex(
+                address,
+                destination,
+                i32::from_ne_bytes(value.to_ne_bytes()),
+                pid_arg(timeout),
+                (command == 4).then_some((word, low_word(requested_mask))),
+            );
+        }
         0 | 9 => {}
+        // musl probes FUTEX_LOCK_PI before enabling priority inheritance.
+        // Report the unsupported capability so callers can use ordinary mutexes.
+        6 => return Err(-errno::EOPNOTSUPP),
         _ => return Err(-errno::ENOSYS),
     }
     // SAFETY: The dispatcher exclusively owns the active wait record.
@@ -3463,7 +4141,7 @@ fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
             });
         }
         loop {
-            if pending_control_signal().is_some() {
+            if pending_control_signal().is_some() || child_signal_due() {
                 FUTEX_WAIT = None;
                 return Err(-errno::EINTR);
             }
@@ -3537,13 +4215,71 @@ fn finish_task(frame: &mut SyscallFrame, wait_status: i32, group_exit: bool, sta
     super::halt()
 }
 
-fn sleep_task(frame: &mut SyscallFrame, clock: u64, flags: u64, request: u64) -> i64 {
-    let result = clock_sleep(clock, flags, request);
-    if result == 0 {
-        schedule(frame, 0)
-    } else {
-        result
+fn sleep_task(
+    frame: &mut SyscallFrame,
+    number: i64,
+    clock: u64,
+    flags: u64,
+    request: u64,
+) -> Result<i64, i64> {
+    if flags & !1 != 0 {
+        return Err(-errno::EINVAL);
     }
+    let absolute = flags == 1;
+    let time_source = if absolute {
+        clock
+    } else {
+        clock_id::CLOCK_MONOTONIC
+    };
+    // SAFETY: The deadline belongs to the active task and survives a syscall restart.
+    let saved = unsafe { WAIT_DEADLINE };
+    let deadline = if let Some(deadline) = saved {
+        deadline
+    } else {
+        let input = user_buffer(request, size_of::<[i64; 2]>(), false).ok_or(-errno::EFAULT)?;
+        // SAFETY: The validated user range contains both timespec fields.
+        let request = unsafe { input.cast::<[i64; 2]>().read_unaligned() };
+        super::clock::sleep_deadline(clock, absolute, request)?
+    };
+    loop {
+        let remaining = deadline - super::clock::time_ns(time_source)?;
+        if remaining <= 0 {
+            break;
+        }
+        if pending_control_signal().is_some() || alarm_due() || child_signal_due() {
+            // SAFETY: The deadline belongs to the active task.
+            unsafe { WAIT_DEADLINE = None };
+            let output = if number == 35 {
+                frame.args[1]
+            } else {
+                frame.args[3]
+            };
+            if !absolute && output != 0 {
+                let buffer =
+                    user_buffer(output, size_of::<[i64; 2]>(), true).ok_or(-errno::EFAULT)?;
+                let seconds =
+                    i64::try_from(remaining / 1_000_000_000).map_err(|_| -errno::EOVERFLOW)?;
+                let nanos =
+                    i64::try_from(remaining % 1_000_000_000).map_err(|_| -errno::EOVERFLOW)?;
+                // SAFETY: The validated output contains both timespec fields.
+                unsafe { buffer.cast::<[i64; 2]>().write_unaligned([seconds, nanos]) };
+            }
+            return Err(-errno::EINTR);
+        }
+        // SAFETY: Only this CPU can alter the active task and scheduler queue.
+        unsafe {
+            if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
+                WAIT_DEADLINE = Some(deadline);
+                READINESS_RESTART = true;
+                frame.instruction -= 2;
+                return Ok(schedule(frame, number));
+            }
+        }
+        core::hint::spin_loop();
+    }
+    // SAFETY: The deadline belongs to the active task.
+    unsafe { WAIT_DEADLINE = None };
+    Ok(schedule(frame, 0))
 }
 
 fn flock(frame: &mut SyscallFrame) -> Result<i64, i64> {
@@ -3682,6 +4418,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     let frame = unsafe { &mut *frame };
     // SAFETY: This syscall has entered, so it no longer has a pending restart.
     unsafe { READINESS_RESTART = false };
+    super::fs::poll_periodic();
     let mut result = dispatch(frame, number);
     loop {
         let control = pending_control_signal();
@@ -3707,10 +4444,18 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     }
 }
 
+fn notification_call(number: u64, args: [u64; 6]) -> Result<i64, i64> {
+    match number {
+        282 | 289 => signalfd_call(number, args),
+        283 | 290 => super::fs::notification_create(number, args[0], args[1]),
+        _ => timerfd_spec(number, args),
+    }
+}
+
 fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
     let args = frame.args;
     match number {
-        0 => read_task(frame),
+        0 | 19 => read_task(i64::try_from(number).unwrap_or(0), frame),
         1 | 17 | 18 | 77 => file_io(number, &args),
         2 => read_path(args[0]).map_or_else(
             |error| error,
@@ -3721,10 +4466,9 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         5 => stat_to_user(args[1], super::fs::fstat(args[0])),
         6 => stat_path(args[0], args[1], false),
         137 | 138 => statfs_call(number, args[0], args[1]),
-        283 | 290 => {
-            super::fs::notification_create(number, args[0], args[1]).unwrap_or_else(|error| error)
+        282 | 283 | 286 | 287 | 289 | 290 => {
+            notification_call(number, args).unwrap_or_else(|error| error)
         }
-        286 | 287 => timerfd_spec(number, args).unwrap_or_else(|error| error),
         253..=255 | 294 => inotify_call(number, args).unwrap_or_else(|error| error),
         262 => newfstatat(&args),
         41..=43 | 49..=51 | 54 | 55 | 288 => unix_socket_call(number, &args),
@@ -3755,11 +4499,12 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         165 => mount(&args),
         258 => mkdir(dirfd(args[0]), args[1], args[2]),
         217 => getdents64(args[0], args[1], args[2]),
-        228 => clock_gettime(args[0], args[1]),
+        228 => read_clock(frame),
         24 => schedule(frame, 0),
         204 => sched_getaffinity(args).unwrap_or_else(|error| error),
-        35 => sleep_task(frame, clock_id::CLOCK_MONOTONIC, 0, args[0]),
-        230 => sleep_task(frame, args[0], args[1], args[2]),
+        35 => sleep_task(frame, 35, clock_id::CLOCK_MONOTONIC, 0, args[0])
+            .unwrap_or_else(|error| error),
+        230 => sleep_task(frame, 230, args[0], args[1], args[2]).unwrap_or_else(|error| error),
         257 => openat(args).unwrap_or_else(|error| error),
         16 => ioctl(args[0], args[1], args[2]),
         7 | 271 => poll_task(frame, number).unwrap_or_else(|error| error),
@@ -3776,8 +4521,9 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         13 => sigaction(&args),
         14 => sigprocmask(&args),
         15 => return_from_signal(frame),
+        131 => sigaltstack(args[0], args[1], frame.stack).unwrap_or_else(|error| error),
         37 => set_alarm(pid_arg(args[0]).cast_unsigned()).unwrap_or_else(|error| error),
-        20 => writev(args[0], args[1], args[2]),
+        20 => writev(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         21 | 269 | 439 => access(number, args).unwrap_or_else(|error| error),
         32 => super::fs::fcntl(args[0], kernel_core::abi::fcntl::F_DUPFD, 0),
         33 => super::fs::dup2(args[0], args[1]),
@@ -3791,9 +4537,8 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         61 => wait_child(frame),
         62 => kill_task(pid_arg(args[0]), None, pid_arg(args[1])).unwrap_or_else(|error| error),
         109 => setpgid(pid_arg(args[0]), pid_arg(args[1])),
-        111 => getpgid(0),
+        111 | 121 | 124 => process_group_or_session(number, args[0]),
         112 => setsid(),
-        121 => getpgid(pid_arg(args[0])),
         60 | 231 => exit_task(frame, args[0], number == 231),
         202 => futex(frame).unwrap_or_else(|error| error),
         158 if args[0] == 0x1002 && user_buffer(args[1], 8, false).is_some() => {
@@ -3875,7 +4620,7 @@ fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
         // Resident RAM backing and the absence of swap keep all user pages locked.
         200 => kill_task(current_pid(), Some(pid_arg(args[0])), pid_arg(args[1])),
         234 => kill_task(pid_arg(args[0]), Some(pid_arg(args[1])), pid_arg(args[2])),
-        157 => parent_death_prctl(args),
+        157 => process_prctl(args),
         97 | 160 | 302 => fd_resource_limit(number, args),
         151 if args[0] & 3 != 0 && args[0] & !7 == 0 => Ok(0),
         151 => Err(-errno::EINVAL),
@@ -3906,9 +4651,101 @@ unsafe extern "C" fn protection_fault() {
     naked_asm!("mov edi, 13", "mov rsi, [rsp]", "mov rdx, [rsp + 8]", "and rsp, -16", "call {report}", "ud2", report = sym fault);
 }
 
+// Saves the registers a Rust call may change, and the floating-point state
+// (the interrupted kernel code may be using it), then returns to the faulting
+// instruction if the handler gave the page a frame. The CPU leaves the stack
+// 16-byte aligned below the error code; nine pushes and 520 bytes keep it so.
 #[unsafe(naked)]
 unsafe extern "C" fn page_fault() {
-    naked_asm!("mov edi, 14", "mov rsi, [rsp]", "mov rdx, [rsp + 8]", "and rsp, -16", "call {report}", "ud2", report = sym fault);
+    naked_asm!(
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 520",
+        "fxsave64 [rsp]",
+        "mov rdi, cr2",
+        "mov rsi, [rsp + 592]",
+        "mov rdx, [rsp + 600]",
+        "cld",
+        "call {handler}",
+        "fxrstor64 [rsp]",
+        "add rsp, 520",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "add rsp, 8",
+        "iretq",
+        handler = sym page_fault_handler,
+    );
+}
+
+/// Backs a demand-paged kernel page, or a page of the user window whose
+/// backing page had no frame yet. Any other page fault is fatal.
+extern "sysv64" fn page_fault_handler(address: u64, code: u64, pc: u64) {
+    let address = address as usize;
+    let (present, write) = (code & 1 != 0, code & 2 != 0);
+    if super::lazy::contains(address) {
+        // SAFETY: The active task's user tables belong to this CPU.
+        unsafe {
+            if !present {
+                super::lazy::resolve(address as *const u8);
+                return;
+            }
+            if write && super::lazy::copy_on_write(address) {
+                // The user window still maps the shared frame; drop that entry
+                // so the next access takes the private copy.
+                let backing = active_backing() as usize;
+                if !USER_PAGES.is_null() && (backing..backing + USER_SIZE).contains(&address) {
+                    let offset = (address - backing) & !(PAGE_SIZE - 1);
+                    USER_PAGES.add(offset / PAGE_SIZE).write(0);
+                    asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
+                }
+                return;
+            }
+        }
+    } else if let Some(offset) = address
+        .checked_sub(USER_BASE)
+        .filter(|offset| *offset < USER_SIZE)
+    {
+        // SAFETY: The active task's rights table and user tables belong to
+        // this CPU; the page index is inside both.
+        unsafe {
+            let page = offset / PAGE_SIZE;
+            let flags = addr_of_mut!(RIGHTS).cast::<u64>().add(page).read();
+            let backing = active_backing().add(page * PAGE_SIZE);
+            let allowed = flags & PRESENT != 0 && !USER_PAGES.is_null();
+            if allowed && !present {
+                let (physical, shared) = super::lazy::resolve_shared(backing);
+                let flags = if shared { flags & !WRITE } else { flags };
+                USER_PAGES.add(page).write(physical | flags);
+                return;
+            }
+            if allowed
+                && write
+                && flags & WRITE != 0
+                && super::lazy::copy_on_write(backing as usize)
+            {
+                USER_PAGES
+                    .add(page)
+                    .write(super::lazy::resolve(backing) | flags);
+                asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
+                return;
+            }
+        }
+    }
+    fault(14, code, pc)
 }
 
 extern "sysv64" fn fault(vector: u64, code: u64, pc: u64) -> ! {
@@ -3918,6 +4755,15 @@ extern "sysv64" fn fault(vector: u64, code: u64, pc: u64) -> ! {
     serial_hex(code);
     serial(" pc=");
     serial_hex(pc);
+    if vector == 14 {
+        let address: u64;
+        // SAFETY: CR2 holds the linear address of this page fault.
+        unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+        serial(" address=");
+        serial_hex(address);
+    }
+    serial(" pid=");
+    serial_hex(u64::try_from(current_pid()).unwrap_or(0));
     serial("\r\n");
     super::halt()
 }

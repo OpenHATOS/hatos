@@ -116,6 +116,11 @@ impl RingBuf {
         self.data.pop_front()
     }
 
+    /// Discard all queued bytes while retaining the backing allocation.
+    pub fn clear(&mut self) {
+        self.data.clear();
+    }
+
     /// Drain all currently buffered bytes into a `Vec`.
     pub fn drain_all(&mut self) -> Vec<u8> {
         self.data.drain(..).collect()

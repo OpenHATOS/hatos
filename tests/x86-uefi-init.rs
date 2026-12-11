@@ -39,9 +39,50 @@ unsafe extern "C" {
     fn close(fd: i32) -> i32;
     fn mkdir(path: *const core::ffi::c_char, mode: u32) -> i32;
     fn getpid() -> i32;
+    fn getauxval(kind: usize) -> usize;
     fn setegid(gid: u32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     fn write(fd: i32, data: *const u8, length: usize) -> isize;
+}
+
+fn test_pcm() -> bool {
+    let mut tone = [0_u8; 4096];
+    for (index, frame) in tone.chunks_exact_mut(4).enumerate() {
+        let sample = if index % 64 < 32 { 4096_i16 } else { -4096_i16 };
+        frame[..2].copy_from_slice(&sample.to_le_bytes());
+        frame[2..].copy_from_slice(&sample.to_le_bytes());
+    }
+    // SAFETY: The paths and buffers are live. Use an unprivileged effective
+    // UID while retaining the saved root UID for the rest of the fixture.
+    unsafe {
+        if syscall(117, -1_i32, 1000_i32, -1_i32) != 0 {
+            return false;
+        }
+        let path = c"/dev/hatos-pcm";
+        let fd = open(path.as_ptr(), 1);
+        if fd < 0 || open(path.as_ptr(), 1) != -1 || *__errno_location() != 16 || close(fd) != 0 {
+            return false;
+        }
+        let fd = open(path.as_ptr(), 1);
+        if fd < 0 {
+            return false;
+        }
+        for _ in 0..8 {
+            let mut offset = 0;
+            while offset < tone.len() {
+                let remaining = (tone.len() - offset).min(1536);
+                let Ok(written) = usize::try_from(write(fd, tone.as_ptr().add(offset), remaining))
+                else {
+                    return false;
+                };
+                if written == 0 || written > remaining {
+                    return false;
+                }
+                offset += written;
+            }
+        }
+        close(fd) == 0 && syscall(117, -1_i32, 0_i32, -1_i32) == 0
+    }
 }
 
 static EXEC_BSS: AtomicI32 = AtomicI32::new(0);
@@ -55,6 +96,26 @@ extern "C" fn main(
     if argc == 2 {
         // SAFETY: The CRT receives NUL-terminated strings from the process stack.
         return unsafe {
+            let mode = core::ffi::CStr::from_ptr(*argv.add(1));
+            if mode == c"sgid-allowed" || mode == c"sgid-restricted" {
+                let restricted = mode == c"sgid-restricted";
+                let group = if restricted { 1001 } else { 42 };
+                return i32::from(
+                    getauxval(11) != 1001
+                        || getauxval(12) != 1001
+                        || getauxval(13) != 1001
+                        || getauxval(14) != group
+                        || getauxval(23) != usize::from(!restricted)
+                        || syscall(104) != 1001
+                        || syscall(108) != i64::try_from(group).unwrap(),
+                );
+            }
+            if mode == c"auxv-regular" || mode == c"auxv-secure" {
+                return i32::from(
+                    !verify_exec_auxv(mode == c"auxv-secure")
+                        || syscall(157, 39_i32, 0_u64, 0_u64, 0_u64, 0_u64) != 1,
+                );
+            }
             if getpid() > 1
                 && EXEC_BSS.load(Ordering::Relaxed) == 0
                 && core::ffi::CStr::from_ptr(*argv.add(1)) == c"child-mode"
@@ -99,6 +160,9 @@ extern "C" fn main(
     {
         return 4;
     }
+    if !test_process_root() {
+        return 59;
+    }
     let mut cmdline = [0; 128];
     // SAFETY: fd is checked before the read and cmdline can receive the full input.
     let fd = unsafe { open(c"/proc/cmdline".as_ptr(), 0) };
@@ -109,15 +173,12 @@ extern "C" fn main(
     let command = usize::try_from(length)
         .ok()
         .and_then(|len| cmdline.get(..len));
-    if !matches!(
-        command,
-        Some(
-            b"hatos.target=console.target\n"
-                | b"hatos.target=console.target hatos.virtio-gpu-probe=1\n"
-                | b"hatos.target=console.target hatos.virtio-block-probe=1\n"
-                | b"hatos.target=console.target hatos.virtio-gpu-probe=1 hatos.virtio-block-probe=1\n"
-        )
-    ) || unsafe { close(fd) } != 0
+    if !command.is_some_and(|line| {
+        let mut flags = line.split(u8::is_ascii_whitespace).filter(|arg| !arg.is_empty());
+        flags.next() == Some(b"hatos.target=console.target")
+            && flags.all(|arg| matches!(arg, b"hatos.virtio-gpu-probe=1" | b"hatos.virtio-block-probe=1"
+                | b"hatos.virtio-sound-probe=1" | b"hatos.pcm-fixture=1"))
+    }) || unsafe { close(fd) } != 0
     {
         return 6;
     }
@@ -151,10 +212,18 @@ extern "C" fn main(
             return 9;
         }
     }
+    if command.is_some_and(|line| line.ends_with(b" hatos.pcm-fixture=1\n")) {
+        if !test_pcm() {
+            return 89;
+        }
+        let marker = b"HATOS PCM userspace: PASS\n";
+        // SAFETY: The static marker is readable for its complete length.
+        unsafe { write(1, marker.as_ptr(), marker.len()) };
+    }
     if !test_metadata() || !test_statfs() {
         return 11;
     }
-    if !test_pty() {
+    if !test_pty() || !test_user_pty() {
         return 10;
     }
     if !test_datagram() || !test_datagram_pair(2) || !test_datagram_pair(5) || !test_blocking_datagram() || !test_socket_shutdown() || !test_proc_exe() {
@@ -181,7 +250,7 @@ extern "C" fn main(
     if !test_unlink() {
         return 17;
     }
-    if !test_sleep() {
+    if !test_sleep() || !test_sleep_schedules_child() {
         return 18;
     }
     if !test_file_write() {
@@ -208,20 +277,44 @@ extern "C" fn main(
     if !test_poll_and_signals() {
         return 26;
     }
+    if !test_signalfd() {
+        return 91;
+    }
     if !test_framebuffer() {
         return 27;
     }
-    if !test_drm(command.is_some_and(|line| line.ends_with(b"probe=1\n"))) {
+    if !test_drm(command.is_some_and(|line| {
+        line.split(u8::is_ascii_whitespace)
+            .any(|arg| arg == b"hatos.virtio-gpu-probe=1")
+    })) {
         return 43;
     }
-    if !test_unix_listener() {
+    if !test_unix_listener() || !test_abstract_unix_listener() {
         return 28;
     }
-    if !test_epoll() || !test_notifications() || !test_inotify() || !test_uevent_monitor() {
+    if !test_epoll()
+        || !test_nested_epoll_edges()
+        || !test_notifications()
+        || !test_inotify()
+        || !test_uevent_monitor()
+    {
         return 29;
     }
-    if !test_random() || !test_threads() || !test_thread_credentials() || !test_spawn_with_threads() {
+    if !test_random() || !test_threads() || !test_thread_credentials() || !test_futex_requeue(131)
+        || !test_futex_requeue(132) || !test_spawn_with_threads() {
         return 30;
+    }
+    if !test_serial_nonblocking() {
+        return 93;
+    }
+    if !test_exec_group(false) || !test_exec_group(true) {
+        return 92;
+    }
+    if !test_exec_auxv(false) || !test_exec_auxv(true) {
+        return 58;
+    }
+    if !test_clock_polling_yields() {
+        return 57;
     }
     if !test_private_file_mapping() {
         return 47;
@@ -246,7 +339,7 @@ extern "C" fn main(
             return 33;
         }
     }
-    if !test_recvmsg_edge() || !test_socket_messages() || !test_fd_limits() || !test_blocking_pipe() {
+    if !test_recvmsg_edge() || !test_send_credentials() || !test_socket_messages() || !test_fd_limits() || !test_blocking_pipe() {
         return 34;
     }
     if !test_positioned_file_io() || !test_renameat() || !test_sigbus_disposition() {
@@ -260,6 +353,9 @@ extern "C" fn main(
     }
     if !test_credentials() || !test_account_switch() || !test_parent_death() || !test_alarm_handler() || !test_child_handler() || !test_control_handler() || !test_abort_signal() {
         return 38;
+    }
+    if !test_alternate_signal_stack() {
+        return 90;
     }
     let message =
         b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS\n";
@@ -417,6 +513,10 @@ fn test_pty() -> bool {
         let slave = open(c"/dev/pts/0".as_ptr(), 2);
         let mut buffer = [0_u8; 8];
         slave >= 0
+            && syscall(8, master, 0_i64, 2_i32) == -1
+            && *__errno_location() == 29
+            && syscall(8, slave, 0_i64, 2_i32) == -1
+            && *__errno_location() == 29
             && write(master, b"in\n".as_ptr(), 3) == 3
             && read(slave, buffer.as_mut_ptr(), buffer.len()) == 3
             && &buffer[..3] == b"in\n"
@@ -438,6 +538,147 @@ fn test_proc_exe() -> bool {
     unsafe {
         syscall(89, c"/proc/self/exe".as_ptr(), buffer.as_mut_ptr(), buffer.len()) == 5
             && &buffer[..5] == b"/init"
+    }
+}
+
+fn test_user_pty() -> bool {
+    // SAFETY: The child drops its own credentials and all ioctl buffers have
+    // the Linux ABI sizes.
+    unsafe {
+        let child = syscall(57);
+        if child == 0 {
+            let passed = syscall(106, 1001_u32) == 0
+                && syscall(105, 1001_u32) == 0
+                && check_user_pty();
+            syscall(231, i32::from(!passed));
+            return false;
+        }
+        let mut status = -1_i32;
+        child > 0 && syscall(61, child, &raw mut status, 0_u64, 0_u64) == child && status == 0
+    }
+}
+
+fn check_user_pty() -> bool {
+    let mut index = u32::MAX;
+    let mut actual_size = [0_u16; 4];
+    let mut termios = [0_u8; 36];
+    let unlocked = 0_u32;
+    let size = [40_u16, 120, 0, 0];
+    // SAFETY: The C strings are terminated and each request gets its matching
+    // fixed-size buffer.
+    unsafe {
+        let master = open(c"/dev/ptmx".as_ptr(), 2);
+        if master < 0
+            || ioctl(master, i32::from_ne_bytes(0x8004_5430_u32.to_ne_bytes()), &raw mut index) != 0
+            || index != 1
+            || ioctl(master, 0x5441_i32, 0x80102_u64) != -1
+            || *__errno_location() != 5
+            || ioctl(master, 0x4004_5431_i32, &raw const unlocked) != 0
+        {
+            return false;
+        }
+        let by_path = open(c"/dev/pts/1".as_ptr(), 2);
+        if by_path < 0 || close(by_path) != 0 {
+            return false;
+        }
+        let slave = ioctl(master, 0x5441_i32, 0x80102_u64);
+        slave >= 0
+            && open(c"/dev/tty".as_ptr(), 2) == -1
+            && *__errno_location() == 6
+            && syscall(72, slave, 1_u64) == 1
+            && syscall(72, master, 4_u64, 0x800_u64) == 0
+            && syscall(72, master, 3_u64) == 0x802
+            && ioctl(slave, 0x540e_i32, 0_u64) == -1
+            && *__errno_location() == 1
+            && syscall(112) == syscall(39)
+            && ioctl(slave, 0x540e_i32, 0_u64) == 0
+            && check_controlling_pty(master)
+            && ioctl(slave, 0x5414_i32, size.as_ptr()) == 0
+            && ioctl(master, 0x5413_i32, actual_size.as_mut_ptr()) == 0
+            && actual_size == size
+            && ioctl(slave, 0x5401_i32, termios.as_mut_ptr()) == 0
+            && ioctl(master, 0x5402_i32, termios.as_ptr()) == 0
+            && check_pty_blocking_read(master, slave)
+            && check_pty_interrupt(master, slave, false)
+            && check_pty_interrupt(master, slave, true)
+            && close(slave) == 0
+            && close(master) == 0
+    }
+}
+
+fn check_controlling_pty(master: i32) -> bool {
+    let mut group = -1_i32;
+    // SAFETY: The path is terminated and both ioctls use an aligned process group ID.
+    unsafe {
+        let tty = open(c"/dev/tty".as_ptr(), 2);
+        tty >= 0
+            && ioctl(tty, 0x540f_i32, &raw mut group) == 0
+            && i64::from(group) == syscall(39)
+            && ioctl(tty, 0x5410_i32, &raw const group) == 0
+            && ioctl(master, 0x540f_i32, &raw mut group) == 0
+            && i64::from(group) == syscall(39)
+            && close(tty) == 0
+    }
+}
+
+fn check_pty_interrupt(master: i32, slave: i32, sleeping: bool) -> bool {
+    // SAFETY: Both descriptors refer to the controlling PTY. The ioctl and
+    // wait4 pointers refer to initialized, correctly sized integers.
+    unsafe {
+        let child = syscall(57);
+        if child == 0 {
+            if syscall(109, 0_i32, 0_i32) != 0 {
+                syscall(231, 2_i32);
+                return false;
+            }
+            if sleeping {
+                let request = [60_i64, 0];
+                syscall(35, request.as_ptr(), 0_u64);
+            } else {
+                let mut input = [0_u8; 1];
+                let _ = read(slave, input.as_mut_ptr(), input.len());
+            }
+            syscall(231, 1_i32);
+            return false;
+        }
+        if child < 0 {
+            return false;
+        }
+        let group = i32::try_from(child).unwrap_or_default();
+        let mut status = -1_i32;
+        syscall(24);
+        ioctl(slave, 0x5410_i32, &raw const group) == 0
+            && write(master, b"\x03".as_ptr(), 1) == 1
+            && syscall(61, child, &raw mut status, 0_u64, 0_u64) == child
+            && status == 2
+    }
+}
+
+fn check_pty_blocking_read(master: i32, slave: i32) -> bool {
+    let mut output = [0_u8; 8];
+    // SAFETY: The PTY and data buffers stay open and live through both reads.
+    unsafe {
+        if syscall(72, slave, 4_u64, 0x800_u64) != 0
+            || read(slave, output.as_mut_ptr(), output.len()) != -1
+            || *__errno_location() != 11
+            || syscall(72, slave, 4_u64, 0_u64) != 0
+        {
+            return false;
+        }
+        let child = syscall(57);
+        if child == 0 {
+            let passed = read(slave, output.as_mut_ptr(), output.len()) == 3 && &output[..3] == b"ok\n";
+            syscall(231, i32::from(!passed));
+            return false;
+        }
+        if child < 0 {
+            return false;
+        }
+        syscall(24);
+        let mut status = -1_i32;
+        write(master, b"ok\n".as_ptr(), 3) == 3
+            && syscall(61, child, &raw mut status, 0_u64, 0_u64) == child
+            && status == 0
     }
 }
 
@@ -469,11 +710,14 @@ fn test_blocking_datagram() -> bool {
 
 fn test_fd_limits() -> bool {
     let mut previous = [0_u64; 2];
-    let reduced = [32_u64, 128];
+    let limit = if cfg!(hatos_cosmic_memory) { 512 } else { 128 };
+    let reduced = [32_u64, limit];
     // SAFETY: The limit buffers match the Linux rlimit ABI.
     unsafe {
         syscall(97, 7_u32, previous.as_mut_ptr()) == 0
-            && previous == [128; 2]
+            && previous == [limit; 2]
+            && (!cfg!(hatos_cosmic_memory)
+                || (syscall(72, 1_i32, 1030_u64, 256_u64) == 256 && close(256) == 0))
             && syscall(302, 0_u32, 7_u32, reduced.as_ptr(), 0_u64) == 0
             && syscall(33, 1_i32, 32_i32) == -1
             && *__errno_location() == 9
@@ -802,6 +1046,37 @@ fn test_sleep() -> bool {
     }
 }
 
+fn test_sleep_schedules_child() -> bool {
+    let mut fds = [-1_i32; 2];
+    let mut time = [0_i64; 2];
+    let delay = [0_i64, 100_000_000];
+    let nanos = |[sec, ns]: [i64; 2]| sec * 1_000_000_000 + ns;
+    // SAFETY: The syscall buffers remain live throughout the operations.
+    unsafe {
+        if syscall(293, fds.as_mut_ptr(), 0_u64) != 0 {
+            return false;
+        }
+        let child = syscall(57);
+        if child == 0 {
+            let ok = syscall(228, 1_u64, time.as_mut_ptr()) == 0
+                && write(fds[1], time.as_ptr().cast(), size_of_val(&time)) == 16;
+            syscall(60, i32::from(!ok));
+            return false;
+        }
+        if child < 0 || close(fds[1]) != 0 || syscall(228, 1_u64, time.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let deadline = nanos(time) + delay[1];
+        let mut status = -1_i32;
+        syscall(35, delay.as_ptr(), 0_u64) == 0
+            && read(fds[0], time.as_mut_ptr().cast(), size_of_val(&time)) == 16
+            && nanos(time) < deadline
+            && syscall(61, child, &raw mut status, 0_u64, 0_u64) == child
+            && status == 0
+            && close(fds[0]) == 0
+    }
+}
+
 fn test_file_write() -> bool {
     let stage = c"/run/status.tmp";
     let final_path = c"/run/status";
@@ -821,7 +1096,13 @@ fn test_file_write() -> bool {
             return false;
         }
         let fd = open(stage.as_ptr(), 0x401);
-        if fd < 0 || write(fd, b"!".as_ptr(), 1) != 1 || close(fd) != 0 {
+        if fd < 0
+            || syscall(8, fd, 0_i64, 2_i32) != 2
+            || syscall(8, fd, 0_i64, 0_i32) != 0
+            || write(fd, b"!".as_ptr(), 1) != 1
+            || syscall(8, fd, 0_i64, 1_i32) != 3
+            || close(fd) != 0
+        {
             return false;
         }
         if syscall(82, stage.as_ptr(), final_path.as_ptr()) != 0
@@ -975,6 +1256,83 @@ fn test_vfork() -> bool {
     }
 }
 
+fn verify_exec_auxv(secure: bool) -> bool {
+    let ids = if secure { [0, 1001, 0, 1001] } else { [1001; 4] };
+    // SAFETY: getauxval reads the process's own auxiliary vector.
+    unsafe {
+        (11..=14).zip(ids).all(|(kind, expected)| getauxval(kind) == expected)
+            && getauxval(23) == usize::from(secure)
+    }
+}
+
+fn test_exec_auxv(secure: bool) -> bool {
+    let mode = if secure { c"auxv-secure" } else { c"auxv-regular" };
+    let args = [c"/exec-child".as_ptr(), mode.as_ptr(), ptr::null()];
+    let env = [ptr::null::<core::ffi::c_char>()];
+    let real = if secure { 0_u32 } else { 1001 };
+    // SAFETY: Argument vectors and wait status remain live through the calls.
+    unsafe {
+        let pid = syscall(57);
+        if pid == 0 {
+            if syscall(157, 39_i32, 0_u64, 0_u64, 0_u64, 0_u64) == 0
+                && syscall(157, 38_i32, 1_u64, 0_u64, 0_u64, 0_u64) == 0
+                && syscall(157, 38_i32, 0_u64, 0_u64, 0_u64, 0_u64) == -1
+                && *__errno_location() == 22
+                && syscall(119, real, 1001_u32, 1001_u32) == 0
+                && syscall(117, real, 1001_u32, 1001_u32) == 0
+            {
+                syscall(59, args[0], args.as_ptr(), env.as_ptr());
+            }
+            syscall(231, 1_i32);
+            return false;
+        }
+        let mut status = -1_i32;
+        pid > 0 && syscall(61, pid, &raw mut status, 0_i32, 0_u64) == pid && status == 0
+    }
+}
+
+fn test_serial_nonblocking() -> bool {
+    let mut byte = 0_u8;
+    // SAFETY: The terminal pathname is static and read receives one writable byte.
+    unsafe {
+        let fd = open(c"/dev/ttyS0".as_ptr(), 0x800);
+        fd >= 0
+            && syscall(72, fd, 3_i32) == 0x800
+            && read(fd, &raw mut byte, 1) == -1
+            && *__errno_location() == 11
+            && syscall(72, fd, 4_i32, 0_u64) == 0
+            && syscall(72, fd, 3_i32) == 0
+            && close(fd) == 0
+    }
+}
+
+fn test_exec_group(restricted: bool) -> bool {
+    let mode = if restricted {
+        c"sgid-restricted"
+    } else {
+        c"sgid-allowed"
+    };
+    let args = [c"/exec-sgid".as_ptr(), mode.as_ptr(), ptr::null()];
+    let env = [ptr::null::<core::ffi::c_char>()];
+    // SAFETY: Exec receives valid terminated argument vectors and wait4
+    // receives a pointer to a writable status word.
+    unsafe {
+        let pid = syscall(57);
+        if pid == 0 {
+            if syscall(119, 1001_u32, 1001_u32, 1001_u32) == 0
+                && syscall(117, 1001_u32, 1001_u32, 1001_u32) == 0
+                && (!restricted || syscall(157, 38_i32, 1_u64, 0_u64, 0_u64, 0_u64) == 0)
+            {
+                syscall(59, args[0], args.as_ptr(), env.as_ptr());
+            }
+            syscall(231, 1_i32);
+            return false;
+        }
+        let mut status = -1_i32;
+        pid > 0 && syscall(61, pid, &raw mut status, 0_i32, 0_u64) == pid && status == 0
+    }
+}
+
 extern "C" fn exec_probe(_: *mut u8) -> i32 {
     let args = [c"/exec-child".as_ptr(), c"child-mode".as_ptr(), ptr::null()];
     let env = [c"HATOS_EXEC=1".as_ptr(), ptr::null()];
@@ -1049,8 +1407,15 @@ fn test_console_session(fd: i32) -> bool {
             let child = syscall(57);
             if child == 0 {
                 let denied = ioctl(fd, 0x540e, 0_u32) == -1 && *__errno_location() == 1;
+                let pid = getpid();
                 let passed = denied
-                    && syscall(112) == i64::from(getpid())
+                    && syscall(124, 0_i32) == 1
+                    && syscall(112) == i64::from(pid)
+                    && syscall(124, 0_i32) == i64::from(pid)
+                    && syscall(124, pid) == i64::from(pid)
+                    && syscall(124, 1_i32) == 1
+                    && syscall(124, -1_i32) == -1
+                    && *__errno_location() == 3
                     && ioctl(fd, 0x540e, 0_u32) == 0;
                 syscall(231, i32::from(!passed));
                 return false;
@@ -1104,7 +1469,7 @@ fn test_console_devices() -> bool {
 
 fn test_heap_and_writev() -> bool {
     let mut fds = [-1_i32; 2];
-    let mut output = [0_u8; 2];
+    let mut output = [0_u8; 3];
     #[repr(C)]
     struct IoVec {
         base: *const u8,
@@ -1120,6 +1485,15 @@ fn test_heap_and_writev() -> bool {
             len: 1,
         },
     ];
+    let destination = output.as_mut_ptr();
+    let read_vectors = [
+        IoVec { base: destination, len: 1 },
+        IoVec { base: destination.wrapping_add(1), len: 2 },
+    ];
+    let invalid = [
+        IoVec { base: destination, len: 1 },
+        IoVec { base: ptr::null(), len: 1 },
+    ];
     // SAFETY: The kernel checks the requested heap range and all buffers live through I/O.
     unsafe {
         let base = syscall(12, 0_u64);
@@ -1134,8 +1508,10 @@ fn test_heap_and_writev() -> bool {
             && syscall(12, base) == base
             && syscall(22, fds.as_mut_ptr()) == 0
             && syscall(20, fds[1], vectors.as_ptr(), vectors.len()) == 2
-            && read(fds[0], output.as_mut_ptr(), output.len()) == 2
-            && &output == b"ab"
+            && syscall(19, fds[0], invalid.as_ptr(), invalid.len()) == -1
+            && *__errno_location() == 14
+            && syscall(19, fds[0], read_vectors.as_ptr(), read_vectors.len()) == 2
+            && &output == b"ab\0"
             && close(fds[0]) == 0
             && close(fds[1]) == 0
     }
@@ -1180,6 +1556,136 @@ fn test_poll_and_signals() -> bool {
             && close(pipe[0]) == 0
             && syscall(7, &raw mut fd, 1_u64, 0_i32) == 1
             && fd.revents == 0x20
+            && test_immediate_ppoll_yields()
+    }
+}
+
+fn test_signalfd() -> bool {
+    let mut status = -1_i32;
+    // SAFETY: wait4 receives space for a status word. Use a child so /init
+    // keeps its existing signal mask and is never the target of SIGTERM.
+    unsafe {
+        let child = syscall(57);
+        if child == 0 {
+            let passed = verify_signal_descriptor() && verify_child_signal_descriptor();
+            syscall(231, i32::from(!passed));
+            return false;
+        }
+        child > 0 && syscall(61, child, &raw mut status, 0_i32, 0_usize) == child && status == 0
+    }
+}
+
+fn verify_signal_descriptor() -> bool {
+    let mask = 1_u64 << 14;
+    let empty_mask = 0_u64;
+    let mut event = [0_u8; 12];
+    event[..4].copy_from_slice(&0x8000_0001_u32.to_ne_bytes());
+    let mut ready = [0_u8; 12];
+    let mut record = [0_u32; 32];
+    // SAFETY: These buffers match the x86-64 kernel layouts for a signal
+    // mask, packed epoll event, and signalfd_siginfo.
+    unsafe {
+        if syscall(14, 0_i32, &raw const mask, 0_usize, 8_usize) != 0 {
+            return false;
+        }
+        let fd = syscall(289, -1_i32, &raw const mask, 8_usize, 0x80800_i32);
+        let poller = syscall(291, 0_i32);
+        let pid = getpid();
+        if fd < 0
+            || poller < 0
+            || syscall(72, fd, 1_i32) != 1
+            || syscall(72, fd, 3_i32) != 0x800
+            || syscall(233, poller, 1_i32, fd, event.as_ptr()) != 0
+            || syscall(0, fd, record.as_mut_ptr(), 128_usize) != -1
+            || *__errno_location() != 11
+            || syscall(282, fd, &raw const empty_mask, 8_usize) != fd
+            || syscall(62, pid, 15_i32) != 0
+            || syscall(232, poller, ready.as_mut_ptr(), 1_i32, 0_i32) != 0
+            || syscall(282, fd, &raw const mask, 8_usize) != fd
+        {
+            return false;
+        }
+        for attempt in 0..2 {
+            if (attempt != 0 && syscall(62, pid, 15_i32) != 0)
+                || syscall(232, poller, ready.as_mut_ptr(), 1_i32, 0_i32) != 1
+                || ready[..4] != 1_u32.to_ne_bytes()
+                || syscall(0, fd, record.as_mut_ptr(), 127_usize) != -1
+                || *__errno_location() != 22
+                || syscall(0, fd, record.as_mut_ptr(), 128_usize) != 128
+                || record[0] != 15
+                || record[3] != pid.cast_unsigned()
+                || i64::from(record[4]) != syscall(102)
+                || syscall(232, poller, ready.as_mut_ptr(), 1_i32, 0_i32) != 0
+            {
+                return false;
+            }
+        }
+        syscall(3, fd) == 0 && syscall(3, poller) == 0
+    }
+}
+
+fn verify_child_signal_descriptor() -> bool {
+    let mask = 1_u64 << 16;
+    let mut info = [0_u32; 32];
+    let mut status = -1_i32;
+    // SAFETY: The blocked mask, wait status and signal record buffers match
+    // the x86-64 syscall ABI. The grandchild terminates with a known status.
+    unsafe {
+        if syscall(14, 0_i32, &raw const mask, 0_usize, 8_usize) != 0 {
+            return false;
+        }
+        let fd = syscall(289, -1_i32, &raw const mask, 8_usize, 0x800_i32);
+        if fd < 0 {
+            return false;
+        }
+        let pid = syscall(57);
+        if pid == 0 {
+            syscall(231, 42_i32);
+            return false;
+        }
+        pid > 0
+            && syscall(61, pid, &raw mut status, 0_i32, 0_usize) == pid
+            && status == 42 << 8
+            && syscall(0, fd, info.as_mut_ptr(), 128_usize) == 128
+            && info[0] == 17
+            && info[2] == 1
+            && i64::from(info[3]) == pid
+            && info[10] == 42
+            && syscall(3, fd) == 0
+    }
+}
+
+fn test_immediate_ppoll_yields() -> bool {
+    let mut pipe = [-1_i32; 2];
+    let mut status = -1_i32;
+    let timeout = [0_i64; 2];
+    // SAFETY: The pipe and wait buffers match the Linux syscall ABI.
+    unsafe {
+        if syscall(22, pipe.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let child = syscall(57);
+        if child == 0 {
+            let sent = write(pipe[1], b"p".as_ptr(), 1) == 1;
+            syscall(231, i32::from(!sent));
+            return false;
+        }
+        if child < 0 {
+            return false;
+        }
+        let mut fd = [pipe[0], 1_i32];
+        let first = syscall(271, fd.as_mut_ptr(), 1_u64, timeout.as_ptr(), 0_u64, 8_u64);
+        let mut observed = false;
+        for _ in 0..16 {
+            if syscall(271, fd.as_mut_ptr(), 1_u64, timeout.as_ptr(), 0_u64, 8_u64) == 1 {
+                observed = true;
+                break;
+            }
+        }
+        first == 0 && observed
+            && syscall(61, child, &raw mut status, 0_i32, 0_u64) == child
+            && status == 0
+            && close(pipe[0]) == 0 && close(pipe[1]) == 0
     }
 }
 
@@ -1535,6 +2041,57 @@ extern "C" fn connect_probe(argument: *mut u8) -> i32 {
     }
 }
 
+fn test_unix_socket_name(fd: i64, expected: &[u8]) -> bool {
+    let mut address = [0_u8; 110];
+    let mut length = 1_u32;
+    // SAFETY: The writable buffer exceeds both requested address capacities.
+    unsafe {
+        if syscall(51, fd, address.as_mut_ptr(), &raw mut length) != 0
+            || length as usize != expected.len()
+            || address[0] != 1
+        {
+            return false;
+        }
+        length = address.len().try_into().unwrap();
+        syscall(51, fd, address.as_mut_ptr(), &raw mut length) == 0
+            && length as usize == expected.len()
+            && address[..expected.len()] == *expected
+    }
+}
+
+fn test_abstract_unix_listener() -> bool {
+    // The name includes a second NUL and a non-UTF-8 byte, both significant.
+    let address = b"\x01\0\0panel\0\xff";
+    let mut message = 0_u8;
+    // SAFETY: The socket address and one-byte I/O buffer are valid for the
+    // exact lengths supplied to the kernel.
+    unsafe {
+        let listener = syscall(41, 1_u64, 1_u64, 0_u64);
+        let client = syscall(41, 1_u64, 1_u64, 0_u64);
+        let other = syscall(41, 1_u64, 1_u64, 0_u64);
+        if listener < 0 || client < 0 || other < 0
+            || syscall(49, listener, address.as_ptr(), address.len()) != 0
+            || syscall(49, other, address.as_ptr(), address.len()) != -1
+            || *__errno_location() != 98
+            || syscall(50, listener, 1_u64) != 0
+            || syscall(42, client, address.as_ptr(), address.len()) != 0
+        {
+            return false;
+        }
+        let server = syscall(43, listener, 0_u64, 0_u64);
+        server >= 0
+            && test_unix_socket_name(server, address)
+            && syscall(3, listener) == 0
+            && syscall(49, other, address.as_ptr(), address.len()) == 0
+            && syscall(1, client, b"p".as_ptr(), 1_usize) == 1
+            && syscall(0, server, &raw mut message, 1_usize) == 1
+            && message == b'p'
+            && syscall(3, other) == 0
+            && syscall(3, client) == 0
+            && syscall(3, server) == 0
+    }
+}
+
 fn test_unix_listener() -> bool {
     let mut address = [0_u8; 110];
     address[0] = 1;
@@ -1557,6 +2114,7 @@ fn test_unix_listener() -> bool {
             || client < 0
             || queued < 0
             || syscall(49, listener, address.as_ptr(), len) != 0
+            || !test_unix_socket_name(listener, &address[..len])
             || syscall(50, listener, 1_i32) != 0
             || syscall(43, listener, 0_u64, 0_u64) != -1
             || *__errno_location() != 11
@@ -1591,6 +2149,8 @@ fn test_unix_listener() -> bool {
             0x80800_u64,
         );
         server >= 0
+            && test_unix_socket_name(server, &address[..len])
+            && test_unix_socket_name(client, &[1, 0])
             && peer_len == 2
             && peer[0] == 1
             && syscall(
@@ -1666,6 +2226,42 @@ fn test_epoll() -> bool {
     }
 }
 
+fn test_nested_epoll_edges() -> bool {
+    let mut event = [0_u8; 12];
+    event[..4].copy_from_slice(&0x8000_0001_u32.to_le_bytes());
+    let mut output = [0_u8; 12];
+    let mut value = 0_u64;
+    // SAFETY: The buffers have the x86-64 epoll and eventfd ABI sizes.
+    unsafe {
+        let inner = syscall(291, 0_u64);
+        let outer = syscall(291, 0_u64);
+        let counter = syscall(290, 0_u64, 0x800_u64);
+        if inner < 0
+            || outer < 0
+            || counter < 0
+            || syscall(233, outer, 1_u64, inner, event.as_ptr()) != 0
+            || syscall(233, inner, 1_u64, counter, event.as_ptr()) != 0
+        {
+            return false;
+        }
+        // Writes separated by epoll waits each wake the watcher.
+        // Read the counter only after the second notification.
+        for _ in 0..2 {
+            if syscall(1, counter, 1_u64.to_ne_bytes().as_ptr(), 8_usize) != 8
+                || syscall(232, outer, output.as_mut_ptr(), 1_i32, 0_i32) != 1
+                || syscall(232, inner, output.as_mut_ptr(), 1_i32, 0_i32) != 1
+                || syscall(232, inner, output.as_mut_ptr(), 1_i32, 0_i32) != 0
+            {
+                return false;
+            }
+        }
+        if syscall(0, counter, &raw mut value, 8_usize) != 8 || value != 2 {
+            return false;
+        }
+        syscall(3, outer) == 0 && syscall(3, inner) == 0 && syscall(3, counter) == 0
+    }
+}
+
 fn test_notifications() -> bool {
     let mut event = [0_u8; 12];
     event[..4].copy_from_slice(&0x4000_001b_u32.to_le_bytes());
@@ -1737,6 +2333,16 @@ extern "C" fn thread_proof(argument: *mut u8) -> *mut u8 {
 }
 
 fn test_threads() -> bool {
+    let mut mutex = 0_u32;
+    // SAFETY: The aligned futex word lives through the capability probe.
+    unsafe {
+        if syscall(202, &raw mut mutex, 6_u64, 0_u64, 0_u64, 0_u64, 0_u64) != -1
+            || *__errno_location() != 95
+            || mutex != 0
+        {
+            return false;
+        }
+    }
     let mut pipe = [-1_i32; 2];
     let mut mask = 0_u64;
     let mut thread = 0_usize;
@@ -1806,6 +2412,64 @@ fn test_thread_credentials() -> bool {
         let joined = pthread_join(thread, ptr::null_mut()) == 0;
         let restored = setegid(0) == 0;
         changed && joined && restored && group.load(Ordering::Acquire) == 1001
+    }
+}
+
+extern "C" fn mark_scheduled(argument: *mut u8) -> *mut u8 {
+    // SAFETY: The caller keeps the atomic flag alive through the join.
+    unsafe { &*argument.cast::<AtomicI32>() }.store(1, Ordering::Release);
+    ptr::null_mut()
+}
+
+fn test_clock_polling_yields() -> bool {
+    let mut ran = AtomicI32::new(0);
+    let mut thread = 0_usize;
+    let mut time = [0_i64; 2];
+    // SAFETY: The flag and timespec remain live for the child and clock calls.
+    unsafe {
+        if pthread_create(&raw mut thread, ptr::null(), mark_scheduled, (&raw mut ran).cast()) != 0 {
+            return false;
+        }
+        let clocks_ok = (0..128).all(|_| syscall(228, 1_u64, &raw mut time) == 0);
+        let ran_during_poll = ran.load(Ordering::Acquire) == 1;
+        pthread_join(thread, ptr::null_mut()) == 0 && clocks_ok && ran_during_poll
+    }
+}
+
+extern "C" fn requeue_waiter(argument: *mut u8) -> *mut u8 {
+    // SAFETY: The caller holds the aligned source word through the join.
+    let source = unsafe { &*argument.cast::<AtomicI32>() };
+    let timeout = [2_i64, 0];
+    // SAFETY: The futex word and relative timeout are live through the wait.
+    let result = unsafe { syscall(202, source.as_ptr(), 128_u64, 0_u64, &raw const timeout, 0_u64, 0_u64) };
+    source.store(if result == 0 { 1 } else { -1 }, Ordering::Release);
+    ptr::null_mut()
+}
+
+fn test_futex_requeue(operation: u64) -> bool {
+    let mut source = AtomicI32::new(0);
+    let destination = AtomicI32::new(0);
+    let mut thread = 0_usize;
+    // SAFETY: Both aligned words and the thread handle remain live through the join.
+    unsafe {
+        if pthread_create(&raw mut thread, ptr::null(), requeue_waiter, (&raw mut source).cast()) != 0 {
+            return false;
+        }
+        let mut moved;
+        loop {
+            syscall(24);
+            moved = syscall(202, source.as_ptr(), operation, 0_u64, 1_u64, destination.as_ptr(), 0_u64);
+            if moved != 0 || source.load(Ordering::Acquire) != 0 {
+                break;
+            }
+        }
+        let old_wake = syscall(202, source.as_ptr(), 129_u64, 1_u64, 0_u64, 0_u64, 0_u64);
+        let new_wake = syscall(202, destination.as_ptr(), 129_u64, 1_u64, 0_u64, 0_u64, 0_u64);
+        pthread_join(thread, ptr::null_mut()) == 0
+            && moved == 1
+            && old_wake == 0
+            && new_wake == 1
+            && source.load(Ordering::Acquire) == 1
     }
 }
 
@@ -1895,14 +2559,16 @@ fn test_private_file_mapping() -> bool {
             return false;
         }
         page.write_volatile(b'X');
-        if read(file, original.as_mut_ptr(), original.len()) != 4
+        if mmap(page, 4096, 1, 0x12, -1, 0).addr() != usize::MAX
+            || page.read_volatile() != b'X'
+            || read(file, original.as_mut_ptr(), original.len()) != 4
             || original != *b"\x7fELF"
             || close(file) != 0
             || syscall(11, page, 4096_usize) != 0
         {
             return false;
         }
-        let reused = mmap(ptr::null_mut(), 4096, 3, 0x22, -1, 0);
+        let reused = mmap(ptr::null_mut(), 4096, 3, 0x4022, -1, 0);
         reused == page && reused.read_volatile() == 0 && syscall(11, reused, 4096_usize) == 0
     }
 }
@@ -1922,6 +2588,57 @@ fn test_memfd() -> bool {
             && syscall(72, fd, 1034_u64) == 1
             && syscall(3, fd) == 0
             && test_memfd_seals()
+            && test_memfd_growth()
+            && (!cfg!(hatos_desktop_memory) || test_desktop_shared_aperture())
+    }
+}
+
+fn test_memfd_growth() -> bool {
+    const PAGE: usize = 4096;
+    // SAFETY: Both mappings are checked before use, and each access stays
+    // within the corresponding mapping.
+    unsafe {
+        let fd = syscall(319, c"growing-wayland-pool".as_ptr(), 0_u64);
+        if fd < 0 || syscall(77, fd, PAGE) != 0 {
+            return false;
+        }
+        let original = mmap(ptr::null_mut(), PAGE, 3, 1, fd as i32, 0);
+        if original.addr() == usize::MAX {
+            return false;
+        }
+        original.write_volatile(41);
+        if syscall(77, fd, 2 * PAGE) != 0 || original.read_volatile() != 41 {
+            return false;
+        }
+        let grown = mmap(ptr::null_mut(), 2 * PAGE, 3, 1, fd as i32, 0);
+        if grown.addr() == usize::MAX || grown.read_volatile() != 41 {
+            return false;
+        }
+        grown.write_volatile(42);
+        original.read_volatile() == 42
+            && grown.add(PAGE).read_volatile() == 0
+            && syscall(11, original, PAGE) == 0
+            && syscall(11, grown, 2 * PAGE) == 0
+            && syscall(3, fd) == 0
+    }
+}
+
+fn test_desktop_shared_aperture() -> bool {
+    const AUDIO_POOL_BYTES: usize = 64 * 1024 * 1024;
+    // SAFETY: The file sizes cover both mappings. Neither address is accessed
+    // unless mmap returned a valid writable mapping.
+    unsafe {
+        let fd = syscall(319, c"audio-pool".as_ptr(), 0_u64);
+        if fd < 0 || syscall(77, fd, AUDIO_POOL_BYTES) != 0 {
+            return false;
+        }
+        let first = mmap(ptr::null_mut(), 4096, 1, 1, fd as i32, 0);
+        let audio = mmap(ptr::null_mut(), AUDIO_POOL_BYTES, 3, 0x4001, fd as i32, 0);
+        first.addr() != usize::MAX
+            && audio.addr() != usize::MAX
+            && syscall(11, audio, AUDIO_POOL_BYTES) == 0
+            && syscall(11, first, 4096_usize) == 0
+            && syscall(3, fd) == 0
     }
 }
 
@@ -1934,7 +2651,7 @@ fn test_memfd_seals() -> bool {
         if fd < 0 || syscall(77, fd, 4096_u64) != 0 {
             return false;
         }
-        let writable = mmap(core::ptr::null_mut(), 4096, 3, 1, fd as i32, 0);
+        let writable = mmap(core::ptr::null_mut(), 4096, 3, 0x4001, fd as i32, 0);
         if writable == usize::MAX as *mut _ {
             return false;
         }
@@ -1979,7 +2696,7 @@ fn test_uevent_monitor() -> bool {
 }
 
 fn test_inotify() -> bool {
-    let mut bytes = [0_u8; 32];
+    let mut bytes = [0_u8; 80];
     let mut trigger = [0_u8; 12];
     let mut ready = [0_u8; 12];
     trigger[..4].copy_from_slice(&0x8000_0001_u32.to_ne_bytes());
@@ -1991,9 +2708,11 @@ fn test_inotify() -> bool {
         {
             return false;
         }
-        let watch = syscall(254, watch_fd, c"/".as_ptr(), 0x100_u64);
+        let watch = syscall(254, watch_fd, c"/".as_ptr(), 0x1c0_u64);
         let file = syscall(2, c"/watch-proof".as_ptr(), 0x41_u64, 0o600_u64);
+        let moved = syscall(254, watch_fd, c"/watch-proof".as_ptr(), 0x800_u64);
         watch >= 0
+            && moved >= 0
             && file >= 0
             && syscall(232, epoll, ready.as_mut_ptr(), 1_i32, 0_i32) == 1
             && syscall(232, epoll, ready.as_mut_ptr(), 1_i32, 0_i32) == 0
@@ -2001,6 +2720,18 @@ fn test_inotify() -> bool {
             && bytes[..4] == i32::try_from(watch).unwrap_or(-1).to_ne_bytes()
             && bytes[4..8] == 0x100_u32.to_ne_bytes()
             && &bytes[16..28] == b"watch-proof\0"
+            && syscall(82, c"/watch-proof".as_ptr(), c"/watch-next".as_ptr()) == 0
+            && syscall(232, epoll, ready.as_mut_ptr(), 1_i32, 0_i32) == 1
+            && syscall(0, watch_fd, bytes.as_mut_ptr(), bytes.len()) == 72
+            && bytes[4..8] == 0x40_u32.to_ne_bytes()
+            && bytes[8..12] != [0; 4]
+            && &bytes[16..28] == b"watch-proof\0"
+            && bytes[32..36] == 0x80_u32.to_ne_bytes()
+            && bytes[36..40] == bytes[8..12]
+            && &bytes[44..56] == b"watch-next\0\0"
+            && bytes[56..60] == i32::try_from(moved).unwrap_or(-1).to_ne_bytes()
+            && bytes[60..64] == 0x800_u32.to_ne_bytes()
+            && bytes[64..72] == [0; 8]
             && syscall(255, watch_fd, watch) == 0
             && syscall(232, epoll, ready.as_mut_ptr(), 1_i32, 0_i32) == 1
             && syscall(0, watch_fd, bytes.as_mut_ptr(), bytes.len()) == 16
@@ -2008,7 +2739,7 @@ fn test_inotify() -> bool {
             && syscall(3, file) == 0
             && syscall(3, watch_fd) == 0
             && syscall(3, epoll) == 0
-            && syscall(87, c"/watch-proof".as_ptr()) == 0
+            && syscall(87, c"/watch-next".as_ptr()) == 0
     }
 }
 
@@ -2088,6 +2819,34 @@ fn test_recvmsg_edge() -> bool {
     }
 }
 
+fn test_send_credentials() -> bool {
+    let mut pair = [-1_i32; 2];
+    let vector = [b"x".as_ptr().addr(), 1];
+    let mut received = 0;
+    // SAFETY: The aligned control, message, iovec and receive buffers match the x86 ABI.
+    unsafe {
+        if syscall(53, 1_i32, 0x801_i32, 0_i32, pair.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let pid = u64::try_from(getpid()).unwrap_or(0);
+        let [sender, receiver] = pair;
+        let send_as = |uid: u64| {
+            let control = [28_u64, 1 | 2 << 32, pid | uid << 32, 0];
+            let message = [0_usize, 0, vector.as_ptr().addr(), 1, control.as_ptr().addr(), 32, 0];
+            syscall(46, sender, message.as_ptr(), 0_i32)
+        };
+        send_as(1001) == -1
+            && *__errno_location() == 1
+            && read(receiver, &raw mut received, 1) == -1
+            && *__errno_location() == 11
+            && send_as(0) == 1
+            && read(receiver, &raw mut received, 1) == 1
+            && received == b'x'
+            && close(sender) == 0
+            && close(receiver) == 0
+    }
+}
+
 fn test_socket_messages() -> bool {
     // SAFETY: The paths and descriptor name are NUL-terminated, and the
     // positioned write reads four bytes from static memory.
@@ -2102,6 +2861,64 @@ fn test_socket_messages() -> bool {
             && syscall(8, anonymous, 0_u64, 0_u64) == 0
             && syscall(72, anonymous, 1033_u64, 15_u64) == 0
             && test_socket_file(anonymous, 1)
+            && test_socket_and_pipe_rights()
+    }
+}
+
+fn test_socket_and_pipe_rights() -> bool {
+    let address = b"\x01\0\0panel-rights";
+    let mut channel = [-1_i32; 2];
+    let mut pipe = [-1_i32; 2];
+    let mut endpoint = [-1_i32; 2];
+    let mut byte = 0_u8;
+    let mut incoming = [0_i32; 8];
+    // SAFETY: The socket address, iovecs, control records and descriptor arrays
+    // match the x86-64 syscall layouts and remain valid for each call.
+    unsafe {
+        let listener = syscall(41, 1_u64, 1_u64, 0_u64) as i32;
+        let client = syscall(41, 1_u64, 1_u64, 0_u64) as i32;
+        if listener < 0 || client < 0
+            || syscall(49, listener, address.as_ptr(), address.len()) != 0
+            || syscall(50, listener, 1_u64) != 0
+            || syscall(42, client, address.as_ptr(), address.len()) != 0
+            || syscall(53, 1_u64, 1_u64, 0_u64, channel.as_mut_ptr()) != 0
+            || syscall(53, 1_u64, 1_u64, 0_u64, endpoint.as_mut_ptr()) != 0
+            || syscall(22, pipe.as_mut_ptr()) != 0
+        {
+            return false;
+        }
+
+        let data = [b"r".as_ptr().addr(), 1];
+        let rights = [28_i32, 0, 1, 1, listener, pipe[1], endpoint[1], 0];
+        let send = [0, 0, data.as_ptr().addr(), 1, rights.as_ptr().addr(), 32, 0];
+        if syscall(46, client, send.as_ptr(), 0x4040_u64) != -1
+            || *__errno_location() != 109
+            || syscall(46, channel[0], send.as_ptr(), 0x4040_u64) != 1
+            || close(listener) != 0 || close(pipe[1]) != 0 || close(endpoint[1]) != 0
+        {
+            return false;
+        }
+
+        let data = [(&raw mut byte).addr(), 1];
+        let mut receive = [0, 0, data.as_ptr().addr(), 1, incoming.as_mut_ptr().addr(), 32, 0];
+        if syscall(47, channel[1], receive.as_mut_ptr(), 0x4000_0040_u64) != 1
+            || byte != b'r' || incoming[..4] != [28, 0, 1, 1]
+        {
+            return false;
+        }
+        let [listener, writer, stream] = [incoming[4], incoming[5], incoming[6]];
+        let accepted = syscall(43, listener, 0_u64, 0_u64) as i32;
+        accepted >= 0
+            && test_unix_socket_name(accepted.into(), address)
+            && syscall(1, writer, b"p".as_ptr(), 1_usize) == 1
+            && syscall(1, stream, b"s".as_ptr(), 1_usize) == 1
+            && read(endpoint[0], &raw mut byte, 1) == 1 && byte == b's'
+            && close(writer) == 0
+            && read(pipe[0], &raw mut byte, 1) == 1
+            && byte == b'p'
+            && read(pipe[0], &raw mut byte, 1) == 0
+            && [listener, accepted, client, pipe[0], channel[0], channel[1], stream, endpoint[0]]
+                .into_iter().all(|fd| close(fd) == 0)
     }
 }
 
@@ -2258,6 +3075,22 @@ fn test_positioned_file_io() -> bool {
     }
 }
 
+fn test_process_root() -> bool {
+    // SAFETY: Each path is a static C string and the descriptor is checked before use.
+    unsafe {
+        let root = open(c"/proc/1/root".as_ptr(), 0x10900);
+        if root < 0 {
+            return false;
+        }
+        let init = syscall(257, root, c"init".as_ptr(), 0_i32, 0_u32);
+        init >= 0
+            && syscall(3, init) == 0
+            && close(root) == 0
+            && open(c"/proc/2147483647/root".as_ptr(), 0x10000) == -1
+            && *__errno_location() == 2
+    }
+}
+
 fn test_credentials() -> bool {
     // SAFETY: The buffers each hold one complete u32 for the credential syscalls.
     unsafe {
@@ -2295,13 +3128,77 @@ fn test_alarm_handler() -> bool {
     }
 }
 
-fn test_child_handler() -> bool {
+static ALT_HANDLER_RESULT: AtomicI32 = AtomicI32::new(0);
+static ALT_HANDLER_STACK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+extern "C" fn record_alternate_alarm(_: i32) {
+    let mut old = [0_u64; 3];
+    let disabled = [0_u64, 2, 0];
+    // SAFETY: The stack records are live. Linux must reject disabling an active stack.
+    let ok = unsafe {
+        syscall(131, 0_u64, old.as_mut_ptr()) == 0
+            && old[1] == 1
+            && syscall(131, disabled.as_ptr(), 0_u64) == -1
+            && *__errno_location() == 1
+    };
+    ALT_HANDLER_STACK.store(old.as_ptr().addr(), Ordering::Relaxed);
+    ALT_HANDLER_RESULT.store(i32::from(ok), Ordering::Relaxed);
+}
+
+fn test_alternate_signal_stack() -> bool {
+    const SIZE: usize = 16 * 1024;
+    let mut action = [0_u64; 4];
+    let mut old = [0_u64; 3];
+    let disabled = [0_u64, 2, 0];
+    // SAFETY: mmap supplies writable stack storage. The new and previous
+    // stack and signal action records use the x86-64 Linux layouts.
+    unsafe {
+        let base = mmap(ptr::null_mut(), SIZE, 3, 0x22, -1, 0).addr();
+        if base == usize::MAX {
+            return false;
+        }
+        let new = [base as u64, 0, SIZE as u64];
+        let valid = syscall(131, 0_u64, old.as_mut_ptr()) == 0
+            && old == disabled
+            && syscall(131, new.as_ptr(), old.as_mut_ptr()) == 0
+            && old == disabled
+            && syscall(13, 14_i32, 0_u64, action.as_mut_ptr(), 8_u64) == 0;
+        action[0] = record_alternate_alarm as *const () as u64;
+        action[1] |= 0x0800_0000;
+        valid
+            && syscall(13, 14_i32, action.as_ptr(), 0_u64, 8_u64) == 0
+            && syscall(37, 1_u32) == 0
+            && syscall(7, 0_u64, 0_u64, 3000_i32) == -1
+            && *__errno_location() == 4
+            && ALT_HANDLER_RESULT.load(Ordering::Relaxed) == 1
+            && (base..base + SIZE).contains(&ALT_HANDLER_STACK.load(Ordering::Relaxed))
+            && syscall(131, disabled.as_ptr(), old.as_mut_ptr()) == 0
+            && old == new
+            && syscall(131, 0_u64, old.as_mut_ptr()) == 0
+            && old == disabled
+            && syscall(11, base, SIZE) == 0
+    }
+}
+
+extern "C" fn install_child_handler(_: *mut u8) -> *mut u8 {
     unsafe extern "C" {
         fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
     }
-    // SAFETY: The signal target has the C ABI and wait4 gets a writable status.
+    // SAFETY: The signal target has the C ABI and static lifetime.
+    let failed = unsafe { signal(17, record_alarm) == usize::MAX };
+    ptr::without_provenance_mut(usize::from(failed))
+}
+
+fn test_child_handler() -> bool {
+    let mut thread = 0;
+    let mut outcome = ptr::null_mut();
+    // SAFETY: The thread writes its result through join and wait4 gets a writable status.
     unsafe {
-        if signal(17, record_alarm) == usize::MAX {
+        if pthread_create(&raw mut thread, ptr::null(), install_child_handler, ptr::null_mut()) != 0
+            || pthread_join(thread, &raw mut outcome) != 0
+            || !outcome.is_null()
+        {
             return false;
         }
         let child = syscall(57);
@@ -2383,6 +3280,14 @@ fn test_parent_death() -> bool {
     }
 }
 
+fn test_own_process_root() -> bool {
+    // SAFETY: The pathname is static and the descriptor is checked before closing.
+    unsafe {
+        let root = open(c"/proc/self/root".as_ptr(), 0x10000);
+        root >= 0 && close(root) == 0
+    }
+}
+
 fn test_account_switch() -> bool {
     // SAFETY: All paths are NUL-terminated and wait4 and group buffers remain live.
     unsafe {
@@ -2414,6 +3319,13 @@ fn test_account_switch() -> bool {
                 && syscall(117, 1001_u32, 1001_u32, 1001_u32) == 0
                 && syscall(102) == 1001
                 && syscall(108) == 1001
+                && open(c"/proc/1/root".as_ptr(), 0x10000) == -1
+                && *__errno_location() == 13
+                && test_own_process_root()
+                && mkdir(c"/run/".as_ptr(), 0o755) == -1
+                && *__errno_location() == 17
+                && mkdir(c"/cosmic-denied-test".as_ptr(), 0o700) == -1
+                && *__errno_location() == 13
                 && syscall(115, 0_i32) == 1
                 && syscall(105, 0_u32) == -1
                 && *__errno_location() == 1
@@ -2484,7 +3396,7 @@ fn test_keyboard_device() -> bool {
             events: 1,
             revents: 0,
         };
-        syscall(7, &raw mut poll, 1_u64, 5000_i32) == 1
+        syscall(7, &raw mut poll, 1_u64, if cfg!(hatos_hardware_input) { 120_000_i32 } else { 5000_i32 }) == 1
             && poll.revents == 1
             && read(keyboard, event.as_mut_ptr(), event.len()) == 24
             && event[16..24] == [1, 0, 30, 0, 1, 0, 0, 0]
@@ -2512,7 +3424,7 @@ fn test_pointer_device() -> bool {
             events: 1,
             revents: 0,
         };
-        syscall(7, &raw mut poll, 1_u64, 5000_i32) == 1
+        syscall(7, &raw mut poll, 1_u64, if cfg!(hatos_hardware_input) { 120_000_i32 } else { 5000_i32 }) == 1
             && poll.revents == 1
             && read(pointer, event.as_mut_ptr(), event.len()) == 24
             && event[16..24] == [2, 0, 0, 0, 19, 0, 0, 0]

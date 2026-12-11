@@ -122,8 +122,13 @@ impl Framebuffer {
 
 pub(super) const USER_FB_BASE: usize = super::user::USER_BASE + super::user::USER_SIZE;
 const PAGE_BYTES: usize = 4096;
-const TABLES: usize = 32;
+const TABLES: usize = if cfg!(feature = "x86-desktop-memory") {
+    64
+} else {
+    32
+};
 const PAGES_PER_TABLE: usize = 512;
+const _: () = assert!(super::user::USER_LEAF_TABLES + TABLES <= PAGES_PER_TABLE);
 
 #[repr(C, align(4096))]
 struct FbPages([u64; TABLES * PAGES_PER_TABLE]);
@@ -178,6 +183,17 @@ pub(super) unsafe fn init_pages(directory: *mut u64) {
 }
 
 pub(super) fn set_mapping(offset: usize, length: usize, mapping: Option<&Mapping>) {
+    // SAFETY: Every rewritten page is invalidated before returning to the caller.
+    unsafe {
+        write_mapping(offset, length, mapping);
+        for page in (offset..offset + length).step_by(PAGE_BYTES) {
+            asm!("invlpg [{}]", in(reg) USER_FB_BASE + page, options(nostack, preserves_flags));
+        }
+    }
+}
+
+/// The caller must invalidate the rewritten translations before using them.
+pub(super) unsafe fn write_mapping(offset: usize, length: usize, mapping: Option<&Mapping>) {
     assert!(offset + length <= APERTURE_BYTES);
     let entries = (&raw mut FB_PAGES).cast::<u64>();
     // SAFETY: The caller reserves this page-aligned range and only the
@@ -188,13 +204,19 @@ pub(super) fn set_mapping(offset: usize, length: usize, mapping: Option<&Mapping
                 // MMIO needs uncached pages. DRM buffer storage is ordinary RAM.
                 let cache = if map.is_mmio() { 0x18 } else { 0 };
                 let flags = (1 << 63) | cache | 5 | (u64::from(map.writable) * 2);
-                (map.base() + relative as u64) | flags
+                let address = map.base() + relative as u64;
+                let physical = if map.is_mmio() {
+                    address
+                } else {
+                    // Kernel memory may be demand paged; give the page a frame.
+                    super::lazy::resolve(address as *const u8)
+                };
+                physical | flags
             } else {
                 0
             };
             let page = offset + relative;
             entries.add(page / PAGE_BYTES).write(value);
-            asm!("invlpg [{}]", in(reg) USER_FB_BASE + page, options(nostack, preserves_flags));
         }
     }
 }

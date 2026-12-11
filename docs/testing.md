@@ -111,6 +111,14 @@ x86-64 Rust kernel. It requires a visible launcher frame, opens Notes using the
 QEMU mouse, and verifies typed characters change the editor pixels. It keeps
 the serial log and three QEMU screenshots in its artifact directory.
 
+The x86 Rust kernel serial exception report includes the current PID and, for a
+page fault, the faulting virtual address alongside the instruction address.
+The x86 UEFI fixture checks that a child can run while its parent sleeps. It
+also checks that an outer edge-triggered epoll watch wakes again after the
+inner epoll queue is drained and receives a new event. The SIGCHLD fixture
+installs a process-wide handler from a worker thread and checks child-exit
+notification after the worker exits.
+
 | Change | Required evidence to consider |
 | --- | --- |
 | Rust parser or library logic | Format, Clippy, focused tests, workspace checks |
@@ -167,6 +175,34 @@ available after storage fails. A final boot selects a partition that fails
 root preflight and checks that it starts the recovery console. The serial logs are
 `build/rust-ext4-smoke.log`, `build/rust-sd-readonly-handoff.log`, and
 `build/rust-sd-readonly-recovery.log`.
+
+### COSMIC desktop smoke test
+
+Follow the [COSMIC VM build and launch instructions](kernel-build.md#cosmic-login-and-editor-vm).
+Use a disposable persistent data disk so that the test can create files and
+change desktop preferences. Use the same EFI image and disk for the restart.
+
+1. Sign in as `cosmic`. Confirm the panel, dock, and App Library appear.
+   Check the serial log for the native x86 UEFI entry, HATOS PID 1, and
+   `HATOS COSMIC authenticated session uid=1001`.
+2. Open COSMIC Terminal from the App Library. Run `/bin/busybox stty size`
+   before and after maximizing the window and confirm the size changes.
+   Run `/bin/busybox sleep 120 &`, `jobs`, and `fg`. Interrupt the foreground
+   job with Ctrl+C and confirm the shell accepts another command. Open a
+   second tab with Ctrl+Shift+T and run `echo second terminal tab` there.
+3. Run `notify-send qualification` and confirm that the popup appears and
+   the notification remains visible in the notification center after the
+   popup closes. Use the Workspaces menu to move between two workspaces.
+4. Open COSMIC Settings and change the panel position. Confirm it moves in
+   the current session. Press Super+Escape to lock the screen and unlock
+   it using the guest password. Sign out and back in to check that the
+   greeter returns and the saved panel position is applied again.
+5. Open a disposable file from COSMIC Files in Text Editor and save a known
+   line of text. Restart the same VM and compare the saved bytes. Record
+   the image hash, the serial log, and screenshots of the checks.
+
+For the app workflows and results on one pinned image, see the
+[combined COSMIC VM qualification](kernel-build.md#cosmic-vm-qualification).
 
 ## Test classes and conventions
 

@@ -134,6 +134,10 @@ fn signed_catalog_and_generation_round_trip_through_cli() -> io::Result<()> {
     );
     #[cfg(target_arch = "x86_64")]
     assert_eq!(rack.success(&["run", "sample"]), "");
+    // The fixture app is an x86-64 ELF.
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(rack.success(&["launch", "sample"]), "");
+    assert!(!rack.run(&["launch", "unknown"]).status.success());
     let before = rack.json(&["history"])["selection"]["effective"].clone();
     rack.success(&["upgrade"]);
     rack.success(&["remove", "sample"]);

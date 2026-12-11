@@ -1,2 +1,8 @@
 [target.aarch64-unknown-none-softfloat]
 linker = "aarch64-linux-gnu-ld"
+
+# The x86-64 UEFI kernel's early page tables identity-map only the first 4 GiB,
+# so link it at 256 MiB instead of the PE default of 5 GiB. Real firmware loads
+# an image at its preferred base when that range is free.
+[target.x86_64-unknown-uefi]
+rustflags = ["-C", "link-arg=/base:0x10000000"]

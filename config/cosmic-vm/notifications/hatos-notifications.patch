@@ -1,0 +1,43 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,5 +1,7 @@
+ [package]
+-name = "cosmic-notifications"
++name = "hatos-cosmic-notifications"
++description = "HATOS adaptation of System76 COSMIC Notifications Epoch 1.0.15 (GPL-3.0)"
++license = "GPL-3.0-only"
+ version = "0.1.0"
+ authors = ["Ashley Wulber <ashley@system76.com>"]
+ edition = "2024"
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -964,7 +964,7 @@
+ ]
+
+ [[package]]
+-name = "cosmic-notifications"
++name = "hatos-cosmic-notifications"
+ version = "0.1.0"
+ dependencies = [
+  "anyhow",
+--- a/src/subscriptions/applet.rs
++++ b/src/subscriptions/applet.rs
+@@ -12,6 +12,7 @@
+ use super::notifications::Input;
+
+ use anyhow::{Result, bail};
++// HATOS: Based on System76 COSMIC Notifications Epoch 1.0.15 (GPL-3.0).
+ use cosmic_notifications_config::DAEMON_NOTIFICATIONS_FD;
+ use std::os::unix::io::FromRawFd;
+
+@@ -19,7 +20,9 @@
+     let socket = setup_panel_socket()?;
+     let guid = Guid::generate();
+     let conn = tokio::time::timeout(
+-        tokio::time::Duration::from_secs(1),
++        // HATOS: The panel can take several seconds to complete this handshake
++        // during single-vCPU VM startup.
++        tokio::time::Duration::from_secs(15),
+         Builder::socket(socket)
+             .p2p()
+             .server(guid)

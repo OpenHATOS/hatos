@@ -15,6 +15,9 @@ const PTY_LINE_MAX: usize = 4096;
 const ICRNL: u32 = 0x0100;
 const OPOST: u32 = 0x0001;
 const ONLCR: u32 = 0x0004;
+const ISIG: u32 = 0x0001;
+const ECHOCTL: u32 = 0x0200;
+const NOFLSH: u32 = 0x0080;
 const ICANON: u32 = 0x0002;
 const ECHO: u32 = 0x0008;
 
@@ -31,6 +34,7 @@ pub struct PtyPair {
     pub termios: Termios,
     pub winsize: WinSize,
     pub fg_pgrp: u32,
+    pub session: Option<i32>,
     line_buf: Vec<u8>,
 }
 
@@ -57,6 +61,7 @@ impl PtyPair {
                 ws_ypixel: 0,
             },
             fg_pgrp: 0,
+            session: None,
             line_buf: Vec::new(),
         })
     }
@@ -66,6 +71,20 @@ impl PtyPair {
     /// # Errors
     /// Returns `-EIO` after the last slave closes, or an allocation error.
     pub fn master_write(&mut self, src: &[u8]) -> Result<usize, i64> {
+        self.master_write_with_interrupt(src, || false)
+    }
+
+    /// Write master input, routing VINTR to an attached foreground group.
+    ///
+    /// The callback returns whether the terminal has a signal recipient.
+    ///
+    /// # Errors
+    /// Returns `-EIO` after the last slave closes, or an allocation error.
+    pub fn master_write_with_interrupt(
+        &mut self,
+        src: &[u8],
+        mut interrupt: impl FnMut() -> bool,
+    ) -> Result<usize, i64> {
         if self.slave_ever_opened && self.slave_opens == 0 {
             return Err(-errno::EIO);
         }
@@ -77,6 +96,11 @@ impl PtyPair {
 
         for &raw in src {
             let b = if icrnl && raw == b'\r' { b'\n' } else { raw };
+            let vintr = self.termios.c_cc[0];
+            if self.termios.c_lflag & ISIG != 0 && vintr != 0 && b == vintr && interrupt() {
+                self.flush_interrupt_input(b, echo)?;
+                continue;
+            }
             if icanon {
                 if b == eof_ch && eof_ch != 0 {
                     if self.line_buf.is_empty() {
@@ -125,6 +149,23 @@ impl PtyPair {
             }
         }
         Ok(src.len())
+    }
+
+    fn flush_interrupt_input(&mut self, byte: u8, echo: bool) -> Result<(), i64> {
+        if self.termios.c_lflag & NOFLSH == 0 {
+            self.line_buf.clear();
+            self.master_to_slave.clear();
+            self.slave_to_master.clear();
+            self.eof_pending = 0;
+        }
+        if echo {
+            if self.termios.c_lflag & ECHOCTL != 0 && (byte < b' ' || byte == 0x7f) {
+                self.echo_output(&[b'^', byte ^ 0x40])?;
+            } else {
+                self.echo_output(&[byte])?;
+            }
+        }
+        Ok(())
     }
 
     fn echo_output(&mut self, data: &[u8]) -> Result<(), i64> {

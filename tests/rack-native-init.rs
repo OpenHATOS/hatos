@@ -104,8 +104,9 @@ fn main() {
         rack(&["upgrade", "rack-fixture"]);
         installed("2.0.0");
         fs::write(user_file, b"retained data").unwrap();
-        fs::File::open(user_file).unwrap().sync_all().unwrap();
-        fs::File::open("/root").unwrap().sync_all().unwrap();
+        // Keep this save unsynced and give the default five-second journal
+        // deadline time to elapse before the host stops the VM.
+        thread::sleep(Duration::from_secs(7));
         println!("RACK NATIVE FIRST BOOT PASS");
     }
     loop {

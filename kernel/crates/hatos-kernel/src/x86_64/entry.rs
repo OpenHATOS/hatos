@@ -11,31 +11,79 @@ use core::{
 };
 
 use alloc::vec;
-use heap::{HEAP_BYTES, HEAP_PAGES};
 
 #[path = "clock.rs"]
 mod clock;
+#[cfg(feature = "x86-hardware")]
+#[path = "fb.rs"]
+mod fb;
+#[cfg(feature = "x86-hardware")]
+#[path = "font.rs"]
+mod font;
 #[path = "fs.rs"]
 mod fs;
 #[path = "gop.rs"]
 mod gop;
 #[path = "heap.rs"]
 mod heap;
+#[cfg(feature = "x86-hardware")]
+#[path = "hwprobe.rs"]
+mod hwprobe;
+#[cfg(feature = "x86-hardware")]
+#[path = "igc.rs"]
+mod igc;
 #[path = "inotify.rs"]
 mod inotify;
+#[path = "lazy.rs"]
+mod lazy;
 #[path = "notify.rs"]
 mod notify;
 #[path = "pci.rs"]
 mod pci;
+#[cfg(feature = "x86-hardware")]
+#[path = "pcicfg.rs"]
+mod pcicfg;
 #[path = "ps2.rs"]
 mod ps2;
 #[path = "random.rs"]
 mod random;
+#[cfg(feature = "x86-hardware")]
+#[path = "xhci.rs"]
+mod xhci;
+
+// The archive starts on a page boundary, so file data the packer page-aligned
+// can be mapped into processes in place.
+#[cfg(has_initramfs)]
+core::arch::global_asm!(
+    ".section .rdata,\"dr\"",
+    ".balign 4096",
+    ".global hatos_initramfs_start",
+    "hatos_initramfs_start:",
+    concat!(".incbin \"", env!("HATOS_INITRAMFS_CPIO"), "\""),
+    ".global hatos_initramfs_end",
+    "hatos_initramfs_end:",
+    ".text",
+);
+#[cfg(has_initramfs)]
+unsafe extern "C" {
+    static hatos_initramfs_start: u8;
+    static hatos_initramfs_end: u8;
+}
 
 #[cfg(has_initramfs)]
-static INITRAMFS: &[u8] = include_bytes!(env!("HATOS_INITRAMFS_CPIO"));
+fn initramfs() -> &'static [u8] {
+    // SAFETY: The assembler placed the archive between these two symbols in
+    // the read-only data of the image.
+    unsafe {
+        let start = &raw const hatos_initramfs_start;
+        let end = &raw const hatos_initramfs_end;
+        core::slice::from_raw_parts(start, end.addr() - start.addr())
+    }
+}
 #[cfg(not(has_initramfs))]
-static INITRAMFS: &[u8] = &[];
+fn initramfs() -> &'static [u8] {
+    &[]
+}
 
 const INVALID_PARAMETER: usize = (1 << 63) | 2;
 const FOUR_GIB: usize = 1 << 32;
@@ -63,6 +111,8 @@ struct DescriptorTable {
 static mut MEMORY_MAP: MemoryMap = MemoryMap([0; 65536]);
 static mut TABLES: PageTables = PageTables([[0; 512]; USER_TABLE_START + user::USER_LEAF_TABLES]);
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
+#[path = "display.rs"]
+mod display;
 #[path = "drm.rs"]
 mod drm;
 #[path = "memfd.rs"]
@@ -73,8 +123,12 @@ mod user;
 mod virtio_block;
 #[path = "virtio_gpu.rs"]
 mod virtio_gpu;
+#[path = "virtio_mmio.rs"]
+mod virtio_mmio;
 #[path = "virtio_pci.rs"]
 mod virtio_pci;
+#[path = "virtio_sound.rs"]
+mod virtio_sound;
 #[path = "volume.rs"]
 mod volume;
 
@@ -96,38 +150,26 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
         )
     };
 
-    // The low identity map remains supervisor-only below the userspace window.
-    // AllocateMaxAddress (1) reserves EfiLoaderData (2) before the final map.
-    let mut heap_addresses = [0; heap::HEAP_ARENAS];
-    for address in &mut heap_addresses {
-        *address = (user::USER_BASE - 1) as u64;
-        // SAFETY: Firmware receives a writable maximum-address slot.
-        if unsafe { allocate_pages(1, 2, HEAP_PAGES, address) } != 0 {
-            fail("could not reserve kernel heap arena");
-        }
-        if *address > (user::USER_BASE - HEAP_BYTES) as u64 || !address.is_multiple_of(4096) {
-            fail("invalid kernel heap address");
-        }
+    // Device buffers need physical addresses below 4 GiB. AllocateMaxAddress (1)
+    // reserves EfiLoaderData (2) before the final map. All other kernel memory
+    // comes from the frame pool built from that map.
+    let mut dma = (FOUR_GIB - 1) as u64;
+    // SAFETY: Firmware receives a writable maximum-address slot.
+    if unsafe { allocate_pages(1, 2, heap::DMA_BYTES / 4096, &raw mut dma) } != 0 {
+        fail("could not reserve the device memory pool");
     }
-
-    #[cfg(feature = "x86-desktop-memory")]
-    {
-        let mut initial_backing = (user::USER_BASE - 1) as u64;
-        // SAFETY: Firmware receives a writable slot and reserves the requested pages.
-        if unsafe { allocate_pages(1, 2, user::USER_SIZE / 4096, &raw mut initial_backing) } != 0 {
-            fail("could not reserve initial userspace");
-        }
-        if initial_backing > (user::USER_BASE - user::USER_SIZE) as u64
-            || !initial_backing.is_multiple_of(4096)
-        {
-            fail("invalid initial userspace address");
-        }
-        // SAFETY: The entire range was reserved by firmware and lies inside the identity map.
-        unsafe { user::install_initial_backing(initial_backing as *mut u8) };
+    if dma > (FOUR_GIB - heap::DMA_BYTES) as u64 || !dma.is_multiple_of(4096) {
+        fail("invalid device memory pool address");
     }
 
     clock::init(system_table);
     let framebuffer = gop::discover(system_table);
+    // SAFETY: OVMF supplies a valid system table whose BootServices pointer is at
+    // byte 96. Boot services are still running.
+    #[cfg(feature = "x86-hardware")]
+    unsafe {
+        fb::init(system_table.add(12).read() as *const usize)
+    };
     if let Some(fb) = framebuffer {
         serial("HATOS x86 GOP: XRGB8888 base=");
         serial_hex(fb.base);
@@ -166,11 +208,37 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             serial("HATOS x86 kernel: ExitBootServices succeeded, map entries=");
             serial_hex((size / entry_size) as u64);
             serial("\r\n");
-            // SAFETY: Firmware reserved this page range. Interrupts are masked
-            // and the same range stays accessible in the kernel's identity map.
-            unsafe { heap::init(heap_addresses) };
+            let root = early_paging();
+            #[cfg(feature = "x86-hardware")]
+            if let Some(framebuffer) = framebuffer {
+                // SAFETY: The kernel's tables are active and identity map the
+                // framebuffer, which `gop::discover` checked.
+                unsafe { display::write_combine(framebuffer, root) };
+            }
+            let stack: u64;
+            // SAFETY: Reading RSP has no side effects.
+            unsafe {
+                asm!("mov {}, rsp", out(reg) stack, options(nomem, nostack, preserves_flags))
+            };
+            // SAFETY: The map is final, the kernel's page tables are active and
+            // the page-fault handler is installed. The pool leaves out the
+            // range holding the firmware stack this function still runs on.
+            unsafe {
+                let map = core::slice::from_raw_parts(addr_of!(MEMORY_MAP).cast::<u8>(), size);
+                lazy::init(map, entry_size, user::USER_BASE as u64, stack, root);
+                heap::init(dma);
+            }
+            #[cfg(feature = "x86-desktop-memory")]
+            user::allocate_initial_backing();
+            serial("HATOS x86 kernel: RAM frames=");
+            serial_hex(lazy::usage().0);
+            serial("\r\n");
+            #[cfg(feature = "x86-hardware")]
+            hwprobe::run();
 
             ps2::init();
+            #[cfg(feature = "x86-hardware")]
+            ps2::attach_usb();
             enter_kernel(framebuffer);
         }
         if status != INVALID_PARAMETER {
@@ -180,7 +248,9 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
     fail("memory map key kept changing");
 }
 
-fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
+/// Installs the kernel's page tables and CPU tables, so the page-fault handler
+/// can back the heap. Returns the PML4.
+fn early_paging() -> *mut u64 {
     let root = addr_of_mut!(TABLES).cast::<u64>();
     let stack: usize;
     let cr4: u64;
@@ -198,13 +268,6 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     {
         fail("requires OVMF four-level paging and a low-memory image and stack");
     }
-
-    let transport = pci::find_virtio_gpu();
-    let (program, probe_gpu, probe_block, persistent_data) = load_init(framebuffer);
-    let block = (probe_block || persistent_data)
-        .then(pci::find_virtio_block)
-        .flatten();
-    serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
     // EFI image. The identity page directories cover the range below userspace with 2 MiB
     // supervisor pages. The checked code, stack, and tables stay mapped.
@@ -221,6 +284,28 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         }
         user::enable_nx();
         user::map(root);
+        asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+        // CR0.WP: kernel writes to read-only pages fault, which is how a shared
+        // file page gets its private copy.
+        asm!("mov {scratch}, cr0", "bts {scratch}, 16", "mov cr0, {scratch}",
+            scratch = out(reg) _, options(nostack));
+        user::install_descriptors();
+    }
+    root
+}
+
+fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
+    let root = addr_of_mut!(TABLES).cast::<u64>();
+    let transport = pci::find_virtio_gpu();
+    let sound = pci::find_virtio_sound();
+    let (program, probe_gpu, probe_block, persistent_data, probe_sound) = load_init(framebuffer);
+    let block = (probe_block || persistent_data)
+        .then(pci::find_virtio_block)
+        .flatten();
+    serial("HATOS x86 kernel: before CR3 switch\r\n");
+    // SAFETY: The kernel's tables are active; device apertures are added to
+    // them and the translations reloaded.
+    unsafe {
         let probe = if probe_gpu {
             transport
                 .as_ref()
@@ -231,7 +316,21 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         let block_registers = block
             .as_ref()
             .and_then(|(_, transport)| virtio_block::map(root, transport));
+        let sound_config = sound
+            .as_ref()
+            .and_then(|(_, transport)| virtio_mmio::map_region(root, transport.device, 3));
+        let sound_control = sound.as_ref().and_then(|(_, transport)| {
+            Some((
+                virtio_mmio::map_region(root, transport.common, 4)?,
+                virtio_mmio::map_region(root, transport.notify, 5)?,
+            ))
+        });
+        user::refresh();
         asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+        if let Some(((function, transport), config)) = sound.as_ref().zip(sound_config) {
+            virtio_sound::inspect(function, transport, config, sound_control, probe_sound);
+        }
+
         if probe_block || persistent_data {
             let (device, registers) = block
                 .as_ref()
@@ -257,6 +356,10 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
             device.0.enable_memory_dma();
             virtio_gpu::report_display(&registers, device.0.identity());
         }
+        #[cfg(feature = "x86-hardware")]
+        if let Some(framebuffer) = framebuffer {
+            display::use_gop(framebuffer);
+        }
     }
     let active: usize;
     // SAFETY: Reading CR3 at CPL0 leaves the page tables unchanged.
@@ -270,8 +373,8 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     user::enter(program)
 }
 
-fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool, bool) {
-    let (root, entries) = kernel_core::cpio::prepare_embedded_boot_archive(INITRAMFS)
+fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool, bool, bool) {
+    let (root, entries) = kernel_core::cpio::prepare_embedded_boot_archive(initramfs())
         .unwrap_or_else(|_| fail("invalid executable initramfs"));
     let init = root
         .lookup_nofollow("/init")
@@ -296,13 +399,23 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool,
             .is_ok_and(|line| line.split(u8::is_ascii_whitespace).any(|arg| arg == flag))
     };
     let gpu = probe(b"hatos.virtio-gpu-probe=1");
+    #[cfg(feature = "x86-hardware")]
+    if probe(b"hatos.firmware-display=1") {
+        display::request_gop();
+    }
     let block = probe(b"hatos.virtio-block-probe=1");
     let persistent = probe(b"hatos.virtio-data=1");
     if block && persistent {
         fail("select the VirtIO probe or the persistent data mount");
     }
     fs::init(root, framebuffer);
-    (program, gpu, block, persistent)
+    (
+        program,
+        gpu,
+        block,
+        persistent,
+        probe(b"hatos.virtio-sound-probe=1"),
+    )
 }
 
 unsafe fn outb(port: u16, value: u8) {
@@ -312,7 +425,26 @@ unsafe fn outb(port: u16, value: u8) {
     };
 }
 
+/// Whether a 16550 answers at COM1. The mini PC has none, and its floating bus
+/// reads as a UART that is always receiving and never ready to transmit.
+static COM1_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 fn serial_init() {
+    // SAFETY: A 16550's scratch register (offset 7) keeps what is written to it.
+    let present = unsafe {
+        let mut echoed = true;
+        for pattern in [0x5a_u8, 0xa5] {
+            outb(0x3ff, pattern);
+            let value: u8;
+            asm!("in al, dx", in("dx") 0x3ff_u16, out("al") value, options(nomem, nostack, preserves_flags));
+            echoed &= value == pattern;
+        }
+        echoed
+    };
+    COM1_PRESENT.store(present, core::sync::atomic::Ordering::Relaxed);
+    if !present {
+        return;
+    }
     // SAFETY: QEMU COM1 uses the standard 16550 I/O range.
     unsafe {
         outb(0x3f9, 0);
@@ -320,6 +452,22 @@ fn serial_init() {
         outb(0x3f8, 1);
         outb(0x3f9, 0);
         outb(0x3fb, 3);
+        // Drain stale receive bytes. The mini PC's COM1 reports data ready for
+        // ever, so a port that never empties is not a usable console.
+        let mut stuck = true;
+        for _ in 0..256 {
+            let status: u8;
+            asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
+            if status & 1 == 0 {
+                stuck = false;
+                break;
+            }
+            let _discard: u8;
+            asm!("in al, dx", in("dx") 0x3f8_u16, out("al") _discard, options(nomem, nostack, preserves_flags));
+        }
+        if stuck {
+            COM1_PRESENT.store(false, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -328,40 +476,51 @@ fn serial(value: &str) {
 }
 
 fn serial_bytes(value: &[u8]) {
+    let present = COM1_PRESENT.load(core::sync::atomic::Ordering::Relaxed);
     for &byte in value {
-        // SAFETY: QEMU COM1 line status and transmit registers.
-        unsafe {
-            let mut status: u8;
-            loop {
-                asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
-                if status & 0x20 != 0 {
-                    break;
+        if present {
+            // SAFETY: QEMU COM1 line status and transmit registers.
+            unsafe {
+                let mut status: u8;
+                loop {
+                    asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
+                    if status & 0x20 != 0 {
+                        break;
+                    }
                 }
+                outb(0x3f8, byte);
             }
-            outb(0x3f8, byte);
         }
+        #[cfg(feature = "x86-hardware")]
+        fb::put(byte);
     }
 }
 
-fn serial_input_ready() -> bool {
+/// COM1's line status, or 0 when there is no UART (see [`COM1_PRESENT`]).
+fn serial_line_status() -> u8 {
+    if !COM1_PRESENT.load(core::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
     let status: u8;
     // SAFETY: COM1 line status is safe to inspect without consuming input.
     unsafe {
         asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
     }
-    status & 1 != 0
+    status
+}
+
+fn serial_input_ready() -> bool {
+    serial_line_status() & 1 != 0
 }
 
 fn serial_read(output: &mut [u8]) -> usize {
     let mut count = 0;
     for slot in output {
-        let status: u8;
-        // SAFETY: These are the QEMU COM1 status and receive registers.
+        if !serial_input_ready() {
+            break;
+        }
+        // SAFETY: This is the QEMU COM1 receive register.
         unsafe {
-            asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
-            if status & 1 == 0 {
-                break;
-            }
             asm!("in al, dx", in("dx") 0x3f8_u16, out("al") *slot, options(nomem, nostack, preserves_flags));
         }
         count += 1;

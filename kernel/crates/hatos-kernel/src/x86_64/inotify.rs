@@ -3,6 +3,9 @@ use alloc::{collections::VecDeque, vec::Vec};
 use kernel_core::{abi::errno, mount::FsId};
 
 pub(super) const MODIFY: u32 = 2;
+pub(super) const MOVED_FROM: u32 = 0x40;
+pub(super) const MOVED_TO: u32 = 0x80;
+pub(super) const MOVE_SELF: u32 = 0x800;
 pub(super) const CREATE: u32 = 0x100;
 pub(super) const DELETE: u32 = 0x200;
 pub(super) const ISDIR: u32 = 0x4000_0000;
@@ -21,6 +24,7 @@ struct Event {
     descriptor: i32,
     mask: u32,
     name: Vec<u8>,
+    cookie: u32,
 }
 
 pub(super) struct Inotify {
@@ -74,21 +78,23 @@ impl Inotify {
             .position(|watch| watch.descriptor == descriptor)
             .ok_or(-errno::EINVAL)?;
         self.watches.swap_remove(index);
-        self.queue(descriptor, IGNORED, "");
+        self.queue(descriptor, IGNORED, "", 0);
         Ok(())
     }
 
-    fn queue(&mut self, descriptor: i32, mask: u32, name: &str) {
+    fn queue(&mut self, descriptor: i32, mask: u32, name: &str, cookie: u32) {
         let Some(event) = (match self.events.len() {
             LIMIT => Some(Event {
                 descriptor: -1,
                 mask: OVERFLOW,
                 name: Vec::new(),
+                cookie: 0,
             }),
             n if n < LIMIT => Some(Event {
                 descriptor,
                 mask,
                 name: name.as_bytes().to_vec(),
+                cookie,
             }),
             _ => None,
         }) else {
@@ -99,7 +105,7 @@ impl Inotify {
         }
     }
 
-    pub(super) fn notify(&mut self, node: Node, mask: u32, name: &str) {
+    pub(super) fn notify(&mut self, node: Node, mask: u32, name: &str, cookie: u32) {
         let Some(watch) = self
             .watches
             .iter()
@@ -109,7 +115,7 @@ impl Inotify {
         };
         let descriptor = watch.descriptor;
         let oneshot = watch.mask & 0x8000_0000 != 0;
-        self.queue(descriptor, mask, name);
+        self.queue(descriptor, mask, name, cookie);
         if oneshot {
             let _ = self.remove(descriptor);
         }
@@ -138,6 +144,7 @@ impl Inotify {
             record.fill(0);
             record[..4].copy_from_slice(&event.descriptor.to_ne_bytes());
             record[4..8].copy_from_slice(&event.mask.to_ne_bytes());
+            record[8..12].copy_from_slice(&event.cookie.to_ne_bytes());
             record[12..16].copy_from_slice(&u32::try_from(name_len).unwrap_or(0).to_ne_bytes());
             record[16..16 + event.name.len()].copy_from_slice(&event.name);
             self.events.pop_front();

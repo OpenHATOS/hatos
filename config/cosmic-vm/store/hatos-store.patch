@@ -1,0 +1,1257 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 2a408d4..b413810 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1178,7 +1178,7 @@ dependencies = [
+ ]
+ 
+ [[package]]
+-name = "cosmic-store"
++name = "hatos-cosmic-store-probe"
+ version = "1.0.15"
+ dependencies = [
+  "appstream",
+@@ -1211,6 +1211,7 @@ dependencies = [
+  "reqwest",
+  "rust-embed",
+  "serde",
++ "serde_json",
+  "serde_yaml",
+  "spdx",
+  "switcheroo-control",
+diff --git a/Cargo.toml b/Cargo.toml
+index e50f10d..f79859d 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,8 +1,11 @@
+ [package]
+-name = "cosmic-store"
++name = "hatos-cosmic-store-probe"
+ version = "1.0.15"
+ edition = "2024"
+ rust-version = "1.90"
++description = "HATOS adaptation of System76 COSMIC Store Epoch 1.0.15 (GPL-3.0-only)"
++license = "GPL-3.0-only"
++repository = "https://github.com/pop-os/cosmic-store"
+ 
+ [dependencies]
+ chrono = "0.4"
+@@ -34,6 +37,7 @@ appstream = { git = "https://github.com/jackpot51/appstream.git" }
+ flate2 = "1"
+ libc = "0.2"
+ sys-locale = "0.3"
++serde_json = "1"
+ serde_yaml = "0.9"
+ # fast cache
+ atomicwrites = { git = "https://github.com/jackpot51/rust-atomicwrites" }
+diff --git a/build.rs b/build.rs
+index ba7e9f1..2fb1184 100644
+--- a/build.rs
++++ b/build.rs
+@@ -1,9 +1,10 @@
+-use std::{env, fs, path::PathBuf};
++use std::{fs, path::PathBuf};
+ use xdgen::{App, Context, FluentString};
+ 
+ fn main() {
+     let id = "com.system76.CosmicStore";
+-    let ctx = Context::new("i18n", env::var("CARGO_PKG_NAME").unwrap()).unwrap();
++    // HATOS: The Fluent resources use the renamed package domain.
++    let ctx = Context::new("i18n", "hatos-cosmic-store-probe").unwrap();
+     let app = App::new(FluentString("app-name"))
+         .comment(FluentString("comment"))
+         .keywords(FluentString("keywords"));
+diff --git a/src/backend/hat_rack.rs b/src/backend/hat_rack.rs
+new file mode 100644
+index 0000000..00f2cff
+--- /dev/null
++++ b/src/backend/hat_rack.rs
+@@ -0,0 +1,195 @@
++// HATOS: Adapt the signed offline Hat Rack catalog to the Store UI.
++use std::{error::Error, io, path::PathBuf, process::Command, sync::Arc};
++
++use cosmic::widget;
++use serde_json::Value;
++
++use super::{Backend, Package};
++use crate::{AppId, AppInfo, AppstreamCache, Operation, operation::OperationKind};
++
++#[derive(Debug)]
++pub struct HatRack {
++    store: PathBuf,
++    trust: PathBuf,
++    caches: Vec<AppstreamCache>,
++}
++
++impl HatRack {
++    pub fn new() -> io::Result<Self> {
++        let data = dirs::data_dir().ok_or_else(|| io::Error::other("no XDG data directory"))?;
++        let config =
++            dirs::config_dir().ok_or_else(|| io::Error::other("no XDG config directory"))?;
++        Ok(Self {
++            store: data.join("hatos/rack"),
++            trust: config.join("hatos/rack/trust.json"),
++            caches: Vec::new(),
++        })
++    }
++
++    fn command(&self) -> Command {
++        let mut command = Command::new("/bin/rack");
++        command
++            .arg("--store")
++            .arg(&self.store)
++            .arg("--trust")
++            .arg(&self.trust);
++        command
++    }
++
++    pub fn launch(id: &str) -> io::Result<()> {
++        let status = Self::new()?.command().args(["launch", id]).status()?;
++        if !status.success() {
++            return Err(io::Error::other(format!(
++                "Hat Rack app exited with {status}"
++            )));
++        }
++        Ok(())
++    }
++
++    fn rack(&self, options: &[&str], args: &[&str]) -> io::Result<Value> {
++        let output = self
++            .command()
++            .arg("--json")
++            .args(options)
++            .args(args)
++            .output()?;
++        if !output.status.success() {
++            return Err(io::Error::other(format!(
++                "Hat Rack: {}",
++                String::from_utf8_lossy(&output.stderr).trim()
++            )));
++        }
++        let mut value: Value = serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
++        if value["schema_version"].as_u64() != Some(1) {
++            return Err(io::Error::other("unsupported Hat Rack schema"));
++        }
++        Ok(match value.get_mut("result") {
++            Some(result) => result.take(),
++            None => value,
++        })
++    }
++
++    fn package(release: &Value, wayland: &Value) -> Result<Package, Box<dyn Error>> {
++        let raw_id = release["id"]
++            .as_str()
++            .ok_or_else(|| io::Error::other("missing Hat Rack ID"))?;
++        let id = AppId::new(raw_id);
++        let mut info = app_info(raw_id);
++        if let Some(entry) = wayland.as_object() {
++            info.desktop_ids.push(format!("hatos-rack:{raw_id}"));
++            if let Some(name) = entry.get("name").and_then(Value::as_str) {
++                info.name = name.to_owned();
++            }
++        }
++        let version = release["version"]
++            .as_str()
++            .ok_or_else(|| io::Error::other("missing Hat Rack version"))?;
++        let revision = release["revision"]
++            .as_u64()
++            .ok_or_else(|| io::Error::other("missing Hat Rack revision"))?;
++        Ok(Package {
++            id,
++            icon: widget::icon::from_name("package-x-generic")
++                .size(128)
++                .handle(),
++            info: Arc::new(info),
++            version: format!("{version}-r{revision}"),
++            extra: Default::default(),
++        })
++    }
++}
++
++fn app_info(id: &str) -> AppInfo {
++    AppInfo {
++        source_id: "hat-rack".into(),
++        source_name: "Hat Rack".into(),
++        name: id.into(),
++        summary: "Signed offline application".into(),
++        pkgnames: vec![id.into()],
++        ..AppInfo::default()
++    }
++}
++
++impl Backend for HatRack {
++    fn load_caches(&mut self, _refresh: bool) -> Result<(), Box<dyn Error>> {
++        let result = self.rack(&[], &["search"])?;
++        let ids = result["ids"]
++            .as_array()
++            .ok_or_else(|| io::Error::other("missing Hat Rack catalog IDs"))?;
++        let mut cache = AppstreamCache {
++            source_id: "hat-rack".into(),
++            source_name: "Hat Rack".into(),
++            ..AppstreamCache::default()
++        };
++        for item in ids {
++            let raw_id = item
++                .as_str()
++                .ok_or_else(|| io::Error::other("invalid Hat Rack ID"))?;
++            let id = AppId::new(raw_id);
++            cache
++                .pkgnames
++                .entry(raw_id.into())
++                .or_default()
++                .insert(id.clone());
++            cache.infos.insert(id, Arc::new(app_info(raw_id)));
++        }
++        self.caches = vec![cache];
++        Ok(())
++    }
++
++    fn info_caches(&self) -> &[AppstreamCache] {
++        &self.caches
++    }
++
++    fn installed(&self) -> Result<Vec<Package>, Box<dyn Error>> {
++        let result = self.rack(&[], &["list"])?;
++        let apps = result["apps"]
++            .as_array()
++            .ok_or_else(|| io::Error::other("missing installed list"))?;
++        apps.iter()
++            .map(|app| Self::package(&app["release"], &app["entry_points"]["wayland"]))
++            .collect()
++    }
++
++    fn updates(&self) -> Result<Vec<Package>, Box<dyn Error>> {
++        if self.installed()?.is_empty() {
++            return Ok(Vec::new());
++        }
++        let plan = self.rack(&["--plan"], &["upgrade"])?;
++        let changes = plan["changes"]
++            .as_object()
++            .ok_or_else(|| io::Error::other("missing update plan"))?;
++        changes
++            .values()
++            .filter(|change| !change["selected"].is_null())
++            .map(|change| Self::package(&change["selected"], &Value::Null))
++            .collect()
++    }
++
++    fn file_packages(&self, _path: &str) -> Result<Vec<Package>, Box<dyn Error>> {
++        Ok(Vec::new())
++    }
++
++    fn operation(
++        &self,
++        op: &Operation,
++        mut progress: Box<dyn FnMut(f32)>,
++    ) -> Result<(), Box<dyn Error>> {
++        let subcommand = match op.kind {
++            OperationKind::Install => "install",
++            OperationKind::Update => "upgrade",
++            OperationKind::Uninstall { .. } => "remove",
++            _ => {
++                return Err(
++                    io::Error::other("Hat Rack requires a configured offline catalog").into(),
++                );
++            }
++        };
++        let total = op.package_ids.len();
++        for (index, app) in op.package_ids.iter().enumerate() {
++            self.rack(&[], &[subcommand, app.raw()])?;
++            progress(100.0 * (index + 1) as f32 / total as f32);
++        }
++        Ok(())
++    }
++}
+diff --git a/src/backend/mod.rs b/src/backend/mod.rs
+index 4135703..127e204 100644
+--- a/src/backend/mod.rs
++++ b/src/backend/mod.rs
+@@ -10,9 +10,12 @@ use std::{
+ 
+ use crate::{AppId, AppInfo, AppstreamCache, GStreamerCodec, Operation};
+ 
++pub(crate) mod hat_rack;
++
+ /// Enum representing the available backend types
+ #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+ pub enum BackendName {
++    HatRack,
+     FlatpakUser,
+     FlatpakSystem,
+     Packagekit,
+@@ -24,6 +27,7 @@ impl BackendName {
+     /// Returns the string representation of the backend name
+     pub fn as_str(&self) -> &'static str {
+         match self {
++            BackendName::HatRack => "hat-rack",
+             BackendName::FlatpakUser => "flatpak-user",
+             BackendName::FlatpakSystem => "flatpak-system",
+             BackendName::Packagekit => "packagekit",
+@@ -49,6 +53,7 @@ impl std::str::FromStr for BackendName {
+ 
+     fn from_str(s: &str) -> Result<Self, Self::Err> {
+         match s {
++            "hat-rack" => Ok(BackendName::HatRack),
+             "flatpak-user" => Ok(BackendName::FlatpakUser),
+             "flatpak-system" => Ok(BackendName::FlatpakSystem),
+             "packagekit" => Ok(BackendName::Packagekit),
+@@ -109,6 +114,20 @@ pub fn backends<'a>(
+ ) -> impl futures::Stream<Item = (BackendName, Arc<dyn Backend>)> + Send + Unpin + 'static {
+     let backends = futures::stream::FuturesUnordered::new();
+ 
++    let (tx, rx) = tokio::sync::oneshot::channel();
++    tokio::task::spawn_blocking(move || {
++        _ = tx.send(match hat_rack::HatRack::new() {
++            Ok(backend) => {
++                let backend: Arc<dyn Backend> = Arc::new(backend);
++                Some((BackendName::HatRack, backend))
++            }
++            Err(error) => {
++                log::warn!("could not initialize Hat Rack: {error}");
++                None
++            }
++        });
++    });
++    backends.push(rx);
+     #[cfg(feature = "flatpak")]
+     {
+         for (backend_name, user) in [
+diff --git a/src/main.rs b/src/main.rs
+index 6efd182..53beb65 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -284,6 +284,7 @@ pub enum Message {
+     BackendUpdate(BackendName, Arc<dyn Backend>),
+     BackendUpdateFinished,
+     BackendUpdateStart,
++    HatRackReady(Arc<dyn backend::Backend>, Vec<Package>, Vec<Package>),
+     CategoryResults(&'static [Category], Vec<SearchResult>),
+     CategoryIconsLoaded(&'static [Category], Vec<(usize, widget::icon::Handle)>),
+     CheckUpdates,
+@@ -472,12 +473,23 @@ pub struct App {
+ impl App {
+     #[cfg(feature = "desktop")]
+     fn open_desktop_id(&self, desktop_id: String) {
++        // HATOS: Launch the effective Wayland registration through Rack.
++        if let Some(id) = desktop_id.strip_prefix("hatos-rack:") {
++            let id = id.to_owned();
++            tokio::task::spawn_blocking(move || {
++                if let Err(error) = backend::hat_rack::HatRack::launch(&id) {
++                    log::error!("could not launch {id} from Hat Rack: {error}");
++                }
++            });
++            return;
++        }
+         #[derive(Debug, Clone, Copy)]
+         pub enum GpuPreference {
+             Default,
+             NonDefault,
+         }
+ 
++        #[cfg(feature = "logind")]
+         async fn try_get_gpu_envs(gpu: GpuPreference) -> Option<HashMap<String, String>> {
+             let connection = zbus::Connection::system().await.ok()?;
+             let proxy = switcheroo_control::SwitcherooControlProxy::new(&connection)
+@@ -511,11 +523,14 @@ impl App {
+                     };
+                     let terminal = desktop_entry.terminal();
+                     tokio::spawn(async move {
+-                        let mut envs = Vec::new();
+-
+-                        if let Some(gpu_envs) = try_get_gpu_envs(gpu_pref).await {
+-                            envs.extend(gpu_envs);
+-                        }
++                        // HATOS: The native guest has no switcheroo-control service.
++                        #[cfg(feature = "logind")]
++                        let envs = try_get_gpu_envs(gpu_pref).await.unwrap_or_default();
++                        #[cfg(not(feature = "logind"))]
++                        let envs = {
++                            let _ = gpu_pref;
++                            Vec::<(String, String)>::new()
++                        };
+ 
+                         std::thread::spawn(move || {
+                             tokio::runtime::Builder::new_current_thread()
+@@ -558,6 +573,28 @@ impl App {
+         self.pending_operations.insert(id, (operation, 0.0));
+     }
+ 
++    // HATOS: Dispatch local package transactions as application tasks.
++    fn rack_operation(&mut self, operation: Operation) -> Task<Message> {
++        let id = self.pending_operation_id;
++        let backend = self.backends.get(&BackendName::HatRack).cloned();
++        self.operation(operation.clone());
++        log::info!("starting offline Hat Rack transaction {id}");
++        let result = backend
++            .ok_or_else(|| "Hat Rack is unavailable".to_owned())
++            .and_then(|backend| {
++                backend
++                    .operation(&operation, Box::new(|_| {}))
++                    .map_err(|error| error.to_string())
++            });
++        self.handle_update(match result {
++            Ok(()) => {
++                log::info!("finished offline Hat Rack transaction {id}");
++                Message::PendingComplete(id)
++            }
++            Err(error) => Message::PendingError(id, error),
++        })
++    }
++
+     fn generic_search<F: Fn(&AppId, &AppInfo, bool) -> Option<i64> + Send + Sync>(
+         apps: &Apps,
+         backends: &Backends,
+@@ -706,45 +743,37 @@ impl App {
+     fn categories(&self, categories: &'static [Category]) -> Task<Message> {
+         let apps = self.apps.clone();
+         let backends = self.backends.clone();
+-        Task::perform(
+-            async move {
+-                tokio::task::spawn_blocking(move || {
+-                    let start = Instant::now();
+-                    let applet_provide = AppProvide::Id("com.system76.CosmicApplet".to_string());
+-                    let results =
+-                        Self::generic_search(&apps, &backends, |_id, info, _installed| {
+-                            if !matches!(info.kind, AppKind::DesktopApplication) {
+-                                return None;
+-                            }
+-                            for category in categories {
+-                                //TODO: this hack makes it easier to add applets to the nav bar
+-                                if matches!(category, Category::CosmicApplet) {
+-                                    if info.provides.contains(&applet_provide) {
+-                                        return Some(-(info.monthly_downloads as i64));
+-                                    }
+-                                } else {
+-                                    //TODO: contains doesn't work due to type mismatch
+-                                    if info.categories.iter().any(|x| x == category.id()) {
+-                                        return Some(-(info.monthly_downloads as i64));
+-                                    }
+-                                }
+-                            }
+-                            None
+-                        });
+-                    let duration = start.elapsed();
+-                    log::info!(
+-                        "searched for categories {:?} in {:?}, found {} results",
+-                        categories,
+-                        duration,
+-                        results.len()
+-                    );
+-                    action::app(Message::CategoryResults(categories, results))
+-                })
+-                .await
+-                .unwrap_or(action::none())
+-            },
+-            |x| x,
+-        )
++        self.catalog_task(move || {
++            let start = Instant::now();
++            let applet_provide = AppProvide::Id("com.system76.CosmicApplet".to_string());
++            let results = Self::generic_search(&apps, &backends, |_id, info, _installed| {
++                if !matches!(info.kind, AppKind::DesktopApplication) {
++                    return None;
++                }
++                for category in categories {
++                    //TODO: this hack makes it easier to add applets to the nav bar
++                    if matches!(category, Category::CosmicApplet) {
++                        if info.provides.contains(&applet_provide) {
++                            return Some(-(info.monthly_downloads as i64));
++                        }
++                    } else {
++                        //TODO: contains doesn't work due to type mismatch
++                        if info.categories.iter().any(|x| x == category.id()) {
++                            return Some(-(info.monthly_downloads as i64));
++                        }
++                    }
++                }
++                None
++            });
++            let duration = start.elapsed();
++            log::info!(
++                "searched for categories {:?} in {:?}, found {} results",
++                categories,
++                duration,
++                results.len()
++            );
++            action::app(Message::CategoryResults(categories, results))
++        })
+     }
+ 
+     fn search_explore_page(
+@@ -825,12 +854,30 @@ impl App {
+         }
+     }
+ 
++    // HATOS: Use the in-memory catalog directly for the native-only Store.
++    fn catalog_task(
++        &self,
++        run: impl FnOnce() -> cosmic::Action<Message> + Send + 'static,
++    ) -> Task<Message> {
++        if self.backends.len() == 1 && self.backends.contains_key(&BackendName::HatRack) {
++            return Task::done(run());
++        }
++        Task::perform(
++            async move {
++                tokio::task::spawn_blocking(run)
++                    .await
++                    .unwrap_or(action::none())
++            },
++            |result| result,
++        )
++    }
++
+     fn explore_results_all(&mut self) -> Task<Message> {
+         let apps = self.apps.clone();
+         let backends = self.backends.clone();
+         let category_index = self.category_index.clone();
+ 
+-        abortable_blocking_task(&mut self.explore_results_handle, move |cancel| {
++        let collect = move |cancel: &atomic::AtomicBool| {
+             log::info!("start batched search for all explore pages");
+             let overall_start = Instant::now();
+             let mut all_results = HashMap::new();
+@@ -857,6 +904,14 @@ impl App {
+                 overall_start.elapsed()
+             );
+             Some(Message::AllExploreResults(all_results, cached))
++        };
++        if self.backends.len() == 1 && self.backends.contains_key(&BackendName::HatRack) {
++            return Task::done(
++                collect(&atomic::AtomicBool::new(false)).map_or_else(action::none, action::app),
++            );
++        }
++        abortable_blocking_task(&mut self.explore_results_handle, move |cancel| {
++            collect(&cancel)
+         })
+     }
+ 
+@@ -866,17 +921,10 @@ impl App {
+             None => return Task::none(),
+         };
+         let backends = self.backends.clone();
+-        Task::perform(
+-            async move {
+-                tokio::task::spawn_blocking(move || {
+-                    let icons = Self::load_icons_for_results(&results, &backends);
+-                    action::app(Message::ExploreIconsLoaded(explore_page, icons))
+-                })
+-                .await
+-                .unwrap_or(action::none())
+-            },
+-            |x| x,
+-        )
++        self.catalog_task(move || {
++            let icons = Self::load_icons_for_results(&results, &backends);
++            action::app(Message::ExploreIconsLoaded(explore_page, icons))
++        })
+     }
+ 
+     fn load_category_icons(&self, categories: &'static [Category]) -> Task<Message> {
+@@ -885,17 +933,10 @@ impl App {
+             _ => return Task::none(),
+         };
+         let backends = self.backends.clone();
+-        Task::perform(
+-            async move {
+-                tokio::task::spawn_blocking(move || {
+-                    let icons = Self::load_icons_for_results(&results, &backends);
+-                    action::app(Message::CategoryIconsLoaded(categories, icons))
+-                })
+-                .await
+-                .unwrap_or(action::none())
+-            },
+-            |x| x,
+-        )
++        self.catalog_task(move || {
++            let icons = Self::load_icons_for_results(&results, &backends);
++            action::app(Message::CategoryIconsLoaded(categories, icons))
++        })
+     }
+ 
+     fn load_installed_icons(&self) -> Task<Message> {
+@@ -904,17 +945,10 @@ impl App {
+             None => return Task::none(),
+         };
+         let backends = self.backends.clone();
+-        Task::perform(
+-            async move {
+-                tokio::task::spawn_blocking(move || {
+-                    let icons = Self::load_icons_for_results(&results, &backends);
+-                    action::app(Message::InstalledIconsLoaded(icons))
+-                })
+-                .await
+-                .unwrap_or(action::none())
+-            },
+-            |x| x,
+-        )
++        self.catalog_task(move || {
++            let icons = Self::load_icons_for_results(&results, &backends);
++            action::app(Message::InstalledIconsLoaded(icons))
++        })
+     }
+ 
+     fn load_search_icons(&self, input: String) -> Task<Message> {
+@@ -923,17 +957,10 @@ impl App {
+             _ => return Task::none(),
+         };
+         let backends = self.backends.clone();
+-        Task::perform(
+-            async move {
+-                tokio::task::spawn_blocking(move || {
+-                    let icons = Self::load_icons_for_results(&results, &backends);
+-                    action::app(Message::SearchIconsLoaded(input, icons))
+-                })
+-                .await
+-                .unwrap_or(action::none())
+-            },
+-            |x| x,
+-        )
++        self.catalog_task(move || {
++            let icons = Self::load_icons_for_results(&results, &backends);
++            action::app(Message::SearchIconsLoaded(input, icons))
++        })
+     }
+ 
+     fn load_icons_for_results(
+@@ -970,30 +997,23 @@ impl App {
+     fn installed_results(&self) -> Task<Message> {
+         let apps = self.apps.clone();
+         let backends = self.backends.clone();
+-        Task::perform(
+-            async move {
+-                tokio::task::spawn_blocking(move || {
+-                    let start = Instant::now();
+-                    let results = Self::generic_search(&apps, &backends, |id, _info, installed| {
+-                        if installed {
+-                            Some(if id.is_system() { -1 } else { 0 })
+-                        } else {
+-                            None
+-                        }
+-                    });
+-                    let duration = start.elapsed();
+-                    log::info!(
+-                        "searched for installed in {:?}, found {} results",
+-                        duration,
+-                        results.len()
+-                    );
+-                    action::app(Message::InstalledResults(results))
+-                })
+-                .await
+-                .unwrap_or(action::none())
+-            },
+-            |x| x,
+-        )
++        self.catalog_task(move || {
++            let start = Instant::now();
++            let results = Self::generic_search(&apps, &backends, |id, _info, installed| {
++                if installed {
++                    Some(if id.is_system() { -1 } else { 0 })
++                } else {
++                    None
++                }
++            });
++            let duration = start.elapsed();
++            log::info!(
++                "searched for installed in {:?}, found {} results",
++                duration,
++                results.len()
++            );
++            action::app(Message::InstalledResults(results))
++        })
+     }
+ 
+     fn search(&self) -> Task<Message> {
+@@ -1041,62 +1061,54 @@ impl App {
+         };
+         let apps = self.apps.clone();
+         let backends = self.backends.clone();
+-        Task::perform(
+-            async move {
+-                tokio::task::spawn_blocking(move || {
+-                    let start = Instant::now();
+-                    let results =
+-                        Self::generic_search(&apps, &backends, |_id, info, _installed| {
+-                            if !matches!(info.kind, AppKind::DesktopApplication) {
+-                                return None;
+-                            }
+-                            //TODO: improve performance
+-                            let stats_weight = |weight: i64| -> i64 {
+-                                //TODO: make sure no overflows
+-                                (weight << 56) - (info.monthly_downloads as i64)
+-                            };
++        self.catalog_task(move || {
++            let start = Instant::now();
++            let results = Self::generic_search(&apps, &backends, |_id, info, _installed| {
++                if !matches!(info.kind, AppKind::DesktopApplication) {
++                    return None;
++                }
++                //TODO: improve performance
++                let stats_weight = |weight: i64| -> i64 {
++                    //TODO: make sure no overflows
++                    (weight << 56) - (info.monthly_downloads as i64)
++                };
+ 
+-                            //TODO: fuzzy match (nucleus-matcher?)
+-                            let regex_weight = |string: &str, weight: i64| -> Option<i64> {
+-                                let mat = regex.find(string)?;
+-                                if mat.range().start == 0 {
+-                                    if mat.range().end == string.len() {
+-                                        // String equals search phrase
+-                                        Some(stats_weight(weight))
+-                                    } else {
+-                                        // String starts with search phrase
+-                                        Some(stats_weight(weight + 1))
+-                                    }
+-                                } else {
+-                                    // String contains search phrase
+-                                    Some(stats_weight(weight + 2))
+-                                }
+-                            };
+-                            if let Some(weight) = regex_weight(&info.name, 0) {
+-                                return Some(weight);
+-                            }
+-                            if let Some(weight) = regex_weight(&info.summary, 3) {
+-                                return Some(weight);
+-                            }
+-                            if let Some(weight) = regex_weight(&info.description, 6) {
+-                                return Some(weight);
+-                            }
+-                            None
+-                        });
+-                    let duration = start.elapsed();
+-                    log::info!(
+-                        "searched for {:?} in {:?}, found {} results",
+-                        input,
+-                        duration,
+-                        results.len()
+-                    );
+-                    action::app(Message::SearchResults(input, results, false))
+-                })
+-                .await
+-                .unwrap_or(action::none())
+-            },
+-            |x| x,
+-        )
++                //TODO: fuzzy match (nucleus-matcher?)
++                let regex_weight = |string: &str, weight: i64| -> Option<i64> {
++                    let mat = regex.find(string)?;
++                    if mat.range().start == 0 {
++                        if mat.range().end == string.len() {
++                            // String equals search phrase
++                            Some(stats_weight(weight))
++                        } else {
++                            // String starts with search phrase
++                            Some(stats_weight(weight + 1))
++                        }
++                    } else {
++                        // String contains search phrase
++                        Some(stats_weight(weight + 2))
++                    }
++                };
++                if let Some(weight) = regex_weight(&info.name, 0) {
++                    return Some(weight);
++                }
++                if let Some(weight) = regex_weight(&info.summary, 3) {
++                    return Some(weight);
++                }
++                if let Some(weight) = regex_weight(&info.description, 6) {
++                    return Some(weight);
++                }
++                None
++            });
++            let duration = start.elapsed();
++            log::info!(
++                "searched for {:?} in {:?}, found {} results",
++                input,
++                duration,
++                results.len()
++            );
++            action::app(Message::SearchResults(input, results, false))
++        })
+     }
+ 
+     fn select(
+@@ -1161,6 +1173,29 @@ impl App {
+         )
+     }
+ 
++    // HATOS: Read the local catalog before starting the window event loop.
++    // This probe isolates startup from the executor's blocking-worker handoff.
++    fn hat_rack_snapshot() -> Message {
++        let snapshot = || -> Result<_, Box<dyn std::error::Error>> {
++            let mut backend = backend::hat_rack::HatRack::new()?;
++            backend::Backend::load_caches(&mut backend, false)?;
++            let installed = backend::Backend::installed(&backend)?;
++            let updates = backend::Backend::updates(&backend)?;
++            let backend: Arc<dyn backend::Backend> = Arc::new(backend);
++            Ok((backend, installed, updates))
++        };
++        match snapshot() {
++            Ok((backend, installed, updates)) => {
++                log::info!("loaded the initial offline Hat Rack snapshot");
++                Message::HatRackReady(backend, installed, updates)
++            }
++            Err(error) => {
++                log::error!("could not load Hat Rack: {error}");
++                Message::BackendUpdateFinished
++            }
++        }
++    }
++
+     fn update_backends(&mut self, refresh: bool) -> Task<Message> {
+         let locale = self.locale.clone();
+ 
+@@ -1226,134 +1261,124 @@ impl App {
+         let backends = self.backends.clone();
+         let installed = self.installed.clone();
+ 
+-        Task::perform(
+-            async move {
+-                tokio::task::spawn_blocking(move || {
+-                    log::debug!("update_apps start");
+-                    let start = Instant::now();
+-                    let mut apps = Apps::new();
+-
+-                    let entry_sort = |a: &AppEntry, b: &AppEntry, id: &AppId| {
+-                        // Sort with installed first
+-                        match b.installed.cmp(&a.installed) {
++        self.catalog_task(move || {
++            log::debug!("update_apps start");
++            let start = Instant::now();
++            let mut apps = Apps::new();
++
++            let entry_sort = |a: &AppEntry, b: &AppEntry, id: &AppId| {
++                // Sort with installed first
++                match b.installed.cmp(&a.installed) {
++                    cmp::Ordering::Equal => {
++                        // Sort by highest priority first to lowest priority
++                        let a_priority = priority(a.backend_name, &a.info.source_id, id);
++                        let b_priority = priority(b.backend_name, &b.info.source_id, id);
++                        match b_priority.cmp(&a_priority) {
+                             cmp::Ordering::Equal => {
+-                                // Sort by highest priority first to lowest priority
+-                                let a_priority = priority(a.backend_name, &a.info.source_id, id);
+-                                let b_priority = priority(b.backend_name, &b.info.source_id, id);
+-                                match b_priority.cmp(&a_priority) {
+-                                    cmp::Ordering::Equal => {
+-                                        match LANGUAGE_SORTER
+-                                            .compare(&a.info.source_id, &b.info.source_id)
+-                                        {
+-                                            cmp::Ordering::Equal => {
+-                                                a.backend_name.cmp(&b.backend_name)
+-                                            }
+-                                            ordering => ordering,
+-                                        }
+-                                    }
++                                match LANGUAGE_SORTER.compare(&a.info.source_id, &b.info.source_id)
++                                {
++                                    cmp::Ordering::Equal => a.backend_name.cmp(&b.backend_name),
+                                     ordering => ordering,
+                                 }
+                             }
+                             ordering => ordering,
+                         }
+-                    };
++                    }
++                    ordering => ordering,
++                }
++            };
+ 
+-                    // Collect all entries from backends in parallel
+-                    let collect_start = Instant::now();
+-                    let installed_ref = &installed;
+-                    let all_entries: Vec<(AppId, AppEntry)> = backends
+-                        .par_iter()
+-                        .flat_map(|(backend_name, backend)| {
+-                            backend
+-                                .info_caches()
+-                                .iter()
+-                                .flat_map(|appstream_cache| {
+-                                    appstream_cache.infos.iter().map(|(id, info)| {
+-                                        (
+-                                            id.clone(),
+-                                            AppEntry {
+-                                                backend_name: *backend_name,
+-                                                info: info.clone(),
+-                                                installed: Self::is_installed_inner(
+-                                                    installed_ref,
+-                                                    *backend_name,
+-                                                    id,
+-                                                    info,
+-                                                ),
+-                                            },
+-                                        )
+-                                    })
+-                                })
+-                                .collect::<Vec<_>>()
++            // Collect all entries from backends in parallel
++            let collect_start = Instant::now();
++            let installed_ref = &installed;
++            let all_entries: Vec<(AppId, AppEntry)> = backends
++                .par_iter()
++                .flat_map(|(backend_name, backend)| {
++                    backend
++                        .info_caches()
++                        .iter()
++                        .flat_map(|appstream_cache| {
++                            appstream_cache.infos.iter().map(|(id, info)| {
++                                (
++                                    id.clone(),
++                                    AppEntry {
++                                        backend_name: *backend_name,
++                                        info: info.clone(),
++                                        installed: Self::is_installed_inner(
++                                            installed_ref,
++                                            *backend_name,
++                                            id,
++                                            info,
++                                        ),
++                                    },
++                                )
++                            })
+                         })
+-                        .collect();
++                        .collect::<Vec<_>>()
++                })
++                .collect();
+ 
+-                    let entry_count = all_entries.len();
++            let entry_count = all_entries.len();
+ 
+-                    // Merge entries into HashMap
+-                    for (id, entry) in all_entries {
+-                        apps.entry(id).or_default().push(entry);
+-                    }
+-                    log::debug!(
+-                        "update_apps: collected {} entries in {:?}",
+-                        entry_count,
+-                        collect_start.elapsed()
+-                    );
++            // Merge entries into HashMap
++            for (id, entry) in all_entries {
++                apps.entry(id).or_default().push(entry);
++            }
++            log::debug!(
++                "update_apps: collected {} entries in {:?}",
++                entry_count,
++                collect_start.elapsed()
++            );
+ 
+-                    // Manually insert system apps
+-                    if let Some(installed) = &installed {
+-                        for (backend_name, package) in installed {
+-                            if package.id.is_system() {
+-                                apps.entry(package.id.clone()).or_default().push(AppEntry {
+-                                    backend_name: *backend_name,
+-                                    info: package.info.clone(),
+-                                    installed: true,
+-                                });
+-                            }
+-                        }
++            // Manually insert system apps
++            if let Some(installed) = &installed {
++                for (backend_name, package) in installed {
++                    if package.id.is_system() {
++                        apps.entry(package.id.clone()).or_default().push(AppEntry {
++                            backend_name: *backend_name,
++                            info: package.info.clone(),
++                            installed: true,
++                        });
+                     }
++                }
++            }
+ 
+-                    // Sort all entries once at the end (in parallel)
+-                    let sort_start = Instant::now();
+-                    apps.par_iter_mut().for_each(|(id, entries)| {
+-                        entries.sort_unstable_by(|a, b| entry_sort(a, b, id));
+-                    });
+-                    log::debug!("update_apps: sorted entries in {:?}", sort_start.elapsed());
+-
+-                    // Build category index for fast category lookups (only desktop apps)
+-                    let mut category_index = CategoryIndex::new();
+-                    for (id, entries) in apps.iter() {
+-                        // Use the first entry (highest priority) for category indexing
+-                        if let Some(entry) = entries.first() {
+-                            // Only index desktop applications
+-                            if matches!(entry.info.kind, AppKind::DesktopApplication) {
+-                                for category in &entry.info.categories {
+-                                    category_index
+-                                        .entry(category.clone())
+-                                        .or_default()
+-                                        .push(id.clone());
+-                                }
+-                            }
++            // Sort all entries once at the end (in parallel)
++            let sort_start = Instant::now();
++            apps.par_iter_mut().for_each(|(id, entries)| {
++                entries.sort_unstable_by(|a, b| entry_sort(a, b, id));
++            });
++            log::debug!("update_apps: sorted entries in {:?}", sort_start.elapsed());
++
++            // Build category index for fast category lookups (only desktop apps)
++            let mut category_index = CategoryIndex::new();
++            for (id, entries) in apps.iter() {
++                // Use the first entry (highest priority) for category indexing
++                if let Some(entry) = entries.first() {
++                    // Only index desktop applications
++                    if matches!(entry.info.kind, AppKind::DesktopApplication) {
++                        for category in &entry.info.categories {
++                            category_index
++                                .entry(category.clone())
++                                .or_default()
++                                .push(id.clone());
+                         }
+                     }
++                }
++            }
+ 
+-                    let duration = start.elapsed();
+-                    log::info!(
+-                        "update_apps: built app cache with {} ids in {:?}",
+-                        apps.len(),
+-                        duration
+-                    );
++            let duration = start.elapsed();
++            log::info!(
++                "update_apps: built app cache with {} ids in {:?}",
++                apps.len(),
++                duration
++            );
+ 
+-                    action::app(Message::AppsUpdated(
+-                        Arc::new(apps),
+-                        Arc::new(category_index),
+-                    ))
+-                })
+-                .await
+-                .unwrap_or(action::none())
+-            },
+-            |x| x,
+-        )
++            action::app(Message::AppsUpdated(
++                Arc::new(apps),
++                Arc::new(category_index),
++            ))
++        })
+     }
+ 
+     fn update_backend_installed(
+@@ -1991,7 +2016,8 @@ impl Application for App {
+     type Message = Message;
+ 
+     /// The unique application ID to supply to the window manager.
+-    const APP_ID: &'static str = "com.system76.CosmicStore";
++    // HATOS: Keep the adapter identity distinct from upstream COSMIC Store.
++    const APP_ID: &'static str = "org.hatos.CosmicStore";
+ 
+     fn core(&self) -> &Core {
+         &self.core
+@@ -2105,7 +2131,10 @@ impl Application for App {
+             }
+         }
+ 
+-        let command = Task::batch([app.update_title(), app.update_backends(false)]);
++        let command = Task::batch([
++            app.update_title(),
++            Task::done(action::app(Self::hat_rack_snapshot())),
++        ]);
+         (app, command)
+     }
+ 
+@@ -2742,6 +2771,9 @@ impl Application for App {
+         }
+ 
+         for (id, (op, _)) in self.pending_operations.iter() {
++            if op.backend_name == BackendName::HatRack {
++                continue;
++            }
+             //TODO: use recipe?
+             let id = *id;
+             let backend_opt = self.backends.get(&op.backend_name).cloned();
+diff --git a/src/update.rs b/src/update.rs
+index 13ec62e..d3d8467 100644
+--- a/src/update.rs
++++ b/src/update.rs
+@@ -65,6 +65,22 @@ impl App {
+                 return self.update_config();
+             }
+ 
++            // HATOS: Complete local catalog startup as a single application message.
++            Message::HatRackReady(backend, installed, updates) => {
++                log::info!("Hat Rack is ready");
++                self.fetching_backends = false;
++                let name = BackendName::HatRack;
++                self.backends.insert(name, backend);
++                let installed = installed
++                    .into_iter()
++                    .map(|package| (name, package))
++                    .collect();
++                let updates = updates.into_iter().map(|package| (name, package)).collect();
++                let installed_task = self.handle_update(Message::Installed((name, installed)));
++                let updates_task = self.handle_update(Message::Updates((name, updates)));
++                return Task::batch([installed_task, updates_task]);
++            }
++
+             Message::BackendUpdate(name, backend) => {
+                 log::debug!("adding backend {name}");
+                 self.backends.insert(name.clone(), backend.clone());
+@@ -279,6 +295,13 @@ impl App {
+                 self.waiting_installed
+                     .retain(|(name, _, _)| *name != backend_name);
+ 
++                // HATOS: The native Rack snapshot already contains the
++                // installed state for its catalog. Publish it immediately.
++                if backend_name == BackendName::HatRack {
++                    log::debug!("refreshing the UI from the offline Hat Rack snapshot");
++                    return self.update_apps();
++                }
++
+                 // Delay `App::update_apps` task to allow backends to catch up.
+                 if !self.update_apps_scheduled {
+                     self.update_apps_scheduled = true;
+@@ -307,6 +330,24 @@ impl App {
+ 
+                 log::info!("updated app cache with {} ids", self.apps.len());
+ 
++                // HATOS: Resolve an exact Rack app ID supplied at startup.
++                if self.search_active
++                    && self.selected_opt.is_none()
++                    && self.backends.len() == 1
++                    && self.backends.contains_key(&BackendName::HatRack)
++                    && let Some((id, backend, info)) = self
++                        .apps
++                        .get_key_value(&crate::AppId::new(&self.search_input))
++                        .and_then(|(id, entries)| {
++                            entries
++                                .first()
++                                .map(|entry| (id.clone(), entry.backend_name, entry.info.clone()))
++                        })
++                {
++                    self.update_apps_in_progress = false;
++                    return self.select(backend, id, None, info);
++                }
++
+                 let mut commands = Vec::new();
+                 //TODO: search not done if item is selected because that would clear selection
+                 if self.search_active && self.selected_opt.is_none() {
+@@ -405,12 +446,16 @@ impl App {
+                 }
+             }
+             Message::Operation(kind, backend_name, package_id, info) => {
+-                self.operation(Operation {
++                let operation = Operation {
+                     kind,
+                     backend_name,
+                     package_ids: vec![package_id],
+                     infos: vec![info],
+-                });
++                };
++                if backend_name == BackendName::HatRack {
++                    return self.rack_operation(operation);
++                }
++                self.operation(operation);
+             }
+             Message::PendingComplete(id) => {
+                 log::debug!("pending complete {id}");
+@@ -427,7 +472,12 @@ impl App {
+                             package_id.clone(),
+                         ));
+                     }
++                    let is_rack = op.backend_name == BackendName::HatRack;
+                     self.complete_operations.insert(id, op);
++                    if is_rack {
++                        self.progress_operations.remove(&id);
++                        return self.handle_update(Self::hat_rack_snapshot());
++                    }
+                 }
+ 
+                 let mut tasks = Vec::with_capacity(self.backends.len() * 2 + 1);
+@@ -878,9 +928,15 @@ impl App {
+                         op.package_ids.push(package.id.clone());
+                         op.infos.push(package.info.clone());
+                     }
+-                    for (_backend_name, op) in ops {
+-                        self.operation(op);
++                    let mut tasks = Vec::new();
++                    for (backend_name, op) in ops {
++                        if backend_name == BackendName::HatRack {
++                            tasks.push(self.rack_operation(op));
++                        } else {
++                            self.operation(op);
++                        }
+                     }
++                    return Task::batch(tasks);
+                 }
+             }
+             Message::Updates((backend_name, updates)) => {
+diff --git a/src/view.rs b/src/view.rs
+index b873392..ffe95ff 100644
+--- a/src/view.rs
++++ b/src/view.rs
+@@ -113,6 +113,28 @@ impl Package {
+ }
+ 
+ impl App {
++    // HATOS: Read Rack launch registrations from the refreshed installed packages.
++    fn desktop_id<'a>(
++        &'a self,
++        backend: BackendName,
++        id: &AppId,
++        info: &'a AppInfo,
++    ) -> Option<&'a String> {
++        if backend != BackendName::HatRack {
++            return info.desktop_ids.first();
++        }
++        self.installed
++            .as_ref()?
++            .iter()
++            .find_map(|(installed_backend, package)| {
++                if *installed_backend == backend && &package.id == id {
++                    package.info.desktop_ids.first()
++                } else {
++                    None
++                }
++            })
++    }
++
+     fn selected_buttons(
+         &self,
+         selected_backend_name: BackendName,
+@@ -184,7 +206,9 @@ impl App {
+             // Do not show buttons while waiting for refresh
+         } else if is_installed {
+             //TODO: what if there are multiple desktop IDs?
+-            if let Some(desktop_id) = selected_info.desktop_ids.first() {
++            if let Some(desktop_id) =
++                self.desktop_id(selected_backend_name, selected_id, selected_info)
++            {
+                 if selected_info.provides.contains(&applet_provide) {
+                     buttons.push(
+                         widget::button::suggested(fl!("place-on-desktop"))
+@@ -368,9 +392,9 @@ impl App {
+                             Some(icon) => widget::icon::icon(icon.clone())
+                                 .size(ICON_SIZE_DETAILS)
+                                 .into(),
+-                            None => widget::space::horizontal()
+-                                .width(Length::Fixed(ICON_SIZE_DETAILS as f32))
+-                                .into(),
++                            // HATOS: Leave room for the title and controls when
++                            // the offline catalog has no detail icon.
++                            None => widget::space::horizontal().width(Length::Shrink).into(),
+                         },
+                         widget::column::with_children(vec![
+                             widget::text::title2(&selected.info.name).into(),
+@@ -790,7 +814,11 @@ impl App {
+                                         col = 0;
+                                     }
+                                     let mut buttons = Vec::with_capacity(1);
+-                                    if let Some(desktop_id) = result.info.desktop_ids.first() {
++                                    if let Some(desktop_id) = self.desktop_id(
++                                        result.backend_name,
++                                        &result.id,
++                                        &result.info,
++                                    ) {
+                                         buttons.push(
+                                             widget::button::standard(fl!("open"))
+                                                 .on_press(Message::OpenDesktopId(
