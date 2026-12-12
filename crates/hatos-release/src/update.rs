@@ -221,19 +221,7 @@ fn stage_inner(
         }
     }
     if platform == Platform::Nvme {
-        // Never re-arm a failed trial on every reset. If power failed between
-        // stage and arm, the untried generation may still be staged again.
-        let attempted = match View::read(&planned, running).trial_state() {
-            Trial::Failed(slot) => planned
-                .get(state::generation_key(slot))
-                .and_then(|value| value.parse::<u64>().ok())
-                .ok_or_else(|| Error::Refused("missing failed generation".into()))?,
-            Trial::Pending(_) => return Err(Error::Refused("trial already pending".into())),
-            _ => 0,
-        };
-        if manifest.generation <= state::generation_floor(&planned).max(attempted) {
-            return Err(Error::NotNewer);
-        }
+        state::check_nvme_stage(&mut planned, running, manifest.generation)?;
     }
     let target = state::begin_stage(&mut planned, running)?;
     if target == running {
@@ -311,7 +299,7 @@ fn stage_inner(
 /// No staged release, wrong slot, or a failed environment write.
 pub fn trial(host: &mut dyn Host) -> Result<Slot, Error> {
     let _lock = host.lock()?;
-    let target = arm_trial_locked(host)?;
+    let target = arm_trial_locked(host, None)?;
     host.reboot()?;
     Ok(target)
 }
@@ -320,17 +308,27 @@ pub fn trial(host: &mut dyn Host) -> Result<Slot, Error> {
 ///
 /// # Errors
 /// The staged slot or its signing key is invalid, or persistence failed.
-pub fn arm_trial(host: &mut dyn Host) -> Result<Slot, Error> {
+pub fn arm_trial(host: &mut dyn Host, expected: &Staged) -> Result<Slot, Error> {
     let _lock = host.lock()?;
-    arm_trial_locked(host)
+    arm_trial_locked(host, Some(expected))
 }
 
-fn arm_trial_locked(host: &mut dyn Host) -> Result<Slot, Error> {
+fn arm_trial_locked(host: &mut dyn Host, expected: Option<&Staged>) -> Result<Slot, Error> {
     let running = host.running_slot()?;
     let (mut boot, mut env_dev) = load_env(host)?;
     host.recheck_staged_key(boot.env.get(state::KEY_STAGED_KEY))?;
     let mut planned = boot.env.clone();
     let target = state::begin_trial(&mut planned, running)?;
+    if let Some(staged) = expected
+        && (target != staged.slot
+            || planned.get(state::KEY_STAGED) != Some(staged.manifest.slot_image_sha256.as_str())
+            || planned
+                .get(state::generation_key(target))
+                .and_then(|value| value.parse().ok())
+                != Some(staged.manifest.generation))
+    {
+        return Err(Error::Refused("staged release changed before trial".into()));
+    }
     if !slot_has_ext4(host, target) {
         return Err(Error::Refused(format!(
             "slot {target} holds no valid ext4 filesystem; stage a release again"
@@ -549,17 +547,11 @@ mod tests {
         host.slot(slot).borrow().data.clone()
     }
 
-    #[test]
-    fn nvme_refuses_pi_and_prevents_automatic_retrial_of_failed_generation() {
-        let mut host = FakeHost::new(Slot::A, "a", SLOT_LEN);
-        host.platform = Platform::Nvme;
-        let img = image(32 * 1024, 7);
-        assert!(stage(&mut host, &trusted(), &bundle_of(&img, true, |_| {})[..]).is_err());
-        assert_eq!(host.opened_for_write, [] as [Slot; 0]);
+    fn native_bundle(img: &[u8], generation: u64) -> Vec<u8> {
         let mut bytes = Vec::new();
         let params = BuildParams {
             version: "native".into(),
-            generation: 2,
+            generation,
             min_slot_size: None,
             kernel_sha256: [1; 32],
             sparse: true,
@@ -568,12 +560,50 @@ mod tests {
             &mut bytes,
             &key(),
             &params,
-            &mut Cursor::new(&img),
+            &mut Cursor::new(img),
             Platform::Nvme,
         )
         .unwrap();
-        stage(&mut host, &trusted(), &bytes[..]).unwrap();
-        assert_eq!(arm_trial(&mut host).unwrap(), Slot::B);
+        bytes
+    }
+
+    #[test]
+    fn replaced_stage_and_interrupted_download_do_not_arm_the_wrong_release() {
+        let mut host = FakeHost::new(Slot::A, "a", SLOT_LEN);
+        host.platform = Platform::Nvme;
+        let img = image(32 * 1024, 7);
+        let first = stage(&mut host, &trusted(), &native_bundle(&img, 1)[..]).unwrap();
+        let second = native_bundle(&img, 2);
+        let staged = stage(&mut host, &trusted(), &second[..]).unwrap();
+        assert!(arm_trial(&mut host, &first).is_err());
+        assert_eq!(
+            View::read(&host.env().env, Slot::A).trial_state(),
+            Trial::None
+        );
+        arm_trial(&mut host, &staged).unwrap();
+        let mut boot = host.env();
+        boot.env.set(state::KEY_TRIAL_LEFT, "0").unwrap();
+        boot.save(&mut *host.open_bootenv().unwrap()).unwrap();
+        let third = native_bundle(&img, 3);
+        assert!(stage(&mut host, &trusted(), &third[..third.len() - 1]).is_err());
+        assert!(matches!(
+            stage(&mut host, &trusted(), &second[..]),
+            Err(Error::NotNewer)
+        ));
+        let staged = stage(&mut host, &trusted(), &third[..]).unwrap();
+        assert_eq!(arm_trial(&mut host, &staged).unwrap(), Slot::B);
+    }
+
+    #[test]
+    fn nvme_refuses_pi_and_prevents_automatic_retrial_of_failed_generation() {
+        let mut host = FakeHost::new(Slot::A, "a", SLOT_LEN);
+        host.platform = Platform::Nvme;
+        let img = image(32 * 1024, 7);
+        assert!(stage(&mut host, &trusted(), &bundle_of(&img, true, |_| {})[..]).is_err());
+        assert_eq!(host.opened_for_write, [] as [Slot; 0]);
+        let bytes = native_bundle(&img, 2);
+        let staged = stage(&mut host, &trusted(), &bytes[..]).unwrap();
+        assert_eq!(arm_trial(&mut host, &staged).unwrap(), Slot::B);
         assert_eq!(host.reboots, 0);
         let mut boot = host.env();
         boot.env.set(state::KEY_TRIAL_LEFT, "0").unwrap();

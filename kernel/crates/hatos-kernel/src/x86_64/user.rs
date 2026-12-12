@@ -2666,7 +2666,7 @@ fn poll_task(frame: &mut SyscallFrame, number: u64) -> Result<i64, i64> {
             i64::try_from(number).unwrap_or(7),
             duration,
             ready,
-            0,
+            || 0,
         )? {
             // A client that repeatedly polls with no timeout must let the
             // processes that can produce its events run.
@@ -2685,7 +2685,7 @@ fn readiness_wait(
     number: i64,
     duration: Option<i128>,
     ready: i64,
-    expired: i64,
+    expired: impl FnOnce() -> i64,
 ) -> Result<Option<i64>, i64> {
     // SAFETY: Deadline and queue belong to the active syscall dispatcher.
     unsafe {
@@ -2702,7 +2702,7 @@ fn readiness_wait(
             let deadline = (*addr_of_mut!(WAIT_DEADLINE)).get_or_insert(now + duration);
             if now >= *deadline {
                 WAIT_DEADLINE = None;
-                return Ok(Some(expired));
+                return Ok(Some(expired()));
             }
         }
         if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
@@ -2779,7 +2779,7 @@ fn epoll_wait_task(number: u64, frame: &mut SyscallFrame) -> Result<i64, i64> {
             i64::try_from(number).unwrap_or(232),
             duration,
             ready,
-            0,
+            || 0,
         )? {
             return Ok(result);
         }
@@ -3338,7 +3338,7 @@ fn inet_task(number: u64, frame: &mut SyscallFrame, nonblocking: bool) -> i64 {
         let timeout = super::fs::inet(frame.args[0], |s| {
             let socket = s.transport()?;
             Ok(match number {
-                1 | 20 | 44 | 46 => socket.snd_timeout_ns,
+                1 | 20 | 42 | 44 | 46 => socket.snd_timeout_ns,
                 0 | 19 | 43 | 45 | 47 | 288 => socket.rcv_timeout_ns,
                 _ => None,
             })
@@ -3346,7 +3346,14 @@ fn inet_task(number: u64, frame: &mut SyscallFrame, nonblocking: bool) -> i64 {
         .ok()
         .flatten()
         .map(i128::from);
-        match readiness_wait(frame, number as i64, timeout, 0, -errno::EAGAIN) {
+        let fd = frame.args[0];
+        match readiness_wait(frame, number as i64, timeout, 0, || {
+            if number == 42 {
+                super::fs::inet(fd, |s| s.connect_timeout()).unwrap_or_else(|error| error)
+            } else {
+                -errno::EAGAIN
+            }
+        }) {
             Ok(None) => core::hint::spin_loop(),
             Ok(Some(value)) => return value,
             Err(error) => return error,

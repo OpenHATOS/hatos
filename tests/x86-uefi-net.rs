@@ -164,6 +164,32 @@ fn datagram_edges(to: &[u8; 16], query: &[u8]) -> bool {
     }
 }
 
+fn tcp_edges() -> bool {
+    let nodelay = 1_i32;
+    let timeout = [0_i64, 10_000];
+    // No peer owns this address on the isolated QEMU user network.
+    let absent = endpoint([10, 0, 2, 201], 8080);
+    // SAFETY: The option values and sockaddr remain live for each syscall.
+    unsafe {
+        let listener = syscall(41, 2_i32, 1_i32, 6_i32) as i32;
+        if listener < 0
+            || syscall(50, listener, 4_i32) != 0
+            || syscall(54, listener, 6_u64, 1_u64, &raw const nodelay, 4_u64) != 0
+            || close(listener) != 0
+        {
+            return false;
+        }
+        let fd = syscall(41, 2_i32, 1_i32, 6_i32) as i32;
+        fd >= 0
+            && syscall(54, fd, 1_u64, 21_u64, timeout.as_ptr(), 16_u64) == 0
+            && syscall(42, fd, absent.as_ptr(), 16_u64) == -1
+            && *__errno_location() == 115
+            && syscall(42, fd, absent.as_ptr(), 16_u64) == -1
+            && *__errno_location() == 114
+            && close(fd) == 0
+    }
+}
+
 fn download(to: &[u8; 16], local: Ip) -> bool {
     let request = b"GET /hatos-net-385.bin HTTP/1.0\r\nHost: hatos.test\r\n\r\n";
     let mut addr = [0u8; 16];
@@ -317,6 +343,9 @@ pub fn run() -> i32 {
         return 97;
     }
     report(b"userspace DNS: PASS\n");
+    if vm && !tcp_edges() {
+        return 98;
+    }
     if !download(&endpoint(host, port), local) {
         return 95;
     }

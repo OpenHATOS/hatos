@@ -870,6 +870,7 @@ pub struct InetSocket {
     pub local_port: u16,
     pub remote: Option<([u8; 4], u16)>,
     pub listening_port: Option<u16>,
+    nodelay: bool,
     pub rcv_timeout_ns: Option<u64>,
     pub snd_timeout_ns: Option<u64>,
     connecting: bool,
@@ -908,6 +909,7 @@ impl InetSocket {
             local_port: 0,
             remote: None,
             listening_port: None,
+            nodelay: false,
             rcv_timeout_ns: None,
             snd_timeout_ns: None,
             connecting: false,
@@ -946,6 +948,12 @@ impl InetSocket {
         Ok(())
     }
 
+    fn listener_socket(&self) -> tcp::Socket<'static> {
+        let mut socket = new_tcp_socket();
+        socket.set_nagle_enabled(!self.nodelay);
+        socket
+    }
+
     /// Start listening on a bound TCP port (`listen`) with a multi-socket backlog pool.
     ///
     /// # Errors
@@ -971,7 +979,7 @@ impl InetSocket {
             self.listen_handles.push(handle);
         }
         while self.listen_handles.len() < LISTEN_BACKLOG {
-            let h = stack.sockets.add(new_tcp_socket());
+            let h = stack.sockets.add(self.listener_socket());
             if stack.sockets.get_mut::<tcp::Socket>(h).listen(port).is_ok() {
                 self.listen_handles.push(h);
             } else {
@@ -986,7 +994,7 @@ impl InetSocket {
         // Also mirror TCP listen backlog onto `wlan0` so services like `hatos-sshd` accept Wi-Fi connections.
         if let Some(wlan) = WLAN.lock().as_mut() {
             while self.wlan_listen_handles.len() < LISTEN_BACKLOG {
-                let h = wlan.sockets.add(new_tcp_socket());
+                let h = wlan.sockets.add(self.listener_socket());
                 if wlan.sockets.get_mut::<tcp::Socket>(h).listen(port).is_ok() {
                     self.wlan_listen_handles.push(h);
                 } else {
@@ -1015,14 +1023,14 @@ impl InetSocket {
             }) {
                 let handle = self.listen_handles.swap_remove(pos);
                 let (peer_ip, peer_port) = extract_remote_ep(stack, handle);
-                let replacement = stack.sockets.add(new_tcp_socket());
+                let replacement = stack.sockets.add(self.listener_socket());
                 let _ = stack
                     .sockets
                     .get_mut::<tcp::Socket>(replacement)
                     .listen(listen_port);
                 self.listen_handles.push(replacement);
                 return Ok((
-                    Self::from_accepted(handle, false, listen_port, peer_ip, peer_port),
+                    self.accepted(handle, false, listen_port, peer_ip, peer_port),
                     peer_ip,
                     peer_port,
                 ));
@@ -1038,14 +1046,14 @@ impl InetSocket {
             }) {
                 let handle = self.wlan_listen_handles.swap_remove(pos);
                 let (peer_ip, peer_port) = extract_remote_ep(wlan, handle);
-                let replacement = wlan.sockets.add(new_tcp_socket());
+                let replacement = wlan.sockets.add(self.listener_socket());
                 let _ = wlan
                     .sockets
                     .get_mut::<tcp::Socket>(replacement)
                     .listen(listen_port);
                 self.wlan_listen_handles.push(replacement);
                 return Ok((
-                    Self::from_accepted(handle, true, listen_port, peer_ip, peer_port),
+                    self.accepted(handle, true, listen_port, peer_ip, peer_port),
                     peer_ip,
                     peer_port,
                 ));
@@ -1054,7 +1062,8 @@ impl InetSocket {
         Err(-errno::EAGAIN)
     }
 
-    fn from_accepted(
+    fn accepted(
+        &self,
         handle: SocketHandle,
         on_wlan: bool,
         local_port: u16,
@@ -1070,6 +1079,7 @@ impl InetSocket {
             local_port,
             remote: Some((peer_ip, peer_port)),
             listening_port: None,
+            nodelay: self.nodelay,
             rcv_timeout_ns: None,
             snd_timeout_ns: None,
             connecting: false,

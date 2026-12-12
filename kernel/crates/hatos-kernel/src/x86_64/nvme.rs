@@ -159,7 +159,8 @@ fn wait(
     // SAFETY: As above; the command-specific DW0 starts the entry.
     let dw0 = unsafe { read_volatile((cq + *head * CQE_BYTES) as *const u32) };
     let cid = u16::try_from(status & 0xffff).unwrap_or(0);
-    let code = u16::try_from(status >> 17 & 0x7f).unwrap_or(0x7f);
+    // Both the status code and status code type must indicate success.
+    let code = u16::try_from(status >> 17 & 0x7ff).unwrap_or(0x7ff);
     *head = (*head + 1) % QUEUE_ENTRIES;
     if *head == 0 {
         *phase = !*phase;
@@ -184,8 +185,8 @@ pub(super) struct Device {
     io_phase: bool,
     cid: u16,
     sectors: u64,
-    /// A single page holds one ext4 block. A sector write reuses the page.
-    buffer: usize,
+    /// Quarantine this controller's DMA page permanently on lost completion.
+    buffer: Option<usize>,
     cached_lba: Option<u32>,
 }
 
@@ -225,7 +226,7 @@ impl Device {
             io_phase: true,
             cid: 0,
             sectors: 0,
-            buffer,
+            buffer: Some(buffer),
             cached_lba: None,
         };
         // Admin queue: 32 entries of 64-byte commands and 16-byte completions.
@@ -310,18 +311,19 @@ impl Device {
         {
             return Err(-errno::EINVAL);
         }
+        let buffer = self.buffer.ok_or(-errno::EIO)?;
         self.cached_lba = None;
         for chunk in input.chunks(SECTORS_PER_PAGE as usize * SECTOR_SIZE) {
             let count = (chunk.len() / SECTOR_SIZE) as u32;
             // SAFETY: Each transfer fits the controller-owned DMA page. Wait
             // for completion before reusing it for the next transfer.
             unsafe {
-                core::ptr::copy_nonoverlapping(chunk.as_ptr(), self.buffer as *mut u8, chunk.len());
+                core::ptr::copy_nonoverlapping(chunk.as_ptr(), buffer as *mut u8, chunk.len());
             }
             self.io(
                 IO_WRITE,
                 1,
-                self.buffer as u64,
+                buffer as u64,
                 lba as u32,
                 (lba >> 32) as u32,
                 count - 1,
@@ -421,6 +423,7 @@ impl Device {
         cdw11: u32,
         cdw12: u32,
     ) -> Option<()> {
+        self.buffer?;
         let cid = self.cid;
         self.cid = self.cid.wrapping_add(1);
         let sqe = self.io_sq + self.io_tail * SQE_BYTES;
@@ -442,11 +445,16 @@ impl Device {
         let (cq, base, stride) = (self.io_cq, self.base, self.stride);
         let doorbell = DOORBELL_BASE + 3 * stride;
         let Some(completion) = wait(cq, &mut self.io_head, &mut self.io_phase, doorbell, base)
+            .filter(|entry| entry.cid == cid)
         else {
-            super::serial("HATOS x86 nvme io timeout\r\n");
+            // A timeout or unrelated completion does not end DMA. The pool
+            // never recycles pages. Refuse even cached reads until reset.
+            self.buffer = None;
+            self.cached_lba = None;
+            super::serial("HATOS x86 nvme lost completion; controller offline\r\n");
             return None;
         };
-        if completion.code != 0 || completion.cid != cid {
+        if completion.code != 0 {
             super::serial("HATOS x86 nvme io op=");
             super::serial_hex(u64::from(opcode));
             super::serial(" code=");
@@ -463,6 +471,7 @@ impl BlockDevice for Device {
         if u64::from(lba) >= self.sectors {
             return Err(-errno::EINVAL);
         }
+        let buffer = self.buffer.ok_or(-errno::EIO)?;
         let index = lba % SECTORS_PER_PAGE;
         let first = lba - index;
         if self.cached_lba != Some(first) {
@@ -472,12 +481,12 @@ impl BlockDevice for Device {
                 .unwrap_or(u32::MAX)
                 .min(SECTORS_PER_PAGE);
             // NLB is zero-based. Never cross the end of the namespace.
-            self.io(IO_READ, 1, self.buffer as u64, first, 0, count - 1)
+            self.io(IO_READ, 1, buffer as u64, first, 0, count - 1)
                 .ok_or(-errno::EIO)?;
             self.cached_lba = Some(first);
         }
         // SAFETY: The checked LBA is in the completed read, within the DMA page.
-        let source = self.buffer + index as usize * SECTOR_SIZE;
+        let source = buffer + index as usize * SECTOR_SIZE;
         unsafe {
             core::ptr::copy_nonoverlapping(source as *const u8, buf.as_mut_ptr(), SECTOR_SIZE);
         }

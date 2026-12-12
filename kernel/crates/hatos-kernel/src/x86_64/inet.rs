@@ -67,14 +67,34 @@ impl Socket {
         if socket.kind != sock::SOCK_STREAM {
             return Err(-errno::ENOPROTOOPT);
         }
-        let mut stack = socket.stack_lock().lock();
-        let stack = stack.as_mut().ok_or(-errno::ENETUNREACH)?;
-        let handle = socket.handle.ok_or(-errno::ENOTCONN)?;
-        stack
-            .sockets
-            .get_mut::<smoltcp::socket::tcp::Socket>(handle)
-            .set_nagle_enabled(!enabled);
+        let apply = |stack: &mut super::NetStack, handle| {
+            stack
+                .sockets
+                .get_mut::<smoltcp::socket::tcp::Socket>(handle)
+                .set_nagle_enabled(!enabled);
+        };
+        {
+            let mut guard = socket.stack_lock().lock();
+            let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
+            for &handle in socket.handle.iter().chain(&socket.listen_handles) {
+                apply(stack, handle);
+            }
+        }
+        if !socket.wlan_listen_handles.is_empty()
+            && let Some(wlan) = super::WLAN.lock().as_mut()
+        {
+            for &handle in &socket.wlan_listen_handles {
+                apply(wlan, handle);
+            }
+        }
+        socket.nodelay = enabled;
         Ok(())
+    }
+
+    pub fn connect_timeout(&mut self) -> Result<i64, i64> {
+        // The handshake continues asynchronously, as for a nonblocking connect.
+        self.transport()?.connect_waiter = None;
+        Ok(-errno::EINPROGRESS)
     }
 
     pub fn address(&self, peer: bool) -> Result<Ipv4Endpoint, i64> {

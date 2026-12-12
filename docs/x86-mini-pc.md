@@ -356,7 +356,10 @@ pending trial before restarting. Save open files first. The service does not
 force a reboot. It checks the Ed25519 signature and `x86-64`/`nvme-ab1`
 manifest before writing. It writes the first block last, checks SHA-256 on
 the stream and again on disk, then arms one trial. Increase the generation
-for each new release, including after a failed trial.
+for each new release, including after a failed trial. To check for a later
+release, replace the served bundle at the same URL and restart the confirmed
+system. The service does not poll. If an NVMe command loses its completion,
+the kernel stops using that controller until reset.
 
 GPT attribute 49 on `hatos-data` marks this layout. Two 16 KiB boot-state
 copies start at 128 KiB in the reserved first MiB. Before loading the trial,
@@ -376,7 +379,9 @@ On the same day, the mini PC downloaded a 754,230,612-byte signed release
 over Ethernet while running A. COSMIC Terminal showed generation 389
 verified and B pending. After a power cycle, the kernel reported
 `trial consumed: b` and mounted `hatos-system-b` read-only. The updater
-confirmed B and exited with status 0. Only QEMU ran the failed trial.
+confirmed B and exited with status 0. After login, Terminal reported
+`hatos.nvme-slot=b`, generation 389 and `last trial: ok:b`. A home file
+created on A still contained `before-update`. Only QEMU ran the failed trial.
 
 ## Limits and cautions
 

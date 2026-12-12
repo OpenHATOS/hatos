@@ -43,7 +43,14 @@ fn greeter_ready(dir: &Path) -> io::Result<bool> {
 pub(super) fn unready_units() -> Result<Vec<String>, Error> {
     for _ in 0..240 {
         match greeter_ready(Path::new("/run/cosmic-greeter")) {
-            Ok(true) if Path::new("/home/cosmic").is_dir() => return Ok(Vec::new()),
+            Ok(true) if Path::new("/home/cosmic").is_dir() => {
+                // Direct invocations do not inherit the service dependency.
+                return Ok(if Path::new("/run/network.ready").is_file() {
+                    Vec::new()
+                } else {
+                    vec!["network.service".into()]
+                });
+            }
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => thread::sleep(Duration::from_secs(1)),
         }
@@ -88,7 +95,7 @@ fn apply(host: &mut Live<'_>, out: &mut impl Write) -> Result<String, Error> {
         Err(Error::NotNewer) => return Ok("no newer NVMe release".into()),
         other => other?,
     };
-    let trial = update::arm_trial(host)?;
+    let trial = update::arm_trial(host, &staged)?;
     Ok(format!(
         "verified generation {}; trial slot {trial} on next boot",
         staged.manifest.generation
