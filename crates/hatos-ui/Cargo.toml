@@ -16,7 +16,7 @@ iced_runtime = { version = "=0.14.0", default-features = false }
 iced_graphics = { version = "=0.14.0", default-features = false }
 iced_renderer = { version = "=0.14.0", default-features = false, features = ["tiny-skia"] }
 iced_tiny_skia = { version = "=0.14.1", default-features = false, features = ["svg"] }
-tiny-skia = "0.11"
+tiny-skia = "0.12"
 softbuffer = { version = "=0.4.8", default-features = false, features = ["kms"] }
 hatos-ff = { path = "../hatos-ff" }
 bytemuck = "1"
