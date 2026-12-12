@@ -260,6 +260,52 @@ fn build_takes_the_ab1_layout_options() {
 }
 
 #[test]
+fn installed_volumes_match_the_installer_and_reject_crossed_manifests() {
+    let env = env("cli-nvme");
+    let manifest = env.dir.path("manifest");
+    let output = env.dir.path("slot.ext4");
+    for (name, flag, text, gib, wrong) in [
+        (
+            "system-a",
+            "--rootfs-list",
+            "dir /data 755 0 0\n",
+            1_u64,
+            "data",
+        ),
+        (
+            "system-b",
+            "--rootfs-list",
+            "dir /home 755 0 0\n",
+            1,
+            "data",
+        ),
+        (
+            "data",
+            "--data-layout",
+            "version 1\ndir /home 755\n",
+            8,
+            "system-a",
+        ),
+    ] {
+        fs::write(&manifest, text).unwrap();
+        let mut args = [
+            "--out",
+            p(&output),
+            flag,
+            p(&manifest),
+            "--installed-volume",
+            wrong,
+        ];
+        assert!(go("build-volume", &args).0.is_err());
+        args[5] = name;
+        go("build-volume", &args).0.unwrap();
+        assert_eq!(fs::metadata(&output).unwrap().len(), gib << 30);
+        assert!(debugfs("stats", &output).contains(&format!("hatos-{name}")));
+        fs::remove_file(&output).unwrap();
+    }
+}
+
+#[test]
 fn build_volume_uses_the_selected_manifest_and_preserves_existing_output() {
     let env = env("cli-volume");
     let manifest = env.dir.path("manifest");

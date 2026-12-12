@@ -74,7 +74,10 @@ pub fn partition_entry(
     entry[16..32].copy_from_slice(unique_guid);
     put_u64(&mut entry, 32, start_lba);
     put_u64(&mut entry, 40, start_lba + sectors - 1);
-    // Attributes (48..56) stay zero.
+    // HATOS uses GPT type-specific attribute 48 for the active system slot.
+    if name == "hatos-system-a" {
+        put_u64(&mut entry, 48, 1 << 48);
+    }
     for (slot, unit) in entry[56..]
         .as_chunks_mut::<2>()
         .0
@@ -216,6 +219,7 @@ mod tests {
             assert_eq!(number(&entry[32..40]), next);
             next += if i == 3 { 16_777_216 } else { 2_097_152 };
             assert_eq!(number(&entry[40..48]), next - 1);
+            assert_eq!(number(&entry[48..56]), if i == 1 { 1 << 48 } else { 0 });
             let units: Vec<_> = entry[56..]
                 .as_chunks::<2>()
                 .0

@@ -19,6 +19,7 @@ def main():
     parser.add_argument("stage", type=Path)
     parser.add_argument("--editor-proof", action="store_true")
     parser.add_argument("--persistent-data", action="store_true")
+    parser.add_argument("--installed", action="store_true")
     parser.add_argument("--store-binary", type=Path)
     args = parser.parse_args()
     alpine = args.alpine.resolve(strict=True)
@@ -113,9 +114,14 @@ def main():
     if default_wallpaper not in entries:
         file("/usr/share/cosmic/com.system76.CosmicBackground/v1/all", config / "background.ron")
 
-    for path in ("/home/cosmic", "/home/cosmic/.config", "/home/cosmic/.local",
-                 "/home/cosmic/.local/share"):
-        directory(path, "700", "1001 1001")
+    if args.installed:
+        # The session service creates and owns /home/cosmic after the data bind.
+        for path in ("/home", "/var", "/data"):
+            directory(path)
+    else:
+        for path in ("/home/cosmic", "/home/cosmic/.config", "/home/cosmic/.local",
+                     "/home/cosmic/.local/share"):
+            directory(path, "700", "1001 1001")
     for path, target in {
         "/bin/sh": "/bin/busybox",
         "/usr/bin/env": "/bin/busybox",

@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 esp_efi=${1:?need the native COSMIC EFI}
-archive=${2:?need the matching root archive}
+manifest=${2:?need the COSMIC root manifest}
 out=$PWD/build/x86-installer
 mkdir -p "$out/kernel"
 work=$(mktemp -d "$out/stage.XXXXXX")
@@ -43,20 +43,14 @@ mkfs.fat -F32 -n HATOS "$work/esp.img"
 mmd -i "$work/esp.img" ::/EFI ::/EFI/BOOT
 mcopy -i "$work/esp.img" "$esp_efi" ::/EFI/BOOT/BOOTX64.EFI
 pack esp
-export MKE2FS_CONFIG=$PWD/config/mke2fs.conf
-features=$(<config/ext4-features.conf)
-mkdir "$work/root" "$work/data"
-ln "$archive" "$work/root/root.cpio"
+cargo build --locked --release -p hatos-image
 for slot in system-a system-b data; do
-    tree=root; size=1G
+    args=(--rootfs-list "$manifest")
     if [[ $slot == data ]]; then
-        tree=data; size=8G
-        while read -r kind path mode _; do
-            if [[ $kind == dir ]]; then mkdir -p -m "$mode" "$work/data$path"; fi
-        done < config/data-layout
+        args=(--data-layout config/data-layout)
     fi
-    truncate -s "$size" "$work/$slot.img"
-    mkfs.ext4 -q -F -t hatos -O "none,$features" -J size=64 -L "hatos-$slot" -d "$work/$tree" "$work/$slot.img"
+    "$CARGO_TARGET_DIR/release/hatos-image" build-volume --out "$work/$slot.img" \
+        --installed-volume "$slot" "${args[@]}"
     pack "$slot"
 done
 python3 scripts/pack-initramfs.py "$work/live.list" "$work/installer.cpio"

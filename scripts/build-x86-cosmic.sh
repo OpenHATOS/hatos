@@ -13,11 +13,18 @@ stage=$(mktemp -d "$out/stage.XXXXXX")
 trap 'rm -r -- "$stage"' EXIT
 binaries=(init)
 stage_args=()
+if [[ ${HATOS_X86_INSTALLER:-0} == 1 ]]; then
+    stage_args+=(--installed)
+fi
 image=boot.efi
 if [[ -n ${HATOS_COSMIC_STORE_BIN:-} ]]; then
     stage_args+=(--store-binary "$HATOS_COSMIC_STORE_BIN")
 fi
 if [[ ${HATOS_X86_RUST_DATA:-0} == 1 ]]; then
+    if [[ ${HATOS_X86_INSTALLER:-0} == 1 ]]; then
+        echo 'The installer uses NVMe, not the VM VirtIO data volume.' >&2
+        exit 1
+    fi
     stage_args+=(--persistent-data)
     image=boot-data.efi
 fi
@@ -37,8 +44,19 @@ cp "$out/session-target/x86_64-unknown-linux-musl/release/hatos-cosmic-session-s
     flock 9
     bash scripts/stage-x86-guest.sh
     python3 scripts/stage-x86-cosmic.py "$alpine" "$stage" "${stage_args[@]}"
-    python3 scripts/pack-initramfs.py "$stage/guest.list" "$stage/root.cpio"
+    if [[ ${HATOS_X86_INSTALLER:-0} == 1 ]]; then
+        unset HATOS_INITRAMFS_CPIO
+        CARGO_TARGET_DIR="$out/kernel-target" cargo build --locked --manifest-path kernel/Cargo.toml \
+            --release --target x86_64-unknown-uefi -p hatos-kernel --features x86-installed --bin hatos-kernel-x86
+        bash scripts/build-x86-installer.sh \
+            "$out/kernel-target/x86_64-unknown-uefi/release/hatos-kernel-x86.efi" "$stage/guest.list"
+    else
+        python3 scripts/pack-initramfs.py "$stage/guest.list" "$stage/root.cpio"
+    fi
 ) 9>"$shared/build.lock"
+if [[ ${HATOS_X86_INSTALLER:-0} == 1 ]]; then
+    exit 0
+fi
 export CARGO_TARGET_DIR=$out/kernel-target
 export HATOS_INITRAMFS_CPIO=$stage/root.cpio
 features=x86-cosmic-memory
@@ -52,7 +70,4 @@ cargo build --locked --manifest-path kernel/Cargo.toml --release --target x86_64
     -p hatos-kernel --features "$features" --bin hatos-kernel-x86
 cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/hatos-kernel-x86.efi" "$stage/boot.efi"
 mv -f -- "$stage/boot.efi" "$out/$image"
-if [[ ${HATOS_X86_INSTALLER:-0} == 1 ]]; then
-    bash scripts/build-x86-installer.sh "$out/$image" "$stage/root.cpio"
-fi
 printf 'COSMIC VM image is available in %s\n' "$out/$image"

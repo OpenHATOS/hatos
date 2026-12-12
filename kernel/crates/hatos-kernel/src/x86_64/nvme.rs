@@ -182,8 +182,9 @@ pub(super) struct Device {
     io_phase: bool,
     cid: u16,
     sectors: u64,
-    /// Page-aligned bounce buffer for one 512-byte sector.
+    /// A single page holds one ext4 block. A sector write reuses the page.
     buffer: usize,
+    cached_lba: Option<u32>,
 }
 
 impl Device {
@@ -223,6 +224,7 @@ impl Device {
             cid: 0,
             sectors: 0,
             buffer,
+            cached_lba: None,
         };
         // Admin queue: 32 entries of 64-byte commands and 16-byte completions.
         let entries = QUEUE_ENTRIES as u32 - 1;
@@ -431,11 +433,21 @@ impl BlockDevice for Device {
         if u64::from(lba) >= self.sectors {
             return Err(-errno::EINVAL);
         }
-        self.io(IO_READ, 1, self.buffer as u64, lba, 0, 0)
-            .ok_or(-errno::EIO)?;
-        // SAFETY: The controller wrote one 512-byte block into the buffer.
+        const SECTORS_PER_PAGE: u32 = 4096 / SECTOR_SIZE as u32;
+        let index = lba % SECTORS_PER_PAGE;
+        let first = lba - index;
+        if self.cached_lba != Some(first) {
+            self.cached_lba = None;
+            let count = (self.sectors - u64::from(first)).min(u64::from(SECTORS_PER_PAGE));
+            // NLB is zero-based. Never cross the end of the namespace.
+            self.io(IO_READ, 1, self.buffer as u64, first, 0, (count - 1) as u32)
+                .ok_or(-errno::EIO)?;
+            self.cached_lba = Some(first);
+        }
+        // SAFETY: The checked LBA is in the completed read, within the DMA page.
+        let source = self.buffer + index as usize * SECTOR_SIZE;
         unsafe {
-            core::ptr::copy_nonoverlapping(self.buffer as *const u8, buf.as_mut_ptr(), SECTOR_SIZE);
+            core::ptr::copy_nonoverlapping(source as *const u8, buf.as_mut_ptr(), SECTOR_SIZE);
         }
         Ok(())
     }
@@ -444,6 +456,7 @@ impl BlockDevice for Device {
         if u64::from(lba) >= self.sectors {
             return Err(-errno::EINVAL);
         }
+        self.cached_lba = None;
         // SAFETY: The bounce buffer is page-aligned DMA memory owned here.
         unsafe {
             core::ptr::copy_nonoverlapping(buf.as_ptr(), self.buffer as *mut u8, SECTOR_SIZE);

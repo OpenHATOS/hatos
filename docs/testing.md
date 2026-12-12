@@ -111,7 +111,12 @@ After [building the live installer](x86-mini-pc.md#live-installer),
 `just smoke-x86-installer` uses two disposable QEMU NVMe disks. It checks
 wrong-target refusal, cancellation, isolation of the other disk, the GPT
 and filesystem labels, then boots the registered HATOS entry with the
-installer detached. Logs and screenshots stay in `build/x86-installer/proof.*`.
+installer detached. It boots slot A and then switches the GPT active
+attribute to B while the VM is off. Both boots must mount the requested
+ext4 root and data and render the COSMIC greeter without a NIC. After
+each boot the test checks a copy of the data partition with `e2fsck` and
+verifies that `/home/cosmic` belongs to UID 1001. Logs and screenshots
+stay in `build/x86-installer/proof.*`.
 
 `HATOS_X86_SMOKE_GOP_DISPLAY=1920x1080 just smoke-x86-rust-uefi` selects
 the physical display path under OVMF. The guest checks DRM geometry and
