@@ -775,6 +775,7 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
         0
     };
 
+    msg.msg_flags = 0;
     let (n, rx_fds, peer) = match sock {
         AnySocket::Unix(u) => {
             let deadline = u
@@ -816,8 +817,9 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                 .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
             loop {
                 sched::check_pending_signals();
-                match inet.lock().try_recv(&mut kbuf) {
-                    Ok((n, peer)) => {
+                match inet.lock().try_recv_msg(&mut kbuf) {
+                    Ok((n, peer, output_flags)) => {
+                        msg.msg_flags = output_flags;
                         if n < kbuf.len() {
                             file.bump_io_seq();
                         }
@@ -871,7 +873,6 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
 
     if rx_fds.is_empty() {
         msg.msg_controllen = 0;
-        msg.msg_flags = 0;
         if let Err(err) = uaccess::write_pod(msg_va, &msg) {
             return err;
         }
@@ -1106,14 +1107,20 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval_va: u64, optlen_
     0
 }
 
-pub fn sys_shutdown(fd: u64) -> i64 {
+pub fn sys_shutdown(fd: u64, how: u64) -> i64 {
+    let mask = match how {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        _ => return -errno::EINVAL,
+    };
     let (_, sock) = match get_socket(fd) {
         Ok(v) => v,
         Err(e) => return e,
     };
     match sock {
         AnySocket::Unix(u) => u.lock().close_endpoint(),
-        AnySocket::Inet(inet) => inet.lock().shutdown(),
+        AnySocket::Inet(inet) => return inet.lock().shutdown(mask).map_or_else(|e| e, |()| 0),
     }
     0
 }

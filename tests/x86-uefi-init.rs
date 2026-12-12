@@ -8,6 +8,10 @@ use core::{
     sync::atomic::{AtomicI32, Ordering},
 };
 
+#[cfg(hatos_net)]
+#[path = "x86-uefi-net.rs"]
+mod net;
+
 #[link(name = "c")]
 unsafe extern "C" {
     fn mount(
@@ -264,6 +268,13 @@ extern "C" fn main(
             || mkdir(c"/run/test".as_ptr(), 0o755) == 0
         {
             return 9;
+        }
+    }
+    #[cfg(hatos_net)]
+    {
+        let result = net::run();
+        if result != 0 {
+            return result;
         }
     }
     if command.is_some_and(|line| line.ends_with(b" hatos.pcm-fixture=1\n")) {
@@ -982,16 +993,39 @@ fn test_directory() -> bool {
             || syscall(217, fd, entries.as_mut_ptr(), 48_usize) != 48
             || &entries[19..21] != b".\0"
             || &entries[43..46] != b"..\0"
-            || syscall(217, fd, entries.as_mut_ptr(), entries.len()) != 56
-            || &entries[19..27] != b"cmdline\0"
-            || &entries[51..56] != b"self\0"
-            || syscall(217, fd, entries.as_mut_ptr(), entries.len()) != 0
             || syscall(262, fd, c"cmdline".as_ptr(), stat.as_mut_ptr(), 0_u64) != 0
         {
             return false;
         }
+        let mut found = 0;
+        loop {
+            let n = syscall(217, fd, entries.as_mut_ptr(), entries.len());
+            if n == 0 {
+                break;
+            }
+            if !(20..=entries.len() as i64).contains(&n) {
+                return false;
+            }
+            let mut rest = &entries[..n as usize];
+            while !rest.is_empty() {
+                if rest.len() < 20 {
+                    return false;
+                }
+                let size = u16::from_ne_bytes([rest[16], rest[17]]) as usize;
+                if !(20..=rest.len()).contains(&size) || !size.is_multiple_of(8) {
+                    return false;
+                }
+                found |= match rest[19..size].split(|b| *b == 0).next() {
+                    Some(b"cmdline") => 1,
+                    Some(b"self") => 2,
+                    Some(b"net") => 4,
+                    _ => 0,
+                };
+                rest = &rest[size..];
+            }
+        }
         let child = syscall(257, fd, c"cmdline".as_ptr(), 0_u64, 0_u64);
-        child >= 0 && close(child as i32) == 0 && close(fd) == 0
+        found == 7 && child >= 0 && close(child as i32) == 0 && close(fd) == 0
     }
 }
 

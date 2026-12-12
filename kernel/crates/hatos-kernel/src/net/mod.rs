@@ -1,16 +1,20 @@
 //! In-kernel IPv4 / Ethernet / `DHCPv4` / TCP / UDP networking stack powered by `smoltcp`.
 //!
-//! Binds directly to [`crate::drivers::smsc95xx`] on physical Raspberry Pi 3 B hardware,
-//! runs automatic `DHCPv4` + ICMP echo replies, and backs Linux `AF_INET` sockets and
-//! `SIOC*` interface ioctls.
+//! The Pi and x86 kernels share DHCP, routing and Linux IPv4 socket state.
+//! Each platform supplies the Ethernet device, clock and boot policy.
 
-use crate::{drivers, kprintln, sync::SpinLock};
-use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
+#[cfg(target_arch = "x86_64")]
+use super::ethernet::{NetDevice, uptime_ns};
+use crate::sync::SpinLock;
+#[cfg(target_arch = "aarch64")]
+use crate::{drivers, drivers::timer::uptime_ns, kprintln};
+#[cfg(target_arch = "aarch64")]
+use alloc::collections::VecDeque;
+use alloc::{format, string::String, vec, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_core::abi::{errno, poll, sock};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
-    phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::{dhcpv4, tcp, udp},
     time::Instant,
     wire::{
@@ -18,12 +22,16 @@ use smoltcp::{
     },
 };
 
+#[cfg(target_arch = "aarch64")]
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+
 const TCP_BUF_SIZE: usize = 16 * 1024;
 const LISTEN_BACKLOG: usize = 4;
 const UDP_META_SLOTS: usize = 16;
 const UDP_PAYLOAD_BYTES: usize = 8192;
 const POLL_INTERVAL_NS: u64 = 5_000_000; // 5 ms background poll interval
 
+#[cfg(target_arch = "aarch64")]
 enum NetDevice {
     Smsc,
     CdcEcm,
@@ -31,8 +39,10 @@ enum NetDevice {
     Loopback(VecDeque<Vec<u8>>),
 }
 
+#[cfg(target_arch = "aarch64")]
 struct NetRxToken(Vec<u8>);
 
+#[cfg(target_arch = "aarch64")]
 impl RxToken for NetRxToken {
     fn consume<R, F>(mut self, f: F) -> R
     where
@@ -42,8 +52,10 @@ impl RxToken for NetRxToken {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 struct NetTxToken<'a>(&'a mut NetDevice);
 
+#[cfg(target_arch = "aarch64")]
 impl TxToken for NetTxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
@@ -71,6 +83,7 @@ impl TxToken for NetTxToken<'_> {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 impl Device for NetDevice {
     type RxToken<'a> = NetRxToken;
     type TxToken<'a> = NetTxToken<'a>;
@@ -117,6 +130,7 @@ struct NetStack {
     gateway: Option<Ipv4Address>,
     dns_server: Option<Ipv4Address>,
     next_ephemeral_port: u16,
+    #[cfg(target_arch = "aarch64")]
     static_ip_pending: Option<Ipv4Address>,
 }
 
@@ -125,7 +139,7 @@ static WLAN: SpinLock<Option<NetStack>> = SpinLock::new(None);
 static LAST_POLL_NS: AtomicU64 = AtomicU64::new(0);
 
 fn now_instant() -> Instant {
-    let ms = drivers::timer::uptime_ns() / 1_000_000;
+    let ms = uptime_ns() / 1_000_000;
     Instant::from_millis(i64::try_from(ms).unwrap_or(i64::MAX))
 }
 
@@ -157,13 +171,19 @@ impl NetStack {
     }
 
     fn poll_once(&mut self) {
-        if matches!(self.device, NetDevice::Wlan) {
+        #[cfg(target_arch = "aarch64")]
+        let carrier = matches!(self.device, NetDevice::Wlan).then(|| {
             drivers::cyw43::poll_rx();
-            let link_up = drivers::cyw43::is_link_up();
+            drivers::cyw43::is_link_up()
+        });
+        #[cfg(target_arch = "x86_64")]
+        let carrier = Some(self.device.link_up());
+        if let Some(link_up) = carrier {
             if link_up && !self.was_link_up {
                 if let Some(h) = self.dhcp_handle {
                     self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
                 }
+                #[cfg(target_arch = "aarch64")]
                 kprintln!("net: wlan0 link up — starting DHCPv4");
             } else if !link_up && self.was_link_up {
                 self.dhcp_active = false;
@@ -174,6 +194,7 @@ impl NetStack {
                     addrs.clear();
                 });
                 self.iface.routes_mut().remove_default_ipv4_route();
+                #[cfg(target_arch = "aarch64")]
                 kprintln!("net: wlan0 link down");
             }
             self.was_link_up = link_up;
@@ -183,6 +204,9 @@ impl NetStack {
         }
         let ts = now_instant();
         // Loopback transmits directly into its own RX queue; poll up to 3 times to drain local exchanges.
+        #[cfg(target_arch = "x86_64")]
+        let iters = 1;
+        #[cfg(target_arch = "aarch64")]
         let iters = match self.device {
             NetDevice::Loopback(_) => 3,
             NetDevice::Smsc | NetDevice::CdcEcm | NetDevice::Wlan => 1,
@@ -216,9 +240,16 @@ impl NetStack {
                         addrs.clear();
                         let _ = addrs.push(IpCidr::Ipv4(cfg.address));
                     });
+                    self.iface.routes_mut().remove_default_ipv4_route();
                     if let Some(gw) = cfg.router {
                         let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
                     }
+                    #[cfg(target_arch = "x86_64")]
+                    super::serial(&format!(
+                        "{} dhcp ip={} gw={:?} dns={:?}\r\n",
+                        self.ifname, cfg.address, cfg.router, self.dns_server
+                    ));
+                    #[cfg(target_arch = "aarch64")]
                     kprintln!(
                         "net: {} dhcp ip={} gw={:?} dns={:?}",
                         self.ifname,
@@ -236,6 +267,9 @@ impl NetStack {
                         addrs.clear();
                     });
                     self.iface.routes_mut().remove_default_ipv4_route();
+                    #[cfg(target_arch = "x86_64")]
+                    super::serial("eth0 dhcp deconfigured\r\n");
+                    #[cfg(target_arch = "aarch64")]
                     kprintln!("net: {} dhcp deconfigured", self.ifname);
                 }
             }
@@ -244,6 +278,7 @@ impl NetStack {
 }
 
 /// Initialize the `smoltcp` IPv4 stack (`eth0` + `DHCPv4` on Pi 3 B, or `127.0.0.1/8` loopback fallback).
+#[cfg(target_arch = "aarch64")]
 pub fn init() {
     let mut seed_bytes = [0u8; 8];
     if drivers::rng::fill_bytes(&mut seed_bytes).is_err() {
@@ -316,6 +351,7 @@ pub fn init() {
 }
 
 /// Attach a `smoltcp` IPv4 + `DHCPv4` interface for onboard CYW43438 Wi-Fi (`wlan0`).
+#[cfg(target_arch = "aarch64")]
 pub fn attach_wlan0() {
     let Some(mac) = drivers::cyw43::mac_address() else {
         kprintln!("net: wlan0 attachment failed; Wi-Fi unavailable for this boot");
@@ -356,17 +392,60 @@ pub fn attach_wlan0() {
 
 /// Return whether `eth0` is active in the kernel network stack.
 #[must_use]
+#[cfg(target_arch = "aarch64")]
 pub fn has_eth0() -> bool {
     drivers::smsc95xx::is_present() || drivers::cdc_ecm::is_present()
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(super) fn has_eth0() -> bool {
+    NET.lock().is_some()
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn start(mac: [u8; 6], mut device: NetDevice) {
+    let mut seed = [0; 8];
+    if super::random::fill(&mut seed) != Ok(seed.len()) {
+        super::serial("eth0: no random seed, interface disabled\r\n");
+        return;
+    }
+    let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+    config.random_seed = u64::from_ne_bytes(seed);
+    let iface = Interface::new(config, &mut device, now_instant());
+    let mut sockets = SocketSet::new(Vec::new());
+    let dhcp_handle = Some(sockets.add(dhcpv4::Socket::new()));
+    let mut stack = NetStack {
+        device,
+        iface,
+        sockets,
+        dhcp_handle,
+        closing: Vec::new(),
+        mac,
+        ifname: "eth0",
+        was_link_up: false,
+        dhcp_active: false,
+        ipv4_cidr: None,
+        gateway: None,
+        dns_server: None,
+        next_ephemeral_port: 49_152,
+    };
+    stack.poll_once();
+    *NET.lock() = Some(stack);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[path = "../x86_64/inet.rs"]
+pub(super) mod inet;
+
 /// Return whether `wlan0` is active in the kernel network stack.
 #[must_use]
+#[cfg(target_arch = "aarch64")]
 pub fn has_wlan0() -> bool {
     drivers::cyw43::is_ready()
 }
 
 /// Retry deferred initial interfaces once entropy becomes available.
+#[cfg(target_arch = "aarch64")]
 pub fn retry_init() {
     if NET.lock().is_none() {
         init();
@@ -376,7 +455,7 @@ pub fn retry_init() {
 
 /// Poll the network stack if at least [`POLL_INTERVAL_NS`] has elapsed (non-blocking).
 pub fn poll_periodic() {
-    let now = drivers::timer::uptime_ns();
+    let now = uptime_ns();
     let prev = LAST_POLL_NS.load(Ordering::Relaxed);
     if now.saturating_sub(prev) < POLL_INTERVAL_NS {
         return;
@@ -416,6 +495,7 @@ pub fn poll_now() {
     reason = "Self-contained HTTP/1.0 netboot client keeps socket lifecycle linear"
 )]
 #[must_use]
+#[cfg(target_arch = "aarch64")]
 pub fn fetch_http_initramfs(cmdline: &str) -> Option<Vec<u8>> {
     const MAX_HEADER: usize = 16 * 1024;
     const MAX_BODY: usize = 128 * 1024 * 1024;
@@ -659,16 +739,22 @@ pub fn status_text() -> String {
     let dns = stack
         .dns_server
         .map_or_else(|| String::from("none"), |d| format!("{d}"));
+    #[cfg(target_arch = "x86_64")]
+    let link = if stack.device.link_up() { "up" } else { "down" };
+    #[cfg(target_arch = "aarch64")]
     let link = if drivers::smsc95xx::link_up() || drivers::cdc_ecm::link_up() {
         "up"
     } else {
         "down"
     };
-    let mut out = format!(
+    let out = format!(
         "eth0 ip={ip} gw={gw} dns={dns} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={link}\n",
         stack.mac[0], stack.mac[1], stack.mac[2], stack.mac[3], stack.mac[4], stack.mac[5]
     );
     drop(guard);
+    #[cfg(target_arch = "aarch64")]
+    let mut out = out;
+    #[cfg(target_arch = "aarch64")]
     if let Some(wlan) = WLAN.lock().as_ref() {
         let wip = wlan
             .ipv4_cidr
@@ -696,6 +782,7 @@ pub fn status_text() -> String {
 }
 
 /// Handle `SIOCSIFADDR` for `eth0` (preserves DHCP lease against QEMU's hardcoded `10.0.2.15`).
+#[cfg(target_arch = "aarch64")]
 pub fn ioctl_set_ipv4(ifname: &str, octets: [u8; 4]) -> i64 {
     if ifname == "lo" {
         return 0;
@@ -723,6 +810,7 @@ pub fn ioctl_set_ipv4(ifname: &str, octets: [u8; 4]) -> i64 {
 }
 
 /// Handle `SIOCSIFNETMASK` for `eth0`.
+#[cfg(target_arch = "aarch64")]
 pub fn ioctl_set_netmask(ifname: &str, mask: [u8; 4]) -> i64 {
     if ifname == "lo" {
         return 0;
@@ -748,6 +836,7 @@ pub fn ioctl_set_netmask(ifname: &str, mask: [u8; 4]) -> i64 {
 }
 
 /// Handle `SIOCADDRT` default gateway for `eth0`.
+#[cfg(target_arch = "aarch64")]
 pub fn ioctl_set_gateway(ifname: &str, gw: [u8; 4]) -> i64 {
     if ifname == "lo" {
         return 0;
@@ -781,9 +870,14 @@ pub struct InetSocket {
     pub local_port: u16,
     pub remote: Option<([u8; 4], u16)>,
     pub listening_port: Option<u16>,
+    #[cfg(target_arch = "aarch64")]
     pub rcv_timeout_ns: Option<u64>,
+    #[cfg(target_arch = "aarch64")]
     pub snd_timeout_ns: Option<u64>,
     connecting: bool,
+    #[cfg(target_arch = "x86_64")]
+    connect_waiter: Option<i32>,
+    shutdown_mask: u8,
     last_error: i32,
 }
 
@@ -816,9 +910,14 @@ impl InetSocket {
             local_port: 0,
             remote: None,
             listening_port: None,
+            #[cfg(target_arch = "aarch64")]
             rcv_timeout_ns: None,
+            #[cfg(target_arch = "aarch64")]
             snd_timeout_ns: None,
             connecting: false,
+            #[cfg(target_arch = "x86_64")]
+            connect_waiter: None,
+            shutdown_mask: 0,
             last_error: 0,
         })
     }
@@ -975,9 +1074,14 @@ impl InetSocket {
             local_port,
             remote: Some((peer_ip, peer_port)),
             listening_port: None,
+            #[cfg(target_arch = "aarch64")]
             rcv_timeout_ns: None,
+            #[cfg(target_arch = "aarch64")]
             snd_timeout_ns: None,
             connecting: false,
+            #[cfg(target_arch = "x86_64")]
+            connect_waiter: None,
+            shutdown_mask: 0,
             last_error: 0,
         }
     }
@@ -1062,6 +1166,9 @@ impl InetSocket {
     /// # Errors
     /// Returns `-EAGAIN`, `-EPIPE`, `-ENOTCONN`, or `-ENETUNREACH`.
     pub fn try_send(&mut self, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usize, i64> {
+        if self.shutdown_mask & 2 != 0 {
+            return Err(-errno::EPIPE);
+        }
         let mut guard = self.stack_lock().lock();
         let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
         stack.poll_once();
@@ -1115,7 +1222,22 @@ impl InetSocket {
     ///
     /// # Errors
     /// Returns `-EAGAIN` when no bytes/datagrams are ready yet.
+    #[cfg(target_arch = "aarch64")]
     pub fn try_recv(&mut self, dst: &mut [u8]) -> Result<(usize, Option<Ipv4Endpoint>), i64> {
+        self.try_recv_msg(dst).map(|(n, peer, _)| (n, peer))
+    }
+
+    /// Receive data, its source, and the output flags for `recvmsg`.
+    ///
+    /// # Errors
+    /// Returns `-EAGAIN` if no data is available, or a transport error.
+    pub fn try_recv_msg(
+        &mut self,
+        dst: &mut [u8],
+    ) -> Result<(usize, Option<Ipv4Endpoint>, i32), i64> {
+        if self.shutdown_mask & 1 != 0 || (dst.is_empty() && self.kind == sock::SOCK_STREAM) {
+            return Ok((0, self.remote, 0));
+        }
         let mut guard = self.stack_lock().lock();
         let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
         stack.poll_once();
@@ -1126,19 +1248,22 @@ impl InetSocket {
             if !udp_sock.can_recv() {
                 return Err(-errno::EAGAIN);
             }
-            let (n, meta) = udp_sock.recv_slice(dst).map_err(|_| -errno::EAGAIN)?;
+            let (packet, meta) = udp_sock.recv().map_err(|_| -errno::EAGAIN)?;
+            let n = dst.len().min(packet.len());
+            dst[..n].copy_from_slice(&packet[..n]);
             let IpAddress::Ipv4(ip) = meta.endpoint.addr;
-            return Ok((n, Some((ip.octets(), meta.endpoint.port))));
+            let flags = if n < packet.len() { sock::MSG_TRUNC } else { 0 };
+            return Ok((n, Some((ip.octets(), meta.endpoint.port)), flags));
         }
 
         let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
         if tcp_sock.can_recv() {
             let n = tcp_sock.recv_slice(dst).map_err(|_| -errno::ECONNRESET)?;
             stack.poll_once();
-            return Ok((n, self.remote));
+            return Ok((n, self.remote, 0));
         }
         if !tcp_sock.may_recv() {
-            return Ok((0, self.remote)); // EOF
+            return Ok((0, self.remote, 0)); // EOF
         }
         Err(-errno::EAGAIN)
     }
@@ -1216,6 +1341,9 @@ impl InetSocket {
                 revents |= poll::POLLOUT;
             }
         }
+        if self.shutdown_mask & 1 != 0 {
+            revents |= events & (poll::POLLIN | poll::POLLRDHUP);
+        }
         revents
     }
 
@@ -1231,17 +1359,23 @@ impl InetSocket {
         (ip, self.local_port)
     }
 
-    /// Gracefully close/shutdown the socket endpoint.
-    pub fn shutdown(&mut self) {
-        let mut guard = self.stack_lock().lock();
-        if let (Some(stack), Some(handle)) = (guard.as_mut(), self.handle) {
-            if self.kind == sock::SOCK_STREAM {
-                stack.sockets.get_mut::<tcp::Socket>(handle).close();
-            } else {
-                stack.sockets.get_mut::<udp::Socket>(handle).close();
-            }
-            stack.poll_once();
+    /// Disable reading (bit 0), writing (bit 1), or both on this open socket.
+    ///
+    /// # Errors
+    /// Returns `-ENOTCONN` for an unconnected socket.
+    pub fn shutdown(&mut self, mask: u8) -> Result<(), i64> {
+        if self.remote.is_none() {
+            return Err(-errno::ENOTCONN);
         }
+        self.shutdown_mask |= mask;
+        if mask & 2 != 0 && self.kind == sock::SOCK_STREAM {
+            let mut guard = self.stack_lock().lock();
+            if let (Some(stack), Some(handle)) = (guard.as_mut(), self.handle) {
+                stack.sockets.get_mut::<tcp::Socket>(handle).close();
+                stack.poll_once();
+            }
+        }
+        Ok(())
     }
 }
 

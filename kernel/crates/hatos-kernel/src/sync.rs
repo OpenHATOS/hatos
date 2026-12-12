@@ -4,6 +4,7 @@
     reason = "Spinlock interior mutability requires UnsafeCell and Send/Sync proofs"
 )]
 
+#[cfg(target_arch = "aarch64")]
 use crate::arch;
 use core::{
     cell::UnsafeCell,
@@ -13,6 +14,7 @@ use core::{
 
 /// A fair ticket spinlock that masks local CPU IRQs while held to prevent
 /// interrupt-handler re-entrancy deadlocks.
+#[cfg(target_arch = "aarch64")]
 pub struct IrqSpinLock<T> {
     next_ticket: AtomicU32,
     now_serving: AtomicU32,
@@ -20,10 +22,13 @@ pub struct IrqSpinLock<T> {
 }
 
 // SAFETY: Access to `T` is serialized by the ticket spinlock with Acquire/Release ordering.
+#[cfg(target_arch = "aarch64")]
 unsafe impl<T: Send> Sync for IrqSpinLock<T> {}
 // SAFETY: Moving the lock transfers ownership of `T` safely when `T: Send`.
+#[cfg(target_arch = "aarch64")]
 unsafe impl<T: Send> Send for IrqSpinLock<T> {}
 
+#[cfg(target_arch = "aarch64")]
 impl<T> IrqSpinLock<T> {
     /// Construct a new unlocked spinlock.
     #[must_use]
@@ -93,11 +98,13 @@ impl<T> IrqSpinLock<T> {
 }
 
 /// RAII guard holding an [`IrqSpinLock`] and restoring `DAIF` on drop.
+#[cfg(target_arch = "aarch64")]
 pub struct IrqSpinGuard<'a, T> {
     lock: &'a IrqSpinLock<T>,
     saved_daif: u64,
 }
 
+#[cfg(target_arch = "aarch64")]
 impl<T> Deref for IrqSpinGuard<'_, T> {
     type Target = T;
 
@@ -107,6 +114,7 @@ impl<T> Deref for IrqSpinGuard<'_, T> {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 impl<T> DerefMut for IrqSpinGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: The guard holds exclusive ownership of the lock.
@@ -114,6 +122,7 @@ impl<T> DerefMut for IrqSpinGuard<'_, T> {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 impl<T> Drop for IrqSpinGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.now_serving.fetch_add(1, Ordering::Release);

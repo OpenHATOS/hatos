@@ -6,6 +6,7 @@
 
 use super::{
     inotify,
+    net::inet::Socket,
     volume::{Volume, Volumes},
 };
 use alloc::{
@@ -15,7 +16,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    cell::UnsafeCell,
+    cell::{RefCell, UnsafeCell},
     sync::atomic::{AtomicI64, Ordering},
 };
 use kernel_core::{
@@ -197,6 +198,7 @@ enum File {
         incoming: VecDeque<u8>,
         flags: u32,
     },
+    Inet(RefCell<Socket>, u32),
     Datagram(DatagramSocket),
     Listener {
         bound: Option<(FsId, u64)>,
@@ -712,7 +714,7 @@ impl Namespace {
                 st_rdev: (13 << 8) | u64::from(input.minor()),
                 ..Stat::default()
             }),
-            File::UeventMonitor { .. } => Ok(Stat {
+            File::Inet(..) | File::UeventMonitor { .. } => Ok(Stat {
                 st_mode: file_mode::S_IFSOCK | 0o600,
                 st_nlink: 1,
                 ..Stat::default()
@@ -796,6 +798,8 @@ impl Namespace {
         match kind {
             "proc" => {
                 volume.mkdir_all("/self", 0o555)?;
+                volume.mkdir_all("/net", 0o555)?;
+                volume.create_file("/net/ip", 0o444, false)?;
                 let cmdline = volume.create_file("/cmdline", 0o444, false)?;
                 volume.write_at(cmdline, 0, &self.cmdline)?;
             }
@@ -1396,7 +1400,11 @@ impl Namespace {
                 if read_only && (access != open_flags::O_RDONLY || truncate) {
                     return Err(-errno::EROFS);
                 }
-                if truncate {
+                if fstype == "proc" && volume.node_path(inode)? == "/net/ip" {
+                    let status = super::net::status_text();
+                    volume.truncate(inode, 0)?;
+                    volume.write_at(inode, 0, status.as_bytes())?;
+                } else if truncate {
                     volume.truncate(inode, 0)?;
                 }
                 File::Regular {
@@ -1555,6 +1563,8 @@ impl Namespace {
             File::Inotify(watches, _) => watches.read(output),
             File::Signal { mask, .. } => super::user::read_signals(*mask, output),
             File::DrmCard(card) => card.read_events(output),
+            File::Inet(..) if output.is_empty() => Ok(0),
+            File::Inet(socket, _) => socket.get_mut().recv(output).map(|(n, _, _)| n),
             File::UeventMonitor { .. } => Err(-errno::EAGAIN),
             File::EventCounter {
                 value, semaphore, ..
@@ -1848,6 +1858,9 @@ impl Namespace {
         let id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
         if matches!(self.files.get(&id), Some(File::Datagram(_))) {
             return self.send_paired_packet(fd, input, Vec::new());
+        }
+        if let Some(File::Inet(socket, _)) = self.files.get_mut(&id) {
+            return socket.get_mut().send(input, None);
         }
         if let Some(File::EventCounter { value, .. }) = self.files.get_mut(&id) {
             let written = write_event_counter(value, input)?;
@@ -2484,9 +2497,9 @@ pub(super) fn blocking_reader(fd: u64) -> bool {
             File::Console { access, status, .. } => {
                 *access != open_flags::O_WRONLY && status & open_flags::O_NONBLOCK == 0
             }
-            File::Terminal { status, .. } | File::Signal { flags: status, .. } => {
-                status & open_flags::O_NONBLOCK == 0
-            }
+            File::Inet(_, status)
+            | File::Terminal { status, .. }
+            | File::Signal { flags: status, .. } => status & open_flags::O_NONBLOCK == 0,
             _ => false,
         })
     })
@@ -2513,6 +2526,7 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
         File::Inotify(watches, _) => i16::from(watches.ready()) * POLLIN,
         File::Signal { mask, .. } => i16::from(super::user::pending_signals(*mask) != 0) * POLLIN,
         File::DrmCard(card) => i16::from(card.events_ready()) * POLLIN,
+        File::Inet(socket, _) => socket.borrow_mut().poll(events),
         File::DmaBuf { .. } | File::UeventMonitor { .. } => 0,
         File::EventCounter { value, .. } => {
             (i16::from(*value != 0) * POLLIN) | (i16::from(*value < u64::MAX - 1) * POLLOUT)
@@ -3437,7 +3451,51 @@ pub(super) fn pty_ioctl(fd: u64, request: u32, value: u32) -> Result<u32, i64> {
     })
 }
 
+pub(super) fn inet_nonblocking(fd: u64) -> Option<bool> {
+    with_root(|ns| match ns.file(fd)? {
+        File::Inet(_, flags) => Ok(flags & open_flags::O_NONBLOCK != 0),
+        _ => Err(-errno::ENOTSOCK),
+    })
+    .ok()
+}
+
+pub(super) fn inet<T>(fd: u64, f: impl FnOnce(&mut Socket) -> Result<T, i64>) -> Result<T, i64> {
+    with_root(|ns| {
+        let File::Inet(socket, _) = ns.file_mut(fd)? else {
+            return Err(-errno::ENOTSOCK);
+        };
+        f(socket.get_mut())
+    })
+}
+
+pub(super) fn inet_recv(
+    fd: u64,
+    bytes: &mut [u8],
+) -> Result<(usize, Option<super::net::Ipv4Endpoint>, i32), i64> {
+    with_root(|ns| {
+        let File::Inet(socket, _) = ns.file_mut(fd)? else {
+            return Err(-errno::ENOTSOCK);
+        };
+        let result = socket.get_mut().recv(bytes);
+        ns.clear_drained_edges(fd);
+        result
+    })
+}
+
 pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
+    if domain == sock::AF_INET {
+        return with_root(|ns| {
+            let fd = ns.allocate_fd(0)?;
+            let base = kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK);
+            let file = File::Inet(
+                RefCell::new(Socket::new(base, protocol)?),
+                socket_status(kind),
+            );
+            ns.install(fd, file, kind & sock::SOCK_CLOEXEC != 0);
+            i64::try_from(fd).map_err(|_| -errno::EMFILE)
+        })
+        .unwrap_or_else(|error| error);
+    }
     if domain == 16 && protocol == 15 {
         let base = kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK);
         if !matches!(base, 2 | 3) {
@@ -3559,6 +3617,9 @@ pub(super) fn connect(fd: u64, name: &[u8], credentials: UCred) -> i64 {
 pub(super) fn listen(fd: u64, backlog: i32, credentials: UCred) -> i64 {
     const MAX_PENDING: usize = 16;
     with_root(|ns| {
+        if let File::Inet(socket, _) = ns.file_mut(fd)? {
+            return socket.get_mut().transport()?.listen();
+        }
         let File::Listener {
             local_name: Some(_),
             backlog: limit,
@@ -3605,6 +3666,10 @@ pub(super) fn unix_socket_name(fd: u64, output: &mut [u8; 111]) -> Result<usize,
 
 pub(super) fn socket_error(fd: u64) -> Result<i32, i64> {
     with_root(|ns| match ns.file(fd)? {
+        File::Inet(socket, _) => Ok(socket
+            .borrow_mut()
+            .transport()
+            .map_or(0, |s| s.take_error())),
         File::Stream {
             peer_cred: Some(_), ..
         }
@@ -3633,6 +3698,16 @@ pub(super) fn accept(fd: u64, flags: u64) -> i64 {
     }
     with_root(|ns| {
         let target = ns.allocate_fd(0)?;
+        if let File::Inet(socket, _) = ns.file_mut(fd)? {
+            let (client, _, _) = socket.get_mut().transport()?.try_accept()?;
+            let file = File::Inet(
+                RefCell::new(Socket::Transport(client)),
+                socket_status(flags),
+            );
+            ns.install(target, file, flags & sock::SOCK_CLOEXEC != 0);
+            ns.clear_drained_edges(fd);
+            return i64::try_from(target).map_err(|_| -errno::EMFILE);
+        }
         let File::Listener {
             backlog: Some(_),
             pending,
@@ -3726,6 +3801,7 @@ pub(super) fn shutdown(fd: u64, how: i32) -> i64 {
             File::Stream {
                 flags, shutdown, ..
             } if *flags & open_flags::O_ACCMODE == open_flags::O_RDWR => *shutdown |= mask,
+            File::Inet(socket, _) => socket.get_mut().transport()?.shutdown(mask)?,
             File::Datagram(socket) if socket.peer.is_some() => socket.shutdown |= mask,
             File::Listener { .. } | File::Datagram(_) => return Err(-errno::ENOTCONN),
             _ => return Err(-errno::ENOTSOCK),
@@ -3907,7 +3983,7 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
             File::Timer { flags, .. } | File::Inotify(_, flags) | File::Signal { flags, .. } => {
                 (flags, open_flags::O_RDONLY)
             }
-            File::UeventMonitor { flags, .. } => (flags, open_flags::O_RDWR),
+            File::Inet(_, flags) | File::UeventMonitor { flags, .. } => (flags, open_flags::O_RDWR),
             File::Stream { flags, .. } | File::Regular { flags, .. } | File::Input(_, flags) => {
                 (flags, 0)
             }

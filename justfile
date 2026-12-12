@@ -354,6 +354,11 @@ check-kernel:
 smoke-x86-rust-uefi:
     python3 scripts/smoke-x86-rust-uefi.py
 
+# Check the shared IPv4 socket stack and both x86 Ethernet transports.
+smoke-x86-rust-net:
+    HATOS_X86_SMOKE_NET=igb python3 scripts/smoke-x86-rust-uefi.py
+    HATOS_X86_SMOKE_NET=virtio python3 scripts/smoke-x86-rust-uefi.py
+
 # Build the x86-64 Rust UEFI kernel with the stock graphical guest payload.
 build-x86-rust-desktop:
     bash scripts/build-x86-rust-desktop.sh
