@@ -1,0 +1,5 @@
+description = "Local OTLP receiver and telemetry forwarder"
+[service]
+exec = ["/bin/hatos-otel-collector"]
+kind = "notify"
+restart = "on-failure"

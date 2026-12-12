@@ -139,7 +139,8 @@ buffer fails with `EFAULT`.
 | PID 1 or kernel configuration | Headless boot plus relevant graphical check |
 | Wayland or UI behavior | Wayland and launcher smoke tests, screenshot review |
 | Telemetry | Parser/error tests and live guest readings |
-| OpenTelemetry export | `cargo nextest run -p hatos-otel -p hatos-otel-gateway`, `just smoke-telemetry`, `cargo nextest run -p hatos-mcp` and `just smoke-mcp` (need `just telemetry-install`), and a QEMU run with `just gui` then a query in OpenObserve |
+| Guest OTLP collector | `cargo nextest run -p hatos-otel -p hatos-otel-collector --locked` covers Unix socket forwarding for all three signals, OTLP journal encoding, and authenticated HTTPS transport. For a guest canary, provision a [receiver and trust configuration](telemetry.md#guest-otlp-collector) and query for all three signals by instance. |
+| Legacy OpenTelemetry gateway and MCP | `cargo nextest run -p hatos-otel-gateway -p hatos-mcp`, `just smoke-telemetry` and `just smoke-mcp` (need `just telemetry-install`) |
 | Cargo dependency change (`Cargo.toml` or `Cargo.lock`, including `kernel/`) or Python script change | `just snyk` (needs `snyk auth`), `just check` |
 | Documentation only | Source/command review, working local links, valid examples |
 
@@ -425,6 +426,11 @@ binaries). Four intentional Python smoke/bench findings are suppressed inline
 with `# nosemgrep` rationale (`scripts/deploy-pi3.py`, `scripts/smoke-ab-update.py`,
 `scripts/smoke-rust-ssh.py`).
 
+The OTLP HTTPS client has two inline Aikido SAST suppressions for reading the
+CA bundle and optional headers. The production collector passes a fixed
+directory, and neither the receiver URL nor an OTLP request controls the
+file paths.
+
 Run `just vet` (requires `cargo-vet`) to verify the userspace workspace
 dependency graph against `supply-chain/` (`config.toml`, `audits.toml`,
 `imports.lock`) using `cargo vet --locked`. The non-required `Cargo Vet`
@@ -435,6 +441,9 @@ tracked in `supply-chain/config.toml` `exemptions` (baseline: 51 fully audited,
 588 exempted on `2026-12-08`). Under this report-only baseline policy, new or
 upgraded dependencies must be covered by trusted imports, audited in
 `supply-chain/audits.toml`, or explicitly exempted during review.
+The guest OTLP HTTP client adds Hyper’s `want` and `try-lock` dependencies.
+Both are tracked as version-specific exemptions. The `memchr` exemption tracks
+the version already pinned on `main`.
 
 The lockfile uses `p521` 0.14.1 and its required `ecdsa` 0.17.1 patch
 for [RUSTSEC-2026-0662](https://rustsec.org/advisories/RUSTSEC-2026-0662.html).

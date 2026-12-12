@@ -36,7 +36,7 @@ install_guest_tools() {
 build_linux_guest() {
     local guest_target=$1
     cargo build --locked --release --target "$guest_target" \
-        -p hatos-init -p hatos-mount -p hatos-console -p hatos-net \
+        -p hatos-init -p hatos-mount -p hatos-console -p hatos-net -p hatos-otel-collector \
         -p hatos-sshd -p hatos-shell -p hatos-ff -p hatos-git -p hatos-rg \
         -p hatos-compositor -p hatos-ui || return
     # Keep hatosctl separate from packages that enable regex acceleration.

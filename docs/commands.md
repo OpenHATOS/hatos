@@ -253,6 +253,7 @@ boot’s service journal. Run `/bin/hatosctl update check` and `/bin/hatosctl up
 shut down or reboot cleanly. On a physical Pi 3 B, run `/bin/hatosctl play --video
 <path-or-http-url> [--audio <path-or-http-url>] [--fps 30]` to stream Annex-B
 H.264 to `/dev/video0` in sync with 48 kHz stereo PCM on `/dev/audio`.
+For OTLP logs, metrics, and traces, see [guest collector setup](telemetry.md#guest-otlp-collector).
 On the host, `just journal-install` installs the systemd user collector, and
 `just run-forwarding` or `just gui-forwarding` opts a Linux QEMU guest into TLS
 syslog. See [services and targets](services.md#read-the-service-journal) for

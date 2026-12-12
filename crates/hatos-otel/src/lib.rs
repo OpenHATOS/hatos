@@ -2,12 +2,16 @@
 
 mod config;
 mod ids;
+mod local;
 mod telemetry;
 mod transport;
 
 pub use transport::MtlsClient;
 
-pub use config::{Config, ConfigError, ConfigWarning, RunKind};
+/// Guest OTLP/HTTP Unix socket.
+pub const LOCAL_RECEIVER: &str = "/run/hatos-otlp.sock";
+
+pub use config::{Config, ConfigError, ConfigWarning, Endpoint, RunKind};
 pub use ids::{
     Flow, SessionId, is_modifier_key, new_session, root_span_id, session_from_env, session_to_hex,
     trace_id,

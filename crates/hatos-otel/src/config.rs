@@ -22,10 +22,37 @@ impl RunKind {
     }
 }
 
+/// Receiver selected at boot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    Gateway(SocketAddr),
+    Https(ureq::http::Uri),
+}
+
+impl Endpoint {
+    fn parse(value: &str) -> Option<Self> {
+        if let Ok(address) = value.parse() {
+            return Some(Self::Gateway(address));
+        }
+        let uri: ureq::http::Uri = value.parse().ok()?;
+        if uri.scheme_str() == Some("https")
+            && uri.host().is_some_and(|host| !host.is_empty())
+            && uri
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
+            && uri.query().is_none()
+            && !value.contains('#')
+        {
+            return Some(Self::Https(uri));
+        }
+        None
+    }
+}
+
 /// Telemetry settings taken from `hatos.*` kernel command-line options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    pub endpoint: SocketAddr,
+    pub endpoint: Endpoint,
     pub instance: String,
     pub run: RunKind,
     pub target: String,
@@ -51,7 +78,7 @@ impl fmt::Display for ConfigWarning {
 /// A problem that disables export.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigError {
-    Endpoint(String),
+    Endpoint,
     DuplicateEndpoint,
     Value { key: &'static str, value: String },
 }
@@ -59,7 +86,7 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Endpoint(v) => write!(f, "hatos.otel={v:?} is not IP:PORT"),
+            Self::Endpoint => f.write_str("hatos.otel= requires IP:PORT or an HTTPS base URL without credentials, query, or fragment"),
             Self::DuplicateEndpoint => f.write_str("hatos.otel= given more than once"),
             Self::Value { key, value } => write!(f, "{key}{value:?} is not a valid value"),
         }
@@ -92,10 +119,7 @@ impl Config {
                 if endpoint.is_some() {
                     return Err(ConfigError::DuplicateEndpoint);
                 }
-                endpoint = Some(
-                    v.parse::<SocketAddr>()
-                        .map_err(|_| ConfigError::Endpoint(v.to_owned()))?,
-                );
+                endpoint = Some(Endpoint::parse(v).ok_or(ConfigError::Endpoint)?);
             } else if let Some(v) = word.strip_prefix("hatos.instance=") {
                 instance = Some(v);
             } else if let Some(v) = word.strip_prefix("hatos.run=") {
@@ -169,12 +193,24 @@ mod tests {
         let (c, _) = Config::from_cmdline("x hatos.otel=10.0.2.2:4318 y")
             .unwrap()
             .unwrap();
-        assert_eq!(c.endpoint, "10.0.2.2:4318".parse().unwrap());
+        assert_eq!(
+            c.endpoint,
+            Endpoint::Gateway("10.0.2.2:4318".parse().unwrap())
+        );
         assert_eq!(
             (c.run, c.target.as_str(), c.kernel.as_str()),
             (RunKind::Interactive, "qemu", "rust")
         );
     }
+    #[test]
+    fn parses_https_receiver() {
+        let url = "https://receiver.example.test/otlp";
+        let (config, _) = Config::from_cmdline(&format!("hatos.otel={url}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.endpoint, Endpoint::Https(url.parse().unwrap()));
+    }
+
     #[test]
     fn parses_run_board_kernel() {
         let (c, _) = Config::from_cmdline(
@@ -192,7 +228,11 @@ mod tests {
         for bad in [
             "hatos.otel=",
             "hatos.otel=10.0.2.2",
-            "hatos.otel=kudzu:4318",
+            "hatos.otel=receiver.example.test:4318",
+            "hatos.otel=http://receiver.example.test",
+            "hatos.otel=https://user:secret@receiver.example.test",
+            "hatos.otel=https://receiver.example.test?token=secret",
+            "hatos.otel=https://receiver.example.test/#fragment",
             "hatos.otel=1.2.3.4:4318 hatos.otel=1.2.3.4:4319",
         ] {
             assert!(Config::from_cmdline(bad).is_err(), "{bad}");

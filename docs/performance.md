@@ -131,10 +131,11 @@ evidence for this POC, not a universal frame-rate guarantee.
 
 ## Latency in OpenObserve
 
-Development guests send key-to-pixel and app-switch latency spans to OpenObserve
-on Kudzu; see [telemetry](telemetry.md#opentelemetry-export-to-kudzu). Open
-`http://127.0.0.1:5080` (credentials in `~/.config/hatos-openobserve/credentials.env`),
-choose Traces, and filter by `service_host_name` to separate QEMU and Pi instances.
+Development guests can export key-to-pixel and app-switch latency spans using
+the [guest OTLP collector](telemetry.md#guest-otlp-collector) or the
+[host development gateway](telemetry.md#opentelemetry-export-to-kudzu). In
+OpenObserve, choose Traces and filter by `service_host_name` to separate QEMU
+and Pi instances.
 On QEMU (`just gui`) the first measured key-to-pixel median is about 29 ms and the
 Super app switch about 11 ms (measured 2026-12-04); the Pi 3 B has not been measured yet.
 Spans use columns such as `service_host_name`; the `HATOS latency` dashboard filters
