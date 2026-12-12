@@ -1,5 +1,4 @@
 description = "Start native COSMIC and seatd for diagnosis"
-after = ["network.service"]
 [service]
 exec = ["/bin/hatos-cosmic-probe"]
 console = true

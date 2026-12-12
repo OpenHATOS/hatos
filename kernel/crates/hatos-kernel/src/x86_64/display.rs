@@ -15,6 +15,7 @@ use core::ptr::addr_of_mut;
 struct Gop {
     framebuffer: Framebuffer,
     enabled: bool,
+    measure: bool,
 }
 
 static mut GOP: Option<Gop> = None;
@@ -67,6 +68,14 @@ pub(super) fn request_gop() {
     GOP_REQUESTED.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(feature = "x86-hardware")]
+static MEASURE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "x86-hardware")]
+pub(super) fn measure_copies() {
+    MEASURE.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Uses the firmware framebuffer as the DRM scanout, if the command line asked
 /// for it and no VirtIO GPU is in use.
 ///
@@ -82,6 +91,7 @@ pub(super) unsafe fn use_gop(framebuffer: Framebuffer) {
         addr_of_mut!(GOP).write(Some(Gop {
             framebuffer,
             enabled: false,
+            measure: MEASURE.load(core::sync::atomic::Ordering::Relaxed),
         }));
     }
     super::serial("HATOS x86 DRM scanout: firmware framebuffer\r\n");
@@ -140,17 +150,46 @@ pub(super) fn display_buffer(buffer: &super::drm::Buffer) -> Option<()> {
         gop.enabled = true;
         // The desktop owns the screen now; stop drawing the kernel log on it.
         #[cfg(feature = "x86-hardware")]
-        super::fb::disable();
+        if !gop.measure {
+            super::fb::disable();
+        }
     }
-    // SAFETY: The buffer holds at least `height` rows, and `gop::discover`
-    // checked that the framebuffer holds `height` rows of `pitch` bytes.
+    let now = || super::clock::time_ns(kernel_core::abi::clock_id::CLOCK_MONOTONIC);
+    let start = gop.measure.then(now);
+    // SAFETY: Both pitches cover the visible row. The validated GOP base is
+    // page-aligned; use streaming stores only if every row stays aligned.
     unsafe {
         for line in 0..framebuffer.height as usize {
-            core::ptr::copy_nonoverlapping(
-                buffer.as_ptr().add(line * pitch),
-                (framebuffer.base as *mut u8).add(line * framebuffer.pitch as usize),
-                row,
-            );
+            let src = buffer.as_ptr().add(line * pitch);
+            let dst = (framebuffer.base as *mut u8).add(line * framebuffer.pitch as usize);
+            if framebuffer.pitch.is_multiple_of(16) {
+                let end = row & !15;
+                for offset in (0..end).step_by(16) {
+                    core::arch::asm!(
+                        "movdqu xmm0, [{src}]",
+                        "movntdq [{dst}], xmm0",
+                        src = in(reg) src.add(offset), dst = in(reg) dst.add(offset),
+                        out("xmm0") _, options(nostack, preserves_flags)
+                    );
+                }
+                core::ptr::copy_nonoverlapping(src.add(end), dst.add(end), row - end);
+            } else {
+                core::ptr::copy_nonoverlapping(src, dst, row);
+            }
+        }
+        core::arch::asm!("sfence", options(nostack, preserves_flags));
+    }
+    if let Some(Ok(start)) = start {
+        // SAFETY: x86-64 has SSE2. Drain write-combining stores before
+        // sampling the timestamp counter; exclude the diagnostic output.
+        unsafe { core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+        if let Ok(end) = now() {
+            super::serial(&alloc::format!(
+                "HATOS x86 GOP copy: {}x{} {} us\r\n",
+                framebuffer.width,
+                framebuffer.height,
+                (end - start) / 1000
+            ));
         }
     }
     Some(())

@@ -107,6 +107,12 @@ file. Both kernels finish with a clean data filesystem check.
 
 ## Choose the right evidence
 
+`HATOS_X86_SMOKE_GOP_DISPLAY=1920x1080 just smoke-x86-rust-uefi` selects
+the physical display path under OVMF. The guest checks DRM geometry and
+page-flip events. QEMU checks the final scanout dimensions and both color
+bars, and reports three copy times. Use `HATOS_X86_SMOKE_VIRTIO_GPU=1`
+instead for the 640x480 VirtIO GPU path.
+
 `just smoke-x86-rust-uefi` uses a disposable EFI disk and an embedded
 static musl `/init`. A pass requires the guest to verify PID 1, check
 that the first byte of an anonymous mapping is zero, verify both ends of a 20 MiB mapping, write to that byte
