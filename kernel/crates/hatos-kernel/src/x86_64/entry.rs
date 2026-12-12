@@ -465,6 +465,9 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool,
     #[cfg(feature = "x86-hardware")]
     if probe(b"hatos.firmware-display=1") {
         display::request_gop();
+        if probe(b"hatos.gop-timing=1") {
+            display::measure_copies();
+        }
     }
     let block = probe(b"hatos.virtio-block-probe=1");
     let persistent = probe(b"hatos.virtio-data=1") || probe(b"hatos.nvme-data=1");

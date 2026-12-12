@@ -274,8 +274,15 @@ pub(super) unsafe fn write_mapping(offset: usize, length: usize, mapping: Option
     unsafe {
         for relative in (0..length).step_by(PAGE_BYTES) {
             let value = if let Some(map) = mapping {
-                // MMIO needs uncached pages. DRM buffer storage is ordinary RAM.
-                let cache = if map.is_mmio() { 0x18 } else { 0 };
+                // Match the identity map's PAT entry for the same physical
+                // framebuffer. DRM buffer storage is ordinary RAM.
+                let cache = if !map.is_mmio() {
+                    0
+                } else if cfg!(feature = "x86-hardware") {
+                    0x08
+                } else {
+                    0x18
+                };
                 let flags = (1 << 63) | cache | 5 | (u64::from(map.writable) * 2);
                 let address = map.base() + relative as u64;
                 let physical = if map.is_mmio() {

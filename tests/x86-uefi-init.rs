@@ -214,7 +214,7 @@ extern "C" fn main(
     if !test_process_root() {
         return 59;
     }
-    let mut cmdline = [0; 128];
+    let mut cmdline = [0; 256];
     // SAFETY: fd is checked before the read and cmdline can receive the full input.
     let fd = unsafe { open(c"/proc/cmdline".as_ptr(), 0) };
     if fd < 0 {
@@ -228,7 +228,8 @@ extern "C" fn main(
         let mut flags = line.split(u8::is_ascii_whitespace).filter(|arg| !arg.is_empty());
         flags.next() == Some(b"hatos.target=console.target")
             && flags.all(|arg| matches!(arg, b"hatos.virtio-gpu-probe=1" | b"hatos.virtio-block-probe=1"
-                | b"hatos.virtio-sound-probe=1" | b"hatos.pcm-fixture=1" | b"hatos.nvme-data=1"))
+                | b"hatos.virtio-sound-probe=1" | b"hatos.pcm-fixture=1" | b"hatos.nvme-data=1"
+                | b"hatos.firmware-display=1" | b"hatos.gop-timing=1") || arg.starts_with(b"hatos.display-mode="))
     }) || unsafe { close(fd) } != 0
     {
         return 6;
@@ -1813,7 +1814,11 @@ fn test_drm(enabled: bool) -> bool {
         if fd < 0 || syscall(16, fd, 0xc040_64a0_u64, resources.as_mut_ptr()) != 0 {
             return false;
         }
-        if resources[4..] != [1 << 32, (1 << 32) | 1, (640 << 32) | 640, (480 << 32) | 480] {
+        let width = resources[6] as u32;
+        let height = resources[7] as u32;
+        if resources[4..6] != [1 << 32, (1 << 32) | 1]
+            || resources[6] >> 32 != u64::from(width) || resources[7] >> 32 != u64::from(height)
+            || !(320..=4096).contains(&width) || !(200..=4096).contains(&height) {
             return false;
         }
         for (address, id) in resources[1..4].iter_mut().zip(&mut identifiers) {
@@ -1837,12 +1842,15 @@ fn test_drm(enabled: bool) -> bool {
         version[2] = name.len() as u64;
         version[3] = name.as_mut_ptr() as u64;
         syscall(16, fd, 0xc050_64a7_u64, connector.as_mut_ptr()) == 0
-            && mode[36..43] == *b"640x480"
+            && u16::from_le_bytes([mode[4], mode[5]]) as u32 == width
+            && u16::from_le_bytes([mode[14], mode[15]]) as u32 == height
+            && core::str::from_utf8(&mode[36..]).ok()
+                .and_then(|s| s.trim_end_matches('\0').split_once('x'))
+                .is_some_and(|(w, h)| w.parse() == Ok(width) && h.parse() == Ok(height))
             && syscall(16, fd, 0xc014_64a6_u64, encoder.as_mut_ptr()) == 0
             && encoder == [identifiers[2], 5, identifiers[0], 1, 0]
             && syscall(16, fd, 0xc068_64a1_u64, crtc.as_mut_ptr()) == 0
-            && crtc[8] == 1
-            && crtc[9] == 25_175
+            && (crtc[8] == 0 || (crtc[8] == 1 && crtc[9] == (width + 160) * (height + 45) * 60 / 1000))
             && syscall(16, fd, 0xc040_6400_u64, version.as_mut_ptr()) == 0
             && name == *b"hatos"
             && test_drm_caps(fd)
@@ -1850,7 +1858,7 @@ fn test_drm(enabled: bool) -> bool {
             && test_drm_sysfs()
             && syscall(16, fd, 0x641e_u64) == 0
             && test_drm_master(fd)
-            && test_drm_buffer(fd, &identifiers, &mut crtc)
+            && test_drm_buffer(fd, &identifiers, &mut crtc, width, height, &mode)
             && close(fd) == 0
             && test_drm_master_released()
     }
@@ -1999,27 +2007,28 @@ fn test_prime_buffer(card: i32, handle: u32, length: usize) -> bool {
     }
 }
 
-fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
-    const LENGTH: usize = 640 * 512 * 4;
-    let mut create = [(640_u64 << 32) | 512, 32, 0, 0];
+fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26], width: u32, height: u32, mode: &[u8; 68]) -> bool {
+    let rows = height + 32;
+    let length = (width * rows * 4) as usize;
+    let mut create = [(u64::from(width) << 32) | u64::from(rows), 32, 0, 0];
     // SAFETY: The arguments use the x86-64 DRM ABI and the checked mmap
     // return value denotes the full writable buffer until munmap.
     unsafe {
         if syscall(16, fd, 0xc020_64b2_u64, create.as_mut_ptr()) != 0
-            || create[3] != LENGTH as u64
-            || create[2] >> 32 != 2560
+            || create[3] != length as u64
+            || create[2] >> 32 != u64::from(width * 4)
         {
             return false;
         }
         let handle = (create[2] & u64::from(u32::MAX)) as u32;
-        if !test_prime_buffer(fd, handle, LENGTH) {
+        if !test_prime_buffer(fd, handle, length) {
             return false;
         }
         let mut map = [u64::from(handle), 0];
         if syscall(16, fd, 0xc010_64b3_u64, map.as_mut_ptr()) != 0 || map[1] == 0 {
             return false;
         }
-        let ptr = mmap(core::ptr::null_mut(), LENGTH, 3, 1, fd, map[1] as i64);
+        let ptr = mmap(core::ptr::null_mut(), length, 3, 1, fd, map[1] as i64);
         if ptr == usize::MAX as *mut _ {
             return false;
         }
@@ -2027,15 +2036,15 @@ fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
         if pixels.read_volatile() != 0x0012_3456 {
             return false;
         }
-        for y in 0..480 {
-            for x in 0..640 {
-                let color = if x < 320 { 0x0029_b353 } else { 0x00b2_3f91 };
-                pixels.add(y * 640 + x).write(color);
+        for y in 0..height {
+            for x in 0..width {
+                let color = if x < width / 2 { 0x0029_b353 } else { 0x00b2_3f91 };
+                pixels.add((y * width + x) as usize).write(color);
             }
         }
         let mut fb = [0_u32; 26];
-        fb[1..=5].copy_from_slice(&[640, 480, u32::from_le_bytes(*b"AR24"), 0, handle]);
-        fb[9] = 2560;
+        fb[1..=5].copy_from_slice(&[width, height, u32::from_le_bytes(*b"AR24"), 0, handle]);
+        fb[9] = width * 4;
         if syscall(16, fd, 0xc068_64b8_u64, fb.as_mut_ptr()) != 0 {
             return false;
         }
@@ -2052,24 +2061,30 @@ fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
         crtc[1] = (connector >> 32) as u32;
         crtc[2] = 1;
         crtc[4] = fb[0];
+        crtc[8] = 1;
+        for (field, bytes) in crtc[9..].iter_mut().zip(mode.as_chunks::<4>().0) {
+            *field = u32::from_ne_bytes(*bytes);
+        }
         syscall(16, fd, 0xc068_64a2_u64, crtc.as_mut_ptr()) == 0
-            && test_second_drm_buffer(fd, ids[0], fb[0])
+            && syscall(16, fd, 0xc068_64a1_u64, crtc.as_mut_ptr()) == 0
+            && crtc[8] == 1 && crtc[9] == (width + 160) * (height + 45) * 60 / 1000
+            && test_second_drm_buffer(fd, ids[0], fb[0], width, height)
             && syscall(16, fd, 0xc004_64b4_u64, &raw const handle) == 0
             && pixels.read_volatile() == 0x0029_b353
-            && syscall(11, ptr, LENGTH) == 0
+            && syscall(11, ptr, length) == 0
             && syscall(16, fd, 0xc004_64af_u64, fb.as_ptr()) == 0
     }
 }
 
-fn test_second_drm_buffer(fd: i32, crtc: u32, first: u32) -> bool {
-    let mut create = [(640_u64 << 32) | 480, 32, 0, 0];
+fn test_second_drm_buffer(fd: i32, crtc: u32, first: u32, width: u32, height: u32) -> bool {
+    let mut create = [(u64::from(width) << 32) | u64::from(height), 32, 0, 0];
     // SAFETY: The ioctl arguments are accessible buffers with Linux ABI sizes.
     unsafe {
         if syscall(16, fd, 0xc020_64b2_u64, create.as_mut_ptr()) != 0 {
             return false;
         }
         let handle = create[2] as u32;
-        let mut fb = [0_u32, 640, 480, 2560, 32, 24, handle];
+        let mut fb = [0_u32, width, height, width * 4, 32, 24, handle];
         if syscall(16, fd, 0xc01c_64ae_u64, fb.as_mut_ptr()) != 0 || fb[0] == first {
             return false;
         }

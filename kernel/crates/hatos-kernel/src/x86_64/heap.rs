@@ -18,7 +18,11 @@ use core::{
 use linked_list_allocator::Heap;
 
 /// Size of the identity-mapped device pool.
-pub(super) const DMA_BYTES: usize = if cfg!(feature = "x86-desktop-memory") {
+/// Two padded 1080p buffers alone exceed the small VM's 16 MiB pool.
+pub(super) const DMA_BYTES: usize = if cfg!(any(
+    feature = "x86-desktop-memory",
+    feature = "x86-hardware"
+)) {
     128 * 1024 * 1024
 } else {
     16 * 1024 * 1024

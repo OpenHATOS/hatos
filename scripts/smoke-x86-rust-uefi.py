@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import struct
@@ -143,7 +144,7 @@ def send_test_input(path, events):
                         break
 
 
-def verify_virtio_scanout(qmp: Path, screenshot: Path) -> None:
+def verify_scanout(qmp: Path, screenshot: Path, width: int, height: int) -> None:
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(5)
         connection.connect(str(qmp))
@@ -152,12 +153,13 @@ def verify_virtio_scanout(qmp: Path, screenshot: Path) -> None:
             qmp_request(stream, "qmp_capabilities")
             qmp_request(stream, "screendump", {"filename": str(screenshot)})
     magic, dimensions, depth, pixels = screenshot.read_bytes().split(b"\n", 3)
-    if (magic, dimensions, depth) != (b"P6", b"640 480", b"255") or len(pixels) != 640 * 480 * 3:
-        raise RuntimeError(f"Unexpected VirtIO scanout bounds. See {screenshot}")
-    for x, color in ((160, bytes((41, 179, 83))), (480, bytes((178, 63, 145)))):
-        offset = (240 * 640 + x) * 3
+    if ((magic, dimensions, depth) != (b"P6", f"{width} {height}".encode(), b"255")
+            or len(pixels) != width * height * 3):
+        raise RuntimeError(f"Unexpected scanout bounds. See {screenshot}")
+    for x, color in ((width // 4, bytes((41, 179, 83))), (3 * width // 4, bytes((178, 63, 145)))):
+        offset = (height // 2 * width + x) * 3
         if pixels[offset:offset + 3] != color:
-            raise RuntimeError(f"Wrong VirtIO scanout color at x={x}. See {screenshot}")
+            raise RuntimeError(f"Wrong scanout color at x={x}. See {screenshot}")
 
 
 def verify_virtio_sound(recording):
@@ -194,7 +196,10 @@ def main():
     if nic not in (None, "igb", "virtio"):
         raise ValueError("HATOS_X86_SMOKE_NET must be igb or virtio")
     nvme_data = os.environ.get("HATOS_X86_SMOKE_NVME") == "1"
-    hardware = os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data or nic == "igb"
+    gop = os.environ.get("HATOS_X86_SMOKE_GOP_DISPLAY")
+    if gop is not None and (virtio_gpu or not re.fullmatch(r"[1-9]\d{2,3}x[1-9]\d{2,3}", gop)):
+        raise ValueError("GOP display needs WIDTHxHEIGHT and no VirtIO GPU")
+    hardware = os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data or nic == "igb" or bool(gop)
     if hardware:
         # Build the mini PC's physical-hardware drivers (xHCI, igc, GOP console)
         # and boot them under QEMU so a change is checked before a netboot.
@@ -230,11 +235,13 @@ def main():
             + f"file /exec-sgid {init.relative_to(ROOT)} 2755 0 42\n"
             + "slink /init-link /init 777 0 0\n"
         )
-        if virtio_gpu or virtio_sound or virtio_block or nvme_data:
+        if virtio_gpu or virtio_sound or virtio_block or nvme_data or gop:
             cmdline = work / "cmdline"
             options = ["hatos.target=console.target"]
-            if virtio_gpu:
+            if virtio_gpu or gop:
                 options.append("hatos.virtio-gpu-probe=1")
+            if gop:
+                options.extend(("hatos.firmware-display=1", "hatos.gop-timing=1", f"hatos.display-mode={gop}"))
             if virtio_block:
                 options.append("hatos.virtio-block-probe=1")
             if nvme_data:
@@ -289,6 +296,9 @@ def main():
         ]
         if virtio_gpu:
             args.extend(("-vga", "virtio"))
+        if gop:
+            width, height = map(int, gop.split("x"))
+            args.extend(("-vga", "none", "-device", f"VGA,xres={width},yres={height}"))
         if nic:
             device = "igb" if nic == "igb" else "virtio-net-pci,disable-legacy=on"
             args.extend(("-netdev", "user,id=net0", "-device", f"{device},netdev=net0"))
@@ -378,7 +388,13 @@ def main():
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
                             if virtio_gpu:
-                                verify_virtio_scanout(qmp, results / "virtio-scanout.ppm")
+                                verify_scanout(qmp, results / "virtio-scanout.ppm", 640, 480)
+                            if gop:
+                                times = re.findall(rf"HATOS x86 GOP copy: {gop} (\d+) us", log)
+                                if len(times) != 3 or not all(map(int, times)):
+                                    raise RuntimeError(f"Expected a modeset and two flips at {gop}. See {serial}")
+                                verify_scanout(qmp, results / "gop-scanout.ppm", width, height)
+                                print(f"GOP {gop} frame copies (us): {', '.join(times)}")
                             if virtio_block:
                                 with block.open("rb") as handle:
                                     handle.seek(512)

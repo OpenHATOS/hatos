@@ -183,11 +183,16 @@ echo, DNS and HTTP from musl userspace over QEMU `igb` and VirtIO-net.
 The same userspace checks passed on the mini PC's [Intel I225-V](docs/x86-mini-pc.md#igc-i225-v-driver).
 The driver polls one interface. Desktop resolver configuration is separate.
 
+`HATOS_X86_SMOKE_GOP_DISPLAY=1920x1080 just smoke-x86-rust-uefi` checks
+the firmware framebuffer, two DRM page flips and their pixel output.
+See [mini PC display modes](docs/x86-mini-pc.md#display-modes-and-frame-copy-cost).
+
 `just run-x86-rust-desktop` opens the stock desktop.
 `just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
 The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
 uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
 payload, including Compose tables for the en_US.UTF-8 greeter and session.
+The local greeter does not wait for DHCP or SSH.
 The image bundles COSMIC Files, Terminal, Text Editor, and Player, with the
 shared MIME database, COSMIC desktop associations, and Alpine Git for
 Text Editor’s local project tools. The guest includes `notify-send` for
