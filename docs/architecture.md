@@ -67,6 +67,9 @@ service output through nonblocking sockets into a bounded in-memory journal
 and serves paginated log queries over the private control socket. An optional
 background worker reads the retained journal and sends syslog over TLS.
 `hatos-logd` runs on the host and owns SQLite indexing and gzip archives.
+The opt-in guest OTLP collector reads the journal over the control socket,
+accepts app telemetry over a Unix socket, and forwards to the configured
+HTTPS receiver.
 
 `hatos.target=` selects an explicit boot target. The legacy `hatos.gui=1` selects
 `graphical.target`; otherwise the default is `console.target`. SSH depends on
@@ -88,6 +91,7 @@ sessions. See [networking and SSH](networking-ssh.md).
 | `hatosctl` | Binary | Service control, poweroff/reboot, journal client, and `play` H.264/PCM media player |
 | `hatos-syslog` | Library | TLS identity loading and octet-counted framing |
 | `hatos-logd` | Host binary | Local TLS syslog listener, SQLite FTS, and compressed retention |
+| `hatos-otel-collector` | Guest binary | OTLP/HTTP input, journal export, and HTTPS forwarding |
 | `hatos-console` | Binary | VT text/keyboard setup, then exec diagnostic shell |
 | `hatos-compositor` | Binary | Wayland socket, app lifecycle, fullscreen focus, evdev input |
 | `hatos-graphics` | Library | Clipped damage geometry and blocking descriptor waits |

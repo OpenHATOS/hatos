@@ -12,6 +12,10 @@ publish = false
 opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
 async-trait = "0.1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
 opentelemetry-http = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto"] }
 rustls-rustcrypto = "=0.1.0-pre.0"
@@ -21,8 +25,8 @@ sha2 = "0.11"
 
 [dev-dependencies]
 futures-executor = "0.3"
-hatos-syslog = { path = "../hatos-syslog" }
 tempfile = "3"
+hatos-syslog = { path = "../hatos-syslog" }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "testing"] }
 
 [lints]

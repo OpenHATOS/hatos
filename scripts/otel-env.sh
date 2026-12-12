@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Print the kernel arguments that make a development guest export telemetry to Kudzu.
+# Print kernel arguments for development telemetry export.
 #
 # Usage: otel-env.sh <qemu|pi3> [ssh-port | uart-port | sd]
 #   qemu: instance qemu-<ssh port> (default port $HATOS_SSH_PORT or 2222), collector 10.0.2.2
 #   pi3:  instance pi3-<UART bridge serial> from /dev/serial/by-id/..._<SERIAL>-if00,
 #         or pi3-sd for an SD-staged Pi; collector 192.168.1.199
 # HATOS_INSTANCE overrides the name. Prints nothing when HATOS_OTEL=off or
-# OpenObserve is not installed (no credentials file).
+# the gateway is not installed (unless HATOS_OTEL_ENDPOINT selects direct HTTPS).
 set -euo pipefail
 
 board=${1:-}
@@ -43,7 +43,20 @@ if [[ ! $instance =~ ^[a-z0-9-]{1,32}$ ]]; then
     exit 2
 fi
 
-if [[ ${HATOS_OTEL:-on} == off || ! -f "$config_home/hatos-openobserve/credentials.env" ]]; then
+if [[ ${HATOS_OTEL:-on} == off ]]; then
     exit 0
 fi
-echo "hatos.otel=$address:4318 hatos.instance=$instance hatos.clock_unix=$(date +%s) hatos.board=$board hatos.kernel=$kernel"
+
+endpoint=${HATOS_OTEL_ENDPOINT:-}
+if [[ -n $endpoint ]]; then
+    if [[ $endpoint != https://?* || $endpoint == *[[:space:]@?#]* ]]; then
+        echo "otel-env: HATOS_OTEL_ENDPOINT requires an HTTPS base URL without credentials, query, or fragment" >&2
+        exit 2
+    fi
+elif [[ -f "$config_home/hatos-openobserve/credentials.env" ]]; then
+    endpoint=$address:4318
+else
+    exit 0
+fi
+printf 'hatos.otel=%s hatos.instance=%s hatos.clock_unix=%s hatos.board=%s hatos.kernel=%s\n' \
+    "$endpoint" "$instance" "$(date +%s)" "$board" "$kernel"

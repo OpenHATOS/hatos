@@ -472,7 +472,8 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatosctl` | Service control, journal queries, reboot/poweroff, `play` media player, and `update` (signed A/B release staging and HTTPS fetch) |
 | `crates/hatos-release` | Signed release bundle format, boot-environment codec and slot-state transitions shared by `hatosctl update` and `hatos-image release` |
 | `crates/hatos-logd` | Host mutual-TLS syslog collector with SQLite FTS, gzip archives and OpenObserve log forwarding |
-| `crates/hatos-otel` | Guest OpenTelemetry export (OTLP/HTTP over mutual TLS); off unless the kernel command line has `hatos.otel=IP:PORT` |
+| `crates/hatos-otel` | Guest OpenTelemetry instrumentation and OTLP transport |
+| `crates/hatos-otel-collector` | Guest [OTLP collector](docs/telemetry.md#guest-otlp-collector) for logs, metrics, and traces |
 | `crates/hatos-mcp` | Host-only read-only MCP endpoint (loopback `127.0.0.1:5090`) over the OpenObserve telemetry, for AI agents |
 | `crates/hatos-otel-gateway` | Host mutual-TLS gateway that forwards guest OTLP to OpenObserve with host-side credentials |
 | `crates/hatos-syslog` | Shared TLS configuration (`rustls` on the pure-Rust `rustls-rustcrypto` provider) and syslog framing |
@@ -498,6 +499,8 @@ Unit definitions in `config/units/` select graphical, console, or multi-user
 targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` and
 `/bin/hatosctl logs [UNIT] [OPTIONS]` inside HATOS. See
 [system services](docs/services.md#read-the-service-journal) for administration.
+To export to a configured OTLP/HTTPS receiver, see the
+[guest collector setup](docs/telemetry.md#guest-otlp-collector).
 Use `just telemetry-install` on Kudzu for [OpenObserve](https://openobserve.ai)
 (AGPL-3.0; a host-only development tool that is never shipped or linked into
 HATOS) and the telemetry gateway; see

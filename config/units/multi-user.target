@@ -1,2 +1,2 @@
 description = "Network and remote administration"
-requires = ["network.service", "sshd.service", "storage.service"]
+requires = ["network.service", "sshd.service", "storage.service", "otel-collector.service"]

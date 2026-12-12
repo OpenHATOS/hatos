@@ -28,7 +28,8 @@ no systemd, D-Bus, or shell-script service wrapper in the guest.
 | `sshd.service` | Ready-notifying Rust SSH daemon; requires successful network configuration |
 | `compositor.service` | Ready-notifying Wayland session; conflicts with the text console |
 | `console.service` | Text-console session; conflicts with the compositor |
-| `multi-user.target` | Storage, network and SSH |
+| `otel-collector.service` | Ready-notifying [guest OTLP collector](telemetry.md#guest-otlp-collector), enabled by an HTTPS receiver URL |
+| `multi-user.target` | Storage, network, SSH and the OTLP collector |
 | `graphical.target` | Multi-user services plus compositor |
 | `console.target` | Multi-user services plus text console |
 

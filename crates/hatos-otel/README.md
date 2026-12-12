@@ -10,3 +10,5 @@ OpenTelemetry latency export for HATOS guest processes (compositor, UI).
 - `COMMIT` is the build's git description (`HATOS_BUILD_COMMIT`).
 - Uses the OpenTelemetry Rust crates (Apache-2.0).
 - No typed characters, note text or file names ever enter a span or label.
+
+For direct HTTPS receiver configuration, see [Guest OTLP collector](../../docs/telemetry.md#guest-otlp-collector).

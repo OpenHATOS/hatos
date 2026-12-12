@@ -809,7 +809,12 @@ mod tests {
             m.activate("graphical.target", true).unwrap();
             let all = request(&mut m, "status", None);
             assert!(all.ok);
-            assert_eq!(all.units.len(), 8);
+            assert_eq!(all.units.len(), 9);
+            assert!(
+                all.units
+                    .iter()
+                    .any(|unit| unit.name == "otel-collector.service" && unit.desired)
+            );
             assert!(all.message.contains("target=graphical.target"));
             let one = request(&mut m, "status", Some("sshd.service"));
             assert!(one.ok);
