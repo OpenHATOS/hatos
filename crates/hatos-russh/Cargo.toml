@@ -216,7 +216,7 @@ version = "3"
 version = "0.8"
 
 [dependencies.ssh-encoding]
-version = "0.3"
+version = "0.4"
 features = ["bytes"]
 
 [dependencies.ssh-key]
