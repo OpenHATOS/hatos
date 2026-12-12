@@ -2271,7 +2271,7 @@ pub(super) fn poll_periodic() {
     });
 }
 
-pub(super) fn mount_data(device: super::virtio_block::Device) -> Result<(), i64> {
+pub(super) fn mount_data(device: super::disk::Device) -> Result<(), i64> {
     with_root(|ns| {
         if ns.lookup("/data") == Err(-errno::ENOENT) {
             ns.mkdir(None, "/data", 0o755)?;
@@ -2282,10 +2282,19 @@ pub(super) fn mount_data(device: super::virtio_block::Device) -> Result<(), i64>
         }
         let id = FsId(ns.next_fs);
         let next = ns.next_fs.checked_add(1).ok_or(-errno::ENOSPC)?;
-        let volume = Volume::ext4(device)?;
+        let source = device.source();
+        let volume = match Volume::ext4(device) {
+            Ok(volume) => volume,
+            Err(error) => {
+                super::serial("HATOS x86 ext4 /data: ");
+                super::serial(&alloc::format!("{error}"));
+                super::serial("\r\n");
+                return Err(error.errno());
+            }
+        };
         let flags = MountFlags::from_bits(volume.statfs().f_flags & mount_flags::MS_RDONLY);
         let mut mount = spec(id, "ext4", flags);
-        mount.source = "virtio-block".into();
+        mount.source = source.into();
         mount.root = VnodeKey::Ino(u64::from(kernel_core::ext4::ROOT_INO));
         ns.tree.attach(at, mount)?;
         ns.volumes.0.insert(id, volume);

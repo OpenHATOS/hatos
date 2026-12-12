@@ -362,6 +362,10 @@ build-x86-rust-desktop:
 run-x86-rust-desktop: build-x86-rust-desktop
     python3 scripts/hatos-x86-rust-desktop.py
 
+# Boot the x86-64 UEFI kernel in QEMU with a disposable NVMe data volume.
+smoke-x86-rust-nvme:
+    HATOS_X86_SMOKE_NVME=1 python3 scripts/smoke-x86-rust-uefi.py
+
 # Open the stock x86-64 Rust desktop with a persistent ext4 data image.
 [positional-arguments]
 run-x86-rust-persistent disk:

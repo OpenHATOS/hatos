@@ -8,6 +8,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import zlib
 import time
 import wave
 
@@ -21,6 +22,56 @@ OVMF = Path(os.environ.get("OVMF_DIR", "/usr/share/edk2/ovmf"))
 def run(*args, **kwargs):
     kwargs.setdefault("cwd", ROOT)
     subprocess.run(args, check=True, **kwargs)
+
+
+def write_gpt(disk, sectors, first, last, ext4):
+    """Writes the installed HATOS GPT layout with one hatos-data partition."""
+    count, entry_size = 128, 128
+    entries = bytearray(count * entry_size)
+    entry = 0
+    entries[entry:entry + 16] = bytes.fromhex("af3df60f838472478e793d69d8477de4")
+    entries[entry + 16:entry + 32] = bytes(range(16, 32))
+    entries[entry + 32:entry + 40] = first.to_bytes(8, "little")
+    entries[entry + 40:entry + 48] = last.to_bytes(8, "little")
+    entries[entry + 56:entry + 76] = "hatos-data".encode("utf-16-le")
+    entries_crc = zlib.crc32(entries)
+
+    def header(current, backup, table):
+        block = bytearray(512)
+        block[0:8] = b"EFI PART"
+        block[8:12] = (0x00010000).to_bytes(4, "little")
+        block[12:16] = (92).to_bytes(4, "little")
+        block[24:32] = current.to_bytes(8, "little")
+        block[32:40] = backup.to_bytes(8, "little")
+        block[40:48] = (34).to_bytes(8, "little")
+        block[48:56] = (sectors - 34).to_bytes(8, "little")
+        block[56:72] = bytes(range(1, 17))
+        block[72:80] = table.to_bytes(8, "little")
+        block[80:84] = count.to_bytes(4, "little")
+        block[84:88] = entry_size.to_bytes(4, "little")
+        block[88:92] = entries_crc.to_bytes(4, "little")
+        block[16:20] = zlib.crc32(block[:92]).to_bytes(4, "little")
+        return block
+
+    table = 2
+    backup_table = sectors - 33
+    mbr = bytearray(512)
+    mbr[446 + 4] = 0xEE
+    mbr[446 + 8:446 + 12] = (1).to_bytes(4, "little")
+    mbr[446 + 12:446 + 16] = (sectors - 1).to_bytes(4, "little")
+    mbr[510:512] = b"\x55\xaa"
+    with disk.open("r+b") as handle:
+        handle.write(mbr)
+        handle.seek(table * 512)
+        handle.write(entries)
+        handle.seek(512)
+        handle.write(header(1, sectors - 1, table))
+        handle.seek(backup_table * 512)
+        handle.write(entries)
+        handle.seek((sectors - 1) * 512)
+        handle.write(header(sectors - 1, 1, backup_table))
+        handle.seek(first * 512)
+        handle.write(ext4.read_bytes())
 
 
 def qemu_path(path):
@@ -95,7 +146,8 @@ def main():
         kernel_feature, memory = "x86-desktop-memory", "4096"
     else:
         kernel_feature, memory = "x86-uefi", "1536"
-    hardware = os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1"
+    nvme_data = os.environ.get("HATOS_X86_SMOKE_NVME") == "1"
+    hardware = os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data
     if hardware:
         # Build the mini PC's physical-hardware drivers (xHCI, igc, GOP console)
         # and boot them under QEMU so a change is checked before a netboot.
@@ -127,13 +179,15 @@ def main():
             + f"file /exec-sgid {init.relative_to(ROOT)} 2755 0 42\n"
             + "slink /init-link /init 777 0 0\n"
         )
-        if virtio_gpu or virtio_sound or virtio_block:
+        if virtio_gpu or virtio_sound or virtio_block or nvme_data:
             cmdline = work / "cmdline"
             options = ["hatos.target=console.target"]
             if virtio_gpu:
                 options.append("hatos.virtio-gpu-probe=1")
             if virtio_block:
                 options.append("hatos.virtio-block-probe=1")
+            if nvme_data:
+                options.append("hatos.nvme-data=1")
             if pcm_userspace:
                 options.append("hatos.pcm-fixture=1")
             elif virtio_sound:
@@ -193,6 +247,31 @@ def main():
         if virtio_sound:
             args.extend(("-audiodev", f"wav,id=smoke-audio,path={qemu_path(recording)},out.frequency=48000",
                          "-device", "virtio-sound-pci,audiodev=smoke-audio,streams=1"))
+        if nvme_data:
+            # A disposable NVMe disk with the installed HATOS GPT layout: one
+            # hatos-data partition holding the ext4 data volume.
+            sectors = (64 << 20) // 512
+            first, last = 2048, sectors - 34
+            tree = work / "data-tree"
+            (tree / "home").mkdir(parents=True)
+            (tree / "var").mkdir()
+            ext4 = work / "data.ext4"
+            with ext4.open("xb") as handle:
+                handle.truncate((last - first + 1) * 512)
+            # Format the volume exactly like the HATOS data partition, with the
+            # pinned mke2fs profile and feature list.
+            features = (ROOT / "config/ext4-features.conf").read_text().strip()
+            run("mkfs.ext4", "-q", "-F", "-t", "hatos", "-O", f"none,{features}",
+                "-d", str(tree), str(ext4),
+                env=os.environ | {"MKE2FS_CONFIG": str(ROOT / "config/mke2fs.conf")})
+            data = work / "data.raw"
+            with data.open("xb") as handle:
+                handle.truncate(sectors * 512)
+            write_gpt(data, sectors, first, last, ext4)
+            args.extend((
+                "-drive", f"if=none,id=data,format=raw,file={qemu_path(data)}",
+                "-device", "nvme,serial=hatosdata,drive=data",
+            ))
         if virtio_block:
             block = work / "block.raw"
             marker = b"HATOS-VIRTIO-BLOCK-TEST".ljust(512, b"\0")
@@ -232,6 +311,7 @@ def main():
                                 ))
                                 and (not pcm_userspace or "HATOS PCM userspace: PASS" in log)
                                 and (not virtio_block or "VirtIO block read/write/flush: PASS" in log)
+                                and (not nvme_data or "HATOS x86 ext4 /data mounted" in log)
                                 and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
