@@ -13,6 +13,10 @@ pub const MONO: Font = Font::with_name("Liberation Mono");
 pub type Renderer = iced_tiny_skia::Renderer;
 pub type Element<'a, M> = iced_core::Element<'a, M, iced_core::Theme, Renderer>;
 
+/// Load the bundled fonts once for all software surfaces.
+///
+/// # Panics
+/// Panics if a previous font update poisoned the font system lock.
 pub fn load_fonts() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -26,6 +30,7 @@ pub fn load_fonts() {
     });
 }
 
+#[must_use]
 pub fn rgb565([r, g, b, _]: [u8; 4]) -> u16 {
     (u16::from(r) >> 3) << 11 | (u16::from(g) >> 2) << 5 | (u16::from(b) >> 3)
 }
@@ -40,7 +45,18 @@ pub struct Surface {
     last_background: Color,
 }
 
+impl Default for Surface {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Surface {
+    /// Create a software surface at the HATOS logical resolution.
+    ///
+    /// # Panics
+    /// Panics if the fixed display dimensions are invalid.
+    #[must_use]
     pub fn new() -> Self {
         load_fonts();
         Self {
@@ -61,6 +77,10 @@ impl Surface {
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
+    /// Draw damaged regions and update the RGB565 pixels.
+    ///
+    /// # Panics
+    /// Panics if the surface buffer no longer matches its fixed dimensions.
     pub fn present(&mut self, background: Color) -> Vec<hatos_graphics::Rect> {
         let bounds = Rectangle::with_size(self.viewport.logical_size());
         let regions = self
@@ -148,6 +168,7 @@ impl Surface {
         self.last_background = background;
         rects
     }
+    #[must_use]
     pub fn rgb565_pixels(&self) -> &[u16] {
         &self.rgb565
     }

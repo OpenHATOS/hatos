@@ -2860,6 +2860,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-installer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "crc32fast",
+ "flate2",
+ "hatos-compositor",
+ "hatos-ui",
+ "hex",
+ "iced_core",
+ "iced_runtime",
+ "iced_widget",
+ "libc",
+ "nix 0.32.0",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "hatos-logd"
 version = "0.1.0"
 dependencies = [

@@ -123,6 +123,10 @@ pub struct Framebuffer {
 }
 
 impl Framebuffer {
+    /// Open a Linux framebuffer for scaled RGB565 scanout.
+    ///
+    /// # Errors
+    /// Returns an error for inaccessible devices, unsupported modes or mapping failures.
     #[expect(
         unsafe_code,
         reason = "Query Linux fbdev for the fixed and variable screen information"
@@ -166,6 +170,33 @@ impl Framebuffer {
         })
     }
 
+    /// Center a keyboard-only interface without distorting its aspect ratio.
+    pub fn submit_fitted(&mut self) {
+        let layout = &self.layout;
+        let (width, height) = fit(layout.width, layout.height);
+        let x = (layout.width - width) / 2;
+        let y = (layout.height - height) / 2;
+        let offset = x * layout.bytes_per_pixel + y * layout.pitch;
+        // Clear only the letterbox, not the visible frame (which would flash).
+        for (line, row) in self.map.chunks_exact_mut(layout.pitch).enumerate() {
+            let row = &mut row[..layout.width * layout.bytes_per_pixel];
+            if (y..y + height).contains(&line) {
+                row[..x * layout.bytes_per_pixel].fill(0);
+                row[(x + width) * layout.bytes_per_pixel..].fill(0);
+            } else {
+                row.fill(0);
+            }
+        }
+        render(
+            &self.bytes,
+            &mut self.map[offset..],
+            width,
+            height,
+            layout.pitch,
+            layout.bytes_per_pixel,
+        );
+    }
+
     pub fn submit(&mut self) {
         render(
             &self.bytes,
@@ -176,6 +207,13 @@ impl Framebuffer {
             self.layout.bytes_per_pixel,
         );
     }
+}
+
+fn fit(width: usize, height: usize) -> (usize, usize) {
+    (
+        width.min(height * WIDTH / HEIGHT).max(1),
+        height.min(width * HEIGHT / WIDTH).max(1),
+    )
 }
 
 fn render(
@@ -213,6 +251,43 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitted_frames_clear_bars_but_leave_scanout_padding_alone() {
+        for (width, height, left, top) in [(6, 3, 1, 0), (4, 5, 0, 1), (4, 3, 0, 0)] {
+            let pitch = (width + 1) * 2;
+            let size = pitch * height;
+            let device = tempfile::tempfile().unwrap();
+            device.set_len(size as u64).unwrap();
+            let mut fb = Framebuffer::map(
+                device,
+                Layout {
+                    width,
+                    height,
+                    pitch,
+                    bytes_per_pixel: 2,
+                    size,
+                    format: "RGB565",
+                },
+            )
+            .unwrap();
+            fb.map.fill(0xaa);
+            fb.bytes.fill(0xff);
+            fb.submit_fitted();
+            for (y, row) in fb.map.chunks_exact(pitch).enumerate() {
+                for (x, &pixel) in row.as_chunks::<2>().0.iter().enumerate() {
+                    let expected = if x == width {
+                        0xaa
+                    } else if (left..left + 4).contains(&x) && (top..top + 3).contains(&y) {
+                        0xff
+                    } else {
+                        0
+                    };
+                    assert_eq!(pixel, [expected; 2], "({x}, {y}) on {width}x{height}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn framebuffer_open_reports_non_fbdev_files() {

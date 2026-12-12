@@ -7,7 +7,7 @@ mod files;
 mod harness;
 mod input;
 mod latency;
-mod render;
+use hatos_ui::render;
 mod shell;
 mod terminal;
 mod ui;

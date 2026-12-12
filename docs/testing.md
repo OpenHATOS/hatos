@@ -107,6 +107,12 @@ file. Both kernels finish with a clean data filesystem check.
 
 ## Choose the right evidence
 
+After [building the live installer](x86-mini-pc.md#live-installer),
+`just smoke-x86-installer` uses two disposable QEMU NVMe disks. It checks
+wrong-target refusal, cancellation, isolation of the other disk, the GPT
+and filesystem labels, then boots the registered HATOS entry with the
+installer detached. Logs and screenshots stay in `build/x86-installer/proof.*`.
+
 `HATOS_X86_SMOKE_GOP_DISPLAY=1920x1080 just smoke-x86-rust-uefi` selects
 the physical display path under OVMF. The guest checks DRM geometry and
 page-flip events. QEMU checks the final scanout dimensions and both color

@@ -24,7 +24,7 @@ use std::{
 };
 use wayland_server::Display;
 mod console;
-mod framebuffer;
+use hatos_compositor::framebuffer;
 /// `EVIOCSCLOCKID`: make evdev timestamps use the clock whose ID is passed.
 const EVIOCSCLOCKID: rustix::ioctl::Opcode = 0x4004_45a0;
 
