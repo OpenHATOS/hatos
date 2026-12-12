@@ -2009,7 +2009,7 @@ fn test_prime_buffer(card: i32, handle: u32, length: usize) -> bool {
 
 fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26], width: u32, height: u32, mode: &[u8; 68]) -> bool {
     let rows = height + 32;
-    let length = (width * rows * 4) as usize;
+    let length = ((width * rows * 4) as usize).next_multiple_of(4096);
     let mut create = [(u64::from(width) << 32) | u64::from(rows), 32, 0, 0];
     // SAFETY: The arguments use the x86-64 DRM ABI and the checked mmap
     // return value denotes the full writable buffer until munmap.

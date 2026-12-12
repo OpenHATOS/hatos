@@ -194,10 +194,12 @@ paths. The local greeter starts independently of DHCP. With `-nic none`,
 ### Display modes and frame copy cost
 
 The hardware build selects the largest supported XRGB8888 GOP mode. Other
-builds keep the firmware mode. Set `hatos.display-mode=firmware`, `largest`
-or an exact size such as `1920x1080` in `/etc/hatos/x86-cmdline` in the
-initramfs. `hatos.display-max=WxH` caps the size. This is a boot-time
-choice, not desktop mode switching.
+builds keep the firmware mode. In `/etc/hatos/x86-cmdline` in the initramfs,
+set `hatos.display-mode=firmware`, `hatos.display-mode=max` or an exact
+size such as `hatos.display-mode=1920x1080`. Alternatively, use
+`hatos.display-max=WxH` to select the largest mode within those bounds.
+The last valid option replaces the previous one; the cap does not apply to
+a later exact mode. This is a boot-time choice, not desktop mode switching.
 
 Each flip copies the visible rows into write-combined video memory. At
 1920x1080 that is 8,294,400 bytes. The hardware build reserves 128 MiB for
