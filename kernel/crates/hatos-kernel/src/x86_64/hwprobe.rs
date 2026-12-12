@@ -66,12 +66,12 @@ pub(super) fn run() {
             serial(" mac=");
             serial_hex(u64::from(report.mac[1]));
             serial_hex(u64::from(report.mac[0]));
-            serial(" dhcp=");
-            for word in report.dhcp {
-                serial_hex(u64::from(word));
-                serial(" ");
-            }
             serial("\r\n");
+            if !super::net::has_eth0()
+                && let Some((mac, device)) = report.open()
+            {
+                super::net::start(mac, device);
+            }
         }
     });
 }

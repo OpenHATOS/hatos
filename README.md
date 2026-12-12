@@ -178,6 +178,11 @@ provides larger private process windows for experimental sessions and supports
 VirtIO GPU buffers above 4 GiB. The x86 kernel sizes its memory from the UEFI
 memory map and maps a page of RAM when it is first touched, so a process uses
 only the memory it writes. Files in the boot archive are shared copy-on-write.
+`just smoke-x86-rust-net` checks the x86 Rust kernel's DHCP lease, ICMP
+echo, DNS and HTTP from musl userspace over QEMU `igb` and VirtIO-net.
+The same userspace checks passed on the mini PC's [Intel I225-V](docs/x86-mini-pc.md#igc-i225-v-driver).
+The driver polls one interface. Desktop resolver configuration is separate.
+
 `just run-x86-rust-desktop` opens the stock desktop.
 `just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
 The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)

@@ -3138,6 +3138,154 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
 
 const UNIX_ADDRESS_BYTES: usize = 110;
 
+fn inet_address(address: u64, len: u64) -> Result<super::net::Ipv4Endpoint, i64> {
+    if len < 16 {
+        return Err(-errno::EINVAL);
+    }
+    let ptr = user_buffer(address, 16, false).ok_or(-errno::EFAULT)?;
+    // SAFETY: Checked a full sockaddr_in. Arrays have byte alignment.
+    let bytes = unsafe { ptr.cast::<[u8; 16]>().read() };
+    if bytes[..2] != (sock::AF_INET as u16).to_ne_bytes() {
+        return Err(-errno::EAFNOSUPPORT);
+    }
+    Ok((
+        [bytes[4], bytes[5], bytes[6], bytes[7]],
+        u16::from_be_bytes([bytes[2], bytes[3]]),
+    ))
+}
+
+fn encode_inet((ip, port): super::net::Ipv4Endpoint) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..2].copy_from_slice(&(sock::AF_INET as u16).to_ne_bytes());
+    bytes[2..4].copy_from_slice(&port.to_be_bytes());
+    bytes[4..8].copy_from_slice(&ip);
+    bytes
+}
+
+// Validate before consuming a datagram or accepting a client. Keep raw pointers
+// until the data borrow ends: the user's address and payload may overlap.
+struct InetOutput {
+    len: *mut u32,
+    bytes: *mut u8,
+    count: usize,
+}
+
+impl InetOutput {
+    fn new(address: u64, len: u64) -> Result<Self, i64> {
+        let len = user_buffer(len, 4, true)
+            .ok_or(-errno::EFAULT)?
+            .cast::<u32>();
+        // SAFETY: socklen_t is four readable and writable bytes.
+        let count = unsafe { len.read_unaligned() }.min(16) as usize;
+        let bytes = if count == 0 {
+            core::ptr::null_mut()
+        } else {
+            user_buffer(address, count, true).ok_or(-errno::EFAULT)?
+        };
+        Ok(Self { len, bytes, count })
+    }
+
+    fn write(self, endpoint: super::net::Ipv4Endpoint) {
+        // SAFETY: new validated both output ranges in this syscall.
+        unsafe {
+            if self.count != 0 {
+                copy_nonoverlapping(encode_inet(endpoint).as_ptr(), self.bytes, self.count);
+            }
+            self.len.write_unaligned(16);
+        }
+    }
+}
+
+fn inet_call(number: u64, args: &[u64; 6], nonblocking: bool) -> Result<i64, i64> {
+    use super::fs;
+    let [fd, address, length, flags, peer, peer_len] = *args;
+    match number {
+        42 | 49 => {
+            let ep = inet_address(address, length)?;
+            fs::inet(fd, |s| {
+                if number == 42 {
+                    s.connect(ep, nonblocking)
+                } else {
+                    s.transport()?.bind(ep.0, ep.1)
+                }
+            })?;
+            Ok(0)
+        }
+        43 | 288 => {
+            let out = (address != 0)
+                .then(|| InetOutput::new(address, length))
+                .transpose()?;
+            let client = fs::accept(fd, if number == 288 { flags } else { 0 });
+            if client >= 0
+                && let Some(out) = out
+            {
+                out.write(fs::inet(client as u64, |s| s.address(true))?);
+            }
+            Ok(client)
+        }
+        44 | 45 => {
+            let sending = number == 44;
+            let allowed = sock::MSG_DONTWAIT | if sending { 0x4000 } else { 0 };
+            if flags & !allowed != 0 {
+                return Err(-errno::EOPNOTSUPP);
+            }
+            let len = length as usize;
+            let ptr = if len == 0 {
+                core::ptr::NonNull::<u8>::dangling().as_ptr()
+            } else {
+                user_buffer(address, len, !sending).ok_or(-errno::EFAULT)?
+            };
+            if sending {
+                let dest = (peer != 0)
+                    .then(|| inet_address(peer, peer_len))
+                    .transpose()?;
+                // SAFETY: The input range is readable while userspace is suspended.
+                let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+                Ok(fs::inet(fd, |s| s.send(bytes, dest))? as i64)
+            } else {
+                let out = (peer != 0)
+                    .then(|| InetOutput::new(peer, peer_len))
+                    .transpose()?;
+                // SAFETY: The validated payload borrow ends before the address copy.
+                let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+                let (n, from) = fs::inet(fd, |s| s.recv(bytes))?;
+                if let Some((out, from)) = out.zip(from) {
+                    out.write(from);
+                }
+                Ok(n as i64)
+            }
+        }
+        46 => send_message(fd, address, length),
+        47 => receive_message(fd, address, length),
+        51 | 52 => {
+            let out = InetOutput::new(address, length)?;
+            out.write(fs::inet(fd, |s| s.address(number == 52))?);
+            Ok(0)
+        }
+        _ => Err(-errno::ENOSYS),
+    }
+}
+
+fn inet_task(number: u64, frame: &mut SyscallFrame, nonblocking: bool) -> i64 {
+    let nowait = nonblocking
+        || match number {
+            44 | 45 => frame.args[3] & sock::MSG_DONTWAIT != 0,
+            46 | 47 => frame.args[2] & sock::MSG_DONTWAIT != 0,
+            _ => false,
+        };
+    loop {
+        let result = inet_call(number, &frame.args, nonblocking).unwrap_or_else(|error| error);
+        if result != -errno::EAGAIN || nowait {
+            return result;
+        }
+        match readiness_wait(frame, number as i64, None, 0) {
+            Ok(None) => core::hint::spin_loop(),
+            Ok(Some(value)) => return value,
+            Err(error) => return error,
+        }
+    }
+}
+
 fn unix_name(address: u64, length: u64) -> Result<Vec<u8>, i64> {
     let length = usize::try_from(length).map_err(|_| -22)?;
     if !(3..=UNIX_ADDRESS_BYTES).contains(&length) {
@@ -3473,9 +3621,17 @@ fn send_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
     let input = user_buffer(address, size_of::<MsgHdr>(), false).ok_or(-errno::EFAULT)?;
     // SAFETY: The user range holds the complete x86-64 message header.
     let message = unsafe { input.cast::<MsgHdr>().read_unaligned() };
-    if message.msg_name != 0 {
+    let inet = super::fs::inet_nonblocking(fd).is_some();
+    let dest = if message.msg_name == 0 {
+        None
+    } else if inet {
+        Some(inet_address(
+            message.msg_name,
+            u64::from(message.msg_namelen),
+        )?)
+    } else {
         return Err(-errno::EOPNOTSUPP);
-    }
+    };
     let descriptors = message_descriptors(&message)?;
     let (vectors, length) = message_vectors(&message, false)?;
     let mut bytes = Vec::with_capacity(length);
@@ -3483,6 +3639,12 @@ fn send_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
         let count = size.min(length - bytes.len());
         // SAFETY: Each iovec was validated for the full size.
         bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(pointer, count) });
+    }
+    if inet {
+        if !descriptors.is_empty() {
+            return Err(-errno::EOPNOTSUPP);
+        }
+        return super::fs::inet(fd, |s| s.send(&bytes, dest)).map(|n| n as i64);
     }
     Ok(super::fs::sendmsg(fd, &bytes, &descriptors))
 }
@@ -3503,12 +3665,29 @@ fn receive_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
     };
     let capacity = (control_length.saturating_sub(size_of::<CMsgHdr>()) / 4).min(MAX_RIGHTS);
     let mut bytes = alloc::vec![0; length];
-    let (count, received, message_flags) = super::fs::recvmsg(
-        fd,
-        &mut bytes,
-        capacity,
-        flags & sock::MSG_CMSG_CLOEXEC != 0,
-    )?;
+    let mut name_len = 0;
+    let (count, received, message_flags) = if super::fs::inet_nonblocking(fd).is_some() {
+        let len = message.msg_namelen.min(16) as usize;
+        let output = if message.msg_name != 0 && len != 0 {
+            Some(user_buffer(message.msg_name, len, true).ok_or(-errno::EFAULT)?)
+        } else {
+            None
+        };
+        let (count, from) = super::fs::inet(fd, |s| s.recv(&mut bytes))?;
+        if let Some((output, from)) = output.zip(from) {
+            // SAFETY: The name range was checked for this prefix length.
+            unsafe { copy_nonoverlapping(encode_inet(from).as_ptr(), output, len) };
+            name_len = 16;
+        }
+        (count, Vec::new(), 0)
+    } else {
+        super::fs::recvmsg(
+            fd,
+            &mut bytes,
+            capacity,
+            flags & sock::MSG_CMSG_CLOEXEC != 0,
+        )?
+    };
     let mut offset = 0;
     for (pointer, size) in vectors {
         let sent = size.min(count - offset);
@@ -3546,7 +3725,7 @@ fn receive_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
         header
             .add(core::mem::offset_of!(MsgHdr, msg_namelen))
             .cast::<u32>()
-            .write_unaligned(0);
+            .write_unaligned(name_len);
         header
             .add(core::mem::offset_of!(MsgHdr, msg_flags))
             .cast::<i32>()
@@ -4422,6 +4601,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     // SAFETY: This syscall has entered, so it no longer has a pending restart.
     unsafe { READINESS_RESTART = false };
     super::fs::poll_periodic();
+    super::net::poll_periodic();
     let mut result = dispatch(frame, number);
     loop {
         let control = pending_control_signal();
@@ -4470,6 +4650,11 @@ fn notification_call(number: u64, args: [u64; 6]) -> Result<i64, i64> {
 
 fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
     let args = frame.args;
+    if matches!(number, 42..=47 | 49 | 51 | 52 | 288)
+        && let Some(nonblocking) = super::fs::inet_nonblocking(args[0])
+    {
+        return inet_task(number, frame, nonblocking);
+    }
     match number {
         0 | 19 => read_task(i64::try_from(number).unwrap_or(0), frame),
         1 | 17 | 18 | 77 => file_io(number, &args),

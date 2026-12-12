@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Boot the experimental x86-64 HATOS kernel and check a static musl /init."""
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
 import struct
+from socketserver import BaseRequestHandler, UDPServer
+from threading import Thread
 import subprocess
 import tempfile
 import zlib
@@ -22,6 +26,46 @@ OVMF = Path(os.environ.get("OVMF_DIR", "/usr/share/edk2/ovmf"))
 def run(*args, **kwargs):
     kwargs.setdefault("cwd", ROOT)
     subprocess.run(args, check=True, **kwargs)
+
+
+def ring_body():
+    return (bytes(range(251)) * 523)[:131072]
+
+
+class RingDownload(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/hatos-net-385.bin" or self.headers.get("Host") != "hatos.test":
+            self.send_error(404)
+            return
+        body = ring_body()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class TestZone(BaseRequestHandler):
+    """One authoritative A record. No outside DNS or Internet access needed."""
+
+    def handle(self):
+        query, sock = self.request
+        if (query[2:12] != struct.pack("!5H", 0x0100, 1, 0, 0, 0)
+                or query[12:] != b"\x05hatos\x04test\x00\x00\x01\x00\x01"):
+            return
+        header = query[:2] + struct.pack("!5H", 0x8500, 1, 1, 0, 0)
+        answer = struct.pack("!HHHIH", 0xc00c, 1, 1, 30, 4) + socket.inet_aton("10.0.2.2")
+        sock.sendto(header + query[12:] + answer, self.client_address)
+
+
+def network_services(stack):
+    http = stack.enter_context(HTTPServer(("127.0.0.1", 0), RingDownload))
+    dns = stack.enter_context(UDPServer(http.server_address, TestZone))
+    for server in (http, dns):
+        thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        stack.callback(thread.join)
+        stack.callback(server.shutdown)
+    return str(http.server_port)
 
 
 def write_gpt(disk, sectors, first, last, ext4):
@@ -146,8 +190,11 @@ def main():
         kernel_feature, memory = "x86-desktop-memory", "4096"
     else:
         kernel_feature, memory = "x86-uefi", "1536"
+    nic = os.environ.get("HATOS_X86_SMOKE_NET")
+    if nic not in (None, "igb", "virtio"):
+        raise ValueError("HATOS_X86_SMOKE_NET must be igb or virtio")
     nvme_data = os.environ.get("HATOS_X86_SMOKE_NVME") == "1"
-    hardware = os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data
+    hardware = os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data or nic == "igb"
     if hardware:
         # Build the mini PC's physical-hardware drivers (xHCI, igc, GOP console)
         # and boot them under QEMU so a change is checked before a netboot.
@@ -157,10 +204,13 @@ def main():
         machine += ",max-ram-below-4g=3328M"
     BUILD.mkdir(parents=True, exist_ok=True)
     results = Path(tempfile.mkdtemp(prefix="run-", dir=BUILD))
-    with (tempfile.TemporaryDirectory(dir=results) as tmp,
+    with (ExitStack() as stack, tempfile.TemporaryDirectory(dir=results) as tmp,
           tempfile.TemporaryDirectory(prefix="hatos-x86-qmp-") as qmp_dir):
         work = Path(tmp)
         init = work / "init"
+        rust_env = os.environ.copy()
+        if nic:
+            rust_env["HATOS_NET_PORT"] = network_services(stack)
         run(
             "rustc", "--edition=2024", "--target=x86_64-unknown-linux-musl",
             "-C", "panic=abort", "-C", "opt-level=2", "-D", "warnings", "-o", init,
@@ -168,7 +218,8 @@ def main():
             *(("--cfg", "hatos_cosmic_memory") if cosmic_memory else ()),
             # A real keyboard needs minutes, not seconds, to deliver the fixture's key.
             *(("--cfg", "hatos_hardware_input") if os.environ.get("HATOS_X86_HARDWARE_INPUT_WAIT") == "1" else ()),
-            "tests/x86-uefi-init.rs",
+            *(("--cfg", "hatos_net") if nic else ()),
+            "tests/x86-uefi-init.rs", env=rust_env,
         )
         manifest = work / "initramfs.list"
         archive = work / "initramfs.cpio"
@@ -214,6 +265,8 @@ def main():
         if export:
             # Keep the exact EFI the smoke test booted, e.g. to netboot it.
             shutil.copyfile(kernel, export)
+            if nic and os.environ.get("HATOS_X86_NET_BENCH"):
+                Path(export).with_name("hatos-net-385.bin").write_bytes(ring_body())
         disk = work / "esp.raw"
         with disk.open("wb") as handle:
             handle.truncate(64 << 20)
@@ -236,6 +289,10 @@ def main():
         ]
         if virtio_gpu:
             args.extend(("-vga", "virtio"))
+        if nic:
+            device = "igb" if nic == "igb" else "virtio-net-pci,disable-legacy=on"
+            args.extend(("-netdev", "user,id=net0", "-device", f"{device},netdev=net0"))
+            args.extend(("-object", f"filter-dump,id=trace,netdev=net0,file={qemu_path(results / 'net.pcap')}"))
         if hardware:
             # The mini PC has USB xHCI controllers and an Intel NIC; QEMU's
             # nearest emulations let the probe code run end to end.
@@ -292,6 +349,10 @@ def main():
                 while time.monotonic() < deadline and vm.poll() is None:
                     if serial.is_file():
                         log = serial.read_text(errors="replace")
+                        if any(line.startswith("HATOS x86 kernel: /init exit=")
+                               and len(line.split("=")[-1]) == 16 and not line.endswith("0000000000000000")
+                               for line in log.splitlines()):
+                            raise RuntimeError(f"Guest fixture failed. See {serial}")
                         if not key_sent and "HATOS PS/2 fixture waiting" in log:
                             send_test_input(qmp, [
                                 {"type": "key", "data": {"down": True, "key": {"type": "qcode", "data": "a"}}},
@@ -312,6 +373,7 @@ def main():
                                 and (not pcm_userspace or "HATOS PCM userspace: PASS" in log)
                                 and (not virtio_block or "VirtIO block read/write/flush: PASS" in log)
                                 and (not nvme_data or "HATOS x86 ext4 /data mounted" in log)
+                                and (not nic or "userspace HTTP: PASS" in log)
                                 and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):

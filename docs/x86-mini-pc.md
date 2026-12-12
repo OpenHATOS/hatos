@@ -32,7 +32,7 @@ Alpine's BusyBox, so use `/proc`, `/sys` and `ip -4 a`.
 | Link | Detail |
 | --- | --- |
 | Power | A Zigbee relay named "Office Work Light" (SONOFF S31 Lite zb, IEEE `00124b0029191a1a`) on the HatchHome controller. Switch it with `hatchhome-cli set 00124b0029191a1a --power on\|off`. The CLI cannot read live power state. |
-| LAN | Ethernet on the home LAN. It was seen at `192.168.1.148/24`, gateway `192.168.1.1`, and could ping Kudzu (`192.168.1.199`) at about 0.25 ms. The cable was later moved to the Intel I225-V (`1C:83:41:32:15:0F`), the NIC that stays lit when the machine is off. iPXE got `192.168.1.149` on it (Verified from the HTTP log and Kudzu's ARP table). Ping from Kudzu to `192.168.1.149` got no reply while HATOS was up, so HATOS guest networking on this NIC is Not verified. |
+| LAN | The cable is on the Intel I225-V (`1C:83:41:32:15:0F`). The Rust kernel acquired `192.168.1.149/24` and the guest reached Kudzu (`192.168.1.199`) over ICMP and TCP. See [Intel Ethernet](#igc-i225-v-driver). |
 | Screen | The machine's HDMI goes to a CA-FLINT4KP-PRO capture card plugged into Kudzu. Kudzu reads it at `/dev/v4l/by-id/usb-RUIPU-WIFI_CA-FLINT4KP-PRO_00000001-video-index0` (YUYV 1920x1080). "No signal found" means the machine is off. |
 | Keyboard and mouse | An ESP32-S3 HID injector: its native USB port goes to the mini PC (shown as `1209:0001 HATOS HID Injector`, full speed), its CH340 UART goes to Kudzu (`/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0`). See [tools/esp32s3-hid-injector](../tools/esp32s3-hid-injector/README.md). The firmware has no `Del` key, so use `esc` to enter BIOS setup. Arrow keys, `enter`, `esc` and `f4` work in the BIOS. Every `hid.py` run resets the injector. |
 
@@ -162,7 +162,7 @@ cp build/x86-cosmic/boot-hardware.efi ~/netboot/http/hatos-cosmic-hw.efi
 ```
 
 `HATOS_X86_HARDWARE=1` adds the `x86-hardware` kernel feature (xHCI keyboard
-and mouse, on-screen kernel log, igc probe) and writes `boot-hardware.efi`
+and mouse, on-screen kernel log, Intel Ethernet) and writes `boot-hardware.efi`
 (about 780 MiB, because the root filesystem is inside the image). The iPXE
 script chains that file. The download takes about one minute.
 
@@ -181,9 +181,9 @@ What the hardware build does differently from the VM build:
   its first frame. It wraps to the top of the screen instead of scrolling.
 - **Memory.** The frame pool comes from the firmware memory map (16 GiB here).
 
-Known gaps on this machine: no network stack, no storage (the NVMe drive is
-not touched, and the session is not persistent), no sound, one CPU, and
-800x600 only. `uname` failed in the terminal in the verified build. It is
+That session was not persistent, had no sound, used one CPU and ran at
+800x600. The [Ethernet test](#igc-i225-v-driver) below uses a separate
+musl init, not the COSMIC session. `uname` failed in the terminal in the verified build. It is
 implemented since and prints a full line in COSMIC Terminal in the VM; it has
 not been rechecked on this machine.
 
@@ -288,8 +288,9 @@ handling or NIC protocol stack yet.
 
 `x86_64/igc.rs` drives the I225-V (`8086:15f3`, 04:00.0) through BAR0
 (0xfca00000, below 4 GiB). It resets the device, brings the link up, sets one
-receive and one transmit ring of eight advanced descriptors in heap memory,
-broadcasts a DHCPDISCOVER and waits for the reply. On the mini PC it printed
+receive and one transmit ring of 32 advanced descriptors in the DMA pool,
+and hands the queues to the same smoltcp IPv4 stack as VirtIO-net. The
+earlier eight-descriptor discovery-only probe on the mini PC printed
 `status=0x40380683` (link up, 1000 Mb/s, full duplex), station address
 `1C:83:41:32:15:0F`, and `dhcp=0 0x160 0xc0a80195`: the offer was a 352-byte
 frame carrying 192.168.1.149.
@@ -303,8 +304,40 @@ Two things were needed that a datasheet read would not suggest:
 - A write-back threshold of 8 on an eight-entry ring would never report
   completion; the queues use 1.
 
-Not written: a DHCP request/ACK, ARP, IP and UDP/TCP stacks, interrupts, more
-than one ring entry in flight, and a socket interface for userspace.
+`just smoke-x86-rust-net` runs the musl `/init` fixture twice. QEMU 11.1
+provides `igb` (82576), not an I225-V model. The first boot uses that
+device with the Intel advanced descriptor driver, the second uses modern
+VirtIO-net. The fixture reads the DHCP lease from `/proc/net/ip`, sends
+an ICMP echo to the QEMU gateway, queries an isolated DNS zone over UDP
+and downloads and checks 128 KiB over TCP. The DNS and HTTP services use
+a temporary high port on host loopback. This does not test an upstream
+resolver, the public Internet or the mini PC's PHY.
+
+The kernel selects one Ethernet interface, polls on system calls and socket
+operations, and does not use NIC interrupts. Open `/proc/net/ip` again to
+refresh the lease, gateway and DNS address. ICMP datagram sockets support
+echo requests only. DNS is available to userspace over UDP; the kernel
+does not rewrite `/etc/resolv.conf`.
+
+**Verified on the I225-V:** the same EFI tested with QEMU `igb` obtained
+`192.168.1.149/24` with gateway and DNS server `192.168.1.1`. The Flint
+showed DHCP, ICMP, DNS and HTTP PASS and `/init` exit zero. The guest
+checked all 131,072 bytes from the bench host, spanning multiple ring wraps.
+
+To prepare a RAM-only mini PC test, run this from the project root:
+
+```sh
+mkdir -p build/net-385
+HATOS_X86_NET_BENCH=192.168.1.199 HATOS_X86_SMOKE_NET=igb \
+  HATOS_X86_SMOKE_EFI_OUT="$PWD/build/net-385/hatos-net-385.efi" just smoke-x86-rust-uefi
+```
+
+Serve the exported EFI and `hatos-net-385.bin` together at the root of the
+[netboot HTTP service](#network-boot-setup-on-kudzu) on port 8080. Chain the
+EFI once, then restore the original iPXE script. On the bench LAN the fixture
+uses the DHCP-supplied DNS server to look up `example.com`, pings the bench
+host, and checks the HTTP body from that host. Read the four PASS lines and
+`/init exit=0000000000000000` on the Flint. No disk is mounted.
 
 - **Visibility.** The kernel mirrors its serial log to the UEFI GOP framebuffer
   (`x86_64/fb.rs`, 8x13 font from `font.rs`), because this machine has no COM1.
@@ -313,7 +346,6 @@ than one ring entry in flight, and a socket interface for userspace.
   images at their preferred base, which the kernel's 4 GiB identity map does not
   cover. `kernel/.cargo/config.toml` links the UEFI kernel at 0x10000000. Cargo
   reads that file from the working directory, so build from `kernel/`.
-- **Next.** HID boot keyboard and mouse input (the injector enumerates; configuring it and polling its interrupt endpoint is next), an IP stack on the igc driver, and a display path are needed before HATOS userspace or COSMIC can run on it.
 
 ### NVMe driver (#386)
 
@@ -372,7 +404,7 @@ access; the upstream `pci.rs` is VirtIO-only), `xhci.rs`, `igc.rs` and
 | --- | --- |
 | HID reports | Verified: the xHCI driver enumerates the injector, including after an injector reset, and its keyboard and mouse reports drive the COSMIC session. |
 | Storage | The NVMe driver identifies the controller and namespace on the mini PC (`nvme 0100 sectors=0x3a91b2b0`, read-only) and, with `hatos.nvme-data=1`, mounts the `hatos-data` GPT partition read/write and flushes journal commits (verified in QEMU with `just smoke-x86-rust-nvme`). |
-| Network stack | The igc driver sends a DHCPDISCOVER and receives the offer (verified). No request/ACK, ARP, UDP or TCP. `smoltcp` is already a kernel dependency and is the planned stack. |
+| Network stack | The [Intel Ethernet test](#igc-i225-v-driver) covers the DHCP lease, ICMP, UDP DNS and HTTP separately from the earlier discovery-only probe. |
 | Display path | Verified: text console and DRM scanout on the GOP framebuffer at 800x600. No mode setting and no GPU driver. |
 | Multi-process ABI | Verified by the COSMIC session above. |
 

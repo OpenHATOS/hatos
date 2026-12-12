@@ -16,6 +16,8 @@ use alloc::vec;
 mod clock;
 #[path = "disk.rs"]
 mod disk;
+#[path = "ethernet.rs"]
+mod ethernet;
 #[cfg(feature = "x86-hardware")]
 #[path = "fb.rs"]
 mod fb;
@@ -38,6 +40,8 @@ mod igc;
 mod inotify;
 #[path = "lazy.rs"]
 mod lazy;
+#[path = "../net/mod.rs"]
+mod net;
 #[path = "notify.rs"]
 mod notify;
 #[cfg(feature = "x86-hardware")]
@@ -139,6 +143,8 @@ mod virtio_block;
 mod virtio_gpu;
 #[path = "virtio_mmio.rs"]
 mod virtio_mmio;
+#[path = "virtio_net.rs"]
+mod virtio_net;
 #[path = "virtio_pci.rs"]
 mod virtio_pci;
 #[path = "virtio_sound.rs"]
@@ -322,6 +328,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     let block = (probe_block || persistent_data)
         .then(pci::find_virtio_block)
         .flatten();
+    let net = (!net::has_eth0()).then(pci::find_virtio_net).flatten();
     serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: The kernel's tables are active; device apertures are added to
     // them and the translations reloaded.
@@ -336,6 +343,9 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         let block_registers = block
             .as_ref()
             .and_then(|(_, transport)| virtio_block::map(root, transport));
+        let net_registers = net
+            .as_ref()
+            .and_then(|(_, transport)| virtio_net::map(root, transport));
         let sound_config = sound
             .as_ref()
             .and_then(|(_, transport)| virtio_mmio::map_region(root, transport.device, 3));
@@ -377,6 +387,14 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
                 }
                 #[cfg(not(feature = "x86-hardware"))]
                 fail("data block device missing");
+            }
+        }
+        if let Some((function, registers)) = net.as_ref().zip(net_registers) {
+            function.0.enable_memory_dma();
+            if let Some((mac, device)) = virtio_net::open(&registers) {
+                net::start(mac, device);
+            } else {
+                serial("HATOS x86 VirtIO net: initialization failed\r\n");
             }
         }
         if let Some((device, registers)) = transport.as_ref().zip(probe) {

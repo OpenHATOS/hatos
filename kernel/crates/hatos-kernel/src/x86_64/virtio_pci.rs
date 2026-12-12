@@ -21,6 +21,7 @@ pub(super) struct Registers {
     pub(super) device: u64,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct QueueAddresses {
     pub(super) descriptors: u64,
     pub(super) available: u64,
@@ -87,6 +88,21 @@ impl Registers {
         addresses: &QueueAddresses,
         wanted_features: u32,
     ) -> Option<(u64, u32)> {
+        let ([notify], accepted) =
+            self.configure_queues([(queue_size, *addresses)], wanted_features)?;
+        Some((notify, accepted))
+    }
+
+    /// Configures `N` queues after one feature negotiation.
+    ///
+    /// The caller supplies each queue's size and ring addresses. One reset and
+    /// one `FEATURES_OK` cover every queue, which the network device needs for
+    /// its separate receive and transmit queues.
+    pub(super) fn configure_queues<const N: usize>(
+        &self,
+        queues: [(u16, QueueAddresses); N],
+        wanted_features: u32,
+    ) -> Option<([u64; N], u32)> {
         let base = self.common;
         let status = (base + 20) as *mut u8;
         let get16 = |offset| {
@@ -94,11 +110,11 @@ impl Registers {
             unsafe { read_volatile((base + offset) as *const u16) }
         };
         let put16 = |offset, value| {
-            // SAFETY: The common capability covers the aligned register.
+            // SAFETY: The common capability covers the aligned writable register.
             unsafe { write_volatile((base + offset) as *mut u16, value) };
         };
         let put32 = |offset, value| {
-            // SAFETY: The common capability covers the aligned register.
+            // SAFETY: The common capability covers the aligned writable register.
             unsafe { write_volatile((base + offset) as *mut u32, value) };
         };
         let dma_address = |offset, ptr: u64| {
@@ -106,8 +122,8 @@ impl Registers {
             put32(offset, u32::try_from(low).unwrap_or(0));
             put32(offset + 4, u32::try_from(high).unwrap_or(0));
         };
-        // SAFETY: Registers are mapped PCI MMIO. The caller owns the static queue memory
-        // and will retain it for as long as the device can access the DMA addresses.
+        // SAFETY: Registers are mapped PCI MMIO. The caller owns the static queue
+        // memory and retains it for as long as the device can reach the addresses.
         unsafe {
             write_volatile(status, 0);
             if !wait(|| read_volatile(status) == 0) {
@@ -122,28 +138,51 @@ impl Registers {
             let accepted = read_volatile((base + 4) as *const u32) & wanted_features;
             put32(8, 0);
             put32(12, accepted);
+            // VIRTIO_F_VERSION_1 in the second feature word.
             put32(8, 1);
             put32(12, 1);
             write_volatile(status, 11);
             if read_volatile(status) & 8 == 0 {
                 return None;
             }
-            put16(22, 0);
-            if get16(24) < queue_size {
-                return None;
+            let mut doorbells = [0; N];
+            for (index, (queue, addresses)) in queues.into_iter().enumerate() {
+                put16(22, u16::try_from(index).ok()?);
+                if get16(24) < queue {
+                    return None;
+                }
+                let offset = u32::from(get16(30)).checked_mul(self.notify_multiplier)?;
+                if !offset.is_multiple_of(2) || offset.checked_add(2)? > self.notify_length {
+                    return None;
+                }
+                put16(24, queue);
+                dma_address(32, addresses.descriptors);
+                dma_address(40, addresses.available);
+                dma_address(48, addresses.used);
+                put16(28, 1);
+                doorbells[index] = self.notify + u64::from(offset);
             }
-            let offset = u32::from(get16(30)).checked_mul(self.notify_multiplier)?;
-            if !offset.is_multiple_of(2) || offset.checked_add(2)? > self.notify_length {
-                return None;
-            }
-            put16(24, queue_size);
-            dma_address(32, addresses.descriptors);
-            dma_address(40, addresses.available);
-            dma_address(48, addresses.used);
-            put16(28, 1);
             write_volatile(status, 15);
-            Some((self.notify + u64::from(offset), accepted))
+            Some((doorbells, accepted))
         }
+    }
+
+    pub(super) fn read_mac(&self) -> Option<[u8; 6]> {
+        let generation = (self.common + 21) as *const u8;
+        for _ in 0..16 {
+            // SAFETY: The device capability covers the MAC and the generation byte.
+            let (before, mac, after) = unsafe {
+                (
+                    read_volatile(generation),
+                    core::ptr::read_volatile(self.device as *const [u8; 6]),
+                    read_volatile(generation),
+                )
+            };
+            if before == after {
+                return (mac != [0; 6]).then_some(mac);
+            }
+        }
+        None
     }
 
     pub(super) fn read_capacity(&self) -> Option<u64> {

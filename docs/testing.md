@@ -2,6 +2,15 @@
 
 [Wiki home](README.md) · [Development workflow](development.md)
 
+## x86-64 Rust Ethernet
+
+Run `just smoke-x86-rust-net` with QEMU user networking, OVMF, mtools,
+`mkfs.fat` and the `x86_64-unknown-uefi` and `x86_64-unknown-linux-musl`
+Rust targets. To run just one transport, set `HATOS_X86_SMOKE_NET=igb` or
+`HATOS_X86_SMOKE_NET=virtio` for `just smoke-x86-rust-uefi`. The guest must
+report DHCP, ICMP, DNS and HTTP success and finish the normal UEFI smoke.
+See [the hardware limits](x86-mini-pc.md#igc-i225-v-driver).
+
 ## x86-64 Linux VM
 
 Install the normal build dependencies, the Rust target

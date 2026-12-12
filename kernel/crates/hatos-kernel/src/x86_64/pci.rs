@@ -8,6 +8,7 @@ const CONFIG_DATA: u16 = 0xcfc;
 const VIRTIO_GPU: u32 = 0x1050_1af4;
 const VIRTIO_SOUND: u32 = 0x1059_1af4;
 const VIRTIO_BLOCK: u32 = 0x1042_1af4;
+const VIRTIO_NET: u32 = 0x1041_1af4;
 
 #[derive(Clone, Copy)]
 pub(super) struct Region {
@@ -157,6 +158,10 @@ pub(super) fn find_virtio_sound() -> Option<(Function, VirtioTransport)> {
 
 pub(super) fn find_virtio_block() -> Option<(Function, VirtioTransport)> {
     find_virtio(VIRTIO_BLOCK, 8, "block")
+}
+
+pub(super) fn find_virtio_net() -> Option<(Function, VirtioTransport)> {
+    find_virtio(VIRTIO_NET, 6, "net")
 }
 
 fn find_virtio(
