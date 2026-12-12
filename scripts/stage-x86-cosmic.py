@@ -3,6 +3,9 @@
 import argparse
 from getpass import getpass
 import os
+import ipaddress
+import re
+from urllib.parse import urlsplit
 from pathlib import Path
 import subprocess
 import sys
@@ -171,6 +174,27 @@ def main():
         "/usr/share/wayland-sessions/cosmic.desktop": "cosmic.desktop",
     }.items():
         file(path, config / name)
+    update_url = os.getenv("HATOS_X86_UPDATE_URL")
+    update_pub = os.getenv("HATOS_X86_UPDATE_PUB")
+    if update_url or update_pub:
+        if not (args.installed and update_url and update_pub):
+            parser.error("installed updates require HATOS_X86_UPDATE_URL and HATOS_X86_UPDATE_PUB")
+        url = urlsplit(update_url)
+        if (url.scheme != "http" or not url.hostname or not url.path or url.username is not None
+                or url.query or url.fragment or any(c.isspace() for c in update_url)):
+            parser.error("expected http://IPv4[:port]/file on the private provisioning network")
+        ipaddress.IPv4Address(url.hostname)
+        public = Path(update_pub).resolve(strict=True)
+        if public.suffix != ".pub" or not re.fullmatch(rb"[a-fA-F0-9]{64}", public.read_bytes().strip()):
+            parser.error("provide a hex Ed25519 .pub file, never the signing key")
+        (stage / "bench-url").write_text(update_url + "\n")
+        file("/etc/hatos/update/bench-url", stage / "bench-url")
+        file("/etc/hatos/update/trusted.pub", public)
+        file("/etc/hatos/units/bench-update.service", config / "bench-update.service")
+        target = stage / "cosmic-probe.target"
+        target.write_text((config / target.name).read_text().replace(
+            '"network.service"', '"network.service", "bench-update.service"'))
+        file("/etc/hatos/units/cosmic-probe.target", target)
     if args.persistent_data:
         cmdline = stage / "x86-cmdline"
         cmdline.write_text((config / "x86-cmdline").read_text().strip() + " hatos.virtio-data=1\n")

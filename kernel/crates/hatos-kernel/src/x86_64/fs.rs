@@ -148,6 +148,41 @@ struct EpollWatch {
     delivered: u32,
 }
 
+#[cfg(feature = "x86-installed")]
+use kernel_core::block::{self, BlockDevice};
+
+#[cfg(feature = "x86-installed")]
+struct UpdateFile {
+    device: Rc<RefCell<super::disk::Device>>,
+    offset: usize,
+    flags: u32,
+    rdev: u64,
+}
+
+#[cfg(feature = "x86-installed")]
+impl UpdateFile {
+    fn size(&self) -> usize {
+        self.device.borrow().sector_count() as usize * block::SECTOR_SIZE
+    }
+
+    fn read_at(&self, offset: usize, output: &mut [u8]) -> Result<usize, i64> {
+        if self.flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+            return Err(-errno::EBADF);
+        }
+        block::read_bytes(&mut *self.device.borrow_mut(), offset as u64, output)
+    }
+
+    fn write_at(&self, offset: usize, input: &[u8]) -> Result<usize, i64> {
+        if self.flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
+            return Err(-errno::EBADF);
+        }
+        self.device
+            .borrow_mut()
+            .write_update(offset as u64, input)?;
+        Ok(input.len())
+    }
+}
+
 enum File {
     Epoll(VecDeque<EpollWatch>),
     UeventMonitor {
@@ -181,6 +216,8 @@ enum File {
     },
     DrmCard(super::drm::Card),
     Playback(super::virtio_sound::Playback),
+    #[cfg(feature = "x86-installed")]
+    Update(UpdateFile),
     Memfd(super::memfd::MemFile),
     DmaBuf {
         buffer: alloc::rc::Rc<super::drm::Buffer>,
@@ -432,6 +469,8 @@ struct Namespace {
     executable: String,
     cmdline: Vec<u8>,
     framebuffer: Option<super::gop::Framebuffer>,
+    #[cfg(feature = "x86-installed")]
+    updates: Option<super::disk::Updates>,
     suspended: BTreeMap<i32, SuspendedFiles>,
     next_file: u64,
     next_fs: u32,
@@ -490,7 +529,12 @@ pub(super) fn boot_cmdline(root: &Volume) -> Result<Vec<u8>, i64> {
     Ok(bytes)
 }
 
-pub(super) fn init(root: Volume, cmdline: Vec<u8>, framebuffer: Option<super::gop::Framebuffer>) {
+pub(super) fn init(
+    root: Volume,
+    cmdline: Vec<u8>,
+    framebuffer: Option<super::gop::Framebuffer>,
+    #[cfg(feature = "x86-installed")] updates: Option<super::disk::Updates>,
+) {
     let mount = match &root {
         Volume::Memory(_) => spec(BOOT_ROOT, "rootfs", MountFlags::default()),
         Volume::Ext4(_) => {
@@ -557,6 +601,8 @@ pub(super) fn init(root: Volume, cmdline: Vec<u8>, framebuffer: Option<super::go
             executable: "/init".into(),
             cmdline,
             framebuffer,
+            #[cfg(feature = "x86-installed")]
+            updates,
             suspended: BTreeMap::new(),
             next_file: 2,
             next_fs: FIRST_MOUNT,
@@ -697,6 +743,14 @@ impl Namespace {
                 st_ino: buffer.inode,
                 ..Stat::default()
             }),
+            #[cfg(feature = "x86-installed")]
+            File::Update(file) => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o600,
+                st_nlink: 1,
+                st_rdev: file.rdev,
+                st_size: file.size() as i64,
+                ..Stat::default()
+            }),
             File::Playback(_) => Ok(Stat {
                 st_mode: file_mode::S_IFCHR | 0o222,
                 st_nlink: 1,
@@ -834,6 +888,15 @@ impl Namespace {
                 volume.create_char_dev("/tty1", 0o600, 4, 1)?;
                 volume.create_char_dev("/ttyS0", 0o600, 4, 64)?;
                 volume.create_char_dev("/null", 0o666, 1, 3)?;
+                #[cfg(feature = "x86-installed")]
+                if let Some(updates) = &self.updates {
+                    volume.create_char_dev("/hatos-bootenv", 0o600, 240, 0)?;
+                    let inactive = match updates.running {
+                        hatos_boot::boot::BootSlot::A => "/hatos-system-b",
+                        hatos_boot::boot::BootSlot::B => "/hatos-system-a",
+                    };
+                    volume.create_char_dev(inactive, 0o600, 240, 1)?;
+                }
                 for (input, path) in [
                     (super::ps2::Input::Keyboard, "/input/event0"),
                     (super::ps2::Input::Pointer, "/input/event1"),
@@ -1433,10 +1496,30 @@ impl Namespace {
             }
             NodeKind::Device if fstype == "devtmpfs" => {
                 let rdev = volume.stat(inode)?.st_rdev;
-                if rdev == 0x0500 {
-                    self.open_controlling_terminal(flags)?
-                } else {
-                    console_device(rdev, flags)?
+                match rdev {
+                    0x0500 => self.open_controlling_terminal(flags)?,
+                    #[cfg(feature = "x86-installed")]
+                    0xf000 | 0xf001 => {
+                        if super::user::current_credentials().euid != 0 {
+                            return Err(-errno::EACCES);
+                        }
+                        let updates = self.updates.as_ref().ok_or(-errno::ENODEV)?;
+                        let device = if rdev == 0xf000 {
+                            &updates.environment
+                        } else {
+                            &updates.inactive
+                        };
+                        if access != open_flags::O_RDONLY && device.borrow().read_only() {
+                            return Err(-errno::EROFS);
+                        }
+                        File::Update(UpdateFile {
+                            device: Rc::clone(device),
+                            offset: 0,
+                            flags,
+                            rdev,
+                        })
+                    }
+                    _ => console_device(rdev, flags)?,
                 }
             }
             NodeKind::Device if fstype == "devpts" => {
@@ -1558,6 +1641,12 @@ impl Namespace {
                 if *access == open_flags::O_WRONLY =>
             {
                 Err(-errno::EBADF)
+            }
+            #[cfg(feature = "x86-installed")]
+            File::Update(file) => {
+                let count = file.read_at(file.offset, output)?;
+                file.offset += count;
+                Ok(count)
             }
             File::Playback(_) => Err(-errno::EBADF),
             File::Null { .. } => Ok(0),
@@ -1895,6 +1984,12 @@ impl Namespace {
             }
             super::serial_bytes(input);
             return Ok(input.len());
+        }
+        #[cfg(feature = "x86-installed")]
+        if let Some(File::Update(file)) = self.files.get_mut(&id) {
+            let count = file.write_at(file.offset, input)?;
+            file.offset += count;
+            return Ok(count);
         }
         if let Some(File::Playback(playback)) = self.files.get_mut(&id) {
             return playback.write(input);
@@ -2593,6 +2688,8 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
             }
         }
         File::Playback(_) => POLLOUT,
+        #[cfg(feature = "x86-installed")]
+        File::Update(_) => POLLIN | POLLOUT,
         File::Directory { .. }
         | File::Regular { .. }
         | File::Memfd(_)
@@ -2946,6 +3043,10 @@ pub(super) fn archive_file(fd: u64) -> Option<&'static [u8]> {
 
 pub(super) fn pread(fd: u64, output: &mut [u8], offset: usize) -> i64 {
     with_root(|ns| {
+        #[cfg(feature = "x86-installed")]
+        if let File::Update(file) = ns.file(fd)? {
+            return file.read_at(offset, output);
+        }
         if let File::Memfd(file) = ns.file(fd)? {
             return Ok(file.read_at(offset, output));
         }
@@ -2972,6 +3073,10 @@ pub(super) fn pread(fd: u64, output: &mut [u8], offset: usize) -> i64 {
 
 pub(super) fn pwrite(fd: u64, input: &[u8], offset: usize) -> i64 {
     with_root(|ns| {
+        #[cfg(feature = "x86-installed")]
+        if let File::Update(file) = ns.file(fd)? {
+            return file.write_at(offset, input);
+        }
         if let File::Memfd(file) = ns.file_mut(fd)? {
             return file.write_at(offset, input);
         }
@@ -3214,6 +3319,8 @@ pub(super) fn sync_file(fd: u64) -> i64 {
             let fs = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
             ns.volumes.get(fs).ok_or(-errno::ENOENT)?.sync()
         }
+        #[cfg(feature = "x86-installed")]
+        File::Update(file) => file.device.borrow_mut().flush(),
         File::Memfd(_) => Ok(()),
         _ => Err(-errno::EINVAL),
     })
@@ -3242,6 +3349,11 @@ pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> i64 {
                 (0, 2) => i64::try_from(buffer.size()).map_err(|_| -errno::EOVERFLOW),
                 _ => Err(-errno::EINVAL),
             },
+            #[cfg(feature = "x86-installed")]
+            File::Update(file) => {
+                let size = file.size();
+                seek_offset(&mut file.offset, size, displacement, whence)
+            }
             File::Memfd(file) => file.seek(displacement, whence),
             File::Terminal { .. } | File::Playback(_) => Err(-errno::ESPIPE),
             _ => Err(-errno::ENODEV),
@@ -4010,6 +4122,10 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
             }
             File::DmaBuf { access, .. } | File::Null { access } if command == fd_cmd::F_GETFL => {
                 return Ok(i64::from(*access));
+            }
+            #[cfg(feature = "x86-installed")]
+            File::Update(file) if command == fd_cmd::F_GETFL => {
+                return Ok(i64::from(file.flags));
             }
             File::Playback(_) if command == fd_cmd::F_GETFL => {
                 return Ok(i64::from(open_flags::O_WRONLY));

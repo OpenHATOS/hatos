@@ -6,7 +6,8 @@
 
 use crate::layout::Layout;
 use crc32fast::hash as crc32;
-const FIRST_USABLE_LBA: u64 = 34;
+// Reserve the gap after the primary entries for the redundant boot environment.
+const FIRST_USABLE_LBA: u64 = 2048;
 pub type Guid = [u8; 16];
 
 /// Type GUID of an EFI system partition (C12A7328-F81F-11D2-BA4B-00A0C93EC93B).
@@ -91,7 +92,7 @@ pub fn partition_entry(
 
 /// Build the complete primary entry array: 128 entries, 16 KiB.
 #[must_use]
-fn partition_entries(layout: &Layout, guids: &[Guid; 4]) -> Vec<u8> {
+fn partition_entries(layout: &Layout, guids: &[Guid; 4], updates: bool) -> Vec<u8> {
     let mut entries = vec![0; 128 * 128];
     for (i, (part, guid)) in layout.partitions.iter().zip(guids).enumerate() {
         let kind = if i == 0 {
@@ -99,7 +100,11 @@ fn partition_entries(layout: &Layout, guids: &[Guid; 4]) -> Vec<u8> {
         } else {
             DATA_TYPE_GUID
         };
-        let entry = partition_entry(&kind, guid, part.start_lba, part.sectors, part.name);
+        let mut entry = partition_entry(&kind, guid, part.start_lba, part.sectors, part.name);
+        if updates && part.name == "hatos-data" {
+            // HATOS attribute 49 identifies the boot environment in the reserved gap.
+            put_u64(&mut entry, 48, 1 << 49);
+        }
         entries[i * 128..(i + 1) * 128].copy_from_slice(&entry);
     }
     entries
@@ -148,8 +153,8 @@ pub struct GptImage {
 
 /// Build the whole partition table for a disk.
 #[must_use]
-pub fn build(layout: &Layout, disk_guid: &[u8; 16], guids: &[Guid; 4]) -> GptImage {
-    let entries = partition_entries(layout, guids);
+pub fn build(layout: &Layout, disk_guid: &[u8; 16], guids: &[Guid; 4], updates: bool) -> GptImage {
+    let entries = partition_entries(layout, guids, updates);
     let entries_crc = crc32(&entries);
     let last = layout.last_lba();
     let primary_header = header_sector(layout, disk_guid, entries_crc, 1, last, 2);
@@ -176,7 +181,7 @@ mod tests {
     fn both_headers_cover_four_nonoverlapping_partitions() {
         let layout = Layout::from_disk_sectors(32 * 1024 * 1024).unwrap();
         let guids = [[1; 16], [2; 16], [3; 16], [4; 16]];
-        let image = build(&layout, &[5; 16], &guids);
+        let image = build(&layout, &[5; 16], &guids, false);
         let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
         for (mut header, current, other, entries) in [
             (image.primary_header, 1, layout.last_lba(), 2),
@@ -190,6 +195,7 @@ mod tests {
             assert_eq!(&header[..8], b"EFI PART");
             assert_eq!(number(&header[24..32]), current);
             assert_eq!(number(&header[32..40]), other);
+            assert_eq!(number(&header[40..48]), layout.partitions[0].start_lba);
             assert_eq!(number(&header[72..80]), entries);
             assert_eq!(&header[88..92], &crc32(&image.entries).to_le_bytes());
             let stored = u32::from_le_bytes(header[16..20].try_into().unwrap());

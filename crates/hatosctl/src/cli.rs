@@ -1,5 +1,5 @@
 use crate::{logs::LogOptions, timespec::parse_time_arg};
-pub const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [-f|--follow] [-n N|--lines N] [--grep PATTERN [-i|--ignore-case]] [--stream LIST] [--since TIME] [--until TIME] | play --video <src> [--audio <src>] [--fps N] [--seconds N] | update status|check|fetch|trust FILE|stage [FILE|-]|trial|confirm|rollback | poweroff | reboot";
+pub const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [-f|--follow] [-n N|--lines N] [--grep PATTERN [-i|--ignore-case]] [--stream LIST] [--since TIME] [--until TIME] | play --video <src> [--audio <src>] [--fps N] [--seconds N] | update status|check|fetch|trust FILE|stage [FILE|-]|trial|confirm|rollback|bench | poweroff | reboot";
 #[derive(Debug)]
 pub enum Command {
     Logs(LogOptions),

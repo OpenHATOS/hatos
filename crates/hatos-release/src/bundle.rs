@@ -25,10 +25,28 @@ use crate::hex;
 
 /// Bundle magic.
 pub const MAGIC: &[u8; 9] = b"HATOSREL1";
-/// The only supported board.
+/// Default release board.
 pub const BOARD: &str = "rpi3b";
-/// The only supported disk layout.
+/// Default release disk layout.
 pub const LAYOUT: &str = "ab1";
+
+/// Board and layout must both match the local updater, not merely the signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    /// Pi 3 B with the MMC selector.
+    Pi,
+    /// Installed x86-64 EFI with two `NVMe` system partitions.
+    Nvme,
+}
+
+impl Platform {
+    const fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Pi => (BOARD, LAYOUT),
+            Self::Nvme => ("x86-64", "nvme-ab1"),
+        }
+    }
+}
 /// Largest accepted manifest.
 pub const MAX_MANIFEST: u32 = 64 * 1024;
 /// Largest data chunk in a sparse body.
@@ -46,9 +64,9 @@ fn default_encoding() -> String {
 /// Signed release metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
-    /// Target board (`rpi3b`).
+    /// Target board.
     pub board: String,
-    /// Target disk layout (`ab1`).
+    /// Target disk layout.
     pub layout: String,
     /// Human release version.
     pub version: String,
@@ -60,7 +78,7 @@ pub struct Manifest {
     pub slot_image_sha256: String,
     /// Smallest slot (bytes) the image may be written to.
     pub min_slot_size: u64,
-    /// Hex SHA-256 of `/boot/Image` inside the image.
+    /// Hex SHA-256 of the release kernel (shared EFI on x86-64).
     pub kernel_sha256: String,
     /// `raw` or `sparse1`.
     #[serde(default = "default_encoding")]
@@ -74,11 +92,12 @@ impl Manifest {
         hex::decode_array(&self.slot_image_sha256)
     }
 
-    fn validate(&self) -> Result<(), BundleError> {
-        if self.board != BOARD {
+    fn validate(&self, platform: Platform) -> Result<(), BundleError> {
+        let (board, layout) = platform.labels();
+        if self.board != board {
             return Err(BundleError::WrongBoard(self.board.clone()));
         }
-        if self.layout != LAYOUT {
+        if self.layout != layout {
             return Err(BundleError::WrongLayout(self.layout.clone()));
         }
         if self.encoding != "raw" && self.encoding != "sparse1" {
@@ -148,7 +167,19 @@ impl<R: Read> VerifiedBundle<R> {
     ///
     /// # Errors
     /// Any [`BundleError`] for the header.
-    pub fn open(mut reader: R, trusted: &VerifyingKey) -> Result<Self, BundleError> {
+    pub fn open(reader: R, trusted: &VerifyingKey) -> Result<Self, BundleError> {
+        Self::open_for(reader, trusted, Platform::Pi)
+    }
+
+    /// Verify a signed header for the specified machine.
+    ///
+    /// # Errors
+    /// Invalid signature, header, or target.
+    pub fn open_for(
+        mut reader: R,
+        trusted: &VerifyingKey,
+        platform: Platform,
+    ) -> Result<Self, BundleError> {
         let mut magic = [0_u8; 9];
         read_exact_bundle(&mut reader, &mut magic)?;
         if &magic != MAGIC {
@@ -169,7 +200,7 @@ impl<R: Read> VerifiedBundle<R> {
             .map_err(|_| BundleError::BadSignature)?;
         let manifest: Manifest = serde_json::from_slice(&bytes)
             .map_err(|e| BundleError::ManifestInvalid(e.to_string()))?;
-        manifest.validate()?;
+        manifest.validate(platform)?;
         Ok(Self {
             manifest,
             inner: reader,
@@ -328,7 +359,8 @@ pub fn stream_image<R: Read>(
     let mut buf = vec![0_u8; 64 * 1024];
     let mut offset = 0_u64;
     loop {
-        let n = image.read(&mut buf)?;
+        // Coalesce fragmented network reads into aligned writes to the slot.
+        let n = read_block(&mut image, &mut buf)?;
         if n == 0 {
             break;
         }
@@ -386,6 +418,20 @@ pub fn build_bundle<I: Read + Seek, W: Write>(
     params: &BuildParams,
     image: &mut I,
 ) -> io::Result<Manifest> {
+    build_bundle_for(out, key, params, image, Platform::Pi)
+}
+
+/// Build a signed release for a specific platform.
+///
+/// # Errors
+/// I/O failure or invalid release metadata.
+pub fn build_bundle_for<I: Read + Seek, W: Write>(
+    out: &mut W,
+    key: &SigningKey,
+    params: &BuildParams,
+    image: &mut I,
+    platform: Platform,
+) -> io::Result<Manifest> {
     let mut hasher = Sha256::new();
     let mut len = 0_u64;
     let mut buf = vec![0_u8; 64 * 1024];
@@ -398,9 +444,10 @@ pub fn build_bundle<I: Read + Seek, W: Write>(
         len += n as u64;
     }
     let digest: [u8; 32] = hasher.finalize().into();
+    let (board, layout) = platform.labels();
     let manifest = Manifest {
-        board: BOARD.to_owned(),
-        layout: LAYOUT.to_owned(),
+        board: board.to_owned(),
+        layout: layout.to_owned(),
         version: params.version.clone(),
         generation: params.generation,
         slot_image_len: len,
@@ -410,7 +457,7 @@ pub fn build_bundle<I: Read + Seek, W: Write>(
         encoding: if params.sparse { "sparse1" } else { "raw" }.to_owned(),
     };
     manifest
-        .validate()
+        .validate(platform)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let bytes = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
     out.write_all(MAGIC)?;

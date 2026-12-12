@@ -238,6 +238,10 @@ build-x86-installer:
 smoke-x86-installer:
     python3 scripts/smoke-x86-installer.py
 
+# Build an opt-in test installer; stage a broken and a working signed release over HTTP.
+smoke-x86-update:
+    python3 scripts/smoke-x86-installer.py --update
+
 # Launch the x86-64 Linux guest in a GTK window.
 [positional-arguments]
 run-x86-linux *args: build-x86-linux

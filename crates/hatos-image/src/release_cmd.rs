@@ -12,7 +12,7 @@ use std::{
 
 use hatos_release::{
     SigningKey,
-    bundle::{BuildParams, Manifest, build_bundle, parse_signing_key},
+    bundle::{BuildParams, Manifest, Platform, build_bundle_for, parse_signing_key},
     channel::Channel,
     hex,
     trust::{Policy, now_unix},
@@ -180,6 +180,11 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     let generation = number(&mut args, "--generation")?.unwrap_or(1);
     let min_slot_size = number(&mut args, "--min-slot-size")?;
     let raw = args.flag("--raw");
+    let platform = if args.flag("--x86-installed") {
+        Platform::Nvme
+    } else {
+        Platform::Pi
+    };
     args.finish()?;
     let params = BuildParams {
         version,
@@ -190,7 +195,7 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     };
     let signing = parse_signing_key(&fs::read_to_string(&key)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let manifest = write_release(&image, &dest, &signing, &params)?;
+    let manifest = write_release(&image, &dest, &signing, &params, platform)?;
     writeln!(
         out,
         "wrote {} (version {}, generation {}, {} image bytes, sha256 {})",
@@ -209,6 +214,7 @@ fn write_release(
     dest: &Path,
     key: &SigningKey,
     params: &BuildParams,
+    platform: Platform,
 ) -> io::Result<Manifest> {
     let mut partial = dest.as_os_str().to_owned();
     partial.push(".partial");
@@ -216,7 +222,8 @@ fn write_release(
     let result = (|| {
         let mut file = File::create(&partial)?;
         let mut writer = io::BufWriter::new(&mut file);
-        let manifest = build_bundle(&mut writer, key, params, &mut File::open(image)?)?;
+        let manifest =
+            build_bundle_for(&mut writer, key, params, &mut File::open(image)?, platform)?;
         writer.flush()?;
         drop(writer);
         file.sync_all()?;
@@ -339,6 +346,12 @@ mod tests {
         // --raw replaces the file with the larger, unencoded body.
         run(build_args(d, &["--raw"]), &mut Vec::new()).unwrap();
         assert!(fs::metadata(d.join("rel.hrel")).unwrap().len() > sparse_len);
+        let signed = || File::open(d.join("rel.hrel")).unwrap();
+        assert!(VerifiedBundle::open_for(signed(), &public, Platform::Nvme).is_err());
+        run(build_args(d, &["--x86-installed"]), &mut Vec::new()).unwrap();
+        assert!(VerifiedBundle::open(signed(), &public).is_err());
+        let native = VerifiedBundle::open_for(signed(), &public, Platform::Nvme).unwrap();
+        assert_eq!(native.manifest().layout, "nvme-ab1");
     }
 
     #[test]

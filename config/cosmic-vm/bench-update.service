@@ -1,0 +1,8 @@
+description = "Check the signed NVMe release on the private bench"
+requires = ["network.service"]
+after = ["network.service"]
+[service]
+exec = ["/bin/hatosctl", "update", "bench"]
+kind = "oneshot"
+timeout_start_ms = 2400000
+console = true

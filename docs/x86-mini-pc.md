@@ -284,16 +284,17 @@ on the first NVMe controller, namespace 1. Exactly one system partition
 must have GPT attribute 48 set (initially `hatos-system-a`). The kernel
 mounts it read-only at `/`, runs `/init` from it and mounts `hatos-data`
 at `/data`. `/home` and `/var` bind to directories on that volume. `/tmp`
-is volatile. The two slots start with the same files. Switching slots is
-not an update mechanism; signed updates and rollback are tracked in
-[#389](https://github.com/OpenHATOS/hatos/issues/389).
+is volatile. The two slots start with the same files. With [signed updates](#signed-nvme-updates)
+enabled the boot environment selects the slot instead of the GPT default.
 
 **Aptio boot order:** this firmware reapplies its fixed device priorities
 after power-off. Even though the installer read back HATOS first, the next
 boot put four PXE entries ahead of it. In **Boot > FIXED BOOT ORDER
 Priorities**, set **Boot Option #1** to `NVME:UEFI OS (512GB SSD)` and
-save with F4. Leave PXE available for recovery. The greeter alone cannot
-distinguish the installed system from the network image.
+save with F4. To boot the installer once without changing that default,
+press F7 during startup and select the Intel I225-V UEFI IPv4 PXE entry.
+The greeter alone cannot distinguish the installed system from the network
+image.
 
 Verified 2026-12-12 with the Alpine 3.24.4 COSMIC payload:
 
@@ -315,6 +316,72 @@ Verified 2026-12-12 with the Alpine 3.24.4 COSMIC payload:
   ([#424](https://github.com/OpenHATOS/hatos/issues/424)). The packaged
   `cat` aborted on a missing file ([#423](https://github.com/OpenHATOS/hatos/issues/423)).
   This run did not establish remote access: `sshd.service` exited with status 1.
+
+## Signed NVMe updates
+
+This is an opt-in system-root update, not an EFI update. Keep the EFI and
+root compatible. Use a private, isolated provisioning network: signatures
+protect authenticity, **not confidentiality**. The installer and root image
+contain machine-specific SSH material and the local account password hash.
+Do not publish either, the bundle or the signing key. Never put the key in
+the HTTP directory.
+
+With the same payload and prerequisites as the [live installer](#live-installer),
+`HATOS_COSMIC_ROOT="$payload" just smoke-x86-update` builds a disposable
+installer with an ephemeral key and loopback server. It exercises a signed
+slot without `/init`, reset to the old slot, a higher generation, confirmation
+and a second boot. Rebuild the installer for the physical machine. The VM's
+key and server disappear when the test exits.
+
+For an isolated bench, generate the key once and keep it offline between builds.
+Set `url` to a private HTTP URL with a numeric IPv4 address. Use the same public
+key and URL when rebuilding a compatible release. Provide the account password
+at the prompt. **Installing again erases the drive; staging a release does not.**
+
+```sh
+umask 077
+cargo run --release --locked -p hatos-image -- release keygen --out-dir build/nvme-keys
+HATOS_COSMIC_ROOT="$payload" HATOS_X86_UPDATE_URL="$url" \
+  HATOS_X86_UPDATE_PUB="$PWD/build/nvme-keys/update.pub" just build-x86-installer
+build/x86-linux/guest-target/release/hatos-image release build --x86-installed \
+  --kernel build/x86-cosmic/kernel-target/x86_64-unknown-uefi/release/hatos-kernel-x86.efi \
+  --root-image build/x86-installer/update.img --key build/nvme-keys/update.key \
+  --out build/x86-installer/release.hrel --version bench-1 --generation 1
+```
+
+Serve only `release.hrel` at the configured URL. After DHCP the installed
+`bench-update.service` runs `hatosctl update bench` once. Read the result with
+`/bin/busybox cat /run/hatos-update`. Wait for a verified generation and a
+pending trial before restarting. Save open files first. The service does not
+force a reboot. It checks the Ed25519 signature and `x86-64`/`nvme-ab1`
+manifest before writing. It writes the first block last, checks SHA-256 on
+the stream and again on disk, then arms one trial. Increase the generation
+for each new release, including after a failed trial. To check for a later
+release, replace the served bundle at the same URL and restart the confirmed
+system. The service does not poll. If an NVMe command loses its completion,
+the kernel stops using that controller until reset.
+
+GPT attribute 49 on `hatos-data` marks this layout. Two 16 KiB boot-state
+copies start at 128 KiB in the reserved first MiB. Before loading the trial,
+the EFI consumes the attempt, flushes the other copy and reads it back.
+The running root has no raw device node. During a trial the old root is
+write-protected too. Confirmation requires network readiness, the COSMIC
+home directory and a listening greeter compositor. If the machine hangs or
+fails before confirmation, reset it to return to the last confirmed slot.
+There is no x86 hardware watchdog. Without DHCP a trial stays unconfirmed.
+
+On 2026-12-12 the disposable QEMU run verified the first signed image,
+consumed the trial of B, and stopped because B had no `/init`. Resetting
+booted A. Generation 2 passed read-back, booted B and reached the greeter.
+A further boot reported `confirmed: b`, `generation: 2` and no pending trial.
+
+On the same day, the mini PC downloaded a 754,230,612-byte signed release
+over Ethernet while running A. COSMIC Terminal showed generation 389
+verified and B pending. After a power cycle, the kernel reported
+`trial consumed: b` and mounted `hatos-system-b` read-only. The updater
+confirmed B and exited with status 0. After login, Terminal reported
+`hatos.nvme-slot=b`, generation 389 and `last trial: ok:b`. A home file
+created on A still contained `before-update`. Only QEMU ran the failed trial.
 
 ## Limits and cautions
 
@@ -433,7 +500,9 @@ provides `igb` (82576), not an I225-V model. The first boot uses that
 device with the Intel advanced descriptor driver, the second uses modern
 VirtIO-net. The fixture reads the DHCP lease from `/proc/net/ip`, sends
 an ICMP echo to the QEMU gateway, queries an isolated DNS zone over UDP
-and downloads and checks 128 KiB over TCP. The DNS and HTTP services use
+and downloads and checks 128 KiB over TCP. It sets `TCP_NODELAY`, configures
+send and receive timeouts, and checks that a blocking read before the request
+expires with `EAGAIN`. The DNS and HTTP services use
 a temporary high port on host loopback. This does not test an upstream
 resolver, the public Internet or the mini PC's PHY.
 

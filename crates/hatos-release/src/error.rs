@@ -83,6 +83,8 @@ pub enum Error {
     Bundle(BundleError),
     /// The boot environment is unusable.
     Env(EnvError),
+    /// The signed release was already confirmed or attempted.
+    NotNewer,
     /// A state rule refused the operation.
     Refused(String),
 }
@@ -93,6 +95,7 @@ impl fmt::Display for Error {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Bundle(e) => e.fmt(f),
             Self::Env(e) => write!(f, "boot environment: {e}"),
+            Self::NotNewer => f.write_str("no newer release"),
             Self::Refused(why) => f.write_str(why),
         }
     }

@@ -11,7 +11,7 @@ publish = false
 [features]
 x86-uefi = ["smoltcp/socket-icmp"]
 x86-hardware = ["x86-uefi"]
-x86-installed = ["x86-hardware", "x86-cosmic-memory"]
+x86-installed = ["x86-hardware", "x86-cosmic-memory", "dep:hatos-boot"]
 x86-desktop-memory = ["x86-uefi"]
 x86-cosmic-memory = ["x86-desktop-memory"]
 
@@ -22,6 +22,7 @@ required-features = ["x86-uefi"]
 
 [dependencies]
 bitflags.workspace = true
+hatos-boot = { path = "../hatos-boot", optional = true }
 kernel-core = { path = "../kernel-core" }
 linked_list_allocator.workspace = true
 smoltcp.workspace = true

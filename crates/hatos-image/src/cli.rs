@@ -34,7 +34,7 @@ pub const USAGE: &str = "usage:
   hatos-image release trust-policy --key P --epoch N --expires-unix N (--release-key P|--revoke) --out P
   hatos-image release channel --bundle P --key P --out P --expires-unix N
   hatos-image release keygen [--out-dir DIR] [--name NAME]
-  hatos-image release build --root-image P --kernel P --key P --out P --version V [--generation N] [--min-slot-size BYTES] [--raw]
+  hatos-image release build --root-image P --kernel P --key P --out P --version V [--generation N] [--min-slot-size BYTES] [--raw] [--x86-installed]
   hatos-image lock --image P --hold-seconds N
   hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
 

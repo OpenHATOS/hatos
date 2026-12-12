@@ -1,5 +1,9 @@
 # Pi 3 B system updates
 
+For the installed x86-64 desktop, see [signed NVMe updates](x86-mini-pc.md#signed-nvme-updates).
+That platform uses the same signed bundle format and trial rules but a distinct
+board/layout, boot-state region and readiness check. Do not use a Pi bundle there.
+
 The default SD layout has one system root. The opt-in `ab1` layout adds
 a second system slot and uses the same shared data layout. Signed network
 staging and boot rollback are tracked in

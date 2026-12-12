@@ -2661,9 +2661,13 @@ fn poll_task(frame: &mut SyscallFrame, number: u64) -> Result<i64, i64> {
                 slot.write_unaligned(fd);
             }
         }
-        if let Some(result) =
-            readiness_wait(frame, i64::try_from(number).unwrap_or(7), duration, ready)?
-        {
+        if let Some(result) = readiness_wait(
+            frame,
+            i64::try_from(number).unwrap_or(7),
+            duration,
+            ready,
+            || 0,
+        )? {
             // A client that repeatedly polls with no timeout must let the
             // processes that can produce its events run.
             return Ok(if ready == 0 && duration == Some(0) {
@@ -2681,6 +2685,7 @@ fn readiness_wait(
     number: i64,
     duration: Option<i128>,
     ready: i64,
+    expired: impl FnOnce() -> i64,
 ) -> Result<Option<i64>, i64> {
     // SAFETY: Deadline and queue belong to the active syscall dispatcher.
     unsafe {
@@ -2697,7 +2702,7 @@ fn readiness_wait(
             let deadline = (*addr_of_mut!(WAIT_DEADLINE)).get_or_insert(now + duration);
             if now >= *deadline {
                 WAIT_DEADLINE = None;
-                return Ok(Some(0));
+                return Ok(Some(expired()));
             }
         }
         if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
@@ -2769,9 +2774,13 @@ fn epoll_wait_task(number: u64, frame: &mut SyscallFrame) -> Result<i64, i64> {
         // readiness check yields or completes, and is not retained across a switch.
         let output = unsafe { core::slice::from_raw_parts_mut(buffer, length) };
         let ready = super::fs::epoll_wait(fd, output);
-        if let Some(result) =
-            readiness_wait(frame, i64::try_from(number).unwrap_or(232), duration, ready)?
-        {
+        if let Some(result) = readiness_wait(
+            frame,
+            i64::try_from(number).unwrap_or(232),
+            duration,
+            ready,
+            || 0,
+        )? {
             return Ok(result);
         }
         core::hint::spin_loop();
@@ -3196,12 +3205,56 @@ impl InetOutput {
     }
 }
 
+fn inet_option([fd, level, option, address, length, _]: [u64; 6]) -> Result<i64, i64> {
+    match (level, option) {
+        (6, 1) => {
+            // IPPROTO_TCP, TCP_NODELAY
+            if length < 4 {
+                return Err(-errno::EINVAL);
+            }
+            let ptr = user_buffer(address, 4, false).ok_or(-errno::EFAULT)?;
+            // SAFETY: The option is a readable, possibly unaligned Linux int.
+            let enabled = unsafe { ptr.cast::<i32>().read_unaligned() } != 0;
+            super::fs::inet(fd, |s| s.set_nodelay(enabled))?;
+        }
+        (sock::SOL_SOCKET, sock::SO_RCVTIMEO | sock::SO_SNDTIMEO) => {
+            if length < 16 {
+                return Err(-errno::EINVAL);
+            }
+            let ptr = user_buffer(address, 16, false).ok_or(-errno::EFAULT)?;
+            // SAFETY: Checked the two native signed longs of an x86-64 timeval.
+            let [seconds, micros] = unsafe { ptr.cast::<[i64; 2]>().read_unaligned() };
+            if seconds < 0 || !(0..1_000_000).contains(&micros) {
+                return Err(-errno::EINVAL);
+            }
+            let nanos = (seconds as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(micros as u64 * 1000);
+            let timeout = (nanos != 0).then_some(nanos);
+            super::fs::inet(fd, |s| {
+                let socket = s.transport()?;
+                if option == sock::SO_RCVTIMEO {
+                    socket.rcv_timeout_ns = timeout;
+                } else {
+                    socket.snd_timeout_ns = timeout;
+                }
+                Ok(())
+            })?;
+        }
+        _ => return Err(-errno::ENOPROTOOPT),
+    }
+    Ok(0)
+}
+
 fn inet_call(number: u64, args: &[u64; 6], nonblocking: bool) -> Result<i64, i64> {
     use super::fs;
     let [fd, address, length, flags, peer, peer_len] = *args;
     match number {
+        0 => Ok(read_file(fd, address, length)),
         1 => Ok(write_file(fd, address, length)),
+        19 => readv(fd, address, length),
         20 => writev(fd, address, length),
+        54 => inet_option(*args),
         42 | 49 => {
             let ep = inet_address(address, length)?;
             fs::inet(fd, |s| {
@@ -3278,9 +3331,29 @@ fn inet_task(number: u64, frame: &mut SyscallFrame, nonblocking: bool) -> i64 {
     loop {
         let result = inet_call(number, &frame.args, nonblocking).unwrap_or_else(|error| error);
         if result != -errno::EAGAIN || nowait {
+            // SAFETY: Only this task uses its saved deadline during dispatch.
+            unsafe { WAIT_DEADLINE = None };
             return result;
         }
-        match readiness_wait(frame, number as i64, None, 0) {
+        let timeout = super::fs::inet(frame.args[0], |s| {
+            let socket = s.transport()?;
+            Ok(match number {
+                1 | 20 | 42 | 44 | 46 => socket.snd_timeout_ns,
+                0 | 19 | 43 | 45 | 47 | 288 => socket.rcv_timeout_ns,
+                _ => None,
+            })
+        })
+        .ok()
+        .flatten()
+        .map(i128::from);
+        let fd = frame.args[0];
+        match readiness_wait(frame, number as i64, timeout, 0, || {
+            if number == 42 {
+                super::fs::inet(fd, |s| s.connect_timeout()).unwrap_or_else(|error| error)
+            } else {
+                -errno::EAGAIN
+            }
+        }) {
             Ok(None) => core::hint::spin_loop(),
             Ok(Some(value)) => return value,
             Err(error) => return error,
@@ -4654,7 +4727,7 @@ fn notification_call(number: u64, args: [u64; 6]) -> Result<i64, i64> {
 
 fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
     let args = frame.args;
-    if matches!(number, 1 | 20 | 42..=47 | 49 | 51 | 52 | 288)
+    if matches!(number, 0 | 1 | 19 | 20 | 42..=47 | 49 | 51 | 52 | 54 | 288)
         && let Some(nonblocking) = super::fs::inet_nonblocking(args[0])
     {
         return inet_task(number, frame, nonblocking);

@@ -5,6 +5,8 @@
 //! for the readiness check and reboot.
 use crate::transport::Control;
 
+mod bench;
+use hatos_release::bundle::Platform;
 mod network;
 use hatos_release::VerifyingKey;
 use hatos_release::{
@@ -23,9 +25,10 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "usage: hatosctl update status | check | fetch | trust FILE | stage [FILE|-] | trial | confirm | rollback";
+const USAGE: &str = "usage: hatosctl update status | check | fetch | trust FILE | stage [FILE|-] | trial | confirm | rollback | bench";
 
 struct Live<'a> {
+    native: Option<Slot>,
     paths: &'a Paths,
     runtime: &'a Path,
     timeout: Duration,
@@ -46,8 +49,15 @@ impl Live<'_> {
 }
 
 impl Host for Live<'_> {
+    fn platform(&self) -> Platform {
+        if self.native.is_some() {
+            Platform::Nvme
+        } else {
+            Platform::Pi
+        }
+    }
     fn running_slot(&mut self) -> Result<Slot, Error> {
-        self.paths.running_slot()
+        self.native.map_or_else(|| self.paths.running_slot(), Ok)
     }
     fn open_slot(&mut self, slot: Slot, write: bool) -> io::Result<Box<dyn RawDevice>> {
         Paths::open_device(self.paths.slot(slot), write)
@@ -67,7 +77,12 @@ impl Host for Live<'_> {
         ))
     }
     fn recheck_staged_key(&mut self, expected: Option<&str>) -> Result<(), Error> {
-        if let Some(key) = self.paths.managed_key()?
+        let key = if self.native.is_some() {
+            Some(self.paths.trusted_key()?)
+        } else {
+            self.paths.managed_key()?
+        };
+        if let Some(key) = key
             && expected != Some(&hatos_release::hex::encode(&key.to_bytes()))
         {
             return Err(Error::Refused(
@@ -77,6 +92,9 @@ impl Host for Live<'_> {
         Ok(())
     }
     fn unready_units(&mut self) -> Result<Vec<String>, Error> {
+        if self.native.is_some() {
+            return bench::unready_units();
+        }
         let units = self.query("status")?.units;
         let required = ["network.service", "sshd.service", "storage.service"];
         let mut unready = Vec::new();
@@ -112,13 +130,25 @@ pub fn run_system(
     timeout: Duration,
     out: &mut impl Write,
 ) -> Result<(), Box<dyn StdError>> {
-    let paths = Paths::default();
+    let mut paths = Paths::default();
+    let native = if matches!(args, [verb] if verb == "bench") {
+        paths.trusted_key = "/etc/hatos/update/trusted.pub".into();
+        paths.slot_a = "/dev/hatos-system-a".into();
+        paths.slot_b = "/dev/hatos-system-b".into();
+        Some(bench::running(&std::fs::read_to_string(&paths.cmdline)?)?)
+    } else {
+        None
+    };
     let mut host = Live {
+        native,
         paths: &paths,
         runtime,
         timeout,
     };
     match args {
+        [verb] if verb == "bench" => {
+            return bench::run(&mut host, out, Path::new("/run/hatos-update")).map_err(Into::into);
+        }
         [verb, file] if verb == "trust" => {
             let mut document = Vec::new();
             File::open(file)?
@@ -291,6 +321,7 @@ mod tests {
         stdin: Option<&[u8]>,
     ) -> Result<String, Error> {
         let mut host = Live {
+            native: None,
             paths: &card.paths,
             runtime,
             timeout: Duration::from_secs(1),
@@ -331,6 +362,88 @@ mod tests {
     fn slot_bytes(card: &Card, slot: &Path) -> Vec<u8> {
         let _ = card;
         std::fs::read(slot).unwrap()
+    }
+
+    #[test]
+    fn installed_service_rejects_tampering_and_arms_only_a_verified_download() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let card = card("a", "a");
+        let report = card.dir.path().join("report");
+        let mut host = Live {
+            native: Some(Slot::A),
+            paths: &card.paths,
+            runtime: card.dir.path(),
+            timeout: Duration::from_secs(1),
+        };
+        let before = std::fs::read(&card.paths.slot_a).unwrap();
+        let mut image = vec![0xa5; SLOT_LEN];
+        image[1080..1082].copy_from_slice(&[0x53, 0xef]);
+        let mut signed = Vec::new();
+        hatos_release::bundle::build_bundle_for(
+            &mut signed,
+            &card.key,
+            &BuildParams {
+                version: "native".into(),
+                generation: 7,
+                min_slot_size: None,
+                kernel_sha256: [1; 32],
+                sparse: true,
+            },
+            &mut Cursor::new(&image),
+            Platform::Nvme,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(
+            card.dir.path().join("bench-url"),
+            format!("http://{}/release", listener.local_addr().unwrap()),
+        )
+        .unwrap();
+        let serving = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                *signed.last_mut().unwrap() ^= 1;
+                write!(
+                    socket,
+                    "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    signed.len()
+                )
+                .unwrap();
+                socket.write_all(&signed).unwrap();
+            }
+        });
+        let mut log = Vec::new();
+        let error = bench::run(&mut host, &mut log, &report).unwrap_err();
+        assert!(error.to_string().contains("SHA-256"));
+        assert!(
+            update::status(&mut host)
+                .unwrap()
+                .contains("trial:      none")
+        );
+        bench::run(&mut host, &mut log, &report).unwrap();
+        serving.join().unwrap();
+        assert_eq!(std::fs::read(&card.paths.slot_a).unwrap(), before);
+        assert_eq!(std::fs::read(&card.paths.slot_b).unwrap(), image);
+        assert!(
+            std::fs::read_to_string(&report)
+                .unwrap()
+                .contains("verified generation 7")
+        );
+        bench::run(&mut host, &mut log, &report).unwrap();
+        assert!(
+            std::fs::read_to_string(&report)
+                .unwrap()
+                .contains("already armed")
+        );
     }
 
     #[test]

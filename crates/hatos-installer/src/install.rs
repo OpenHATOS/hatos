@@ -13,7 +13,10 @@ use std::{
     path::Path,
 };
 
-pub struct Images([File; 4]);
+pub struct Images {
+    partitions: [File; 4],
+    updates: bool,
+}
 
 fn image(dir: &Path, name: &str) -> Result<File> {
     let mut file = File::open(dir.join(format!("{name}.gz")))?;
@@ -37,12 +40,15 @@ fn image(dir: &Path, name: &str) -> Result<File> {
 
 impl Images {
     pub fn open(dir: &Path) -> Result<Self> {
-        Ok(Self([
-            image(dir, "esp")?,
-            image(dir, "system-a")?,
-            image(dir, "system-b")?,
-            image(dir, "data")?,
-        ]))
+        Ok(Self {
+            partitions: [
+                image(dir, "esp")?,
+                image(dir, "system-a")?,
+                image(dir, "system-b")?,
+                image(dir, "data")?,
+            ],
+            updates: dir.join("updates").try_exists()?,
+        })
     }
     pub fn write(
         self,
@@ -57,21 +63,30 @@ impl Images {
             id[8] = id[8] & 63 | 0x80;
         }
         let [id, esp, a, b, data] = ids;
-        let table = gpt::build(layout, &id, &[esp, a, b, data]);
+        let table = gpt::build(layout, &id, &[esp, a, b, data], self.updates);
         let mut buf = vec![0; 1024 * 1024];
-        for (part, source) in layout.partitions.into_iter().zip(self.0) {
+        for (part, source) in layout.partitions.into_iter().zip(self.partitions) {
             progress(part.name);
             copy_partition(disk, part, GzDecoder::new(source), &mut buf)
                 .with_context(|| format!("writing {}", part.name))?;
         }
         progress("partition table");
-        write_table(disk, layout, &table)?;
+        write_table(disk, layout, &table, self.updates)?;
         Ok(esp)
     }
 }
 
-fn write_table(disk: &File, layout: &Layout, table: &gpt::GptImage) -> Result<()> {
-    let pieces: [(u64, &[u8]); 5] = [
+fn write_table(disk: &File, layout: &Layout, table: &gpt::GptImage, updates: bool) -> Result<()> {
+    // Never carry a previous installation's pending trial into the new one.
+    let mut env = hatos_release::env::EnvStore::new();
+    let state = if updates {
+        env.set(hatos_release::state::KEY_CONFIRMED, "a")?;
+        hatos_release::bootenv::initial_image(&env)?
+    } else {
+        Vec::new()
+    };
+    let pieces: [(u64, &[u8]); 6] = [
+        (256, &state),
         (layout.backup_entries_lba(), &table.entries),
         (layout.last_lba(), &table.backup_header),
         (2, &table.entries),
@@ -82,7 +97,7 @@ fn write_table(disk: &File, layout: &Layout, table: &gpt::GptImage) -> Result<()
         disk.write_all_at(data, sector * SECTOR_SIZE)?;
     }
     disk.sync_all()?;
-    let mut check = vec![0; table.entries.len()];
+    let mut check = vec![0; state.len().max(table.entries.len())];
     for (sector, data) in pieces {
         disk.read_exact_at(&mut check[..data.len()], sector * SECTOR_SIZE)?;
         ensure!(
@@ -150,10 +165,21 @@ mod tests {
                 hex::encode(Sha256::digest(&data)),
             )?;
         }
+        let mut env = vec![0x55; 32 * 1024];
+        disk.write_all_at(&env, 128 * 1024)?;
+        fs::write(dir.path().join("updates"), b"")?;
         let esp = Images::open(dir.path())
             .unwrap()
             .write(&disk, &layout, |_| {})
             .unwrap();
+        disk.read_exact_at(&mut env, 128 * 1024)?;
+        for copy in env.as_chunks::<{ hatos_release::bootenv::ENV_SIZE }>().0 {
+            let state = hatos_release::env::EnvStore::decode(copy, true).unwrap();
+            assert_eq!(state.get(hatos_release::state::KEY_CONFIRMED), Some("a"));
+        }
+        let mut flags = [0; 8];
+        disk.read_exact_at(&mut flags, 1024 + 3 * 128 + 48)?;
+        assert_eq!(u64::from_le_bytes(flags), 1 << 49);
         let mut read = [0; 512];
         disk.read_exact_at(&mut read, 1024)?;
         assert_eq!(&read[16..32], &esp);

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Boot the Linux live installer in OVMF, then boot the installed Rust EFI."""
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 import os
 import re
 from pathlib import Path
@@ -24,7 +27,8 @@ def wait_for(vm, log, marker, seconds=120):
             if marker in text:
                 return text
             if any(s in text for s in ('HATOS installer: ERROR:', 'HATOS x86 probe failed:',
-                                      'Kernel panic', '/init exit=')):
+                                      'Kernel panic', '/init exit=', 'hatosctl:',
+                                      'HATOS update: I/O error:', 'HATOS update: release is truncated')):
                 break
         if vm.poll() is not None:
             break
@@ -75,7 +79,10 @@ def boot(run, scratch, case, code, variables, disks):
                      '-device', f'nvme,id=ctrl{i},serial=HATOS-TEST-{i}',
                      '-device', f'nvme-ns,bus=ctrl{i},drive=n{i},nsid=1,'
                                 f'logical_block_size={sector},physical_block_size={sector}'))
-    slot = {'installed': 'a', 'alternate': 'b'}.get(case)
+    updates = {'stage': 'a', 'broken': 'b', 'rollback': 'a', 'trial': 'b', 'confirmed': 'b'}
+    slot = {'installed': 'a', 'alternate': 'b', **updates}.get(case)
+    if case in updates:
+        args.extend(('-netdev', 'user,id=net0', '-device', 'virtio-net-pci,disable-legacy=on,netdev=net0'))
     if not slot:
         target = 'nvme9n1' if case == 'wrong' else 'nvme0n1'
         args.extend(('-kernel', OUT / 'installer.efi', '-initrd', OUT / 'installer.cpio',
@@ -87,6 +94,11 @@ def boot(run, scratch, case, code, variables, disks):
                 marker = 'HATOS system manager PID 1 target=cosmic-probe.target'
             elif case == 'wrong':
                 marker = 'selected NVMe disk /dev/nvme9n1 not found'
+            if case == 'broken':
+                text = wait_for(vm, log, 'HATOS x86 probe failed: boot volume has no /init')
+                if 'HATOS x86 trial consumed: b' not in text or 'mounted read-only: hatos-system-b' not in text:
+                    raise RuntimeError(f'Did not consume the failing trial: {log}')
+                return
             text = wait_for(vm, log, marker)
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.settimeout(25)
@@ -102,6 +114,18 @@ def boot(run, scratch, case, code, variables, disks):
                             raise RuntimeError(f'Missing {expected}: see {log}')
                     wait_for(vm, log, 'cosmic_greeter::greeter', 180)
                     wait_for_greeter(stream, run / f'{case}.ppm')
+                    if case in updates:
+                        goal = {'stage': 'verified generation 1; trial slot b on next boot',
+                                'rollback': 'verified generation 2; trial slot b on next boot',
+                                'trial': 'confirmed slot b', 'confirmed': 'no newer NVMe release'}[case]
+                        text = wait_for(vm, log, 'HATOS update: ' + goal, 1800)
+                        if case == 'rollback' and 'HATOS update: rolled back from b to a' not in text:
+                            raise RuntimeError(f'No failed trial reported: {log}')
+                        text = wait_for(vm, log, 'UNIT EXIT bench-update.service', 30)
+                        if not re.search(r'UNIT EXIT bench-update.service pid=\d+: exit status: 0', text):
+                            raise RuntimeError(f'Update service did not succeed: {log}')
+                        if case == 'confirmed' and ('HATOS x86 trial consumed:' in text or 'generation: 2' not in text):
+                            raise RuntimeError(f'Confirmation was not durable: {log}')
                 elif case == 'cancel':
                     send(stream, ['esc'])
                     wait_for(vm, log, 'HATOS installer: CANCELLED', 20)
@@ -138,6 +162,59 @@ def check_home(disk, scratch):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--update', action='store_true')
+    args = parser.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='sign.', dir=OUT) as private:
+        if not args.update:
+            exercise(None)
+            return
+        release = Path(private) / 'release.hrel'
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != '/release.hrel':
+                    self.send_error(404)
+                    return
+                with release.open('rb') as bundle:
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(os.fstat(bundle.fileno()).st_size))
+                    self.end_headers()
+                    try:
+                        shutil.copyfileobj(bundle, self.wfile)
+                    except (BrokenPipeError, ConnectionResetError):
+                        # The confirmed guest rejects a replay at the signed header.
+                        return
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            subprocess.run(['cargo', 'run', '--locked', '--release', '-p', 'hatos-image', '--',
+                            'release', 'keygen', '--out-dir', private], check=True)
+            env = dict(os.environ, HATOS_X86_UPDATE_PUB=str(release.with_name('update.pub')),
+                       HATOS_X86_UPDATE_URL=f'http://10.0.2.2:{server.server_port}/release.hrel')
+            subprocess.run(['just', 'build-x86-installer'], check=True, env=env)
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                exercise(release)
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+def publish(release, generation):
+    image = OUT / 'update.img'
+    if generation == 1:
+        image = release.with_name('broken.img')
+        subprocess.run(['cp', '--sparse=always', OUT / 'update.img', image], check=True)
+        subprocess.run(['debugfs', '-w', '-R', 'unlink /init', image], check=True)
+    efi = ROOT / 'build/x86-cosmic/kernel-target/x86_64-unknown-uefi/release/hatos-kernel-x86.efi'
+    subprocess.run([ROOT / 'build/x86-linux/guest-target/release/hatos-image', 'release', 'build',
+                    '--x86-installed', '--kernel', efi, '--root-image', image, '--key', release.with_name('update.key'),
+                    '--version', f'vm-{generation}', '--generation', str(generation), '--out', release], check=True)
+
+
+def exercise(release):
     run = Path(tempfile.mkdtemp(prefix='proof.', dir=OUT))
     print(f'Installer evidence: {run}', flush=True)
     code = OVMF / 'OVMF_CODE.fd'
@@ -152,7 +229,11 @@ def main():
             with disk.open('xb') as f:
                 f.truncate(12 << 30)
         try:
-            for case in ('wrong', 'cancel', 'install', 'installed', 'alternate'):
+            cases = ('wrong', 'cancel', 'install', 'installed', 'alternate') if release is None else (
+                'install', 'stage', 'broken', 'rollback', 'trial', 'confirmed')
+            for case in cases:
+                if case in ('stage', 'rollback'):
+                    publish(release, 1 if case == 'stage' else 2)
                 if case == 'alternate':
                     subprocess.run(['sgdisk', '-A', '2:clear:48', '-A', '3:set:48', disks[0]], check=True)
                 boot(run, scratch, case, code, variables, disks)
@@ -167,7 +248,7 @@ def main():
                         found = subprocess.check_output(['blkid', '-p', '-O', str(start << 20), '-s', 'LABEL', '-o', 'value', disks[0]], text=True)
                         if found.strip() != label:
                             raise RuntimeError(f'Invalid {label} filesystem')
-                if case in ('installed', 'alternate'):
+                if case in ('installed', 'alternate', 'confirmed'):
                     check_home(disks[0], scratch)
                 print(f'PASS: {case}', flush=True)
         finally:

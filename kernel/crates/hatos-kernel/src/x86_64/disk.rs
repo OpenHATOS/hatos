@@ -18,7 +18,7 @@ struct Partition {
     first: u64,
     sectors: u64,
     #[cfg(feature = "x86-installed")]
-    active: bool,
+    flags: u64,
 }
 
 struct Table {
@@ -43,7 +43,7 @@ impl Table {
             first,
             sectors: last - first + 1,
             #[cfg(feature = "x86-installed")]
-            active: le64(entry, 48)? & (1 << 48) != 0,
+            flags: le64(entry, 48)?,
         })
     }
 }
@@ -109,31 +109,62 @@ impl Device {
         }
     }
 
-    /// Share a single `NVMe` queue between a read-only root and writable data.
+    /// The installed EFI shares one queue with the bounded updater devices.
     #[cfg(feature = "x86-installed")]
-    pub(super) fn installed(mut self) -> Option<(Self, Self, &'static str)> {
+    pub(super) fn installed(mut self) -> Option<Installed> {
         let table = self.table()?;
         let a = table.partition(b"h\0a\0t\0o\0s\0-\0s\0y\0s\0t\0e\0m\0-\0a\0\0\0")?;
         let b = table.partition(b"h\0a\0t\0o\0s\0-\0s\0y\0s\0t\0e\0m\0-\0b\0\0\0")?;
         let data = table.partition(DATA_NAME)?;
         if self.read_only()
-            || a.active == b.active
+            || (a.flags ^ b.flags) & (1 << 48) == 0
             || a.first + a.sectors > b.first
             || b.first + b.sectors > data.first
         {
             return None;
         }
-        let (slot, label) = if a.active {
-            (a, "hatos-system-a")
-        } else {
-            (b, "hatos-system-b")
-        };
         let disk = Rc::new(RefCell::new(self));
-        Some((
-            Self::partition(Rc::clone(&disk), slot, true),
-            Self::partition(disk, data, false),
-            label,
-        ))
+        let initial = if a.flags & (1 << 48) != 0 {
+            BootSlot::A
+        } else {
+            BootSlot::B
+        };
+        let (slot, trial, updates) = if data.flags & (1 << 49) != 0 {
+            if table.first != 2048 {
+                return None;
+            }
+            let region = Partition {
+                first: 256,
+                sectors: 64,
+                flags: 0,
+            };
+            let mut env = Self::partition(Rc::clone(&disk), region, false);
+            let decision = select(&mut env)?;
+            let selected = decision.target;
+            // A trial must not overwrite the last confirmed root.
+            let other = if selected == BootSlot::A { b } else { a };
+            let inactive = Self::partition(Rc::clone(&disk), other, decision.is_trial);
+            let updates = Updates {
+                inactive: Rc::new(RefCell::new(inactive)),
+                environment: Rc::new(RefCell::new(env)),
+                running: selected,
+            };
+            (selected, decision.is_trial, Some(updates))
+        } else {
+            // Older installations do not reserve the boot-state area.
+            (initial, false, None)
+        };
+        Some(Installed {
+            root: Self::partition(
+                Rc::clone(&disk),
+                if slot == BootSlot::A { a } else { b },
+                true,
+            ),
+            data: Self::partition(disk, data, false),
+            slot,
+            trial,
+            updates,
+        })
     }
 
     fn table(&mut self) -> Option<Table> {
@@ -168,7 +199,7 @@ impl Device {
         let first = le64(&header, 40)?;
         let last = le64(&header, 48)?;
         if entries_lba < 2
-            || entries_lba.checked_add(sectors as u64)? > first
+            || entries_lba.checked_add(sectors as u64)? > first.min(256)
             || first > last
             || last >= self.sector_count()
         {
@@ -196,6 +227,33 @@ impl Device {
         })
     }
 
+    /// Batch aligned updater writes in the controller's single DMA page.
+    #[cfg(feature = "x86-installed")]
+    pub(super) fn write_update(&mut self, offset: u64, input: &[u8]) -> Result<(), i64> {
+        use kernel_core::abi::errno;
+        if !offset.is_multiple_of(SECTOR_SIZE as u64) || !input.len().is_multiple_of(SECTOR_SIZE) {
+            return kernel_core::block::write_bytes(self, offset, input);
+        }
+        let Self::Partition {
+            inner,
+            first,
+            sectors,
+            read_only: false,
+        } = self
+        else {
+            return Err(-errno::EROFS);
+        };
+        let start = offset / SECTOR_SIZE as u64;
+        if start + (input.len() / SECTOR_SIZE) as u64 > *sectors {
+            return Err(-errno::EIO);
+        }
+        let mut disk = inner.borrow_mut();
+        let Self::Nvme(nvme) = &mut *disk else {
+            return Err(-errno::ENODEV);
+        };
+        nvme.write_sectors(*first + start, input)
+    }
+
     /// The device's read-only flag, as its mount options see it.
     pub(super) fn read_only(&self) -> bool {
         match self {
@@ -215,6 +273,58 @@ impl Device {
             Self::Partition { inner, .. } => inner.borrow().source(),
         }
     }
+}
+
+#[cfg(feature = "x86-installed")]
+use hatos_boot::{
+    boot::{BootDecision, BootSlot, ENV_CONFIRMED_SLOT, select_boot_slot},
+    env::{ActiveCopy, EnvStore},
+    mmc_env::ENV_SIZE,
+};
+
+#[cfg(feature = "x86-installed")]
+pub(super) struct Installed {
+    pub root: Device,
+    pub data: Device,
+    pub slot: BootSlot,
+    pub trial: bool,
+    pub updates: Option<Updates>,
+}
+
+#[cfg(feature = "x86-installed")]
+pub(super) struct Updates {
+    pub inactive: Rc<RefCell<Device>>,
+    pub environment: Rc<RefCell<Device>>,
+    pub running: BootSlot,
+}
+
+/// Consume a trial before any access to its root. Never invent a confirmed slot.
+#[cfg(feature = "x86-installed")]
+fn select(device: &mut Device) -> Option<BootDecision> {
+    use kernel_core::block::{read_bytes, write_bytes};
+    let mut copies = vec![0; 2 * ENV_SIZE];
+    if read_bytes(device, 0, &mut copies).ok()? != copies.len() {
+        return None;
+    }
+    let (mut env, active) =
+        EnvStore::load_redundant(&copies[..ENV_SIZE], &copies[ENV_SIZE..]).ok()?;
+    BootSlot::parse(env.get(ENV_CONFIRMED_SLOT)?)?;
+    let decision = select_boot_slot(&mut env).ok()?;
+    if decision.is_trial {
+        let offset = if active == ActiveCopy::Primary {
+            ENV_SIZE as u64
+        } else {
+            0
+        };
+        let (next, back) = copies.split_at_mut(ENV_SIZE);
+        env.encode(next, true).ok()?;
+        write_bytes(device, offset, next).ok()?;
+        device.flush().ok()?;
+        if read_bytes(device, offset, back).ok()? != ENV_SIZE || next != back {
+            return None;
+        }
+    }
+    Some(decision)
 }
 
 fn translate(first: u64, sectors: u64, lba: u32) -> Result<u32, i64> {

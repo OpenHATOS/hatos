@@ -2868,6 +2868,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "hatos-compositor",
+ "hatos-release",
  "hatos-ui",
  "hex",
  "iced_core",

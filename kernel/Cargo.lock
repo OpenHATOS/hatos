@@ -92,6 +92,7 @@ name = "hatos-kernel"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "hatos-boot",
  "kernel-core",
  "linked_list_allocator",
  "smoltcp",

@@ -19,6 +19,7 @@ bytemuck = "1"
 crc32fast = "1"
 flate2 = "1"
 hatos-compositor = { path = "../hatos-compositor" }
+hatos-release = { path = "../hatos-release" }
 hatos-ui = { path = "../hatos-ui" }
 hex = "0.4"
 iced_core = { version = "=0.14.0", default-features = false }

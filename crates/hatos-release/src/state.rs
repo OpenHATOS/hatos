@@ -194,7 +194,7 @@ pub fn begin_stage(env: &mut EnvStore, running: Slot) -> Result<Slot, Error> {
 }
 
 /// Environment key holding the release generation installed in `slot`.
-const fn generation_key(slot: Slot) -> &'static str {
+pub(crate) const fn generation_key(slot: Slot) -> &'static str {
     match slot {
         Slot::A => "hatos_release_gen_a",
         Slot::B => "hatos_release_gen_b",
@@ -221,6 +221,33 @@ pub fn generation_floor(env: &EnvStore) -> u64 {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     highest.max(confirmed_generation(env))
+}
+
+/// An interrupted download may be retried, but a failed trial must not be
+/// rearmed automatically on every boot.
+pub(crate) fn check_nvme_stage(env: &mut EnvStore, running: Slot, next: u64) -> Result<(), Error> {
+    const FAILED: &str = "hatos_nvme_failed_generation";
+    let attempted = match View::read(env, running).trial_state() {
+        Trial::Failed(slot) => {
+            let generation = env
+                .get(generation_key(slot))
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| Error::Refused("missing failed generation".into()))?;
+            // begin_stage clears the trial before the first slot write.
+            env.set(FAILED, &generation.to_string())?;
+            generation
+        }
+        Trial::Pending(_) => return Err(Error::Refused("trial already pending".into())),
+        _ => env
+            .get(FAILED)
+            .unwrap_or("0")
+            .parse()
+            .map_err(|_| Error::Refused("invalid failed generation".into()))?,
+    };
+    if next <= generation_floor(env).max(attempted) {
+        return Err(Error::NotNewer);
+    }
+    Ok(())
 }
 
 /// Refuse a release below the highest previously confirmed generation.

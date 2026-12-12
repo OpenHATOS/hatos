@@ -437,19 +437,24 @@ fn nvme_data_selected() -> bool {
 }
 
 #[cfg(feature = "x86-installed")]
-fn boot_volume() -> (volume::Volume, Option<disk::Device>) {
+fn boot_volume() -> (volume::Volume, Option<disk::Device>, Option<disk::Updates>) {
     let device = nvme::Device::open().unwrap_or_else(|| fail("missing installed NVMe disk"));
-    let (slot, data, label) = disk::Device::Nvme(device)
+    let installed = disk::Device::Nvme(device)
         .installed()
         .unwrap_or_else(|| fail("expected two system slots, one active, and a data partition"));
-    let root = volume::Volume::ext4(slot).unwrap_or_else(|error| {
+    if installed.trial {
+        serial("HATOS x86 trial consumed: ");
+        serial(installed.slot.as_str());
+        serial("\r\n");
+    }
+    let root = volume::Volume::ext4(installed.root).unwrap_or_else(|error| {
         serial(&alloc::format!("ext4 root: {error}\r\n"));
         fail("cannot mount active NVMe slot")
     });
-    serial("HATOS x86 ext4 root mounted read-only: ");
-    serial(label);
+    serial("HATOS x86 ext4 root mounted read-only: hatos-system-");
+    serial(installed.slot.as_str());
     serial("\r\n");
-    (root, Some(data))
+    (root, Some(installed.data), installed.updates)
 }
 
 #[cfg(not(feature = "x86-installed"))]
@@ -463,6 +468,9 @@ fn boot_volume() -> (volume::Volume, Option<disk::Device>) {
 }
 
 fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool, bool, bool) {
+    #[cfg(feature = "x86-installed")]
+    let (root, data, updates) = boot_volume();
+    #[cfg(not(feature = "x86-installed"))]
     let (root, data) = boot_volume();
     let init = root
         .lookup_nofollow("/init")
@@ -479,6 +487,17 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool,
     let program = user::load(&elf);
     let command =
         fs::boot_cmdline(&root).unwrap_or_else(|_| fail("invalid /etc/hatos/x86-cmdline"));
+    #[cfg(feature = "x86-installed")]
+    let command = if let Some(state) = &updates {
+        let mut line = command;
+        line.pop();
+        line.extend_from_slice(b" hatos.nvme-slot=");
+        line.extend_from_slice(state.running.as_str().as_bytes());
+        line.push(b'\n');
+        line
+    } else {
+        command
+    };
     let probe = |flag: &[u8]| {
         command
             .split(u8::is_ascii_whitespace)
@@ -498,7 +517,13 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool,
         fail("select the VirtIO probe or the persistent data mount");
     }
     let sound = probe(b"hatos.virtio-sound-probe=1");
-    fs::init(root, command, framebuffer);
+    fs::init(
+        root,
+        command,
+        framebuffer,
+        #[cfg(feature = "x86-installed")]
+        updates,
+    );
     if let Some(data) = data {
         if persistent || block {
             fail("installed root already selects its data device");
