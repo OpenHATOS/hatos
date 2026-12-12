@@ -322,6 +322,9 @@ through BAR0. It resets the controller, creates the admin queue and one I/O
 queue pair, identifies the controller and namespace, and implements 512-byte
 sector reads, writes and flushes as a `kernel_core::block::BlockDevice`.
 Bring-up identifies the controller and namespace without touching the media.
+On the mini PC the boot log prints `nvme 0000000000000100
+sectors=000000003a91b2b0` (verified on the Flint capture): the controller at
+01:00.0 and its 512-byte namespace were read, and no write was issued.
 
 `hatos.nvme-data=1` in `/etc/hatos/x86-cmdline` selects the NVMe disk as the
 persistent `/data` volume. The kernel verifies the GPT header and entry-array
@@ -368,7 +371,7 @@ access; the upstream `pci.rs` is VirtIO-only), `xhci.rs`, `igc.rs` and
 | Requirement | State on the mini PC |
 | --- | --- |
 | HID reports | Verified: the xHCI driver enumerates the injector, including after an injector reset, and its keyboard and mouse reports drive the COSMIC session. |
-| Storage | The NVMe driver identifies the controller and namespace; with `hatos.nvme-data=1` it mounts the `hatos-data` GPT partition read/write and flushes journal commits. Verified in QEMU (`just smoke-x86-rust-nvme`); the mini PC check is read-only identification until the installer creates the partition. |
+| Storage | The NVMe driver identifies the controller and namespace on the mini PC (`nvme 0100 sectors=0x3a91b2b0`, read-only) and, with `hatos.nvme-data=1`, mounts the `hatos-data` GPT partition read/write and flushes journal commits (verified in QEMU with `just smoke-x86-rust-nvme`). |
 | Network stack | The igc driver sends a DHCPDISCOVER and receives the offer (verified). No request/ACK, ARP, UDP or TCP. `smoltcp` is already a kernel dependency and is the planned stack. |
 | Display path | Verified: text console and DRM scanout on the GOP framebuffer at 800x600. No mode setting and no GPU driver. |
 | Multi-process ABI | Verified by the COSMIC session above. |
