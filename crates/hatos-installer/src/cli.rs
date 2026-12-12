@@ -1,8 +1,7 @@
 //! A boot argument may restrict the target but can never authorize a write.
-use crate::device::Disk;
 use anyhow::{Result, bail, ensure};
 
-pub fn select(mut disks: Vec<Disk>, cmdline: &str) -> Result<Disk> {
+pub fn target(cmdline: &str) -> Result<Option<&str>> {
     let mut requested = None;
     for arg in cmdline
         .split_ascii_whitespace()
@@ -16,15 +15,7 @@ pub fn select(mut disks: Vec<Disk>, cmdline: &str) -> Result<Disk> {
             "missing or ambiguous installation target"
         );
     }
-    if let Some(path) = requested {
-        disks.retain(|d| d.path() == std::path::Path::new(path));
-        ensure!(!disks.is_empty(), "selected NVMe disk {path} not found");
-    }
-    ensure!(
-        disks.len() == 1,
-        "select exactly one NVMe disk with hatos.installer.target=/dev/nvme0n1"
-    );
-    Ok(disks.remove(0))
+    Ok(requested)
 }
 
 pub enum Action {
@@ -55,21 +46,17 @@ pub fn input(answer: &mut String, key: u8, challenge: &str) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::tests::disk;
     #[test]
     fn boot_options_never_authorize_or_redirect_writes() {
         let arg = "hatos.installer.target=/dev/nvme0n1";
-        let mut other = disk();
-        other.name = "nvme1n1".into();
-        assert!(select(vec![other.clone()], arg).is_err());
-        assert!(select(vec![other.clone(), disk()], "quiet").is_err());
-        assert_eq!(select(vec![other, disk()], arg).unwrap(), disk());
+        assert_eq!(target("quiet").unwrap(), None);
+        assert_eq!(target(arg).unwrap(), Some("/dev/nvme0n1"));
         for args in [
             format!("{arg} {arg}"),
             format!("{arg} hatos.installer.confirm=yes"),
             "hatos.installer.target=".into(),
         ] {
-            assert!(select(vec![disk()], &args).is_err());
+            assert!(target(&args).is_err());
         }
     }
     #[test]

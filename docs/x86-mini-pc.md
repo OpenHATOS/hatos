@@ -235,6 +235,11 @@ timing were visible before the unrelated PS/2 test exited with code 36
 
 ## Live installer
 
+With `hatos.installer.target=/dev/nvme0n1`, discovery waits up to five
+seconds for that drive. Only the selected disk must be writable and use
+512-byte logical sectors. Without a target, multiple candidate disks stop
+installation, even if only one of them is compatible.
+
 **Installation erases the selected NVMe disk, including any existing OS
 and personal files.** Back it up first. This is a whole-disk installer,
 not a dual-boot setup or a secure erase. Never run `/init` on the host.

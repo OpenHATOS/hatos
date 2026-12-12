@@ -79,15 +79,24 @@ impl Disk {
     }
 }
 
-pub fn scan(root: &Path) -> Result<Vec<Disk>> {
-    let mut disks = vec![];
+/// A missing target can still be enumerating. Never substitute another drive.
+pub fn scan(root: &Path, target: Option<&str>) -> Result<Option<Disk>> {
+    let mut selected = None;
     for entry in fs::read_dir(root)? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if namespace(&name) {
-            disks.push(Disk::read(root, name)?);
+        let name = entry?.file_name();
+        let Some(name) = name.to_str().filter(|name| namespace(name)) else {
+            continue;
+        };
+        if target.is_some_and(|path| path.strip_prefix("/dev/") != Some(name)) {
+            continue;
         }
+        ensure!(
+            selected.is_none(),
+            "select exactly one NVMe disk with hatos.installer.target=/dev/nvme0n1"
+        );
+        selected = Some(name.to_owned());
     }
-    Ok(disks)
+    selected.map(|name| Disk::read(root, name)).transpose()
 }
 
 #[cfg(test)]
@@ -110,7 +119,12 @@ pub mod tests {
         for name in ["nvme0n1p1", "nvme1n2", "sda", "nvmen1", "nvmeXn1"] {
             fs::create_dir(root.join(name)).unwrap();
         }
-        assert_eq!(scan(root).unwrap(), Vec::<Disk>::new());
+        assert_eq!(scan(root, None).unwrap(), None);
+        let target = Some("/dev/nvme0n1");
+        let other = root.join("nvme1n1");
+        fs::create_dir_all(other.join("queue")).unwrap();
+        fs::write(other.join("queue/logical_block_size"), "4096").unwrap();
+        assert_eq!(scan(root, target).unwrap(), None);
         let base = root.join("nvme0n1");
         fs::create_dir_all(base.join("device")).unwrap();
         fs::create_dir_all(base.join("queue")).unwrap();
@@ -125,14 +139,18 @@ pub mod tests {
         ] {
             fs::write(base.join(k), v).unwrap();
         }
-        assert_eq!(scan(root).unwrap(), [disk()]);
+        assert!(scan(root, None).is_err());
+        assert_eq!(scan(root, target).unwrap(), Some(disk()));
+        assert!(scan(root, Some("/dev/nvme1n1")).is_err());
+        fs::remove_dir_all(other).unwrap();
+        assert_eq!(scan(root, None).unwrap(), Some(disk()));
         disk().verify(root).unwrap();
         fs::write(base.join("diskseq"), "13").unwrap();
         assert!(disk().verify(root).is_err());
         fs::write(base.join("ro"), "1").unwrap();
-        assert!(scan(root).is_err());
+        assert!(scan(root, target).is_err());
         fs::write(base.join("ro"), "0").unwrap();
         fs::write(base.join("queue/logical_block_size"), "4096").unwrap();
-        assert!(scan(root).is_err());
+        assert!(scan(root, target).is_err());
     }
 }

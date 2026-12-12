@@ -48,16 +48,22 @@ fn main() -> Result<()> {
 fn run(screen: &mut Screen) -> Result<Option<u16>> {
     let root = Path::new("/sys/block");
     // A PCI NVMe controller can complete namespace discovery after /init starts.
-    let mut disks = device::scan(root)?;
+    let cmdline = fs::read_to_string("/proc/cmdline")?;
+    let target = cli::target(&cmdline)?;
+    let mut candidate = device::scan(root, target)?;
     for _ in 0..50 {
-        if !disks.is_empty() {
+        if candidate.is_some() {
             break;
         }
         thread::sleep(Duration::from_millis(100));
-        disks = device::scan(root)?;
+        candidate = device::scan(root, target)?;
     }
-    let cmdline = fs::read_to_string("/proc/cmdline")?;
-    let disk = cli::select(disks, &cmdline)?;
+    let disk = candidate.with_context(|| {
+        target.map_or_else(
+            || "no NVMe disk found".to_owned(),
+            |path| format!("selected NVMe disk {path} not found"),
+        )
+    })?;
     let layout = layout::Layout::from_disk_sectors(disk.sectors)?;
     let registration = efi::Registration::prepare(Path::new(platform::VARIABLES))?;
     let file = disk.open()?;
@@ -75,7 +81,7 @@ fn run(screen: &mut Screen) -> Result<Option<u16>> {
     screen.show(Page::Progress("Checking the installation images"));
     let images = install::Images::open(Path::new("/payload"))?;
     anyhow::ensure!(
-        disk == cli::select(device::scan(root)?, &cmdline)?,
+        device::scan(root, target)?.as_ref() == Some(&disk),
         "target changed; refusing to install"
     );
     let esp = images

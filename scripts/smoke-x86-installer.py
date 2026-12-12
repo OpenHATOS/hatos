@@ -48,8 +48,12 @@ def boot(run, scratch, case, code, variables, disks):
             '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
             '-drive', f'if=pflash,format=raw,file={variables}']
     for i, disk in enumerate(disks):
+        # The unrelated 4Kn drive must not veto a selected 512-byte target.
+        sector = 512 if i == 0 else 4096
         args.extend(('-drive', f'if=none,id=n{i},format=raw,file={disk}',
-                     '-device', f'nvme,serial=HATOS-TEST-{i},drive=n{i}'))
+                     '-device', f'nvme,id=ctrl{i},serial=HATOS-TEST-{i}',
+                     '-device', f'nvme-ns,bus=ctrl{i},drive=n{i},nsid=1,'
+                                f'logical_block_size={sector},physical_block_size={sector}'))
     if case != 'installed':
         target = 'nvme9n1' if case == 'wrong' else 'nvme0n1'
         args.extend(('-kernel', OUT / 'installer.efi', '-initrd', OUT / 'installer.cpio',
