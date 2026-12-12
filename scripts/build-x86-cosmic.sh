@@ -52,4 +52,7 @@ cargo build --locked --manifest-path kernel/Cargo.toml --release --target x86_64
     -p hatos-kernel --features "$features" --bin hatos-kernel-x86
 cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/hatos-kernel-x86.efi" "$stage/boot.efi"
 mv -f -- "$stage/boot.efi" "$out/$image"
+if [[ ${HATOS_X86_INSTALLER:-0} == 1 ]]; then
+    bash scripts/build-x86-installer.sh "$out/$image" "$stage/root.cpio"
+fi
 printf 'COSMIC VM image is available in %s\n' "$out/$image"

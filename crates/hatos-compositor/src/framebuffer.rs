@@ -15,6 +15,10 @@ mod fixed {
         pub bytes: memmap2::MmapMut,
     }
     impl Framebuffer {
+        /// Open the fixed RGB565 framebuffer.
+        ///
+        /// # Errors
+        /// Returns the device open or mapping error.
         #[expect(
             unsafe_code,
             reason = "The fixed QEMU simplefb device is stable for the compositor lifetime"

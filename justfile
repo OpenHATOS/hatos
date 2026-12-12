@@ -230,6 +230,14 @@ build-x86-linux:
 build-x86-netboot:
     bash scripts/build-x86-netboot.sh
 
+# Build the interactive Iced installer and its COSMIC disk payloads.
+build-x86-installer:
+    HATOS_X86_INSTALLER=1 HATOS_X86_HARDWARE=1 bash scripts/build-x86-cosmic.sh
+
+# Exercise cancellation and install on disposable NVMe drives, then boot from disk.
+smoke-x86-installer:
+    python3 scripts/smoke-x86-installer.py
+
 # Launch the x86-64 Linux guest in a GTK window.
 [positional-arguments]
 run-x86-linux *args: build-x86-linux

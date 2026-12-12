@@ -25,6 +25,7 @@ use wayland_server::{
     },
 };
 
+pub mod framebuffer;
 pub mod latency;
 pub mod magnifier;
 pub mod output;

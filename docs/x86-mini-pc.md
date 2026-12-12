@@ -233,6 +233,63 @@ samples, not frame-rate measurements. The physical copy alone exceeded a
 timing were visible before the unrelated PS/2 test exited with code 36
 (the bench has USB input, not an emulated PS/2 keyboard).
 
+## Live installer
+
+With `hatos.installer.target=/dev/nvme0n1`, discovery waits up to five
+seconds for that drive. Only the selected disk must be writable and use
+512-byte logical sectors. Without a target, multiple candidate disks stop
+installation, even if only one of them is compatible.
+
+**Installation erases the selected NVMe disk, including any existing OS
+and personal files.** Back it up first. This is a whole-disk installer,
+not a dual-boot setup or a secure erase. Never run `/init` on the host.
+
+Start with the [unpacked COSMIC payload](kernel-build.md#cosmic-login-and-editor-vm).
+The build needs the Linux submodule, the x86 Rust targets, dosfstools,
+mtools, gzip and e2fsprogs. The smoke test also needs KVM, OVMF, QEMU,
+`sgdisk`, `blkid` and space for a 12 GiB disposable target.
+
+```sh
+HATOS_COSMIC_ROOT="$payload" just build-x86-installer
+just smoke-x86-installer
+```
+
+The password entered during the build belongs to the installed `cosmic`
+account. Serve the matching `build/x86-installer/installer.efi` and
+`installer.cpio` only on a trusted provisioning network. Use a one-time
+UEFI iPXE selection for the intended machine, not a shared boot default:
+
+```ipxe
+#!ipxe
+kernel installer.efi initrd=installer.cpio console=tty0 hatos.installer.target=/dev/nvme0n1
+initrd installer.cpio
+boot
+```
+
+The live image uses Linux for NVMe, display, keyboard and UEFI variable
+access. It needs a writable namespace with 512-byte logical sectors, at
+least 11 GiB plus alignment and GPT space, and writable EFI variables.
+When exactly one supported disk is present, the path argument is optional.
+Otherwise supply the exact whole-disk path. Check the model, serial and
+capacity on the Iced screen before typing the displayed phrase and pressing
+Enter. Escape cancels. No boot option grants permission to write.
+
+The layout is a 1 GiB FAT32 ESP, two 1 GiB ext4 system slots containing
+`root.cpio`, and an 8 GiB ext4 `hatos-data` partition. Remaining space is
+unallocated. The installer puts a GPT-specific HATOS entry first in
+`BootOrder` and preserves previous entries. At completion press Enter to
+power off, remove the network boot selection, then power on. The current
+EFI boots the embedded COSMIC root on the Rust kernel. Selecting a disk
+slot and mounting persistent home are tracked separately in
+[#388](https://github.com/OpenHATOS/hatos/issues/388).
+
+Verified 2026-12-12: the QEMU test refused an absent target and cancelled
+without allocating blocks on either NVMe image. A confirmed run wrote the
+selected disk, passed GPT and ext4 label checks and booted from the HATOS
+UEFI entry without the installer. The same live image booted over iPXE on
+the mini PC, displayed its 512 GB NVMe disk and cancelled on USB Escape.
+This test did not erase the physical disk.
+
 ## Limits and cautions
 
 - The hardware build mirrors the boot log to HDMI until the first desktop

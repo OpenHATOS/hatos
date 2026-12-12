@@ -187,6 +187,11 @@ The driver polls one interface. Desktop resolver configuration is separate.
 the firmware framebuffer, two DRM page flips and their pixel output.
 See [mini PC display modes](docs/x86-mini-pc.md#display-modes-and-frame-copy-cost).
 
+The [x86-64 live installer](docs/x86-mini-pc.md#live-installer) uses Iced
+to show the NVMe disk and request confirmation. **Installation erases the
+selected disk.** Test with `just smoke-x86-installer` on disposable QEMU
+media before network booting a physical machine.
+
 `just run-x86-rust-desktop` opens the stock desktop.
 `just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
 The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
