@@ -476,8 +476,8 @@ test tone followed by two periods of silence to drain the host audio buffer.
 It validates the stereo samples in the host-side
 `virtio-sound.wav` recording after QEMU exits.
 
-On supported QEMU playback devices, devtmpfs exposes `/dev/hatos-pcm` as a
-write-only device available to unprivileged processes in the VM. It accepts interleaved stereo
+On supported VirtIO and HD Audio devices, devtmpfs exposes `/dev/hatos-pcm` as a
+write-only device available to unprivileged processes. It accepts interleaved stereo
 signed 16-bit little-endian PCM at 48 kHz. One open file description owns the
 stream at a time. Writes can return short counts and wait for one period of
 transfer. The final close pads any partial period with silence, drains the
@@ -485,6 +485,14 @@ output, and releases the stream. Verify unprivileged write access, exclusive
 open, and reopen with `HATOS_X86_SMOKE_PCM_USERSPACE=1 just smoke-x86-rust-uefi`.
 The smoke test compares the full recording with the waveform sent from
 userspace.
+
+`just smoke-x86-rust-hda` selects the hardware kernel and QEMU `intel-hda`
+with `hda-duplex` instead. It checks the whole 750 Hz waveform (96 periods,
+2.048 seconds) in `hda.wav`, including a wrap of the DMA ring. Use
+`HATOS_X86_SMOKE_EFI_OUT="$PWD/build/hda.efi" just smoke-x86-rust-hda`
+to keep the same EFI for a [mini PC microphone check](x86-mini-pc.md#native-hd-audio).
+The native driver polls the stream rather than using interrupts. It supports
+one direct converter-to-pin route at a time, not mixers, recording or USB audio.
 
 The COSMIC container builds and packages `hatospcmsink`. On a VM
 with a supported audio device, GStreamer discovers the sink and converts

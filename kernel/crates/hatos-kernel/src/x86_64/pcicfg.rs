@@ -51,6 +51,40 @@ pub fn write32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
     }
 }
 
+/// Enable an identity-mapped memory BAR and bus mastering on the device
+/// and its upstream root bridge. Keep write-one-to-clear status bits zero.
+pub(super) fn enable_bar0(slot: Function) -> Option<usize> {
+    let read = |offset| read32(slot.bus, slot.device, slot.function, offset);
+    let low = read(0x10);
+    let base = low & !0xf;
+    if !matches!(low & 7, 0 | 4) || (low & 4 != 0 && read(0x14) != 0) || base == 0 {
+        return None;
+    }
+    write32(
+        slot.bus,
+        slot.device,
+        slot.function,
+        4,
+        (read(4) & 0xffff) | 6,
+    );
+    if slot.bus != 0 {
+        for device in 0..32 {
+            for function in 0..8 {
+                if read32(0, device, function, 0x0c) >> 16 & 0x7f != 1 {
+                    continue;
+                }
+                let buses = read32(0, device, function, 0x18);
+                let range = (buses >> 8 & 0xff)..=(buses >> 16 & 0xff);
+                if range.contains(&u32::from(slot.bus)) {
+                    let command = read32(0, device, function, 4) & 0xffff;
+                    write32(0, device, function, 4, command | 6);
+                }
+            }
+        }
+    }
+    Some(base as usize)
+}
+
 /// Calls `visit` for every PCI function on every bus.
 pub fn scan(mut visit: impl FnMut(Function)) {
     for bus in 0..=255u8 {

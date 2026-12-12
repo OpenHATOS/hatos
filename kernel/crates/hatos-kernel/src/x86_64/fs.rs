@@ -215,7 +215,7 @@ enum File {
         access: u32,
     },
     DrmCard(super::drm::Card),
-    Playback(super::virtio_sound::Playback),
+    Playback(super::pcm::Playback),
     #[cfg(feature = "x86-installed")]
     Update(UpdateFile),
     Memfd(super::memfd::MemFile),
@@ -440,10 +440,10 @@ fn console_device(rdev: u64, flags: u32) -> Result<File, i64> {
         super::drm::CARD_RDEV if super::display::active() => {
             Ok(File::DrmCard(super::drm::Card::new(access)))
         }
-        super::virtio_sound::RDEV if access == open_flags::O_WRONLY => {
-            super::virtio_sound::Playback::open().map(File::Playback)
+        super::pcm::RDEV if access == open_flags::O_WRONLY => {
+            super::pcm::Playback::open().map(File::Playback)
         }
-        super::virtio_sound::RDEV => Err(-errno::EACCES),
+        super::pcm::RDEV => Err(-errno::EACCES),
         0x1d00 => Ok(File::Framebuffer { access }),
         0x0103 => Ok(File::Null { access }),
         _ => Err(-errno::ENODEV),
@@ -754,7 +754,7 @@ impl Namespace {
             File::Playback(_) => Ok(Stat {
                 st_mode: file_mode::S_IFCHR | 0o222,
                 st_nlink: 1,
-                st_rdev: super::virtio_sound::RDEV,
+                st_rdev: super::pcm::RDEV,
                 ..Stat::default()
             }),
             File::DrmCard(_) => Ok(Stat {
@@ -910,8 +910,8 @@ impl Namespace {
                     volume.mkdir_all("/dri", 0o755)?;
                     volume.create_char_dev("/dri/card0", 0o600, 226, 0)?;
                 }
-                if super::virtio_sound::available() {
-                    volume.create_char_dev("/hatos-pcm", 0o222, super::virtio_sound::MAJOR, 0)?;
+                if super::pcm::available() {
+                    volume.create_char_dev("/hatos-pcm", 0o222, super::pcm::MAJOR, 0)?;
                 }
                 if self.framebuffer.is_some() {
                     volume.create_char_dev("/fb0", 0o600, 29, 0)?;
