@@ -1,4 +1,4 @@
-FROM docker.io/library/alpine:3.24.4 AS pcm-builder
+FROM docker.io/library/alpine:3.25.0 AS pcm-builder
 RUN apk add --no-cache build-base gstreamer-dev linux-pam-dev
 COPY gst-hatos-pcm.c /src/gst-hatos-pcm.c
 RUN cc -Wall -Wextra -Werror -shared -fPIC -O2 /src/gst-hatos-pcm.c \
@@ -7,7 +7,7 @@ COPY pam-hatos-session.c /src/pam-hatos-session.c
 RUN cc -Wall -Wextra -Werror -shared -fPIC -O2 /src/pam-hatos-session.c \
     -o /pam_hatos_session.so -lpam
 
-FROM docker.io/library/alpine:3.24.4 AS notifications-builder
+FROM docker.io/library/alpine:3.25.0 AS notifications-builder
 RUN apk add --no-cache build-base cargo clang-libclang glib-dev libxkbcommon-dev wayland-dev openssl-dev zstd-dev git
 COPY notifications /hatos-notifications
 WORKDIR /src
@@ -19,7 +19,7 @@ RUN git init -q \
     && rustc --edition=2024 -C target-feature=+crt-static -C panic=abort -O \
        /hatos-notifications/launcher.rs -o /hatos-cosmic-notifications-launcher
 
-FROM docker.io/library/alpine:3.24.4
+FROM docker.io/library/alpine:3.25.0
 RUN apk add --no-cache cosmic-session cosmic-edit cosmic-files cosmic-player cosmic-term mesa-dri-gallium mesa-egl font-dejavu eudev seatd dbus greetd \
     git hicolor-icon-theme libnotify shared-mime-info xdg-desktop-portal xdg-desktop-portal-cosmic && apk info -v | sort > /cosmic-package-versions
 COPY --from=pcm-builder /libgsthatospcm.so /usr/lib/gstreamer-1.0/libgsthatospcm.so
