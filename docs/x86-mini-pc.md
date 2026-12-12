@@ -313,6 +313,8 @@ than one ring entry in flight, and a socket interface for userspace.
   images at their preferred base, which the kernel's 4 GiB identity map does not
   cover. `kernel/.cargo/config.toml` links the UEFI kernel at 0x10000000. Cargo
   reads that file from the working directory, so build from `kernel/`.
+- **Next.** HID boot keyboard and mouse input (the injector enumerates; configuring it and polling its interrupt endpoint is next), an IP stack on the igc driver, and a display path are needed before HATOS userspace or COSMIC can run on it.
+
 ### NVMe driver (#386)
 
 `x86_64/nvme.rs` drives the mini PC's NVMe controller (`1d97:2263`, 01:00.0)
@@ -342,8 +344,6 @@ the file back and removes it. The volume uses the pinned ext4 profile
 features it does not implement, including `64bit`, `csum_seed`, `dir_index`
 and `resize_inode`. Not written: interrupts (commands are polled), more than
 one I/O queue pair, the backup GPT, and any partition other than `hatos-data`.
-
-- **Next.** HID boot keyboard and mouse input (the injector enumerates; configuring it and polling its interrupt endpoint is next), an IP stack on the igc driver, and a display path are needed before HATOS userspace or COSMIC can run on it.
 
 ### Build for the mini PC and what is verified
 
