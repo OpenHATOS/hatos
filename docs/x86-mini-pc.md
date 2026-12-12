@@ -199,7 +199,10 @@ set `hatos.display-mode=firmware`, `hatos.display-mode=max` or an exact
 size such as `hatos.display-mode=1920x1080`. Alternatively, use
 `hatos.display-max=WxH` to select the largest mode within those bounds.
 The last valid option replaces the previous one; the cap does not apply to
-a later exact mode. This is a boot-time choice, not desktop mode switching.
+a later exact mode. If no supported mode matches, the kernel keeps the
+firmware mode, even if it exceeds the requested bounds. If switching modes
+fails, the kernel tries to restore the firmware mode. These options apply
+only at boot.
 
 Each flip copies the visible rows into write-combined video memory. At
 1920x1080 that is 8,294,400 bytes. The hardware build reserves 128 MiB for
@@ -214,8 +217,9 @@ The fixture enables `hatos.gop-timing=1` with `hatos.firmware-display=1`.
 It leaves diagnostic text on the framebuffer for HDMI capture. Do not use
 the timing flag for normal sessions.
 
-Verified 2026-12-12: the same hardware COSMIC image reached the greeter
-and a logged-in 1920x1080 desktop on KVM and the mini PC over iPXE. On the
+Verified 2026-12-12 with the Alpine 3.24.4 payload: the same hardware COSMIC
+image reached the greeter and a logged-in 1920x1080 desktop on KVM and
+the mini PC over iPXE. On the
 mini PC, `uname -a` in COSMIC Terminal reported `0.1.0-hatos-rust` and the
 USB injector typed into COSMIC Text Editor. This was a RAM boot, not an
 installation.
