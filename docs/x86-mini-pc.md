@@ -408,3 +408,66 @@ access; the upstream `pci.rs` is VirtIO-only), `xhci.rs`, `igc.rs` and
 | Display path | Verified: text console and DRM scanout on the GOP framebuffer at 800x600. No mode setting and no GPU driver. |
 | Multi-process ABI | Verified by the COSMIC session above. |
 
+
+## On-device rustup and cargo (research)
+
+This section records research for running `rustup` in a COSMIC session on the
+x86-64 Rust kernel and building crates there with `cargo`. Nothing in it is
+implemented yet. The tracking issue is
+[#412](https://github.com/OpenHATOS/hatos/issues/412). The facts below come
+from the source tree (2026-12-12) and from host measurements with Rust 1.100.1.
+The official musl `rustup-init` was **Not verified** on HATOS or on the host.
+
+**Already in place.** COSMIC already runs dynamically linked musl programs on the Rust kernel.
+The payload ships `/lib/ld-musl-x86_64.so.1` and `/usr/lib/libgcc_s.so.1`.
+Threads, `fork`, vfork-style `posix_spawn`, futexes, epoll, `flock` and
+`fcntl` locks, kernel DHCP, and DNS over UDP and TCP all work. `/home` is on the
+persistent ext4 data volume.
+
+**Linking without a C compiler (Verified on the host).** For the
+`x86_64-unknown-linux-musl` target, this cargo setting links static programs,
+including crates with proc-macro dependencies. It uses rustc's bundled musl
+start files and `libc.a`, with no `cc` and no `PATH` change:
+
+```toml
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+```
+
+Dynamically linked output (`-C target-feature=-crt-static`) fails with
+`unable to find library -lgcc_s` and `-lc`. GUI apps need it, because static
+musl cannot `dlopen` the Wayland libraries. It needs musl's `libc.so`,
+`Scrt1.o`, `crti.o` and `crtn.o`, and a `libgcc_s.so` link.
+
+**Blockers in the x86 kernel:**
+
+- Each process has a fixed 768 MiB address space (`USER_SIZE` in
+  `x86_64/user.rs`). The rustc shared libraries alone are about 372 MB
+  (`librustc_driver` 164 MB, `libLLVM` 208 MB). On a Linux host, a
+  `--release -j1` build of `hatos-git` for musl ran rustc 234 times. Six runs
+  peaked above 400 MB resident. `gix` peaked at 766 MB and the `hgit` binary
+  at 808 MB. Most real crates would fail with `ENOMEM`
+  ([#408](https://github.com/OpenHATOS/hatos/issues/408)).
+- Only files in the boot archive are mapped in place. A mapping of any other
+  file reads the whole file into private memory, so each rustc start copies
+  the 372 MB of libraries from disk. A writable `MAP_SHARED` file mapping is
+  rejected ([#409](https://github.com/OpenHATOS/hatos/issues/409)).
+- `link`/`linkat`, `symlink`/`symlinkat`, `utimensat` and `umask` are missing.
+  rustc hard-links object files, rustup installs its proxies with links,
+  and cargo sets timestamps. `kernel-core` ext4 and the AArch64 dispatcher
+  already have these operations
+  ([#410](https://github.com/OpenHATOS/hatos/issues/410)).
+- The kernel uses one CPU, so builds run one job at a time.
+
+**Payload gaps.** There is no CA bundle (`/etc/ssl/certs/ca-certificates.crt`),
+nothing copies the DHCP DNS server into `/etc/resolv.conf`, and there is no
+system cargo config, no musl link files and no `~/.cargo/bin` on the terminal
+`PATH` ([#411](https://github.com/OpenHATOS/hatos/issues/411)). Install with
+`rustup-init --default-host x86_64-unknown-linux-musl --profile minimal`,
+because a glibc host toolchain cannot run on the payload. Crates whose build
+scripts compile C (`ring`, `aws-lc-rs`, `*-sys`) also need a C compiler, which
+requires a C/C++ ledger decision.
+
+The AArch64 kernel cannot run dynamically linked programs yet
+([#95](https://github.com/OpenHATOS/hatos/issues/95)), so this work starts on
+x86-64.
