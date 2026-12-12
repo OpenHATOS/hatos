@@ -58,7 +58,7 @@ fn check_open_access(stat: Stat, flags: u32) -> Result<(), i64> {
     )
 }
 
-const RAM_ROOT: FsId = FsId(1);
+const BOOT_ROOT: FsId = FsId(1);
 const FIRST_MOUNT: u32 = 2;
 const O_DIRECTORY: u32 = 0x10000;
 const O_NOFOLLOW: u32 = 0x20000;
@@ -465,7 +465,7 @@ unsafe impl Sync for Root {}
 
 static ROOT: Root = Root(UnsafeCell::new(None));
 
-pub(super) fn boot_cmdline(root: &MemFs) -> Result<Vec<u8>, i64> {
+pub(super) fn boot_cmdline(root: &Volume) -> Result<Vec<u8>, i64> {
     let inode = match root.lookup_nofollow("/etc/hatos/x86-cmdline") {
         Ok(inode) => inode,
         Err(error) if error == -errno::ENOENT => {
@@ -490,16 +490,27 @@ pub(super) fn boot_cmdline(root: &MemFs) -> Result<Vec<u8>, i64> {
     Ok(bytes)
 }
 
-pub(super) fn init(root: MemFs, framebuffer: Option<super::gop::Framebuffer>) {
-    let cmdline =
-        boot_cmdline(&root).unwrap_or_else(|_| super::fail("invalid /etc/hatos/x86-cmdline"));
-    let tree = MountTree::new(spec(RAM_ROOT, "rootfs", MountFlags::default()));
+pub(super) fn init(root: Volume, cmdline: Vec<u8>, framebuffer: Option<super::gop::Framebuffer>) {
+    let mount = match &root {
+        Volume::Memory(_) => spec(BOOT_ROOT, "rootfs", MountFlags::default()),
+        Volume::Ext4(_) => {
+            let mut mount = spec(
+                BOOT_ROOT,
+                "ext4",
+                MountFlags::from_bits(mount_flags::MS_RDONLY),
+            );
+            mount.root = VnodeKey::Ino(u64::from(kernel_core::ext4::ROOT_INO));
+            mount.source = "nvme".into();
+            mount
+        }
+    };
+    let tree = MountTree::new(mount);
     let cwd = tree.root();
     // SAFETY: Boot has exclusive access and no driver starts another CPU.
     unsafe {
         ROOT.0.get().write(Some(Namespace {
             tree,
-            volumes: Volumes(BTreeMap::from([(RAM_ROOT, Volume::Memory(root))])),
+            volumes: Volumes(BTreeMap::from([(BOOT_ROOT, root)])),
             locks: LockTable::new(),
             files: BTreeMap::from([
                 (
@@ -2145,7 +2156,7 @@ pub(super) fn executable(path: &str, limit: usize) -> Result<Executable, i64> {
         if count != size {
             return Err(-errno::EIO);
         }
-        let trusted = spec.fs == RAM_ROOT && stat.st_uid == 0 && stat.st_mode & 0o022 == 0;
+        let trusted = spec.fs == BOOT_ROOT && stat.st_uid == 0 && stat.st_mode & 0o022 == 0;
         let set_group = (trusted
             && spec.flags.bits() & mount_flags::MS_NOSUID == 0
             && stat.st_mode & 0o2010 == 0o2010)

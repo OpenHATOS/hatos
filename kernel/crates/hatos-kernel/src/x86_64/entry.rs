@@ -436,12 +436,37 @@ fn nvme_data_selected() -> bool {
         .any(|arg| arg == b"hatos.nvme-data=1")
 }
 
-fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool, bool, bool) {
+#[cfg(feature = "x86-installed")]
+fn boot_volume() -> (volume::Volume, Option<disk::Device>) {
+    let device = nvme::Device::open().unwrap_or_else(|| fail("missing installed NVMe disk"));
+    let (slot, data, label) = disk::Device::Nvme(device)
+        .installed()
+        .unwrap_or_else(|| fail("expected two system slots, one active, and a data partition"));
+    let root = volume::Volume::ext4(slot).unwrap_or_else(|error| {
+        serial(&alloc::format!("ext4 root: {error}\r\n"));
+        fail("cannot mount active NVMe slot")
+    });
+    serial("HATOS x86 ext4 root mounted read-only: ");
+    serial(label);
+    serial("\r\n");
+    (root, Some(data))
+}
+
+#[cfg(not(feature = "x86-installed"))]
+fn boot_volume() -> (volume::Volume, Option<disk::Device>) {
     let (root, entries) = kernel_core::cpio::prepare_embedded_boot_archive(initramfs())
         .unwrap_or_else(|_| fail("invalid executable initramfs"));
+    serial("HATOS x86 kernel: unpacked initramfs entries=");
+    serial_hex(entries as u64);
+    serial("\r\n");
+    (volume::Volume::Memory(root), None)
+}
+
+fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool, bool, bool) {
+    let (root, data) = boot_volume();
     let init = root
         .lookup_nofollow("/init")
-        .unwrap_or_else(|_| fail("initramfs has no /init"));
+        .unwrap_or_else(|_| fail("boot volume has no /init"));
     let length = root
         .stat(init)
         .ok()
@@ -449,17 +474,15 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool,
         .unwrap_or_else(|| fail("invalid /init file size"));
     let mut elf = vec![0; length];
     if root.read_at(init, 0, &mut elf) != Ok(length) {
-        fail("could not read /init from the RAM filesystem");
+        fail("could not read /init from the boot volume");
     }
-    serial("HATOS x86 kernel: unpacked initramfs entries=");
-    serial_hex(entries as u64);
-    serial("\r\n");
     let program = user::load(&elf);
-    let command = fs::boot_cmdline(&root);
+    let command =
+        fs::boot_cmdline(&root).unwrap_or_else(|_| fail("invalid /etc/hatos/x86-cmdline"));
     let probe = |flag: &[u8]| {
         command
-            .as_ref()
-            .is_ok_and(|line| line.split(u8::is_ascii_whitespace).any(|arg| arg == flag))
+            .split(u8::is_ascii_whitespace)
+            .any(|arg| arg == flag)
     };
     let gpu = probe(b"hatos.virtio-gpu-probe=1");
     #[cfg(feature = "x86-hardware")]
@@ -474,14 +497,18 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool,
     if block && persistent {
         fail("select the VirtIO probe or the persistent data mount");
     }
-    fs::init(root, framebuffer);
-    (
-        program,
-        gpu,
-        block,
-        persistent,
-        probe(b"hatos.virtio-sound-probe=1"),
-    )
+    let sound = probe(b"hatos.virtio-sound-probe=1");
+    fs::init(root, command, framebuffer);
+    if let Some(data) = data {
+        if persistent || block {
+            fail("installed root already selects its data device");
+        }
+        mount_data(data);
+        if fs::mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777") != 0 {
+            fail("cannot mount /tmp on installed root");
+        }
+    }
+    (program, gpu, block, persistent, sound)
 }
 
 unsafe fn outb(port: u16, value: u8) {

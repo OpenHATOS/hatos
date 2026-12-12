@@ -232,7 +232,7 @@ build-x86-netboot:
 
 # Build the interactive Iced installer and its COSMIC disk payloads.
 build-x86-installer:
-    HATOS_X86_INSTALLER=1 HATOS_X86_HARDWARE=1 bash scripts/build-x86-cosmic.sh
+    HATOS_X86_INSTALLER=1 bash scripts/build-x86-cosmic.sh
 
 # Exercise cancellation and install on disposable NVMe drives, then boot from disk.
 smoke-x86-installer:

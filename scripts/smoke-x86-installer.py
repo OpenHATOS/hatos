@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Boot the Linux live installer in OVMF, then boot the installed Rust EFI."""
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -22,7 +23,8 @@ def wait_for(vm, log, marker, seconds=120):
             text = log.read_text(errors='replace')
             if marker in text:
                 return text
-            if any(s in text for s in ('HATOS installer: ERROR:', 'Kernel panic', '/init exit=')):
+            if any(s in text for s in ('HATOS installer: ERROR:', 'HATOS x86 probe failed:',
+                                      'Kernel panic', '/init exit=')):
                 break
         if vm.poll() is not None:
             break
@@ -36,11 +38,30 @@ def send(stream, keys):
         time.sleep(0.18)
 
 
+def wait_for_greeter(stream, screenshot):
+    """The greeter daemon logs well before the compositor presents a frame."""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        qmp_request(stream, 'screendump', {'filename': str(screenshot)})
+        with screenshot.open('rb') as frame:
+            for _ in range(3):
+                frame.readline()
+            pixels = frame.read()
+        # The firmware log is monochrome. COSMIC paints a colored wallpaper.
+        if sum(abs(pixels[i] - pixels[i + 2]) > 12
+               for i in range(0, len(pixels) - 2, 3 * 257)) > len(pixels) // (3 * 257 * 5):
+            return
+        time.sleep(1)
+    raise RuntimeError(f'No rendered greeter: see {screenshot}')
+
+
 def boot(run, scratch, case, code, variables, disks):
     log = run / f'{case}.log'
     monitor = scratch / f'{case}.sock'
     args = ['qemu-system-x86_64', '-machine', 'q35,accel=kvm,max-ram-below-4g=3328M',
-            '-cpu', 'host', '-m', '8192', '-smp', '1', '-no-reboot', '-nic', 'none',
+            '-cpu', 'host', '-m', '4096', '-smp', '1', '-no-reboot', '-nic', 'none',
+            # Match the mini PC's low NVMe and xHCI register apertures.
+            '-fw_cfg', 'name=opt/ovmf/X-PciMmio64Mb,string=0',
             '-display', 'none', '-vga', 'none', '-device', 'VGA,vgamem_mb=8,xres=1920,yres=1080',
             '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0',
             '-device', 'usb-mouse,bus=xhci.0', '-monitor', 'none', '-serial', f'file:{log}',
@@ -50,18 +71,22 @@ def boot(run, scratch, case, code, variables, disks):
     for i, disk in enumerate(disks):
         # The unrelated 4Kn drive must not veto a selected 512-byte target.
         sector = 512 if i == 0 else 4096
-        args.extend(('-drive', f'if=none,id=n{i},format=raw,file={disk}',
+        args.extend(('-drive', f'if=none,id=n{i},format=raw,file={disk},cache=none,discard=unmap,detect-zeroes=unmap',
                      '-device', f'nvme,id=ctrl{i},serial=HATOS-TEST-{i}',
                      '-device', f'nvme-ns,bus=ctrl{i},drive=n{i},nsid=1,'
                                 f'logical_block_size={sector},physical_block_size={sector}'))
-    if case != 'installed':
+    slot = {'installed': 'a', 'alternate': 'b'}.get(case)
+    if not slot:
         target = 'nvme9n1' if case == 'wrong' else 'nvme0n1'
         args.extend(('-kernel', OUT / 'installer.efi', '-initrd', OUT / 'installer.cpio',
                      '-append', f'console=ttyS0,115200 hatos.installer.target=/dev/{target}'))
     with subprocess.Popen(args) as vm:
         try:
-            marker = {'wrong': 'selected NVMe disk /dev/nvme9n1 not found',
-                      'installed': 'HATOS system manager PID 1 target=cosmic-probe.target'}.get(case, 'CONFIRM /dev/nvme0n1')
+            marker = 'CONFIRM /dev/nvme0n1'
+            if slot:
+                marker = 'HATOS system manager PID 1 target=cosmic-probe.target'
+            elif case == 'wrong':
+                marker = 'selected NVMe disk /dev/nvme9n1 not found'
             text = wait_for(vm, log, marker)
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.settimeout(25)
@@ -69,10 +94,14 @@ def boot(run, scratch, case, code, variables, disks):
                 stream = sock.makefile('rwb', buffering=0)
                 stream.readline()
                 qmp_request(stream, 'qmp_capabilities')
-                if case == 'installed':
-                    if '"HATOS"' not in text or 'HATOS x86 DRM scanout: firmware framebuffer' not in text:
-                        raise RuntimeError(f'Expected registered Boot#### entry and native GOP: see {log}')
-                    wait_for(vm, log, 'cosmic_greeter', 90)
+                if slot:
+                    for expected in ('"HATOS"', 'HATOS x86 DRM scanout: firmware framebuffer',
+                                     f'ext4 root mounted read-only: hatos-system-{slot}',
+                                     'HATOS x86 ext4 /data mounted'):
+                        if expected not in text:
+                            raise RuntimeError(f'Missing {expected}: see {log}')
+                    wait_for(vm, log, 'cosmic_greeter::greeter', 180)
+                    wait_for_greeter(stream, run / f'{case}.ppm')
                 elif case == 'cancel':
                     send(stream, ['esc'])
                     wait_for(vm, log, 'HATOS installer: CANCELLED', 20)
@@ -82,8 +111,8 @@ def boot(run, scratch, case, code, variables, disks):
                     qmp_request(stream, 'screendump', {'filename': str(run / 'ready.ppm')})
                     send(stream, ['ret'])
                     wait_for(vm, log, 'HATOS installer: INSTALL OK Boot', 360)
-                qmp_request(stream, 'screendump', {'filename': str(run / f'{case}.ppm')})
-                if case != 'installed':
+                if not slot:
+                    qmp_request(stream, 'screendump', {'filename': str(run / f'{case}.ppm')})
                     send(stream, ['ret'])
                     if vm.wait(timeout=30):
                         raise RuntimeError(f'Guest did not power down cleanly: {log}')
@@ -91,6 +120,21 @@ def boot(run, scratch, case, code, variables, disks):
             if vm.poll() is None:
                 vm.terminate()
                 vm.wait(timeout=20)
+
+
+def check_home(disk, scratch):
+    # Inspect a copy only after the VM has stopped. Replay pending ext4 writes
+    # on the copy, not on the disk the next boot will use.
+    data = scratch / 'home.ext4'
+    subprocess.run(['dd', f'if={disk}', f'of={data}', 'bs=1M', 'skip=3073',
+                    'count=8192', 'conv=sparse', 'status=none'], check=True)
+    result = subprocess.run(['e2fsck', '-p', data], check=False)
+    if result.returncode not in (0, 1):
+        raise RuntimeError('Installed data filesystem failed e2fsck')
+    stat = subprocess.check_output(['debugfs', '-R', 'stat /home/cosmic', data], text=True)
+    if 'Type: directory' not in stat or not re.search(r'User:\s+1001\b', stat):
+        raise RuntimeError(f'COSMIC home not persisted on the data partition: {stat}')
+    data.unlink()
 
 
 def main():
@@ -108,7 +152,9 @@ def main():
             with disk.open('xb') as f:
                 f.truncate(12 << 30)
         try:
-            for case in ('wrong', 'cancel', 'install', 'installed'):
+            for case in ('wrong', 'cancel', 'install', 'installed', 'alternate'):
+                if case == 'alternate':
+                    subprocess.run(['sgdisk', '-A', '2:clear:48', '-A', '3:set:48', disks[0]], check=True)
                 boot(run, scratch, case, code, variables, disks)
                 if disks[1].stat().st_blocks or (case in ('wrong','cancel') and disks[0].stat().st_blocks):
                     raise RuntimeError('Unexpected write to a disposable disk')
@@ -121,6 +167,8 @@ def main():
                         found = subprocess.check_output(['blkid', '-p', '-O', str(start << 20), '-s', 'LABEL', '-o', 'value', disks[0]], text=True)
                         if found.strip() != label:
                             raise RuntimeError(f'Invalid {label} filesystem')
+                if case in ('installed', 'alternate'):
+                    check_home(disks[0], scratch)
                 print(f'PASS: {case}', flush=True)
         finally:
             for disk in disks:

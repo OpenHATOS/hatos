@@ -11,6 +11,7 @@ publish = false
 [features]
 x86-uefi = ["smoltcp/socket-icmp"]
 x86-hardware = ["x86-uefi"]
+x86-installed = ["x86-hardware", "x86-cosmic-memory"]
 x86-desktop-memory = ["x86-uefi"]
 x86-cosmic-memory = ["x86-desktop-memory"]
 

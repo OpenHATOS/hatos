@@ -36,12 +36,18 @@ requirement, at every entry point that formats or checks a filesystem (`build`,
 ```text
 hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
       [--layout single|ab1 [--slot-kernel P] [--update-key P | --update-root-key P]]
+hatos-image build-volume --out P (--rootfs-list P | --data-layout P) [--installed-volume system-a|system-b|data]
 hatos-image fsck --image P [--check | --rollback]
 hatos-image extract --image P --part N --out F
 hatos-image probe --image P [--p1-only]
 hatos-image lock --image P --hold-seconds N
 hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}
 ```
+
+`build-volume` writes one standalone ext4 image. The x86 installer uses
+`--installed-volume system-a` or `system-b` with a root list for a 1 GiB
+system slot, and `--installed-volume data` with the data layout for 8 GiB.
+Without that option the root and data sizes remain 512 and 256 MiB.
 
 Options are read in one pass, each option with its value, so a value that looks
 like an option (`--out --part`) is the value. Path operands are OS strings and

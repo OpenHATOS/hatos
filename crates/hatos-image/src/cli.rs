@@ -23,7 +23,7 @@ use crate::{
 pub const USAGE: &str = "usage:
   hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
       [--layout single|ab1 [--slot-kernel P] [--update-key P | --update-root-key P]]
-  hatos-image build-volume --out P (--rootfs-list P | --data-layout P)
+  hatos-image build-volume --out P (--rootfs-list P | --data-layout P) [--installed-volume system-a|system-b|data]
   hatos-image fsck --image P [--check | --rollback]
   hatos-image extract --image P --part N --out F
   hatos-image probe --image P [--p1-only]
@@ -39,7 +39,8 @@ pub const USAGE: &str = "usage:
   hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
 
 /// The options that take a value; every other `--` word is a switch.
-const VALUE_OPTIONS: [&str; 29] = [
+const VALUE_OPTIONS: [&str; 30] = [
+    "--installed-volume",
     "--image",
     "--rootfs-list",
     "--data-layout",
@@ -211,16 +212,28 @@ fn cmd_build_volume(mut args: Args) -> io::Result<()> {
     let output = args.required("--out")?;
     let root = args.value_os("--rootfs-list")?.map(PathBuf::from);
     let data = args.value_os("--data-layout")?.map(PathBuf::from);
+    let installed = args.value("--installed-volume")?;
     args.finish()?;
     let (entries, label, mib) = match (root, data) {
         (Some(path), None) => {
             let entries = crate::parse_list(&fs::read_to_string(path)?)?;
             crate::check_root_entries(&entries)?;
-            (entries, "hatos-root", 512)
+            let (label, mib) = match installed.as_deref() {
+                None => ("hatos-root", 512),
+                Some("system-a") => ("hatos-system-a", 1024),
+                Some("system-b") => ("hatos-system-b", 1024),
+                Some(_) => return Err(usage("root requires system-a or system-b")),
+            };
+            (entries, label, mib)
         }
         (None, Some(path)) => {
             let layout = crate::parse_layout(&fs::read_to_string(path)?)?;
-            (layout.dirs, "hatos-data", 256)
+            let mib = match installed.as_deref() {
+                None => 256,
+                Some("data") => 8192,
+                Some(_) => return Err(usage("data layout requires the data volume")),
+            };
+            (layout.dirs, "hatos-data", mib)
         }
         _ => return Err(usage("build-volume requires one volume manifest")),
     };

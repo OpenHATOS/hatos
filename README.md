@@ -191,6 +191,12 @@ The [x86-64 live installer](docs/x86-mini-pc.md#live-installer) uses Iced
 to show the NVMe disk and request confirmation. **Installation erases the
 selected disk.** Test with `just smoke-x86-installer` on disposable QEMU
 media before network booting a physical machine.
+The installed Rust EFI mounts the active ext4 system slot read-only from
+NVMe. `/home` and `/var` use the persistent data partition. On the mini PC,
+set NVMe first in Aptio's fixed boot order; otherwise PXE takes priority
+again after power-off.
+The mini PC reopened a file saved in COSMIC Text Editor across a cold boot.
+Allow several minutes for [the first login](https://github.com/OpenHATOS/hatos/issues/424).
 
 `just run-x86-rust-desktop` opens the stock desktop.
 `just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
