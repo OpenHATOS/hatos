@@ -1563,7 +1563,8 @@ impl Namespace {
             File::Inotify(watches, _) => watches.read(output),
             File::Signal { mask, .. } => super::user::read_signals(*mask, output),
             File::DrmCard(card) => card.read_events(output),
-            File::Inet(socket, _) => socket.get_mut().recv(output).map(|(n, _)| n),
+            File::Inet(..) if output.is_empty() => Ok(0),
+            File::Inet(socket, _) => socket.get_mut().recv(output).map(|(n, _, _)| n),
             File::UeventMonitor { .. } => Err(-errno::EAGAIN),
             File::EventCounter {
                 value, semaphore, ..
@@ -3467,6 +3468,20 @@ pub(super) fn inet<T>(fd: u64, f: impl FnOnce(&mut Socket) -> Result<T, i64>) ->
     })
 }
 
+pub(super) fn inet_recv(
+    fd: u64,
+    bytes: &mut [u8],
+) -> Result<(usize, Option<super::net::Ipv4Endpoint>, i32), i64> {
+    with_root(|ns| {
+        let File::Inet(socket, _) = ns.file_mut(fd)? else {
+            return Err(-errno::ENOTSOCK);
+        };
+        let result = socket.get_mut().recv(bytes);
+        ns.clear_drained_edges(fd);
+        result
+    })
+}
+
 pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
     if domain == sock::AF_INET {
         return with_root(|ns| {
@@ -3786,7 +3801,7 @@ pub(super) fn shutdown(fd: u64, how: i32) -> i64 {
             File::Stream {
                 flags, shutdown, ..
             } if *flags & open_flags::O_ACCMODE == open_flags::O_RDWR => *shutdown |= mask,
-            File::Inet(socket, _) => socket.get_mut().transport()?.shutdown(),
+            File::Inet(socket, _) => socket.get_mut().transport()?.shutdown(mask)?,
             File::Datagram(socket) if socket.peer.is_some() => socket.shutdown |= mask,
             File::Listener { .. } | File::Datagram(_) => return Err(-errno::ENOTCONN),
             _ => return Err(-errno::ENOTSOCK),

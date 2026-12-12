@@ -107,7 +107,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::RECVFROM => ipc::sys_recvfrom(args[0], args[1], args[2], args[3], args[4], args[5]),
         nr::SETSOCKOPT => ipc::sys_setsockopt(args[0], args[1], args[2], args[3], args[4]),
         nr::GETSOCKOPT => ipc::sys_getsockopt(args[0], args[1], args[2], args[3], args[4]),
-        nr::SHUTDOWN => ipc::sys_shutdown(args[0]),
+        nr::SHUTDOWN => ipc::sys_shutdown(args[0], args[1]),
         nr::SENDMSG => ipc::sys_sendmsg(args[0], args[1], args[2]),
         nr::RECVMSG => ipc::sys_recvmsg(args[0], args[1], args[2]),
         nr::SENDMMSG => ipc::sys_sendmmsg(args[0], args[1], args[2], args[3]),

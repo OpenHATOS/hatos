@@ -124,7 +124,6 @@ struct NetStack {
     closing: Vec<SocketHandle>,
     mac: [u8; 6],
     ifname: &'static str,
-    #[cfg(target_arch = "aarch64")]
     was_link_up: bool,
     dhcp_active: bool,
     ipv4_cidr: Option<Ipv4Cidr>,
@@ -173,13 +172,18 @@ impl NetStack {
 
     fn poll_once(&mut self) {
         #[cfg(target_arch = "aarch64")]
-        if matches!(self.device, NetDevice::Wlan) {
+        let carrier = matches!(self.device, NetDevice::Wlan).then(|| {
             drivers::cyw43::poll_rx();
-            let link_up = drivers::cyw43::is_link_up();
+            drivers::cyw43::is_link_up()
+        });
+        #[cfg(target_arch = "x86_64")]
+        let carrier = Some(self.device.link_up());
+        if let Some(link_up) = carrier {
             if link_up && !self.was_link_up {
                 if let Some(h) = self.dhcp_handle {
                     self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
                 }
+                #[cfg(target_arch = "aarch64")]
                 kprintln!("net: wlan0 link up — starting DHCPv4");
             } else if !link_up && self.was_link_up {
                 self.dhcp_active = false;
@@ -190,6 +194,7 @@ impl NetStack {
                     addrs.clear();
                 });
                 self.iface.routes_mut().remove_default_ipv4_route();
+                #[cfg(target_arch = "aarch64")]
                 kprintln!("net: wlan0 link down");
             }
             self.was_link_up = link_up;
@@ -417,6 +422,7 @@ pub(super) fn start(mac: [u8; 6], mut device: NetDevice) {
         closing: Vec::new(),
         mac,
         ifname: "eth0",
+        was_link_up: false,
         dhcp_active: false,
         ipv4_cidr: None,
         gateway: None,
@@ -869,6 +875,9 @@ pub struct InetSocket {
     #[cfg(target_arch = "aarch64")]
     pub snd_timeout_ns: Option<u64>,
     connecting: bool,
+    #[cfg(target_arch = "x86_64")]
+    connect_waiter: Option<i32>,
+    shutdown_mask: u8,
     last_error: i32,
 }
 
@@ -906,6 +915,9 @@ impl InetSocket {
             #[cfg(target_arch = "aarch64")]
             snd_timeout_ns: None,
             connecting: false,
+            #[cfg(target_arch = "x86_64")]
+            connect_waiter: None,
+            shutdown_mask: 0,
             last_error: 0,
         })
     }
@@ -1067,6 +1079,9 @@ impl InetSocket {
             #[cfg(target_arch = "aarch64")]
             snd_timeout_ns: None,
             connecting: false,
+            #[cfg(target_arch = "x86_64")]
+            connect_waiter: None,
+            shutdown_mask: 0,
             last_error: 0,
         }
     }
@@ -1151,6 +1166,9 @@ impl InetSocket {
     /// # Errors
     /// Returns `-EAGAIN`, `-EPIPE`, `-ENOTCONN`, or `-ENETUNREACH`.
     pub fn try_send(&mut self, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usize, i64> {
+        if self.shutdown_mask & 2 != 0 {
+            return Err(-errno::EPIPE);
+        }
         let mut guard = self.stack_lock().lock();
         let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
         stack.poll_once();
@@ -1204,7 +1222,22 @@ impl InetSocket {
     ///
     /// # Errors
     /// Returns `-EAGAIN` when no bytes/datagrams are ready yet.
+    #[cfg(target_arch = "aarch64")]
     pub fn try_recv(&mut self, dst: &mut [u8]) -> Result<(usize, Option<Ipv4Endpoint>), i64> {
+        self.try_recv_msg(dst).map(|(n, peer, _)| (n, peer))
+    }
+
+    /// Receive data, its source, and the output flags for `recvmsg`.
+    ///
+    /// # Errors
+    /// Returns `-EAGAIN` if no data is available, or a transport error.
+    pub fn try_recv_msg(
+        &mut self,
+        dst: &mut [u8],
+    ) -> Result<(usize, Option<Ipv4Endpoint>, i32), i64> {
+        if self.shutdown_mask & 1 != 0 || (dst.is_empty() && self.kind == sock::SOCK_STREAM) {
+            return Ok((0, self.remote, 0));
+        }
         let mut guard = self.stack_lock().lock();
         let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
         stack.poll_once();
@@ -1219,17 +1252,18 @@ impl InetSocket {
             let n = dst.len().min(packet.len());
             dst[..n].copy_from_slice(&packet[..n]);
             let IpAddress::Ipv4(ip) = meta.endpoint.addr;
-            return Ok((n, Some((ip.octets(), meta.endpoint.port))));
+            let flags = if n < packet.len() { sock::MSG_TRUNC } else { 0 };
+            return Ok((n, Some((ip.octets(), meta.endpoint.port)), flags));
         }
 
         let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
         if tcp_sock.can_recv() {
             let n = tcp_sock.recv_slice(dst).map_err(|_| -errno::ECONNRESET)?;
             stack.poll_once();
-            return Ok((n, self.remote));
+            return Ok((n, self.remote, 0));
         }
         if !tcp_sock.may_recv() {
-            return Ok((0, self.remote)); // EOF
+            return Ok((0, self.remote, 0)); // EOF
         }
         Err(-errno::EAGAIN)
     }
@@ -1307,6 +1341,9 @@ impl InetSocket {
                 revents |= poll::POLLOUT;
             }
         }
+        if self.shutdown_mask & 1 != 0 {
+            revents |= events & (poll::POLLIN | poll::POLLRDHUP);
+        }
         revents
     }
 
@@ -1322,17 +1359,23 @@ impl InetSocket {
         (ip, self.local_port)
     }
 
-    /// Gracefully close/shutdown the socket endpoint.
-    pub fn shutdown(&mut self) {
-        let mut guard = self.stack_lock().lock();
-        if let (Some(stack), Some(handle)) = (guard.as_mut(), self.handle) {
-            if self.kind == sock::SOCK_STREAM {
-                stack.sockets.get_mut::<tcp::Socket>(handle).close();
-            } else {
-                stack.sockets.get_mut::<udp::Socket>(handle).close();
-            }
-            stack.poll_once();
+    /// Disable reading (bit 0), writing (bit 1), or both on this open socket.
+    ///
+    /// # Errors
+    /// Returns `-ENOTCONN` for an unconnected socket.
+    pub fn shutdown(&mut self, mask: u8) -> Result<(), i64> {
+        if self.remote.is_none() {
+            return Err(-errno::ENOTCONN);
         }
+        self.shutdown_mask |= mask;
+        if mask & 2 != 0 && self.kind == sock::SOCK_STREAM {
+            let mut guard = self.stack_lock().lock();
+            if let (Some(stack), Some(handle)) = (guard.as_mut(), self.handle) {
+                stack.sockets.get_mut::<tcp::Socket>(handle).close();
+                stack.poll_once();
+            }
+        }
+        Ok(())
     }
 }
 

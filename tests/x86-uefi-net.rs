@@ -110,6 +110,60 @@ fn datagram(protocol: i32, to: &[u8; 16], request: &[u8], reply: &mut [u8]) -> O
     }
 }
 
+fn datagram_edges(to: &[u8; 16], query: &[u8]) -> bool {
+    let mut byte = 0u8;
+    let mut name = 0xa5u8;
+    let vector = [&raw mut byte as usize, 1];
+    let mut msg = [
+        &raw mut name as usize,
+        0,
+        vector.as_ptr() as usize,
+        1,
+        0,
+        0,
+        0,
+    ];
+    let mut event = [0x8000_0001u32, 17, 0];
+    // SAFETY: Linux x86-64 msghdr, iovec and packed epoll_event; all referenced
+    // data stays live through the synchronous system calls.
+    unsafe {
+        let fd = syscall(41, 2_i32, 2_i32, 17_i32) as i32;
+        let epoll = syscall(291, 0_u64) as i32;
+        if fd < 0
+            || epoll < 0
+            || syscall(42, fd, to.as_ptr(), 16_u64) != 0
+            || syscall(233, epoll, 1_i32, fd, event.as_ptr()) != 0
+        {
+            return false;
+        }
+        for _ in 0..2 {
+            msg[1] = 0;
+            msg[6] = 0;
+            if write(fd, query.as_ptr(), query.len()) != query.len() as isize
+                || syscall(232, epoll, event.as_mut_ptr(), 1_i32, 4000_i32) != 1
+                || event[0] & 1 == 0
+                || event[1] != 17
+                || read(fd, &raw mut byte, 0) != 0
+                || syscall(47, fd, msg.as_mut_ptr(), 0x40_u64) != 1
+                || byte != query[0]
+                || name != 0xa5
+                || msg[1] != 16
+                || msg[6] != 0x20
+            {
+                return false;
+            }
+        }
+        syscall(48, fd, 0_i32) == 0
+            && read(fd, &raw mut byte, 1) == 0
+            && write(fd, query.as_ptr(), query.len()) == query.len() as isize
+            && syscall(48, fd, 1_i32) == 0
+            && write(fd, query.as_ptr(), query.len()) == -1
+            && *__errno_location() == 32
+            && close(fd) == 0
+            && close(epoll) == 0
+    }
+}
+
 fn download(to: &[u8; 16], local: Ip) -> bool {
     let request = b"GET /hatos-net-385.bin HTTP/1.0\r\nHost: hatos.test\r\n\r\n";
     let mut addr = [0u8; 16];
@@ -135,7 +189,9 @@ fn download(to: &[u8; 16], local: Ip) -> bool {
             || syscall(51, fd, addr.as_mut_ptr(), &raw mut size) != 0
             || addr[4..8] != local
             || addr[2..4] == [0, 0]
+            || read(fd, addr.as_mut_ptr(), 0) != 0
             || write(fd, request.as_ptr(), request.len()) != request.len() as isize
+            || syscall(48, fd, 1_i32) != 0
         {
             return false;
         }
@@ -244,6 +300,9 @@ pub fn run() -> i32 {
         || (vm && record[10..14] != host)
     {
         return 94;
+    }
+    if vm && !datagram_edges(&server, query) {
+        return 97;
     }
     report(b"userspace DNS: PASS\n");
     if !download(&endpoint(host, port), local) {

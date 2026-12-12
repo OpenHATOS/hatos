@@ -78,22 +78,29 @@ impl Socket {
         }
     }
 
-    pub fn connect(&mut self, ep: Ipv4Endpoint, nonblocking: bool) -> Result<(), i64> {
-        let Self::Transport(s) = self else {
-            if let Self::Echo(echo) = self {
+    pub fn connect(&mut self, ep: Ipv4Endpoint, nonblocking: bool, tid: i32) -> Result<(), i64> {
+        let s = match self {
+            Self::Echo(echo) => {
                 echo.peer = Some(ep);
+                return Ok(());
             }
-            return Ok(());
+            Self::Transport(s) => s,
         };
-        if s.connecting {
-            if nonblocking {
-                return Err(-114);
-            } // EALREADY
-            if !s.check_connected()? {
+        // poll and SO_ERROR may observe completion before the caller resumes.
+        if s.connect_waiter == Some(tid) && s.remote == Some(ep) {
+            let result = s.check_connected();
+            if result == Ok(false) {
                 return Err(-errno::EAGAIN);
             }
+            s.connect_waiter = None;
             s.connecting = false;
-            return Ok(());
+            if result.is_err() {
+                s.remote = None;
+            }
+            return result.map(|_| ());
+        }
+        if s.connecting {
+            return Err(-114); // EALREADY
         }
         if s.kind == sock::SOCK_STREAM && s.remote.is_some() {
             return Err(-errno::EISCONN);
@@ -101,7 +108,10 @@ impl Socket {
         match s.connect_start(ep.0, ep.1) {
             Ok(true) => Ok(()),
             Ok(false) if nonblocking => Err(-errno::EINPROGRESS),
-            Ok(false) => Err(-errno::EAGAIN),
+            Ok(false) => {
+                s.connect_waiter = Some(tid);
+                Err(-errno::EAGAIN)
+            }
             Err(error) => {
                 s.remote = None;
                 Err(error)
@@ -127,7 +137,10 @@ impl Socket {
             .sockets
             .get_mut::<icmp::Socket>(echo.handle)
             .send(data.len(), IpAddress::Ipv4(Ipv4Address::from_octets(ip)))
-            .map_err(|_| -errno::EAGAIN)?;
+            .map_err(|e| match e {
+                icmp::SendError::BufferFull => -errno::EAGAIN,
+                icmp::SendError::Unaddressable => -errno::ENETUNREACH,
+            })?;
         packet.copy_from_slice(data);
         // smoltcp serializes the packet with a fresh checksum on dispatch.
         packet[4..6].copy_from_slice(&echo.id.to_be_bytes());
@@ -135,22 +148,29 @@ impl Socket {
         Ok(data.len())
     }
 
-    pub fn recv(&mut self, out: &mut [u8]) -> Result<(usize, Option<Ipv4Endpoint>), i64> {
+    pub fn recv(&mut self, out: &mut [u8]) -> Result<(usize, Option<Ipv4Endpoint>, i32), i64> {
         let echo = match self {
-            Self::Transport(s) => return s.try_recv(out),
+            Self::Transport(s) => return s.try_recv_msg(out),
             Self::Echo(echo) => echo,
         };
         let mut guard = NET.lock();
         let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
         stack.poll_once();
-        let (packet, IpAddress::Ipv4(ip)) = stack
-            .sockets
-            .get_mut::<icmp::Socket>(echo.handle)
-            .recv()
-            .map_err(|_| -errno::EAGAIN)?;
-        let len = out.len().min(packet.len());
-        out[..len].copy_from_slice(&packet[..len]);
-        Ok((len, Some((ip.octets(), 0))))
+        let socket = stack.sockets.get_mut::<icmp::Socket>(echo.handle);
+        loop {
+            let (packet, IpAddress::Ipv4(ip)) = socket.recv().map_err(|_| -errno::EAGAIN)?;
+            if echo.peer.is_some_and(|peer| peer.0 != ip.octets()) {
+                continue;
+            }
+            let len = out.len().min(packet.len());
+            out[..len].copy_from_slice(&packet[..len]);
+            let flags = if len < packet.len() {
+                sock::MSG_TRUNC
+            } else {
+                0
+            };
+            return Ok((len, Some((ip.octets(), 0)), flags));
+        }
     }
 
     pub fn poll(&mut self, events: i16) -> i16 {

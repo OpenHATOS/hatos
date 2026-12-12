@@ -174,7 +174,7 @@ impl Registers {
             let (before, mac, after) = unsafe {
                 (
                     read_volatile(generation),
-                    core::ptr::read_volatile(self.device as *const [u8; 6]),
+                    core::array::from_fn(|i| read_volatile((self.device as *const u8).add(i))),
                     read_volatile(generation),
                 )
             };

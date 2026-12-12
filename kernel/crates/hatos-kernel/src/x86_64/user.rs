@@ -3200,11 +3200,13 @@ fn inet_call(number: u64, args: &[u64; 6], nonblocking: bool) -> Result<i64, i64
     use super::fs;
     let [fd, address, length, flags, peer, peer_len] = *args;
     match number {
+        1 => Ok(write_file(fd, address, length)),
+        20 => writev(fd, address, length),
         42 | 49 => {
             let ep = inet_address(address, length)?;
             fs::inet(fd, |s| {
                 if number == 42 {
-                    s.connect(ep, nonblocking)
+                    s.connect(ep, nonblocking, current_tid())
                 } else {
                     s.transport()?.bind(ep.0, ep.1)
                 }
@@ -3248,7 +3250,7 @@ fn inet_call(number: u64, args: &[u64; 6], nonblocking: bool) -> Result<i64, i64
                     .transpose()?;
                 // SAFETY: The validated payload borrow ends before the address copy.
                 let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-                let (n, from) = fs::inet(fd, |s| s.recv(bytes))?;
+                let (n, from, _) = fs::inet_recv(fd, bytes)?;
                 if let Some((out, from)) = out.zip(from) {
                     out.write(from);
                 }
@@ -3673,13 +3675,15 @@ fn receive_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
         } else {
             None
         };
-        let (count, from) = super::fs::inet(fd, |s| s.recv(&mut bytes))?;
-        if let Some((output, from)) = output.zip(from) {
-            // SAFETY: The name range was checked for this prefix length.
-            unsafe { copy_nonoverlapping(encode_inet(from).as_ptr(), output, len) };
+        let (count, from, flags) = super::fs::inet_recv(fd, &mut bytes)?;
+        if let Some(from) = from.filter(|_| message.msg_name != 0) {
+            if let Some(output) = output {
+                // SAFETY: The name range was checked for this prefix length.
+                unsafe { copy_nonoverlapping(encode_inet(from).as_ptr(), output, len) };
+            }
             name_len = 16;
         }
-        (count, Vec::new(), 0)
+        (count, Vec::new(), flags)
     } else {
         super::fs::recvmsg(
             fd,
@@ -4650,7 +4654,7 @@ fn notification_call(number: u64, args: [u64; 6]) -> Result<i64, i64> {
 
 fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
     let args = frame.args;
-    if matches!(number, 42..=47 | 49 | 51 | 52 | 288)
+    if matches!(number, 1 | 20 | 42..=47 | 49 | 51 | 52 | 288)
         && let Some(nonblocking) = super::fs::inet_nonblocking(args[0])
     {
         return inet_task(number, frame, nonblocking);

@@ -238,10 +238,7 @@ impl Report {
             // Reset can leave the PHY idle (notably on the 82576). Write
             // BMCR on PHY 1 to enable and restart speed negotiation.
             wr(base, MDIC, (1 << 26) | (1 << 21) | 0x1200);
-            if !spin(|| rd(base, STATUS) & 2 != 0) {
-                super::serial("igc: link down\r\n");
-                return None;
-            }
+            // Queues do not require carrier. DHCP starts when the link comes up.
         }
         wr(base, RAL0, self.mac[0]);
         wr(base, RAH0, self.mac[1] | (1 << 31));
