@@ -321,7 +321,9 @@ fn arm_trial_locked(host: &mut dyn Host, expected: Option<&Staged>) -> Result<Sl
     let target = state::begin_trial(&mut planned, running)?;
     if let Some(staged) = expected
         && (target != staged.slot
-            || planned.get(state::KEY_STAGED) != Some(staged.manifest.slot_image_sha256.as_str())
+            || !planned.get(state::KEY_STAGED).is_some_and(|digest| {
+                digest.eq_ignore_ascii_case(&staged.manifest.slot_image_sha256)
+            })
             || planned
                 .get(state::generation_key(target))
                 .and_then(|value| value.parse().ok())
@@ -590,7 +592,8 @@ mod tests {
             stage(&mut host, &trusted(), &second[..]),
             Err(Error::NotNewer)
         ));
-        let staged = stage(&mut host, &trusted(), &third[..]).unwrap();
+        let mut staged = stage(&mut host, &trusted(), &third[..]).unwrap();
+        staged.manifest.slot_image_sha256.make_ascii_uppercase();
         assert_eq!(arm_trial(&mut host, &staged).unwrap(), Slot::B);
     }
 

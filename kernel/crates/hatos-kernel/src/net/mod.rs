@@ -1080,8 +1080,8 @@ impl InetSocket {
             remote: Some((peer_ip, peer_port)),
             listening_port: None,
             nodelay: self.nodelay,
-            rcv_timeout_ns: None,
-            snd_timeout_ns: None,
+            rcv_timeout_ns: self.rcv_timeout_ns,
+            snd_timeout_ns: self.snd_timeout_ns,
             connecting: false,
             #[cfg(target_arch = "x86_64")]
             connect_waiter: None,
