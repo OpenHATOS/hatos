@@ -34,7 +34,7 @@ esp-hal = { version = "~1.2", features = ["esp32s3", "unstable"], optional = tru
 esp-rtos = { version = "0.4", features = ["esp32s3", "embassy"], optional = true }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32s3"], optional = true }
 embassy-executor = { version = "0.10", optional = true }
-embassy-usb = { version = "0.6", optional = true }
+embassy-usb = { version = "0.7", optional = true }
 embassy-time = { version = "0.5", optional = true }
 embassy-sync = { version = "0.9", optional = true }
 static_cell = { version = "2", optional = true }
