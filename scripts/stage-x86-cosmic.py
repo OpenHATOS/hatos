@@ -186,7 +186,7 @@ def main():
         # Never export the SSH host key in the HTTP-served wireless initramfs.
         del entries["/etc/ssh/host_key"], entries["/etc/ssh/authorized_keys"]
         file("/etc/hatos/wifi.age", stage / "wifi.age", "600")
-        for name in ("wifi-unlock.sh", "wifi-connect.sh"):
+        for name in ("wifi-unlock.sh", "wifi-connect.sh", "wifi-dhcp.sh"):
             file(f"/etc/hatos/{name}", config / name, "755")
         units = "/etc/hatos/units"
         for name in ("wifi-unlock.service", "wifi-supplicant.service"):

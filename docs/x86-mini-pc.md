@@ -153,8 +153,10 @@ keyctl pipe "$key" | awk '/^AGE-SECRET-KEY-1/ {print "TYPE " tolower($0); print 
 After successful unlock, run `keyctl revoke "$key"`. The guest keeps the
 decrypted configuration in root-only `/run/hatos-wifi` in RAM. It brings the
 wired `eth*` links down, manages `wlan0` through `wpa_supplicant` and runs
-BusyBox `udhcpc` in the foreground. `hatos-net` installs the IPv4 lease,
-default route and DNS before notifying PID 1. No wired DHCP is required.
+BusyBox `udhcpc` in the foreground after the adapter reports carrier.
+`hatos-net` installs the IPv4 lease, default route and DNS before notifying
+PID 1 once per DHCP client start. Later leases update the network settings
+without repeating the startup notification. No wired DHCP is required.
 The desktop waits for unlock, not for the access point.
 
 For an optional bench check set `HATOS_WIFI_MARKER_URL` at build time to
