@@ -327,13 +327,24 @@ fn private_seed_goes_only_on_the_installed_data_volume() {
     ];
     assert!(go("build-volume", &args).0.is_err());
     args[7] = "data";
+    let mut text = fs::read_to_string(&layout).unwrap();
+    text.push_str("dir /var/lib/hatos/etc-local/identity 700\n");
+    fs::write(&layout, text).unwrap();
+    assert!(go("build-volume", &args).0.is_err());
+    fs::write(
+        &seed,
+        format!("file /identity/id {} 640 0 42\n", p(&identity)),
+    )
+    .unwrap();
     go("build-volume", &args).0.unwrap();
-    let stat = debugfs("stat /var/lib/hatos/etc-local/identity", &output);
+    let parent = debugfs("stat /var/lib/hatos/etc-local/identity", &output);
+    assert!(parent.contains("0700"), "{parent}");
+    let stat = debugfs("stat /var/lib/hatos/etc-local/identity/id", &output);
     assert!(
         stat.contains("0640") && stat.contains("Group:") && stat.contains("42"),
         "{stat}"
     );
-    assert!(debugfs("cat /var/lib/hatos/etc-local/identity", &output).contains("unique-id"));
+    assert!(debugfs("cat /var/lib/hatos/etc-local/identity/id", &output).contains("unique-id"));
 }
 
 #[test]

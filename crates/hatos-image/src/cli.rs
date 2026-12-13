@@ -238,8 +238,20 @@ fn cmd_build_volume(mut args: Args) -> io::Result<()> {
                 if !layout.dirs.iter().any(|dir| dir.path == local) {
                     return Err(usage("data layout lacks /var/lib/hatos/etc-local"));
                 }
+                let declared = layout.dirs.len();
                 for mut entry in crate::parse_list(&fs::read_to_string(seed)?)? {
                     entry.path = local.join(entry.path);
+                    // parse_list synthesizes parents at 0755. The volume layout
+                    // owns the mode of any directory it already declares.
+                    if layout.dirs[..declared]
+                        .iter()
+                        .any(|dir| dir.path == entry.path)
+                    {
+                        if entry.kind != crate::EntryKind::Dir {
+                            return Err(usage("seed file conflicts with a data directory"));
+                        }
+                        continue;
+                    }
                     layout.dirs.push(entry);
                 }
             }

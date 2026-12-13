@@ -50,6 +50,7 @@ system slot, and `--installed-volume data` with the data layout for 8 GiB.
 Only the installed data volume accepts `--data-seed P`. Paths in this
 `gen_init_cpio` list are relative to `/var/lib/hatos/etc-local` on that
 volume. The installer uses it for machine-specific files, not release data.
+Layout directories keep their declared permissions. Seed files cannot replace them.
 Without `--installed-volume` the root and data sizes remain 512 and 256 MiB.
 
 Options are read in one pass, each option with its value, so a value that looks

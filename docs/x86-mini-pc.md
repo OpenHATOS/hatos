@@ -391,10 +391,12 @@ installer, a bench bundle, `update.img`, the data volume or the signing key.
 ### Publish an NVMe release
 
 Use a clean checkout, the reviewed COSMIC payload and a new release key
-distinct from every bench key. Generate it once on the signing machine
-with `hatos-image release keygen --out-dir KEYS`. Build with only the
-`.pub` file, not the secret key. The installer still prompts for its local
-password. Use that private installer to provision devices for this channel.
+distinct from every bench key. On the signing machine, set `keys` to a
+private directory and run `hatos-image release keygen --out-dir "$keys"`
+once. Copy only `update.pub` to the build machine. Set `keys` there to the
+directory containing that copy, and `payload` to the unpacked COSMIC root.
+The installer still prompts for its local password. Use that private
+installer to provision devices for this channel.
 
 ```sh
 set -eu
