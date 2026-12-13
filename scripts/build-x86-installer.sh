@@ -29,7 +29,7 @@ nod /dev/console 600 0 0 c 5 1
 file /init $init 755 0 0
 dir /payload 700 0 0
 EOF
-if [[ -n ${HATOS_X86_UPDATE_URL:-} ]]; then
+if [[ -n ${HATOS_X86_UPDATE_PUB:-} ]]; then
     echo "file /payload/updates $manifest.updates 600 0 0" >> "$work/live.list"
     printf 'nvme-ab1\n' > "$manifest.updates"
 fi
@@ -52,22 +52,30 @@ for slot in system-a system-b data; do
     args=(--rootfs-list "$manifest")
     if [[ $slot == data ]]; then
         args=(--data-layout config/data-layout)
+        if [[ -f $manifest.seed ]]; then
+            args+=(--data-seed "$manifest.seed")
+        fi
     fi
     "$CARGO_TARGET_DIR/release/hatos-image" build-volume --out "$work/$slot.img" \
         --installed-volume "$slot" "${args[@]}"
-    if [[ $slot == system-a && -n ${HATOS_X86_UPDATE_URL:-} ]]; then
-        # Keep a private slot image for signing, outside the web root.
-        cp --sparse=always "$work/$slot.img" "$work/update.img"
-        chmod 600 "$work/update.img"
+    if [[ $slot == system-a && -n ${HATOS_X86_UPDATE_PUB:-} ]]; then
+        # pack removes its input. Keep a distinct output for each signing mode.
+        if [[ -f $manifest.seed ]]; then
+            ln "$work/$slot.img" "$work/release-root.img"
+        else
+            ln "$work/$slot.img" "$work/update.img"
+        fi
     fi
     pack "$slot"
 done
 python3 scripts/pack-initramfs.py "$work/live.list" "$work/installer.cpio"
 cp "$out/kernel/arch/x86/boot/bzImage" "$work/installer.efi"
-if [[ -f $work/update.img ]]; then
-    mv -f "$work/update.img" "$out/"
-else
-    rm -f "$out/update.img"
-fi
+for image in update.img release-root.img; do
+    if [[ -f $work/$image ]]; then
+        mv -f "$work/$image" "$out/"
+    else
+        rm -f "$out/$image"
+    fi
+done
 mv -f "$work/installer.efi" "$work/installer.cpio" "$out/"
 echo "Installer: $out/installer.efi + $out/installer.cpio"

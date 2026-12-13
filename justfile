@@ -242,6 +242,11 @@ smoke-x86-installer:
 smoke-x86-update:
     python3 scripts/smoke-x86-installer.py --update
 
+# Install the current release-enabled build and verify a published HTTPS generation.
+[positional-arguments]
+smoke-x86-release generation:
+    python3 scripts/smoke-x86-installer.py --release "$1"
+
 # Launch the x86-64 Linux guest in a GTK window.
 [positional-arguments]
 run-x86-linux *args: build-x86-linux

@@ -71,7 +71,7 @@ def wait_for_greeter(stream, screenshot):
     raise RuntimeError(f'No rendered greeter: see {screenshot}')
 
 
-def boot(run, scratch, case, code, variables, disks):
+def boot(run, scratch, case, code, variables, disks, generation=None):
     log = run / f'{case}.log'
     monitor = scratch / f'{case}.sock'
     args = ['qemu-system-x86_64', '-machine', 'q35,accel=kvm,max-ram-below-4g=3328M',
@@ -128,17 +128,19 @@ def boot(run, scratch, case, code, variables, disks):
                     wait_for(vm, log, 'cosmic_greeter::greeter', 180)
                     wait_for_greeter(stream, run / f'{case}.ppm')
                     if case in updates:
-                        goal = {'stage': 'verified generation 1; trial slot b on next boot',
+                        goal = {'stage': f'verified generation {generation or 1}; trial slot b on next boot',
                                 'rollback': 'verified generation 2; trial slot b on next boot',
                                 'trial': 'confirmed slot b', 'confirmed': 'no newer NVMe release'}[case]
                         text = wait_for(vm, log, 'HATOS update: ' + goal, 1800)
                         if case == 'rollback' and 'HATOS update: rolled back from b to a' not in text:
                             raise RuntimeError(f'No failed trial reported: {log}')
-                        start = re.search(r'starting /bin/hatosctl pid=(\d+) unit=bench-update\.service', text)
+                        service = 'release-update.service' if generation else 'bench-update.service'
+                        start = re.search(r'starting /bin/hatosctl pid=(\d+) unit=' + re.escape(service), text)
                         if not start:
                             raise RuntimeError(f'Missing update service PID: {log}')
-                        wait_for(vm, log, f'UNIT EXIT bench-update.service pid={start[1]}: exit status: 0', 30)
-                        if case == 'confirmed' and ('HATOS x86 trial consumed:' in text or 'generation: 2' not in text):
+                        wait_for(vm, log, f'UNIT EXIT {service} pid={start[1]}: exit status: 0', 30)
+                        if case == 'confirmed' and ('HATOS x86 trial consumed:' in text or
+                                                    f'generation: {generation or 2}\n' not in text):
                             raise RuntimeError(f'Confirmation was not durable: {log}')
                 elif case == 'cancel':
                     send(stream, ['esc'])
@@ -177,12 +179,16 @@ def check_home(disk, scratch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--update', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--update', action='store_true')
+    mode.add_argument('--release', type=int, metavar='GENERATION')
     args = parser.parse_args()
+    if args.release is not None and args.release < 1:
+        parser.error('expected a positive release generation')
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sign.', dir=OUT) as private:
         if not args.update:
-            exercise(None)
+            exercise(None, args.release)
             return
         release = Path(private) / 'release.hrel'
 
@@ -228,7 +234,7 @@ def publish(release, generation):
                     '--version', f'vm-{generation}', '--generation', str(generation), '--out', release], check=True)
 
 
-def exercise(release):
+def exercise(release, generation=None):
     run = Path(tempfile.mkdtemp(prefix='proof.', dir=OUT))
     print(f'Installer evidence: {run}', flush=True)
     code = OVMF / 'OVMF_CODE.fd'
@@ -243,14 +249,18 @@ def exercise(release):
             with disk.open('xb') as f:
                 f.truncate(12 << 30)
         try:
-            cases = ('wrong', 'cancel', 'install', 'installed', 'alternate') if release is None else (
-                'install', 'stage', 'broken', 'rollback', 'trial', 'confirmed')
+            if generation:
+                cases = ('install', 'stage', 'trial', 'confirmed')
+            elif release:
+                cases = ('install', 'stage', 'broken', 'rollback', 'trial', 'confirmed')
+            else:
+                cases = ('wrong', 'cancel', 'install', 'installed', 'alternate')
             for case in cases:
-                if case in ('stage', 'rollback'):
+                if release and case in ('stage', 'rollback'):
                     publish(release, 1 if case == 'stage' else 2)
                 if case == 'alternate':
                     subprocess.run(['sgdisk', '-A', '2:clear:48', '-A', '3:set:48', disks[0]], check=True)
-                boot(run, scratch, case, code, variables, disks)
+                boot(run, scratch, case, code, variables, disks, generation)
                 if disks[1].stat().st_blocks or (case in ('wrong','cancel') and disks[0].stat().st_blocks):
                     raise RuntimeError('Unexpected write to a disposable disk')
                 if case == 'install':

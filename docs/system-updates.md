@@ -91,6 +91,11 @@ For serial recovery see [storage](storage.md#the-ab-ab1-layout) and the
 
 ## Publish a demo release
 
+For the installed x86-64 desktop, use the separate
+[NVMe publishing procedure](x86-mini-pc.md#publish-an-nvme-release).
+The instructions below are for the Pi 3 B. The two channel signatures,
+object paths and system images are not interchangeable.
+
 Build a minimized ext4 system-slot image containing its matching `/boot/Image`.
 Use `HATOS_PUBLIC_RELEASE=1` for the Rust build that supplies both artifacts.
 This profile omits SSH host and authorized keys and telemetry credentials.

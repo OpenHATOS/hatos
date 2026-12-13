@@ -306,6 +306,37 @@ fn installed_volumes_match_the_installer_and_reject_crossed_manifests() {
 }
 
 #[test]
+fn private_seed_goes_only_on_the_installed_data_volume() {
+    let env = env("cli-seed");
+    let layout = env.dir.path("layout");
+    let seed = env.dir.path("seed");
+    let identity = env.dir.path("identity");
+    let output = env.dir.path("volume.ext4");
+    fs::write(&identity, "unique-id\n").unwrap();
+    fs::write(&seed, format!("file /identity {} 640 0 42\n", p(&identity))).unwrap();
+    fs::write(&layout, "version 1\ndir /var 755\ndir /var/lib 755\ndir /var/lib/hatos 755\ndir /var/lib/hatos/etc-local 755\n").unwrap();
+    let mut args = [
+        "--out",
+        p(&output),
+        "--data-layout",
+        p(&layout),
+        "--data-seed",
+        p(&seed),
+        "--installed-volume",
+        "system-a",
+    ];
+    assert!(go("build-volume", &args).0.is_err());
+    args[7] = "data";
+    go("build-volume", &args).0.unwrap();
+    let stat = debugfs("stat /var/lib/hatos/etc-local/identity", &output);
+    assert!(
+        stat.contains("0640") && stat.contains("Group:") && stat.contains("42"),
+        "{stat}"
+    );
+    assert!(debugfs("cat /var/lib/hatos/etc-local/identity", &output).contains("unique-id"));
+}
+
+#[test]
 fn build_volume_uses_the_selected_manifest_and_preserves_existing_output() {
     let env = env("cli-volume");
     let manifest = env.dir.path("manifest");

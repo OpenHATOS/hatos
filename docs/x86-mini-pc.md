@@ -369,11 +369,92 @@ Verified 2026-12-12 with the Alpine 3.24.4 COSMIC payload:
 ## Signed NVMe updates
 
 This is an opt-in system-root update, not an EFI update. Keep the EFI and
-root compatible. Use a private, isolated provisioning network: signatures
-protect authenticity, **not confidentiality**. The installer and root image
-contain machine-specific SSH material and the local account password hash.
-Do not publish either, the bundle or the signing key. Never put the key in
-the HTTP directory.
+root compatible. With no key, installation still selects the slot by GPT
+attribute. With `HATOS_X86_UPDATE_PUB` alone, the installed
+`release-update.service` runs `hatosctl update release` after DHCP. It
+reads `https://updates.openhatos.org/channels/demo/x86-64/nvme-ab1.json`
+once per confirmed boot. It requires working DNS, the correct firmware time,
+a valid HTTPS certificate, an unexpired Ed25519 signature and a newer
+generation. It does not follow redirects or fall back to the bench. The
+service streams the object into the inactive slot. It checks the signed
+object length and SHA-256 as well as the decoded image before it writes
+the first block. An interrupted download starts over on the next check.
+
+Keep the installer private. Use an isolated provisioning network: signatures
+protect authenticity, **not confidentiality**. Release installations store
+`shadow`, `machine-id` and the SSH files under `/var/lib/hatos/etc-local`
+on the data partition. System slots link to these files. Older bench
+installations lack this seed. **Do not serve a public root to an old bench
+installation.** Back up local data before reinstalling. Never publish the
+installer, a bench bundle, `update.img`, the data volume or the signing key.
+
+### Publish an NVMe release
+
+Use a clean checkout, the reviewed COSMIC payload and a new release key
+distinct from every bench key. Generate it once on the signing machine
+with `hatos-image release keygen --out-dir KEYS`. Build with only the
+`.pub` file, not the secret key. The installer still prompts for its local
+password. Use that private installer to provision devices for this channel.
+
+```sh
+set -eu
+umask 077
+unset HATOS_X86_UPDATE_URL HATOS_JOURNAL_TLS_DIR
+HATOS_COSMIC_ROOT="$payload" HATOS_X86_UPDATE_PUB="$keys/update.pub" just build-x86-installer
+```
+
+Take only `build/x86-installer/release-root.img` and the matching
+`build/x86-cosmic/kernel-target/x86_64-unknown-uefi/release/hatos-kernel-x86.efi`
+to the signing machine. Review the root for local additions first. Set
+`keys` to the offline key directory, `version` to the release name, and
+`generation` to a strictly increasing positive integer. Use a fresh output
+directory. These commands give the channel a seven-day lifetime:
+
+```sh
+set -eu
+umask 077
+hatos-image release build --x86-installed --kernel hatos-kernel-x86.efi \
+  --root-image release-root.img --key "$keys/update.key" \
+  --version "$version" --generation "$generation" --out release.hrel
+hatos-image release channel --x86-installed --bundle release.hrel \
+  --key "$keys/update.key" --expires-unix "$(date -u -d '+7 days' +%s)" \
+  --out nvme-ab1.json
+```
+
+Transfer only `release.hrel` and `nvme-ab1.json` to the publisher. The
+second command prints the immutable object path. Use an authorized AWS CLI
+profile scoped to the `hatos-updates` R2 bucket. Set `R2_ENDPOINT` to the
+account's S3 API URL. Upload the bundle first. Compare the bytes through
+the public domain before changing the channel. Do not use the Pi publisher.
+
+```bash
+set -euo pipefail
+origin=https://updates.openhatos.org
+meta=$(jq -er '.payload | fromjson' nvme-ab1.json)
+generation=$(jq -er .generation <<<"$meta")
+digest=$(sha256sum <release.hrel | cut -d' ' -f1)
+jq -e --arg sha "$digest" --argjson size "$(stat -c %s release.hrel)" \
+  '.bundle_sha256 == $sha and .bundle_len == $size and .expires_unix > now' <<<"$meta"
+object=releases/x86-64/nvme-ab1/$generation/$digest.hrel
+pointer=channels/demo/x86-64/nvme-ab1.json
+put() {
+  aws --endpoint-url "$R2_ENDPOINT" --region auto s3api put-object \
+    --bucket hatos-updates --key "$1" --body "$2" \
+    --content-type "$3" --cache-control "$4"
+}
+put "$object" release.hrel application/octet-stream 'public, max-age=31536000, immutable'
+curl -fsS "$origin/$object" | cmp release.hrel -
+put "$pointer" nvme-ab1.json application/json no-store
+curl -fsS -H 'Cache-Control: no-cache' "$origin/$pointer" | cmp nvme-ab1.json -
+```
+
+Run `just smoke-x86-release "$generation"` with the matching private
+installer still in `build/x86-installer`. It installs on disposable KVM
+NVMe, checks the HTTPS download, boots the trial and checks confirmation
+on a further boot. This requires an actual published channel. A local
+bench run does not verify R2 or the physical network.
+
+### Private bench updates
 
 With the same payload and prerequisites as the [live installer](#live-installer),
 `HATOS_COSMIC_ROOT="$payload" just smoke-x86-update` builds a disposable
@@ -382,7 +463,7 @@ slot without `/init`, reset to the old slot, a higher generation, confirmation
 and a second boot. Rebuild the installer for the physical machine. The VM's
 key and server disappear when the test exits.
 
-For an isolated bench, generate the key once and keep it offline between builds.
+For an isolated bench, generate a separate key once and keep it offline between builds.
 Set `url` to a private HTTP URL with a numeric IPv4 address. Use the same public
 key and URL when rebuilding a compatible release. Provide the account password
 at the prompt. **Installing again erases the drive; staging a release does not.**
@@ -399,15 +480,20 @@ build/x86-linux/guest-target/release/hatos-image release build --x86-installed \
 ```
 
 Serve only `release.hrel` at the configured URL. After DHCP the installed
-`bench-update.service` runs `hatosctl update bench` once. Read the result with
+`bench-update.service` runs `hatosctl update bench` once. This mode does not
+contact R2. Its root contains the local password hash and SSH material.
+
+### Trial and confirmation
+
+For either source, read the result with
 `/bin/busybox cat /run/hatos-update`. Wait for a verified generation and a
 pending trial before restarting. Save open files first. The service does not
 force a reboot. It checks the Ed25519 signature and `x86-64`/`nvme-ab1`
 manifest before writing. It writes the first block last, checks SHA-256 on
 the stream and again on disk, then arms one trial. Increase the generation
-for each new release, including after a failed trial. To check for a later
-release, replace the served bundle at the same URL and restart the confirmed
-system. The service does not poll. If an NVMe command loses its completion,
+for each new release, including after a failed trial. Publish a new signed
+channel pointer or replace the private bench bundle at its fixed URL, then
+restart the confirmed system. The service does not poll. If an NVMe command loses its completion,
 the kernel stops using that controller until reset.
 
 GPT attribute 49 on `hatos-data` marks this layout. Two 16 KiB boot-state

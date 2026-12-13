@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "usage: hatosctl update status | check | fetch | trust FILE | stage [FILE|-] | trial | confirm | rollback | bench";
+const USAGE: &str = "usage: hatosctl update status | check | fetch | trust FILE | stage [FILE|-] | trial | confirm | rollback | bench | release";
 
 struct Live<'a> {
     native: Option<Slot>,
@@ -131,7 +131,12 @@ pub fn run_system(
     out: &mut impl Write,
 ) -> Result<(), Box<dyn StdError>> {
     let mut paths = Paths::default();
-    let native = if matches!(args, [verb] if verb == "bench") {
+    let source = match args {
+        [verb] if verb == "bench" => Some(bench::Source::Bench),
+        [verb] if verb == "release" => Some(bench::Source::Release),
+        _ => None,
+    };
+    let native = if source.is_some() {
         paths.trusted_key = "/etc/hatos/update/trusted.pub".into();
         paths.slot_a = "/dev/hatos-system-a".into();
         paths.slot_b = "/dev/hatos-system-b".into();
@@ -145,10 +150,11 @@ pub fn run_system(
         runtime,
         timeout,
     };
+    if let Some(source) = source {
+        return bench::run(&mut host, out, Path::new("/run/hatos-update"), source)
+            .map_err(Into::into);
+    }
     match args {
-        [verb] if verb == "bench" => {
-            return bench::run(&mut host, out, Path::new("/run/hatos-update")).map_err(Into::into);
-        }
         [verb, file] if verb == "trust" => {
             let mut document = Vec::new();
             File::open(file)?
@@ -224,7 +230,7 @@ fn stage(
 ) -> Result<(), Error> {
     if file.is_some() {
         // A named file can be read twice: check it completely before any write.
-        update::verify_bundle(open(file)?, &key)?;
+        update::verify_bundle(open(file)?, &key, host.platform())?;
     }
     let staged = update::stage(host, &key, open(file)?)?;
     writeln!(
@@ -364,19 +370,7 @@ mod tests {
         std::fs::read(slot).unwrap()
     }
 
-    #[test]
-    fn installed_service_rejects_tampering_and_arms_only_a_verified_download() {
-        use std::io::{BufRead, BufReader};
-        use std::net::TcpListener;
-        let card = card("a", "a");
-        let report = card.dir.path().join("report");
-        let mut host = Live {
-            native: Some(Slot::A),
-            paths: &card.paths,
-            runtime: card.dir.path(),
-            timeout: Duration::from_secs(1),
-        };
-        let before = std::fs::read(&card.paths.slot_a).unwrap();
+    fn native_release(card: &Card) -> (Vec<u8>, Vec<u8>) {
         let mut image = vec![0xa5; SLOT_LEN];
         image[1080..1082].copy_from_slice(&[0x53, 0xef]);
         let mut signed = Vec::new();
@@ -394,6 +388,104 @@ mod tests {
             Platform::Nvme,
         )
         .unwrap();
+        (image, signed)
+    }
+
+    #[test]
+    fn native_channel_checks_encoded_bytes_before_committing_block_zero() {
+        use hatos_release::channel::Channel;
+        use sha2::{Digest, Sha256};
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let card = card("a", "a");
+        let mut host = Live {
+            native: Some(Slot::A),
+            paths: &card.paths,
+            runtime: card.dir.path(),
+            timeout: Duration::from_secs(1),
+        };
+        let (image, signed) = native_release(&card);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let repo = network::Repository::loopback(&origin);
+        let mut channel = Channel {
+            version: "native".into(),
+            generation: 7,
+            bundle_len: signed.len() as u64,
+            bundle_sha256: hex::encode(&[0; 32]),
+            expires_unix: u64::MAX,
+        };
+        let signing = card.key;
+        let serving = thread::spawn(move || {
+            let serve = |path: &str, bytes: &[u8]| {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&socket).lines();
+                assert_eq!(
+                    lines.next().unwrap().unwrap(),
+                    format!("GET {path} HTTP/1.1")
+                );
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                )
+                .unwrap();
+                socket.write_all(bytes).unwrap();
+            };
+            for digest in [hex::encode(&[0; 32]), hex::encode(&Sha256::digest(&signed))] {
+                channel.bundle_sha256 = digest;
+                serve(
+                    "/channels/demo/x86-64/nvme-ab1.json",
+                    &channel.sign(&signing, 1, Platform::Nvme).unwrap(),
+                );
+                serve(
+                    &format!("/releases/x86-64/nvme-ab1/7/{}.hrel", channel.bundle_sha256),
+                    &signed,
+                );
+            }
+        });
+        let before = std::fs::read(&card.paths.slot_a).unwrap();
+        let key = card.paths.trusted_key().unwrap();
+        let err = repo
+            .stage_nvme(&mut host, &key, &mut Vec::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("signed size and digest"), "{err}");
+        assert!(
+            std::fs::read(&card.paths.slot_b).unwrap()[..4096]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert!(
+            update::status(&mut host)
+                .unwrap()
+                .contains("trial:      none")
+        );
+        let staged = repo.stage_nvme(&mut host, &key, &mut Vec::new()).unwrap();
+        serving.join().unwrap();
+        assert_eq!(update::arm_trial(&mut host, &staged).unwrap(), Slot::B);
+        assert_eq!(std::fs::read(&card.paths.slot_b).unwrap(), image);
+        assert_eq!(std::fs::read(&card.paths.slot_a).unwrap(), before);
+    }
+
+    #[test]
+    fn installed_service_rejects_tampering_and_arms_only_a_verified_download() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let card = card("a", "a");
+        let report = card.dir.path().join("report");
+        let mut host = Live {
+            native: Some(Slot::A),
+            paths: &card.paths,
+            runtime: card.dir.path(),
+            timeout: Duration::from_secs(1),
+        };
+        let before = std::fs::read(&card.paths.slot_a).unwrap();
+        let (image, mut signed) = native_release(&card);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         std::fs::write(
             card.dir.path().join("bench-url"),
@@ -422,14 +514,14 @@ mod tests {
             }
         });
         let mut log = Vec::new();
-        let error = bench::run(&mut host, &mut log, &report).unwrap_err();
+        let error = bench::run(&mut host, &mut log, &report, bench::Source::Bench).unwrap_err();
         assert!(error.to_string().contains("SHA-256"));
         assert!(
             update::status(&mut host)
                 .unwrap()
                 .contains("trial:      none")
         );
-        bench::run(&mut host, &mut log, &report).unwrap();
+        bench::run(&mut host, &mut log, &report, bench::Source::Bench).unwrap();
         serving.join().unwrap();
         assert_eq!(std::fs::read(&card.paths.slot_a).unwrap(), before);
         assert_eq!(std::fs::read(&card.paths.slot_b).unwrap(), image);
@@ -438,7 +530,7 @@ mod tests {
                 .unwrap()
                 .contains("verified generation 7")
         );
-        bench::run(&mut host, &mut log, &report).unwrap();
+        bench::run(&mut host, &mut log, &report, bench::Source::Bench).unwrap();
         assert!(
             std::fs::read_to_string(&report)
                 .unwrap()

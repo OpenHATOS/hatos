@@ -1,15 +1,30 @@
 //! Signed repository metadata for operator-triggered network updates.
 
-use crate::{Error, SigningKey, VerifyingKey, hex, signed_json};
+use crate::{Error, SigningKey, VerifyingKey, bundle::Platform, hex, signed_json};
 use serde::{Deserialize, Serialize};
 
-/// Canonical board and layout path for the first OTA channel.
-pub const CHANNEL_PATH: &str = "/channels/demo/rpi3b/ab1.json";
+impl Platform {
+    /// Repository path selected by the installed image, never the signed document.
+    #[must_use]
+    pub const fn channel_path(self) -> &'static str {
+        match self {
+            Self::Pi => "/channels/demo/rpi3b/ab1.json",
+            Self::Nvme => "/channels/demo/x86-64/nvme-ab1.json",
+        }
+    }
+
+    const fn channel_context(self) -> &'static [u8] {
+        match self {
+            Self::Pi => b"HATOS-OTA-DEMO-RPI3B-AB1-v1\0",
+            Self::Nvme => b"HATOS-OTA-DEMO-X86-64-NVME-AB1-v1\0",
+        }
+    }
+}
+
 /// Limit on the complete signed metadata document.
 pub const MAX_METADATA: u64 = signed_json::MAX_METADATA;
 /// Upper bound on the encoded download, including framing, for a 4 GiB slot.
 pub const MAX_BUNDLE: u64 = 5 * 1024 * 1024 * 1024;
-const CONTEXT: &[u8] = b"HATOS-OTA-DEMO-RPI3B-AB1-v1\0";
 
 /// The signed description of an immutable release object.
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,9 +64,10 @@ impl Channel {
 
     /// Object path derived from signed metadata and the fixed board and layout.
     #[must_use]
-    pub fn object_path(&self) -> String {
+    pub fn object_path(&self, platform: Platform) -> String {
+        let (board, layout) = platform.labels();
         format!(
-            "/releases/rpi3b/ab1/{}/{}.hrel",
+            "/releases/{board}/{layout}/{}/{}.hrel",
             self.generation, self.bundle_sha256
         )
     }
@@ -60,17 +76,22 @@ impl Channel {
     ///
     /// # Errors
     /// The metadata is invalid or serialization fails.
-    pub fn sign(&self, key: &SigningKey, now: u64) -> Result<Vec<u8>, Error> {
+    pub fn sign(&self, key: &SigningKey, now: u64, platform: Platform) -> Result<Vec<u8>, Error> {
         self.validate(now)?;
-        signed_json::sign(CONTEXT, self, key)
+        signed_json::sign(platform.channel_context(), self, key)
     }
 
     /// Verify the envelope with the provisioned release key before using the metadata.
     ///
     /// # Errors
     /// The metadata is oversized, invalid, expired, or has an invalid signature.
-    pub fn verify(document: &[u8], key: &VerifyingKey, now: u64) -> Result<Self, Error> {
-        let channel: Self = signed_json::verify(CONTEXT, document, key)?;
+    pub fn verify(
+        document: &[u8],
+        key: &VerifyingKey,
+        now: u64,
+        platform: Platform,
+    ) -> Result<Self, Error> {
+        let channel: Self = signed_json::verify(platform.channel_context(), document, key)?;
         channel.validate(now)?;
         Ok(channel)
     }
@@ -91,18 +112,26 @@ mod tests {
             bundle_sha256: hex::encode(&[3; 32]),
             expires_unix: 1_000,
         };
-        let document = channel.sign(&key, 990).unwrap();
-        assert_eq!(
-            Channel::verify(&document, &key.verifying_key(), 990)
+        for (platform, wrong) in [
+            (Platform::Pi, Platform::Nvme),
+            (Platform::Nvme, Platform::Pi),
+        ] {
+            let document = channel.sign(&key, 990, platform).unwrap();
+            let verify = |bytes: &[u8], target, time| {
+                Channel::verify(bytes, &key.verifying_key(), time, target)
+            };
+            let verified = verify(&document, platform, 990).unwrap();
+            assert_eq!(
+                verified.object_path(platform),
+                channel.object_path(platform)
+            );
+            assert!(verify(&document, wrong, 990).is_err());
+            assert!(Channel::verify(&document, &other.verifying_key(), 990, platform).is_err());
+            assert!(verify(&document, platform, 1_000).is_err());
+            let changed = String::from_utf8(document)
                 .unwrap()
-                .object_path(),
-            channel.object_path()
-        );
-        assert!(Channel::verify(&document, &other.verifying_key(), 990).is_err());
-        assert!(Channel::verify(&document, &key.verifying_key(), 1_000).is_err());
-        let changed = String::from_utf8(document)
-            .unwrap()
-            .replace("demo-2", "demo-3");
-        assert!(Channel::verify(changed.as_bytes(), &key.verifying_key(), 990).is_err());
+                .replace("demo-2", "demo-3");
+            assert!(verify(changed.as_bytes(), platform, 990).is_err());
+        }
     }
 }

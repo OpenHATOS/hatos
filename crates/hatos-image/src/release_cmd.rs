@@ -100,10 +100,11 @@ fn channel(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     let dest = args.required("--out")?;
     let expires_unix = number(&mut args, "--expires-unix")?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--expires-unix is required"))?;
+    let platform = platform(&mut args);
     args.finish()?;
     let key = parse_signing_key(&fs::read_to_string(key)?).map_err(io::Error::other)?;
-    let manifest =
-        verify_bundle(File::open(&bundle)?, &key.verifying_key()).map_err(io::Error::other)?;
+    let manifest = verify_bundle(File::open(&bundle)?, &key.verifying_key(), platform)
+        .map_err(io::Error::other)?;
     let channel = Channel {
         version: manifest.version,
         generation: manifest.generation,
@@ -115,11 +116,13 @@ fn channel(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs();
-    let signed = channel.sign(&key, now).map_err(io::Error::other)?;
+    let signed = channel
+        .sign(&key, now, platform)
+        .map_err(io::Error::other)?;
     let mut output = OpenOptions::new().write(true).create_new(true).open(dest)?;
     output.write_all(&signed)?;
     output.sync_all()?;
-    writeln!(out, "{}", channel.object_path())
+    writeln!(out, "{}", channel.object_path(platform))
 }
 
 fn trust_policy(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
@@ -169,6 +172,14 @@ fn number(args: &mut Args, flag: &str) -> io::Result<Option<u64>> {
         .transpose()
 }
 
+fn platform(args: &mut Args) -> Platform {
+    if args.flag("--x86-installed") {
+        Platform::Nvme
+    } else {
+        Platform::Pi
+    }
+}
+
 fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     let image = args.required("--root-image")?;
     let kernel = args.required("--kernel")?;
@@ -180,11 +191,7 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     let generation = number(&mut args, "--generation")?.unwrap_or(1);
     let min_slot_size = number(&mut args, "--min-slot-size")?;
     let raw = args.flag("--raw");
-    let platform = if args.flag("--x86-installed") {
-        Platform::Nvme
-    } else {
-        Platform::Pi
-    };
+    let platform = platform(&mut args);
     args.finish()?;
     let params = BuildParams {
         version,
@@ -352,6 +359,34 @@ mod tests {
         assert!(VerifiedBundle::open(signed(), &public).is_err());
         let native = VerifiedBundle::open_for(signed(), &public, Platform::Nvme).unwrap();
         assert_eq!(native.manifest().layout, "nvme-ab1");
+        let pointer = d.join("nvme-ab1.json");
+        let bundle_path = d.join("rel.hrel");
+        let key_path = d.join("update.key");
+        let mut command = vec![
+            "channel",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+            "--out",
+            pointer.to_str().unwrap(),
+            "--expires-unix",
+            "9999999999",
+        ];
+        assert!(run(args(&command), &mut Vec::new()).is_err());
+        command.push("--x86-installed");
+        let mut path = Vec::new();
+        run(args(&command), &mut path).unwrap();
+        let document = fs::read(pointer).unwrap();
+        let verified = Channel::verify(&document, &public, 1, Platform::Nvme).unwrap();
+        assert_eq!(verified.bundle_len, signed().metadata().unwrap().len());
+        assert_eq!(
+            String::from_utf8(path).unwrap().trim(),
+            format!(
+                "/releases/x86-64/nvme-ab1/1/{}.hrel",
+                verified.bundle_sha256
+            )
+        );
     }
 
     #[test]

@@ -36,7 +36,7 @@ requirement, at every entry point that formats or checks a filesystem (`build`,
 ```text
 hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
       [--layout single|ab1 [--slot-kernel P] [--update-key P | --update-root-key P]]
-hatos-image build-volume --out P (--rootfs-list P | --data-layout P) [--installed-volume system-a|system-b|data]
+hatos-image build-volume --out P (--rootfs-list P | --data-layout P) [--installed-volume system-a|system-b|data] [--data-seed P]
 hatos-image fsck --image P [--check | --rollback]
 hatos-image extract --image P --part N --out F
 hatos-image probe --image P [--p1-only]
@@ -47,7 +47,10 @@ hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock
 `build-volume` writes one standalone ext4 image. The x86 installer uses
 `--installed-volume system-a` or `system-b` with a root list for a 1 GiB
 system slot, and `--installed-volume data` with the data layout for 8 GiB.
-Without that option the root and data sizes remain 512 and 256 MiB.
+Only the installed data volume accepts `--data-seed P`. Paths in this
+`gen_init_cpio` list are relative to `/var/lib/hatos/etc-local` on that
+volume. The installer uses it for machine-specific files, not release data.
+Without `--installed-volume` the root and data sizes remain 512 and 256 MiB.
 
 Options are read in one pass, each option with its value, so a value that looks
 like an option (`--out --part`) is the value. Path operands are OS strings and
@@ -447,6 +450,9 @@ After building a minimized signed release, use `hatos-image release channel
 --bundle FILE --key KEY --out ab1.json --expires-unix SECONDS` to sign its
 demo-channel pointer. It prints the immutable object path to publish before
 uploading the channel. See [the update publishing procedure](../../docs/system-updates.md#publish-a-demo-release).
+For the [installed x86-64 release](../../docs/x86-mini-pc.md#publish-an-nvme-release),
+pass `--x86-installed` to both `release build` and `release channel`. The
+default Pi signer rejects an NVMe bundle and vice versa.
 
 Use `--update-root-key P` when provisioning a managed card. It installs the offline root at `/etc/local/update/root.pub` on p4. Use `hatos-image release trust-policy` on the offline signing machine to
 delegate or revoke a release key. See [release signing key management](../../docs/system-updates.md#manage-release-signing-keys).
