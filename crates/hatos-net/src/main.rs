@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod interface;
+mod wifi;
 
 fn write_resolv(path: &Path, contents: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -34,10 +35,12 @@ fn configure() -> io::Result<String> {
     )?;
     interface::up(&name)?;
     interface::gateway(&name, Ipv4Addr::new(10, 0, 2, 2))?;
-    write_resolv(Path::new("/run/hatos/resolv.conf"), "nameserver 10.0.2.3\n")?;
-    let ready = format!("interface={name}\naddress=10.0.2.15/24\ngateway=10.0.2.2\ndns=10.0.2.3\n");
-    fs::write("/run/network.ready", &ready)?;
-    Ok(ready)
+    lease_files().publish(
+        &name,
+        "10.0.2.15/24",
+        "10.0.2.2",
+        Some(Ipv4Addr::new(10, 0, 2, 3)),
+    )
 }
 
 fn ethernet_lease(status: &str) -> Option<(&str, &str, Option<Ipv4Addr>)> {
@@ -62,15 +65,55 @@ fn ethernet_lease(status: &str) -> Option<(&str, &str, Option<Ipv4Addr>)> {
 fn configure_dhcp(status: &str) -> io::Result<String> {
     let (address, gateway, dns) = ethernet_lease(status)
         .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "waiting for eth0 DHCP lease"))?;
-    let resolver = dns.map_or_else(String::new, |server| format!("nameserver {server}\n"));
-    write_resolv(Path::new("/run/hatos/resolv.conf"), &resolver)?;
-    let dns = dns.map_or_else(|| "none".to_owned(), |server| server.to_string());
-    let ready = format!("interface=eth0\naddress={address}\ngateway={gateway}\ndns={dns}\n");
-    fs::write("/run/network.ready", &ready)?;
-    Ok(ready)
+    lease_files().publish("eth0", address, gateway, dns)
 }
+
+struct LeaseFiles<'a> {
+    resolver: &'a Path,
+    ready: &'a Path,
+}
+
+fn lease_files() -> LeaseFiles<'static> {
+    LeaseFiles {
+        resolver: Path::new("/run/hatos/resolv.conf"),
+        ready: Path::new("/run/network.ready"),
+    }
+}
+
+impl LeaseFiles<'_> {
+    fn publish(
+        &self,
+        device: &str,
+        address: &str,
+        gateway: &str,
+        dns: Option<Ipv4Addr>,
+    ) -> io::Result<String> {
+        let resolver = dns.map_or_else(String::new, |server| format!("nameserver {server}\n"));
+        write_resolv(self.resolver, &resolver)?;
+        let dns = dns.map_or_else(|| "none".to_owned(), |server| server.to_string());
+        let ready =
+            format!("interface={device}\naddress={address}\ngateway={gateway}\ndns={dns}\n");
+        fs::write(self.ready, &ready)?;
+        Ok(ready)
+    }
+
+    fn clear(&self) -> io::Result<()> {
+        if let Err(error) = fs::remove_file(self.ready)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        write_resolv(self.resolver, "")
+    }
+}
+
 fn main() -> io::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--probe") {
+    let action = std::env::args().nth(1);
+    if let Some(event @ ("bound" | "renew" | "deconfig" | "nak" | "leasefail")) = action.as_deref()
+    {
+        return wifi::event(event, &lease_files());
+    }
+    if action.as_deref() == Some("--probe") {
         use std::io::{Read, Write};
         let destination = std::env::args()
             .nth(2)
@@ -83,7 +126,7 @@ fn main() -> io::Result<()> {
         print!("{response}");
         return Ok(());
     }
-    if std::env::args().nth(1).as_deref() == Some("--udp-probe") {
+    if action.as_deref() == Some("--udp-probe") {
         let destination = std::env::args()
             .nth(2)
             .ok_or_else(|| io::Error::other("usage: hatos-net --udp-probe HOST:PORT"))?;
@@ -115,6 +158,64 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renewal_replaces_stale_dns_and_lease_loss_clears_readiness() {
+        let run = tempfile::tempdir().unwrap();
+        let files = LeaseFiles {
+            resolver: &run.path().join("hatos/resolv.conf"),
+            ready: &run.path().join("network.ready"),
+        };
+        files.clear().unwrap();
+        files
+            .publish(
+                "wlan0",
+                "192.0.2.23/24",
+                "192.0.2.1",
+                Some(Ipv4Addr::new(192, 0, 2, 53)),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(files.resolver).unwrap(),
+            "nameserver 192.0.2.53\n"
+        );
+        files
+            .publish("wlan0", "192.0.2.23/24", "192.0.2.2", None)
+            .unwrap();
+        assert_eq!(fs::read_to_string(files.resolver).unwrap(), "");
+        assert_eq!(
+            fs::read_to_string(files.ready).unwrap(),
+            "interface=wlan0\naddress=192.0.2.23/24\ngateway=192.0.2.2\ndns=none\n"
+        );
+        files.clear().unwrap();
+        assert!(!files.ready.exists());
+    }
+
+    #[test]
+    fn failed_resolver_write_does_not_announce_a_lease() {
+        let run = tempfile::tempdir().unwrap();
+        let files = LeaseFiles {
+            resolver: run.path(),
+            ready: &run.path().join("network.ready"),
+        };
+        assert!(
+            files
+                .publish("eth0", "192.0.2.42/24", "192.0.2.1", None)
+                .is_err()
+        );
+        assert!(!files.ready.exists());
+    }
+
+    #[test]
+    fn deconfiguration_reports_a_stale_marker_it_cannot_remove() {
+        let run = tempfile::tempdir().unwrap();
+        let files = LeaseFiles {
+            resolver: &run.path().join("resolv.conf"),
+            ready: run.path(),
+        };
+        assert!(files.clear().is_err());
+        assert!(!files.resolver.exists());
+    }
 
     #[test]
     fn rust_kernel_uses_the_ethernet_dhcp_resolver() {

@@ -1,0 +1,6 @@
+description = "Unlock this boot's Wi-Fi configuration before starting the greeter"
+[service]
+exec = ["/bin/sh", "/etc/hatos/wifi-unlock.sh"]
+kind = "oneshot"
+console = true
+timeout_start_ms = 600000

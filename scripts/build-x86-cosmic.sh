@@ -13,6 +13,18 @@ stage=$(mktemp -d "$out/stage.XXXXXX")
 trap 'rm -r -- "$stage"' EXIT
 binaries=(init)
 stage_args=()
+if [[ ${HATOS_X86_WIFI:-0} == 1 ]]; then
+    if [[ ${HATOS_X86_INSTALLER:-0} == 1 || ${HATOS_X86_RUST_DATA:-0} == 1 ||
+          -n ${HATOS_JOURNAL_TLS_DIR:-} ]]; then
+        echo 'Wi-Fi requires a Linux RAM boot without private journal files.' >&2
+        exit 1
+    fi
+    umask 077
+    : "${HATOS_WIFI_RECIPIENT:?Set the disposable age recipient for this boot}"
+    sops exec-env "${HATOS_WIFI_SOPS:-$HOME/secrets/secrets.env}" \
+        'python3 scripts/seal-x86-wifi.py "$HATOS_WIFI_RECIPIENT"' > "$stage/wifi.age"
+    stage_args+=(--wifi)
+fi
 if [[ ${HATOS_X86_INSTALLER:-0} == 1 ]]; then
     stage_args+=(--installed)
 fi
@@ -51,10 +63,33 @@ cp "$out/session-target/x86_64-unknown-linux-musl/release/hatos-cosmic-session-s
         bash scripts/build-x86-installer.sh \
             "$out/kernel-target/x86_64-unknown-uefi/release/hatos-kernel-x86.efi" "$stage/guest.list"
     else
+        if [[ ${HATOS_X86_WIFI:-0} == 1 ]]; then
+            python3 scripts/order-initramfs-manifest.py "$stage/guest.list" "$stage/ordered.list"
+            mv "$stage/ordered.list" "$stage/guest.list"
+        fi
         python3 scripts/pack-initramfs.py "$stage/guest.list" "$stage/root.cpio"
     fi
 ) 9>"$shared/build.lock"
 if [[ ${HATOS_X86_INSTALLER:-0} == 1 ]]; then
+    exit 0
+fi
+if [[ ${HATOS_X86_WIFI:-0} == 1 ]]; then
+    wifi=$root/build/x86-wifi
+    mkdir -p "$wifi/kernel"
+    {
+        grep -h -v '^CONFIG_CMDLINE=' config/qemu-x86-64.config config/x86-64-netboot.config
+        cat config/x86-64-cosmic.config config/x86-wifi.config
+        printf 'CONFIG_EXTRA_FIRMWARE_DIR="%s/config/firmware"\n' "$root"
+    } > "$stage/linux.config"
+    make -C linux O="$wifi/kernel" ARCH=x86 KCONFIG_ALLCONFIG="$stage/linux.config" allnoconfig
+    for option in RTW88_8821CE EFI_STUB RD_ZSTD USB_HID PACKET; do
+        grep -qx "CONFIG_$option=y" "$wifi/kernel/.config" || { echo "Missing $option" >&2; exit 1; }
+    done
+    make -C linux O="$wifi/kernel" ARCH=x86 -j"${JOBS:-4}" bzImage
+    zstd -T2 -3 -q "$stage/root.cpio" -o "$stage/cosmic.cpio.zst"
+    cp "$wifi/kernel/arch/x86/boot/bzImage" "$stage/cosmic.efi"
+    mv "$stage/cosmic.efi" "$stage/cosmic.cpio.zst" "$wifi/"
+    echo "Linux Wi-Fi RAM boot: $wifi/cosmic.efi + $wifi/cosmic.cpio.zst"
     exit 0
 fi
 export CARGO_TARGET_DIR=$out/kernel-target

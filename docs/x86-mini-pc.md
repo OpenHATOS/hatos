@@ -74,7 +74,7 @@ Alpine's BusyBox, so use `/proc`, `/sys` and `ip -4 a`.
 COSMIC also runs on this machine on the HATOS Rust kernel. See
 [COSMIC on the HATOS Rust kernel](#cosmic-on-the-hatos-rust-kernel-verified-2026-12-10).
 
-## Wi-Fi on the Linux fallback (verified 2026-12-11)
+## Wi-Fi on the Linux fallback
 
 The RTL8821CE is `0000:03:00.0`, `10ec:c821`. A Linux fallback kernel built with
 `config/x86-wifi.config` loads the driver and firmware:
@@ -85,8 +85,7 @@ rtw88_8821ce 0000:03:00.0: Firmware version 24.11.0, H2C version 12
 /sys/class/net/wlan0
 ```
 
-The guest initramfs needs `wpa_supplicant`, `iw`, `libnl3`, `pcsc-lite-libs`
-and the OpenSSL 3 libraries. The verified sequence:
+The following manual test used an overlay initramfs on 2026-12-11:
 
 ```sh
 iw dev wlan0 set type managed
@@ -100,22 +99,69 @@ do not commit them. With both wired links down, `wget
 http://192.168.1.199:8099/marker` returned `HATOS-MARKER-1797016573-24547` and
 the HTTP server logged source `192.168.1.56` (Verified).
 
-Kernel build for the COSMIC Linux image:
+### Provision a COSMIC Wi-Fi RAM boot
 
-```sh
-grep -v '^CONFIG_CMDLINE=' config/qemu-x86-64.config > /tmp/linux.config
-grep -v '^CONFIG_CMDLINE=' config/x86-64-netboot.config >> /tmp/linux.config
-cat config/x86-64-cosmic.config config/x86-wifi.config >> /tmp/linux.config
-printf 'CONFIG_EXTRA_FIRMWARE_DIR="%s"\n' "$PWD/config/firmware" >> /tmp/linux.config
-make -C linux O="$PWD/build/x86-wifi/kernel" ARCH=x86 \
-    KCONFIG_ALLCONFIG=/tmp/linux.config allnoconfig
-make -C linux O="$PWD/build/x86-wifi/kernel" ARCH=x86 -j"$(nproc)" bzImage
+**Verified 2026-12-13:** the mini PC booted the packaged Linux image over
+Intel PXE. After a single USB keyboard unlock, the RTL8821CE joined
+automatically. With both Ethernet interfaces down, the marker server saw
+`GET /marker` and `GET /marker/HATOS-WIFI-81f113e7812857e6aa63` from
+`192.168.1.56`, both HTTP 200. HDMI showed the COSMIC greeter. No overlay
+or manual network commands were needed. The build used the existing Alpine
+3.24.4 COSMIC payload with the additional packages below. DHCP renewal and
+lease removal were tested separately in an isolated network namespace.
+
+Use the [Alpine COSMIC payload](kernel-build.md#cosmic-login-and-editor-vm)
+built with `age`, `wpa_supplicant`, `iw`, `libnl3`, `pcsc-lite-libs`,
+`libssl3` and `libcrypto3`. This image boots Linux, not the installed Rust
+kernel. It does not install to NVMe. The default COSMIC and installer builds
+do not read Wi-Fi credentials or include these extra tools.
+
+Use a trusted, isolated boot network. The host needs SOPS, age, keyutils and
+zstd. Keep `HATCHNET_SSID` and `HATCHNET_PASS` in the SOPS-encrypted
+`$HOME/secrets/secrets.env` (override with `HATOS_WIFI_SOPS`). Use a
+dedicated disposable age identity, never your SOPS identity. The following
+commands retain the key in the build user's kernel keyring for one hour:
+
+```bash
+set -euo pipefail
+umask 077
+key=$(age-keygen | keyctl padd user "hatos-wifi-$$" @u)
+keyctl timeout "$key" 3600
+HATOS_WIFI_RECIPIENT=$(keyctl pipe "$key" | age-keygen -y)
+export HATOS_WIFI_RECIPIENT
+HATOS_COSMIC_ROOT="$payload" just build-x86-cosmic-wifi
 ```
 
-The built-in `CONFIG_CMDLINE` must not set `hatos.target`: the iPXE script sets
-`hatos.target=cosmic-ssh.target`, and the built-in command line is appended.
-`scripts/build-x86-netboot.sh` applies `config/x86-wifi.config` and embeds the
-vendored firmware.
+Use a unique disposable COSMIC password at the build prompt. The RAM image
+contains its hash, not the SSH host key. The build seals a WPA2 configuration
+to the disposable recipient. Do not distribute the initramfs or serve any
+identity over HTTP. Boot `build/x86-wifi/cosmic.efi` with
+`build/x86-wifi/cosmic.cpio.zst` as the initrd and pass
+`hatos.target=cosmic-probe.target`. For unattended local boot, a separate
+private initrd can supply the disposable identity as `/etc/hatos/wifi.identity`
+(mode 0600). Do not add that file to a PXE image.
+
+On the physical bench, verify the masked Wi-Fi unlock prompt on the mini
+PC's HDMI output and confirm that the USB injector is attached to that
+machine. Only then send the one-boot identity through the keyboard path:
+
+```bash
+keyctl pipe "$key" | awk '/^AGE-SECRET-KEY-1/ {print "TYPE " tolower($0); print "KEY enter"}' |
+  .agents/skills/hatos-hid-injector/scripts/hid.py --wait-usb 20 --delay 2 - >/dev/null 2>&1
+```
+
+After successful unlock, run `keyctl revoke "$key"`. The guest keeps the
+decrypted configuration in root-only `/run/hatos-wifi` in RAM. It brings the
+wired `eth*` links down, manages `wlan0` through `wpa_supplicant` and runs
+BusyBox `udhcpc` in the foreground. `hatos-net` installs the IPv4 lease,
+default route and DNS before notifying PID 1. No wired DHCP is required.
+The desktop waits for unlock, not for the access point.
+
+For an optional bench check set `HATOS_WIFI_MARKER_URL` at build time to
+`http://PRIVATE_IPV4:PORT/marker`. Serve a fresh ASCII token containing only
+letters, digits and hyphens. After DHCP the guest checks that all `eth*`
+links are down, fetches the marker and acknowledges it with a second GET
+to `/marker/TOKEN`. Check both requests and their source address at the server.
 
 ## CPU count and parallelism
 

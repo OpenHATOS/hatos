@@ -399,6 +399,11 @@ HATOS_COSMIC_ROOT="$payload" just build-x86-cosmic
 just run-x86-cosmic
 ```
 
+The same Alpine payload supplies the optional [Linux Wi-Fi RAM
+boot](x86-mini-pc.md#provision-a-cosmic-wi-fi-ram-boot). Only
+`just build-x86-cosmic-wifi` stages the wireless tools and sealed configuration.
+It requires a Linux submodule checkout and builds separate EFI and initrd files.
+
 Log into the console window as `cosmic` with the password supplied at
 build time. The normal image starts the COSMIC session and uses the
 packaged theme defaults, icons, desktop entries, and Pop Launcher plugins.

@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--editor-proof", action="store_true")
     parser.add_argument("--persistent-data", action="store_true")
     parser.add_argument("--installed", action="store_true")
+    parser.add_argument("--wifi", action="store_true")
     parser.add_argument("--store-binary", type=Path)
     args = parser.parse_args()
     alpine = args.alpine.resolve(strict=True)
@@ -67,10 +68,16 @@ def main():
             raise ValueError(f"COSMIC payload path escapes its root: {path}")
         return source
 
-    for line in (config / "alpine-files.list").read_text().splitlines():
-        if line and not line.startswith("#"):
-            path, relative, mode = line.split()
-            file(path, payload_file(alpine / relative), mode)
+    lists = ["alpine-files.list"]
+    if args.wifi:
+        if args.installed or args.persistent_data:
+            parser.error("Wi-Fi is for the Linux RAM boot only")
+        lists.append("wifi-files.list")
+    for name in lists:
+        for line in (config / name).read_text().splitlines():
+            if line and not line.startswith("#"):
+                path, relative, mode = line.split()
+                file(path, payload_file(alpine / relative), mode)
 
     pcm_path = "/usr/lib/gstreamer-1.0/libgsthatospcm.so"
     pcm_plugin = alpine / pcm_path.lstrip("/")
@@ -175,6 +182,35 @@ def main():
         "/usr/share/wayland-sessions/cosmic.desktop": "cosmic.desktop",
     }.items():
         file(path, config / name)
+    if args.wifi:
+        # Never export the SSH host key in the HTTP-served wireless initramfs.
+        del entries["/etc/ssh/host_key"], entries["/etc/ssh/authorized_keys"]
+        file("/etc/hatos/wifi.age", stage / "wifi.age", "600")
+        for name in ("wifi-unlock.sh", "wifi-connect.sh"):
+            file(f"/etc/hatos/{name}", config / name, "755")
+        units = "/etc/hatos/units"
+        for name in ("wifi-unlock.service", "wifi-supplicant.service"):
+            file(f"{units}/{name}", config / name)
+        file(f"{units}/network.service", config / "wifi-network.service")
+        probe = stage / "cosmic-probe.service"
+        probe.write_text('requires = ["wifi-unlock.service"]\n' + (config / probe.name).read_text())
+        file(f"{units}/{probe.name}", probe)
+        required = ['"cosmic-probe.service"', '"network.service"']
+        marker = os.getenv("HATOS_WIFI_MARKER_URL")
+        if marker:
+            url = urlsplit(marker)
+            if (url.scheme != "http" or not url.hostname or url.username is not None
+                    or url.query or url.fragment or url.path != "/marker"
+                    or not ipaddress.IPv4Address(url.hostname).is_private or not url.port):
+                parser.error("expected HATOS_WIFI_MARKER_URL=http://private-IPv4:port/marker")
+            (stage / "marker").write_text(marker + "\n")
+            file("/etc/hatos/wifi-marker-url", stage / "marker")
+            file("/etc/hatos/wifi-marker.sh", config / "wifi-marker.sh", "755")
+            file(f"{units}/wifi-marker.service", config / "wifi-marker.service")
+            required.append('"wifi-marker.service"')
+        target = stage / "cosmic-probe.target"
+        target.write_text('description = "Linux COSMIC Wi-Fi"\nrequires = [' + ", ".join(required) + ']\n')
+        file(f"{units}/{target.name}", target)
     update_url = os.getenv("HATOS_X86_UPDATE_URL")
     update_pub = os.getenv("HATOS_X86_UPDATE_PUB")
     if update_url or update_pub:

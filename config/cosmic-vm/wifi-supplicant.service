@@ -1,0 +1,7 @@
+description = "Associate the mini PC wireless adapter"
+requires = ["wifi-unlock.service"]
+[service]
+exec = ["/bin/sh", "/etc/hatos/wifi-connect.sh"]
+kind = "simple"
+restart = "on-failure"
+restart_ms = 5000
