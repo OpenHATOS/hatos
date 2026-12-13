@@ -1,0 +1,7 @@
+description = "Verify the wireless-only bench marker"
+requires = ["network.service"]
+[service]
+exec = ["/bin/sh", "/etc/hatos/wifi-marker.sh"]
+kind = "oneshot"
+console = true
+timeout_start_ms = 40000

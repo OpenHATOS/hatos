@@ -202,6 +202,9 @@ uses the signed HTTPS release channel with a provisioned public key, or a
 private HTTP server with an explicit bench URL. It replaces the inactive
 system slot, not the shared EFI. Use `just smoke-x86-update` for disposable
 bench tests and `just smoke-x86-release GENERATION` for a published release.
+`just build-x86-cosmic-wifi` produces a separate [Linux COSMIC RAM
+boot](docs/x86-mini-pc.md#wi-fi-on-the-linux-fallback) with an encrypted
+Wi-Fi configuration. It does not add a wireless driver to the installed Rust kernel.
 The mini PC reopened a file saved in COSMIC Text Editor across a cold boot.
 Allow several minutes for [the first login](https://github.com/OpenHATOS/hatos/issues/424).
 

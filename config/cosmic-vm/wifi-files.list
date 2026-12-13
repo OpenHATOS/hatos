@@ -1,0 +1,9 @@
+# Extra files only for the Linux COSMIC Wi-Fi initramfs.
+/usr/bin/age usr/bin/age 755
+/sbin/wpa_supplicant sbin/wpa_supplicant 755
+/usr/sbin/iw usr/sbin/iw 755
+/usr/lib/libnl-3.so.200 usr/lib/libnl-3.so.200 755
+/usr/lib/libnl-genl-3.so.200 usr/lib/libnl-genl-3.so.200 755
+/usr/lib/libpcsclite.so.1 usr/lib/libpcsclite.so.1 755
+/usr/lib/libssl.so.3 usr/lib/libssl.so.3 755
+/usr/lib/libcrypto.so.3 usr/lib/libcrypto.so.3 755

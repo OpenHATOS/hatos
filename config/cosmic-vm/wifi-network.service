@@ -1,0 +1,9 @@
+description = "Acquire and renew the wlan0 DHCP lease"
+requires = ["wifi-supplicant.service"]
+[service]
+exec = ["/bin/sh", "/etc/hatos/wifi-dhcp.sh"]
+kind = "notify"
+timeout_start_ms = 120000
+restart = "on-failure"
+restart_ms = 5000
+console = true

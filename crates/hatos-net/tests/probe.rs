@@ -111,6 +111,54 @@ fn request(stream: &mut TcpStream, deadline: Instant) -> io::Result<()> {
     stream.read_exact(&mut request)
 }
 
+mod wireless {
+    use super::*;
+
+    fn callback(action: &str) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hatos-net"));
+        cmd.arg(action)
+            .env("interface", "wlan0")
+            .env("ip", "192.0.2.23")
+            .env("subnet", "255.255.255.0")
+            .env("router", "192.0.2.1 192.0.2.2")
+            .env("dns", "192.0.2.53");
+        cmd
+    }
+
+    #[test]
+    fn wrong_device_does_not_clear_the_wireless_lease() {
+        let output = callback("deconfig")
+            .env("interface", "eth0")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("expected a wlan0 DHCP event"));
+    }
+
+    #[test]
+    fn rejects_partial_leases_before_changing_the_interface() {
+        for (event, field, value, message) in [
+            ("bound", "ip", "", "invalid IPv4 DHCP option"),
+            ("bound", "ip", "0.0.0.0", "expected unicast"),
+            ("bound", "ip", "127.0.0.1", "expected unicast"),
+            ("renew", "router", "224.0.0.1", "expected unicast"),
+            ("renew", "router", "255.255.255.255", "expected unicast"),
+            ("bound", "subnet", "255.0.255.0", "invalid DHCP subnet mask"),
+            ("renew", "router", "", "invalid IPv4 DHCP option"),
+            (
+                "renew",
+                "dns",
+                "invalid 192.0.2.53",
+                "invalid IPv4 DHCP option",
+            ),
+        ] {
+            let output = callback(event).env(field, value).output().unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+        }
+    }
+}
+
 mod positive {
     use super::*;
 

@@ -408,6 +408,10 @@ run-x86-rust-persistent-large disk:
 build-x86-cosmic:
     bash scripts/build-x86-cosmic.sh
 
+# Separate Linux RAM boot with an age-sealed Wi-Fi configuration.
+build-x86-cosmic-wifi:
+    HATOS_X86_WIFI=1 bash scripts/build-x86-cosmic.sh
+
 run-x86-cosmic:
     python3 scripts/hatos-x86-rust-desktop.py --cosmic
 
