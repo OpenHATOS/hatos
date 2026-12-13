@@ -1,4 +1,4 @@
-//! Single-address-space userspace entry and syscall dispatch for the UEFI bring-up.
+//! One active address space, serialized kernel dispatch and parallel user threads.
 use super::{DescriptorTable, FOUR_GIB, IDT, fail, serial, serial_hex};
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -54,9 +54,64 @@ struct KernelStack([u8; 32768]);
 static mut USER: Backing = Backing([0; USER_SIZE]);
 #[cfg(feature = "x86-desktop-memory")]
 static mut INITIAL_BACKING: *mut u8 = core::ptr::null_mut();
-static mut KERNEL_STACK: KernelStack = KernelStack([0; 32768]);
-static mut GDT: [u64; 7] = [0; 7];
-static mut TSS: [u8; 104] = [0; 104];
+// SYSCALL lacks the hardware frame an interrupt from ring 3 creates.
+// Synthesize it on the CPU-local TSS stack. Both paths return with IRETQ.
+macro_rules! syscall_stack {
+    () => {
+        "swapgs
+        mov gs:[8], rsp
+        mov rsp, gs:[0]
+        push 0x1b
+        push qword ptr gs:[8]
+        swapgs
+        push r11
+        push 0x23
+        push rcx"
+    };
+}
+macro_rules! save_registers {
+    () => {
+        "push rax
+        push r11
+        push rcx
+        push rbx
+        push rbp
+        push r12
+        push r13
+        push r14
+        push r15
+        push r9
+        push r8
+        push r10
+        push rdx
+        push rsi
+        push rdi"
+    };
+}
+macro_rules! restore_registers {
+    () => {
+        "pop rdi
+        pop rsi
+        pop rdx
+        pop r10
+        pop r8
+        pop r9
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbp
+        pop rbx
+        pop rcx
+        pop r11
+        pop rax
+        iretq"
+    };
+}
+
+#[path = "parallel.rs"]
+mod parallel;
+pub(super) use parallel::{ap_stack, init_ap, park};
 
 #[derive(Clone, Copy)]
 pub(super) struct Entry {
@@ -359,7 +414,7 @@ pub(super) unsafe fn enable_nx() {
     }
 }
 
-unsafe fn write_msr(register: u32, value: u64) {
+pub(super) unsafe fn write_msr(register: u32, value: u64) {
     let halves = value.to_le_bytes();
     let low = u32::from_le_bytes([halves[0], halves[1], halves[2], halves[3]]);
     let high = u32::from_le_bytes([halves[4], halves[5], halves[6], halves[7]]);
@@ -383,9 +438,16 @@ fn gate(handler: unsafe extern "C" fn()) -> [u64; 2] {
 /// # Safety
 /// The kernel's page tables must be active and interrupts masked.
 pub(super) unsafe fn install_descriptors() {
-    let gdt = addr_of_mut!(GDT).cast::<u64>();
-    let tss = addr_of_mut!(TSS).cast::<u8>();
-    let idt = addr_of_mut!(IDT).cast::<[u64; 2]>();
+    // SAFETY: Installed before unmasking interrupts or starting APs.
+    unsafe {
+        IDT[6] = gate(no_code_fault);
+        IDT[13] = gate(protection_fault);
+        IDT[14] = gate(page_fault);
+    }
+    parallel::init_bsp();
+}
+
+unsafe fn load_tables(gdt: *mut u64, tss: *mut u8, idt: *mut [u64; 2], top: usize) {
     let gdtr = DescriptorTable {
         limit: 55,
         base: gdt as u64,
@@ -405,13 +467,8 @@ pub(super) unsafe fn install_descriptors() {
         gdt.add(4).write(0x00af_fa00_0000_ffff);
         gdt.add(5).write(tss_low);
         gdt.add(6).write(base >> 32);
-        tss.add(4)
-            .cast::<u64>()
-            .write_unaligned((addr_of_mut!(KERNEL_STACK) as u64) + 32768);
+        tss.add(4).cast::<u64>().write_unaligned(top as u64);
         tss.add(102).cast::<u16>().write_unaligned(104);
-        idt.add(6).write(gate(no_code_fault));
-        idt.add(13).write(gate(protection_fault));
-        idt.add(14).write(gate(page_fault));
         asm!(
             "lgdt [{gdtr}]",
             "lidt [{idtr}]",
@@ -437,20 +494,14 @@ pub(super) fn enter(program: Entry) -> ! {
     serial_hex(program.instruction);
     serial("\r\n");
 
-    // SAFETY: `install_descriptors` ran. Interrupts remain disabled. Only the
-    // known test ELF is mapped at user privilege. The single CPU uses a
-    // dedicated syscall stack.
+    super::processors::timer();
+    // SAFETY: Descriptor tables, syscall MSRs, and the local timer are ready.
+    // Only the user frame sets IF; kernel entries mask interrupts.
     unsafe {
-        // SYSRET takes CS and SS from bits 48 to 63 plus 16 and 8. AMD CPUs load
-        // that SS selector as written, so it carries RPL 3 here: an exception
-        // from ring 3 then saves a selector IRETQ accepts.
-        write_msr(0xc000_0081, (0x13 << 48) | (8 << 32));
-        write_msr(0xc000_0082, syscall_entry as *const () as u64);
-        write_msr(0xc000_0084, 0x700);
         asm!(
             "push 0x1b",
             "push {user_stack}",
-            "push 2",
+            "push 0x202",
             "push 0x23",
             "push {entry}",
             "xor edx, edx",
@@ -466,28 +517,31 @@ pub(super) fn enter(program: Entry) -> ! {
 #[derive(Clone, Copy)]
 struct FloatingPointState([u8; 512]);
 
-static mut USER_RSP: u64 = 0;
 static mut FLOATING_POINT_STATE: FloatingPointState = FloatingPointState([0; 512]);
 
-// Stack layout shared with syscall_entry. RAX carries the syscall number on
-// entry and the result on return. RCX and R11 hold the SYSRET PC and flags.
+// Stack layout shared by the timer, system calls and AP handoff. A timer
+// may interrupt any instruction, so RCX/R11 are independent of RIP/RFLAGS.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SyscallFrame {
     args: [u64; 6],
-    instruction: u64,
-    flags: u64,
     r15: u64,
     r14: u64,
     r13: u64,
     r12: u64,
     rbp: u64,
     rbx: u64,
+    rcx: u64,
+    r11: u64,
+    rax: i64,
+    instruction: u64,
+    cs: u64,
+    flags: u64,
     stack: u64,
-    padding: u64,
+    ss: u64,
 }
 
-const _: () = assert!(size_of::<SyscallFrame>() == 128);
+const _: () = assert!(size_of::<SyscallFrame>() == 160);
 
 #[derive(Clone, Copy)]
 struct Identity {
@@ -860,7 +914,7 @@ fn switch_image(next: &mut Task, runnable: &mut VecDeque<Task>) -> Image {
 }
 
 fn schedule(frame: &mut SyscallFrame, result: i64) -> i64 {
-    // SAFETY: Task switches occur only at syscall boundaries on one CPU.
+    // SAFETY: The BSP owns the queue after the user-thread rendezvous.
     unsafe {
         if (*addr_of_mut!(VFORK_PARENT)).is_some() {
             return result;
@@ -1334,7 +1388,11 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
             rbp: 0,
             rbx: 0,
             stack: entry.stack,
-            padding: 0,
+            rcx: 0,
+            r11: 0,
+            rax: 0,
+            cs: 0x23,
+            ss: 0x1b,
         };
         let mut state = FloatingPointState([0; 512]);
         state.0[..2].copy_from_slice(&0x037f_u16.to_le_bytes());
@@ -1517,51 +1575,43 @@ fn wait_child(frame: &mut SyscallFrame) -> i64 {
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_entry() {
     naked_asm!(
-        "mov [rip + {user_rsp}], rsp",
-        "lea rsp, [rip + {stack} + 32768]",
-        // Keep the kernel stack 16-byte aligned before calling Rust.
-        "push 0",
-        "push qword ptr [rip + {user_rsp}]",
-        "push rbx",
-        "push rbp",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        "push r11",
-        "push rcx",
-        "push r9",
-        "push r8",
-        "push r10",
-        "push rdx",
-        "push rsi",
-        "push rdi",
+        syscall_stack!(), save_registers!(),
         "fxsave64 [rip + {fp}]",
         "mov rsi, rsp",
         "mov rdi, rax",
         "call {handler}",
+        "mov [rsp + {rax}], rax",
         "fxrstor64 [rip + {fp}]",
-        "pop rdi",
-        "pop rsi",
-        "pop rdx",
-        "pop r10",
-        "pop r8",
-        "pop r9",
-        "pop rcx",
-        "pop r11",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbp",
-        "pop rbx",
-        "mov rsp, [rsp]",
-        "sysretq",
-        user_rsp = sym USER_RSP,
+        restore_registers!(),
+        rax = const core::mem::offset_of!(SyscallFrame, rax),
         fp = sym FLOATING_POINT_STATE,
-        stack = sym KERNEL_STACK,
         handler = sym dispatch_syscall,
     );
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn timer_entry() {
+    naked_asm!(
+        save_registers!(), "cld",
+        "fxsave64 [rip + {fp}]",
+        "mov rdi, rsp",
+        "call {handler}",
+        "fxrstor64 [rip + {fp}]",
+        restore_registers!(),
+        fp = sym FLOATING_POINT_STATE,
+        handler = sym preempt,
+    );
+}
+
+extern "sysv64" fn preempt(frame: &mut SyscallFrame) {
+    super::processors::eoi();
+    parallel::rendezvous();
+    #[cfg(feature = "x86-hardware")]
+    super::hda::poll();
+    let result = schedule(frame, frame.rax);
+    frame.rax = deliver_pending(frame, result);
+    parallel::launch();
+    super::processors::rearm();
 }
 
 pub(super) fn user_buffer(address: u64, len: usize, write: bool) -> Option<*mut u8> {
@@ -2502,7 +2552,7 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             frame.args[4],
             frame.args[5],
             frame.args[3],
-            frame.flags,
+            frame.r11,
             frame.r12,
             frame.r13,
             frame.r14,
@@ -2513,7 +2563,7 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             frame.rbx,
             frame.args[2],
             result.cast_unsigned(),
-            frame.instruction,
+            frame.rcx,
             frame.stack,
             frame.instruction,
             frame.flags,
@@ -4245,8 +4295,13 @@ fn sched_getaffinity([pid, size, mask, ..]: [u64; 6]) -> Result<i64, i64> {
         return Err(-errno::EINVAL);
     }
     let output = user_buffer(mask, 8, true).ok_or(-errno::EFAULT)?;
-    // SAFETY: The current guest has one schedulable CPU, and output is writable.
-    unsafe { output.cast::<[u8; 8]>().write(1_u64.to_ne_bytes()) };
+    // SAFETY: The caller supplied eight writable bytes. Only processors
+    // which completed their initialization are in the affinity mask.
+    unsafe {
+        output
+            .cast::<[u8; 8]>()
+            .write(super::processors::mask().to_ne_bytes())
+    };
     Ok(8)
 }
 
@@ -4673,6 +4728,7 @@ fn openat([directory, address, flags, mode, ..]: [u64; 6]) -> Result<i64, i64> {
 }
 
 extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i64 {
+    parallel::rendezvous();
     // SAFETY: The entry shim saved a complete, aligned frame on the kernel stack.
     let frame = unsafe { &mut *frame };
     // SAFETY: This syscall has entered, so it no longer has a pending restart.
@@ -4681,7 +4737,11 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     super::net::poll_periodic();
     #[cfg(feature = "x86-hardware")]
     super::hda::poll();
-    let mut result = dispatch(frame, number);
+    let result = dispatch(frame, number);
+    deliver_pending(frame, result)
+}
+
+fn deliver_pending(frame: &mut SyscallFrame, mut result: i64) -> i64 {
     loop {
         let control = pending_control_signal();
         // SAFETY: A scheduled readiness syscall must see EINTR on reentry.
@@ -4975,6 +5035,9 @@ unsafe extern "C" fn page_fault() {
 /// Backs a demand-paged kernel page, or a page of the user window whose
 /// backing page had no frame yet. Any other page fault is fatal.
 extern "sysv64" fn page_fault_handler(address: u64, code: u64, pc: u64) {
+    if code & 4 != 0 {
+        parallel::rendezvous();
+    }
     let address = address as usize;
     let (present, write) = (code & 1 != 0, code & 2 != 0);
     if super::lazy::contains(address) {

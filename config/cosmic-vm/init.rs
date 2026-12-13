@@ -7,6 +7,8 @@ use std::{
     time::Duration,
 };
 
+mod smp;
+
 unsafe extern "C" {
     fn mount(
         source: *const std::ffi::c_char,
@@ -68,6 +70,12 @@ impl Drop for Children {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--cpus")) {
+        let expected = thread::available_parallelism().expect("CPU affinity").get();
+        let seen = smp::measure(expected).expect("pthread probe");
+        println!("CPUs available: {expected}, distinct APIC IDs observed: {seen}");
+        std::process::exit(i32::from(seen != expected));
+    }
     if let Err(error) = run_desktop() {
         eprintln!("HATOS COSMIC startup ended: {error}");
     }
@@ -79,6 +87,14 @@ fn main() {
 
 fn run_desktop() -> io::Result<()> {
     prepare_devices_and_directories()?;
+    if let Ok(output) = Command::new("/usr/bin/nproc").output()
+        && output.status.success()
+    {
+        println!(
+            "HATOS COSMIC nproc={}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+    }
     let mut children = Children::default();
     let seat = children.start(
         Command::new("/usr/bin/seatd")
@@ -180,9 +196,8 @@ fn prepare_devices_and_directories() -> io::Result<()> {
     // HATOS: classify input devices from /proc instead of assuming QEMU's two
     // devices at event0 and event1. Real hardware has extra input devices.
     // The native Rust kernel has no such file; fall back to its fixed PS/2 layout.
-    let devices = fs::read_to_string("/proc/bus/input/devices").unwrap_or_else(|_| {
-        "H: Handlers=kbd event0\n\nB: REL=3\nH: Handlers=event1\n".to_owned()
-    });
+    let devices = fs::read_to_string("/proc/bus/input/devices")
+        .unwrap_or_else(|_| "H: Handlers=kbd event0\n\nB: REL=3\nH: Handlers=event1\n".to_owned());
     for block in devices.split("\n\n") {
         let Some(event) = block
             .split_whitespace()
@@ -237,12 +252,7 @@ fn prepare_devices_and_directories() -> io::Result<()> {
     Ok(())
 }
 
-fn grant_device_access(
-    directory: &str,
-    prefix: &str,
-    gid: u32,
-    mode: u32,
-) -> io::Result<()> {
+fn grant_device_access(directory: &str, prefix: &str, gid: u32, mode: u32) -> io::Result<()> {
     let Ok(entries) = fs::read_dir(directory) else {
         return Ok(());
     };

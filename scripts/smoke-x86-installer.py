@@ -26,9 +26,13 @@ def wait_for(vm, log, marker, seconds=120):
             text = log.read_text(errors='replace')
             if marker in text:
                 return text
-            if any(s in text for s in ('HATOS installer: ERROR:', 'HATOS x86 probe failed:',
-                                      'Kernel panic', '/init exit=', 'hatosctl:',
-                                      'HATOS update: I/O error:', 'HATOS update: release is truncated')):
+            # The expected broken-slot diagnostic is itself a probe failure.
+            # QEMU can flush the prefix before it writes the rest of the line.
+            end = text.rfind('\n') + 1
+            failures = ('HATOS installer: ERROR:', 'HATOS x86 probe failed:',
+                        'Kernel panic', '/init exit=', 'hatosctl:',
+                        'HATOS update: I/O error:', 'HATOS update: release is truncated')
+            if any(text.find(s, 0, end) >= 0 for s in failures):
                 break
         if vm.poll() is not None:
             break
@@ -44,17 +48,25 @@ def send(stream, keys):
 
 def wait_for_greeter(stream, screenshot):
     """The greeter daemon logs well before the compositor presents a frame."""
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         qmp_request(stream, 'screendump', {'filename': str(screenshot)})
         with screenshot.open('rb') as frame:
-            for _ in range(3):
-                frame.readline()
+            frame.readline()
+            width, height = map(int, frame.readline().split())
+            frame.readline()
             pixels = frame.read()
-        # The firmware log is monochrome. COSMIC paints a colored wallpaper.
-        if sum(abs(pixels[i] - pixels[i + 2]) > 12
-               for i in range(0, len(pixels) - 2, 3 * 257)) > len(pixels) // (3 * 257 * 5):
-            return
+        # The first COSMIC frame is just the wallpaper. Wait for the dark
+        # login panel and the cyan focus outline on its password field.
+        center = [3 * (y * width + x)
+                  for y in range(height // 5, height * 2 // 5, 8)
+                  for x in range(width // 3, width * 2 // 3, 8)]
+        if sum(max(pixels[i:i + 3]) < 60 for i in center) > len(center) * 0.7:
+            for y in range(height // 4, height // 2):
+                start = 3 * (y * width + width // 2)
+                if sum(pixels[i + 1] > 150 and pixels[i + 2] > pixels[i] + 40
+                       for i in range(start, start + 3 * (width // 4), 3)) > width // 16:
+                    return
         time.sleep(1)
     raise RuntimeError(f'No rendered greeter: see {screenshot}')
 
@@ -63,7 +75,7 @@ def boot(run, scratch, case, code, variables, disks):
     log = run / f'{case}.log'
     monitor = scratch / f'{case}.sock'
     args = ['qemu-system-x86_64', '-machine', 'q35,accel=kvm,max-ram-below-4g=3328M',
-            '-cpu', 'host', '-m', '4096', '-smp', '1', '-no-reboot', '-nic', 'none',
+            '-cpu', 'host', '-m', '4096', '-smp', '4', '-no-reboot', '-nic', 'none',
             # Match the mini PC's low NVMe and xHCI register apertures.
             '-fw_cfg', 'name=opt/ovmf/X-PciMmio64Mb,string=0',
             '-display', 'none', '-vga', 'none', '-device', 'VGA,vgamem_mb=8,xres=1920,yres=1080',
@@ -112,6 +124,7 @@ def boot(run, scratch, case, code, variables, disks):
                                      'HATOS x86 ext4 /data mounted'):
                         if expected not in text:
                             raise RuntimeError(f'Missing {expected}: see {log}')
+                    wait_for(vm, log, 'HATOS COSMIC nproc=4', 60)
                     wait_for(vm, log, 'cosmic_greeter::greeter', 180)
                     wait_for_greeter(stream, run / f'{case}.ppm')
                     if case in updates:
@@ -121,9 +134,10 @@ def boot(run, scratch, case, code, variables, disks):
                         text = wait_for(vm, log, 'HATOS update: ' + goal, 1800)
                         if case == 'rollback' and 'HATOS update: rolled back from b to a' not in text:
                             raise RuntimeError(f'No failed trial reported: {log}')
-                        text = wait_for(vm, log, 'UNIT EXIT bench-update.service', 30)
-                        if not re.search(r'UNIT EXIT bench-update.service pid=\d+: exit status: 0', text):
-                            raise RuntimeError(f'Update service did not succeed: {log}')
+                        start = re.search(r'starting /bin/hatosctl pid=(\d+) unit=bench-update\.service', text)
+                        if not start:
+                            raise RuntimeError(f'Missing update service PID: {log}')
+                        wait_for(vm, log, f'UNIT EXIT bench-update.service pid={start[1]}: exit status: 0', 30)
                         if case == 'confirmed' and ('HATOS x86 trial consumed:' in text or 'generation: 2' not in text):
                             raise RuntimeError(f'Confirmation was not durable: {log}')
                 elif case == 'cancel':

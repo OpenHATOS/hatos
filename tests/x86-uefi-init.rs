@@ -12,6 +12,9 @@ use core::{
 #[path = "x86-uefi-net.rs"]
 mod net;
 
+#[path = "../config/cosmic-vm/smp.rs"]
+mod smp;
+
 #[link(name = "c")]
 unsafe extern "C" {
     fn mount(
@@ -130,10 +133,28 @@ fn test_pcm() -> bool {
         if fd < 0 {
             return false;
         }
+        // Stop making syscalls for longer than a DMA ring. The timer must
+        // stop playback and deliver the alarm. Split the next stereo frame
+        // across the idle reset so a lost half-frame is audible in the WAV.
+        if cfg!(hatos_hda) {
+            unsafe extern "C" {
+                fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+            }
+            if (0..4).any(|_| write(fd, tone.as_ptr(), tone.len()) != tone.len() as isize)
+                || write(fd, tone.as_ptr(), 2) != 2
+                || signal(14, record_alarm) == usize::MAX
+                || syscall(37, 2_u32) != 0
+            {
+                return false;
+            }
+            while ALARM_DELIVERED.load(Ordering::Relaxed) != 14 {
+                core::hint::spin_loop();
+            }
+        }
         // Exercise ring wrap on HDA and leave a long enough tone for the bench mic.
         let periods = if cfg!(hatos_hda) { 96 } else { 8 };
-        for _ in 0..periods {
-            let mut offset = 0;
+        for period in 0..periods {
+            let mut offset = if cfg!(hatos_hda) && period == 0 { 2 } else { 0 };
             while offset < tone.len() {
                 let remaining = (tone.len() - offset).min(if cfg!(hatos_hda) { 1535 } else { 1536 });
                 let Ok(written) = usize::try_from(write(fd, tone.as_ptr().add(offset), remaining))
@@ -186,6 +207,8 @@ extern "C" fn main(
                 && core::ffi::CStr::from_ptr(*argv.add(1)) == c"child-mode"
                 && core::ffi::CStr::from_ptr(*env) == c"HATOS_EXEC=1"
                 && syscall(24) == 0
+                && read(43, [0_u8; 1].as_mut_ptr(), 1) == 1
+                && close(43) == 0
                 && test_grandchild()
                 && syscall(72, 42_i32, 1_u64) == -1
                 && *__errno_location() == 9
@@ -390,6 +413,9 @@ extern "C" fn main(
         || !test_futex_requeue(132) || !test_spawn_with_threads() {
         return 30;
     }
+    if !test_parallel_threads() {
+        return 99;
+    }
     if !test_serial_nonblocking() {
         return 93;
     }
@@ -437,9 +463,13 @@ extern "C" fn main(
     if !test_pointer_device() {
         return 37;
     }
-    if !test_credentials() || !test_account_switch() || !test_parent_death() || !test_alarm_handler() || !test_child_handler() || !test_control_handler() || !test_abort_signal() {
-        return 38;
-    }
+    if !test_credentials() { return 38; }
+    if !test_account_switch() { return 101; }
+    if !test_parent_death() { return 102; }
+    if !test_alarm_handler() { return 103; }
+    if !test_child_handler() { return 104; }
+    if !test_control_handler() { return 105; }
+    if !test_abort_signal() { return 106; }
     if !test_alternate_signal_stack() {
         return 90;
     }
@@ -1491,7 +1521,14 @@ fn test_exec() -> bool {
     let mut status = 0;
     // SAFETY: The child stack and wait output remain live until the child exits.
     unsafe {
-        if syscall(72, 1_i32, 1030_u64, 42_u64) != 42 {
+        // Keep both exec children alive for WNOHANG, independently of
+        // when the first tick runs them. Descriptor 43 survives exec.
+        let mut gate = [-1_i32; 2];
+        if syscall(72, 1_i32, 1030_u64, 42_u64) != 42
+            || syscall(22, gate.as_mut_ptr()) != 0
+            || syscall(72, gate[0], 0_u64, 43_u64) != 43
+            || close(gate[0]) != 0
+        {
             return false;
         }
         let pid = clone(
@@ -1509,6 +1546,8 @@ fn test_exec() -> bool {
         pid > 1
             && sibling > pid
             && syscall(61, pid, &raw mut status, 1_u64, 0_u64) == 0
+            && write(gate[1], b"xxx".as_ptr(), 3) == 3
+            && close(gate[1]) == 0
             && syscall(61, pid, &raw mut status, 0_u64, 0_u64) == i64::from(pid)
             && status == 43 << 8
             && syscall(61, sibling, &raw mut status, 0_u64, 0_u64) == i64::from(sibling)
@@ -1516,6 +1555,7 @@ fn test_exec() -> bool {
             && getpid() == 1
             && syscall(72, 42_i32, 1_u64) == 1
             && test_exec_with_dirty_bss()
+            && close(43) == 0
             && close(42) == 0
     }
 }
@@ -1802,6 +1842,12 @@ fn test_immediate_ppoll_yields() -> bool {
         if syscall(22, pipe.as_mut_ptr()) != 0 {
             return false;
         }
+        // Only an empty pipe before fork guarantees a zero result. The
+        // timer can run the child before the first post-fork poll.
+        let mut fd = [pipe[0], 1_i32];
+        if syscall(271, fd.as_mut_ptr(), 1_u64, timeout.as_ptr(), 0_u64, 8_u64) != 0 {
+            return false;
+        }
         let child = syscall(57);
         if child == 0 {
             let sent = write(pipe[1], b"p".as_ptr(), 1) == 1;
@@ -1811,8 +1857,6 @@ fn test_immediate_ppoll_yields() -> bool {
         if child < 0 {
             return false;
         }
-        let mut fd = [pipe[0], 1_i32];
-        let first = syscall(271, fd.as_mut_ptr(), 1_u64, timeout.as_ptr(), 0_u64, 8_u64);
         let mut observed = false;
         for _ in 0..16 {
             if syscall(271, fd.as_mut_ptr(), 1_u64, timeout.as_ptr(), 0_u64, 8_u64) == 1 {
@@ -1820,7 +1864,7 @@ fn test_immediate_ppoll_yields() -> bool {
                 break;
             }
         }
-        first == 0 && observed
+        observed && fd[1] >> 16 == 1
             && syscall(61, child, &raw mut status, 0_i32, 0_u64) == child
             && status == 0
             && close(pipe[0]) == 0 && close(pipe[1]) == 0
@@ -2503,7 +2547,7 @@ fn test_threads() -> bool {
     unsafe {
         if syscall(22, pipe.as_mut_ptr()) != 0
             || syscall(204, 0_u64, 8_u64, &raw mut mask) != 8
-            || mask != 1
+            || mask.count_ones() < 4 || mask.trailing_ones() != mask.count_ones()
         {
             return false;
         }
@@ -2534,6 +2578,13 @@ fn test_threads() -> bool {
             && close(pipe[0]) == 0
             && close(pipe[1]) == 0
     }
+}
+
+fn test_parallel_threads() -> bool {
+    let marker = b"HATOS x86 parallel pthreads: PASS\n";
+    // SAFETY: The static marker is readable for its complete length.
+    smp::measure(4) == Some(4)
+        && unsafe { write(1, marker.as_ptr(), marker.len()) == marker.len() as isize }
 }
 
 extern "C" fn thread_group_proof(argument: *mut u8) -> *mut u8 {
@@ -3333,12 +3384,23 @@ fn test_alternate_signal_stack() -> bool {
     }
 }
 
+static CHILD_NOTIFICATION: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn notify_child(signal: i32) {
+    record_alarm(signal);
+    let fd = CHILD_NOTIFICATION.load(Ordering::Acquire);
+    if fd >= 0 {
+        // SAFETY: The receiving parent keeps the pipe open through handler return.
+        unsafe { write(fd, b"x".as_ptr(), 1) };
+    }
+}
+
 extern "C" fn install_child_handler(_: *mut u8) -> *mut u8 {
     unsafe extern "C" {
         fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
     }
     // SAFETY: The signal target has the C ABI and static lifetime.
-    let failed = unsafe { signal(17, record_alarm) == usize::MAX };
+    let failed = unsafe { signal(17, notify_child) == usize::MAX };
     ptr::without_provenance_mut(usize::from(failed))
 }
 
@@ -3353,16 +3415,30 @@ fn test_child_handler() -> bool {
         {
             return false;
         }
+        let mut pipe = [-1_i32; 2];
+        if syscall(22, pipe.as_mut_ptr()) != 0 {
+            return false;
+        }
+        CHILD_NOTIFICATION.store(pipe[1], Ordering::Release);
         let child = syscall(57);
         if child == 0 {
             syscall(231, 23_i32);
             return false;
         }
+        // If preempted before poll, the handler has already made the pipe
+        // readable. Otherwise the signal must interrupt poll with EINTR.
+        let mut pollfd = [pipe[0], 1_i32];
+        let result = syscall(7, pollfd.as_mut_ptr(), 1_u64, 1000_i32);
+        let notified = (result == 1 && pollfd[1] >> 16 == 1)
+            || (result == -1 && *__errno_location() == 4);
+        CHILD_NOTIFICATION.store(-1, Ordering::Release);
         let mut status = -1_i32;
-        child > 0
-            && syscall(7, 0_u64, 0_u64, 1000_i32) == -1
-            && *__errno_location() == 4
-            && ALARM_DELIVERED.load(core::sync::atomic::Ordering::Relaxed) == 17
+        let mut byte = 0;
+        child > 0 && notified
+            && ALARM_DELIVERED.load(Ordering::Acquire) == 17
+            && close(pipe[1]) == 0
+            && read(pipe[0], &raw mut byte, 1) == 1 && byte == b'x'
+            && close(pipe[0]) == 0
             && syscall(61, child, &raw mut status, 0_i32, 0_u64) == child
             && status == 23 << 8
     }
@@ -3408,20 +3484,30 @@ fn test_parent_death() -> bool {
     unsafe {
         let parent = syscall(57);
         if parent == 0 {
+            // A timer tick may switch tasks at any instruction. Do not let
+            // the parent exit until its child has armed PDEATHSIG.
+            let mut ready = [-1_i32; 2];
+            if syscall(22, ready.as_mut_ptr()) != 0 {
+                syscall(231, 1_i32);
+            }
             let child = syscall(57);
             if child == 0 {
+                close(ready[0]);
                 let mut signal = 0_i32;
                 if syscall(157, 1_i32, 15_i32) != 0
                     || syscall(157, 2_i32, &raw mut signal) != 0
                     || signal != 15
+                    || write(ready[1], b"x".as_ptr(), 1) != 1
                 {
                     syscall(231, 1_i32);
                 }
-                syscall(24);
+                syscall(7, 0_u64, 0_u64, 2000_i32);
                 syscall(231, 2_i32);
             }
-            syscall(24);
-            syscall(231, i32::from(child < 0));
+            close(ready[1]);
+            let mut byte = 0;
+            let armed = child > 0 && read(ready[0], &raw mut byte, 1) == 1 && byte == b'x';
+            syscall(231, i32::from(!armed));
         }
         let mut status = -1_i32;
         parent > 0

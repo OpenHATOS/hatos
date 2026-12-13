@@ -158,10 +158,10 @@ and request automatic activation through `/dev/tty0` or `/dev/tty1`.
 A session leader can claim the console with `TIOCSCTTY`. The kernel
 releases the claim when that leader exits. A worker can request
 a parent-death SIGTERM or SIGKILL. The kernel delivers the signal at
-a syscall boundary and reports signal termination through wait4.
+a dispatch boundary and reports signal termination through wait4.
 The x86 guest can arm an alarm, interrupt poll or epoll, and return
-from a SIGALRM handler. The alarm is checked cooperatively in kernel
-calls, and handler return restores the saved register state. A child exit
+from a SIGALRM handler. The kernel checks alarms on syscalls and timer
+ticks. Handler return restores the saved register state. A child exit
 can also interrupt poll or epoll with SIGCHLD. The exit status stays
 available through wait4. The x86 guest supports SIGHUP, SIGINT, SIGABRT, and
 SIGTERM handlers and delivery to an authorized positive PID. Thread-directed
@@ -266,11 +266,20 @@ the service loop and attempted `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)`.
 The kernel now runs this child context with its supplied stack and a separate
 descriptor table and working directory. It suspends the parent until child exit and reports exit
 status through `wait4`, including process-group selection. PID 1 loads a static ELF. Child exec also accepts ELF images with a dynamic interpreter and passes argv and envp. The interpreter uses private file mappings and page protections to load shared libraries. A successful exec gives the vfork child private backing pages and releases its parent. Ordinary fork copies the active private image and queues a child with its own descriptor table.
-The single-vCPU scheduler switches tasks at yield, sleep completion, blocking waits,
-and exit. The x86 kernel also runs cooperative musl pthreads with a shared
-address space and descriptor table, per-thread TLS, and basic futex wait and
-wake. The x86 scheduler reports its single CPU through the affinity ABI.
-The smoke joins a thread and checks its shared memory and pipe writes.
+The scheduler switches tasks on a local APIC timer tick, yield, sleep completion,
+blocking waits and exit. The x86 kernel runs musl pthreads with a shared
+address space and descriptor table, per-thread TLS and basic futex wait and
+wake. It discovers enabled CPUs with UEFI MP Services and reports the CPUs
+that started (up to 64) through `sched_getaffinity`. Without MP Services
+or two available low startup pages the kernel uses the boot CPU only.
+
+The kernel maps one process at a time. On a timer tick, other processors
+can run user threads of that process in parallel. They return their
+registers before the boot CPU handles syscalls or updates mappings. The
+boot CPU serializes kernel work, including file and device access. Threads
+of different processes do not run simultaneously. `just smoke-x86-rust-uefi`
+uses four vCPUs, checks shared memory and pipe writes, and runs CPU-bound
+pthreads that read four distinct APIC IDs without yielding.
 Services can spawn and reap their own children. Exiting tasks leave
 orphaned children for PID 1 to reap. Each task has its own program break in the top portion of the user address range.
 The smoke checks heap release and reuse, and vectored pipe reads and writes.
@@ -487,11 +496,15 @@ The smoke test compares the full recording with the waveform sent from
 userspace.
 
 `just smoke-x86-rust-hda` selects the hardware kernel and QEMU `intel-hda`
-with `hda-duplex` instead. It checks the whole 750 Hz waveform (96 periods,
-2.048 seconds) in `hda.wav`, including a wrap of the DMA ring. Use
+with `hda-duplex` instead. It checks a four-period burst, silence while the
+writer spins for two seconds without a syscall, and the whole 750 Hz waveform
+(96 periods, 2.048 seconds) in `hda.wav`. The pause splits a stereo frame.
+The long tone wraps the DMA ring. Use
 `HATOS_X86_SMOKE_EFI_OUT="$PWD/build/hda.efi" just smoke-x86-rust-hda`
 to keep the same EFI for a [mini PC microphone check](x86-mini-pc.md#native-hd-audio).
-The native driver polls the stream rather than using interrupts. It supports
+The driver polls the stream on syscalls and timer ticks. If a writer goes
+quiet for 250 ms, the next poll stops DMA before the ring replays stale audio.
+Long kernel operations can delay this check. The driver supports
 one direct converter-to-pin route at a time, not mixers, recording or USB audio.
 
 The COSMIC container builds and packages `hatospcmsink`. On a VM

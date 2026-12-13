@@ -128,6 +128,7 @@ def main():
     for path, target in {
         "/bin/sh": "/bin/busybox",
         "/usr/bin/env": "/bin/busybox",
+        "/usr/bin/nproc": "/bin/busybox",
         "/lib/libc.musl-x86_64.so.1": "/lib/ld-musl-x86_64.so.1",
     }.items():
         symlink(path, target)
