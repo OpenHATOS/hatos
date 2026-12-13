@@ -17,6 +17,9 @@ const TIMER: usize = 0x320;
 pub(super) const TICK: usize = 0xe0;
 pub(super) const KICK: usize = 0xe1;
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
+// The BSP alone admits CPUs. An AP which reports ready after the deadline
+// stays parked and cannot change the affinity mask or receive work.
+static READY: AtomicUsize = AtomicUsize::new(0);
 static QUANTUM: AtomicUsize = AtomicUsize::new(0);
 static mut IDS: [u32; MAX_CPUS] = [0; MAX_CPUS];
 
@@ -184,7 +187,7 @@ pub(super) fn prepare(services: *const usize, allocate: AllocatePages) -> Option
         for index in 0..total {
             let mut info = Info::default();
             if ((*mp).info)(mp, index, &raw mut info) == 0
-                && info.status & 3 == 2
+                && info.status & 7 == 6 // healthy, enabled, not the BSP
                 && let Ok(id) = u32::try_from(info.id)
                 && !result.ids[..result.len].contains(&id)
             {
@@ -301,7 +304,7 @@ pub(super) fn start(boot: Option<Boot>, root: *mut u64) {
             page.add(0x160).cast::<u64>().write(msr(0x277));
             page.add(0x168).cast::<u64>().write(apic.0 & EXTENDED);
         }
-        for &id in &boot.ids[..boot.len] {
+        'startup: for &id in &boot.ids[..boot.len] {
             if id == apic.id() || (id >= 255 && apic.0 & EXTENDED == 0) {
                 continue;
             }
@@ -319,16 +322,22 @@ pub(super) fn start(boot: Option<Boot>, root: *mut u64) {
             let sipi = 0x4600 | (boot.page >> 12) as u32;
             apic.send(id, sipi);
             delay(200);
-            if count() == index {
+            if READY.load(Ordering::Acquire) != index {
                 apic.send(id, sipi);
             }
             let deadline = now() + 1_000_000_000;
-            while count() == index {
+            while READY.load(Ordering::Acquire) != index {
                 if now() > deadline {
-                    fail("application processor startup timeout");
+                    // A late AP may still read the startup page or use its
+                    // stack. Leave both reserved and never reuse this index.
+                    serial("HATOS x86 CPU startup timed out, APIC ID=");
+                    serial_hex(u64::from(id));
+                    serial("\r\n");
+                    break 'startup;
                 }
                 spin_loop();
             }
+            ONLINE.store(index + 1, Ordering::Release);
         }
     }
     serial("HATOS x86 online CPUs=");
@@ -347,6 +356,6 @@ extern "sysv64" fn ap_main(page: *const u8) -> ! {
     };
     user::init_ap(index);
     Apic::local().enable();
-    ONLINE.store(index + 1, Ordering::Release);
+    READY.store(index, Ordering::Release);
     user::park(index)
 }

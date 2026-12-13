@@ -1,6 +1,6 @@
 //! One-shot CPU probe shared by the freestanding smoke and COSMIC Terminal.
 use core::{
-    arch::x86_64::{__cpuid, _rdtsc},
+    arch::x86_64::{__cpuid, __cpuid_count, _rdtsc},
     hint::spin_loop,
     ptr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -17,23 +17,57 @@ unsafe extern "C" {
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
-// CPUID.1 reports the initial 8-bit APIC ID. The IDs need not be contiguous.
-static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+// APIC IDs can be sparse. Reserve a sentinel outside their 32-bit range.
+const EMPTY: u64 = u64::MAX;
+static SEEN: [AtomicU64; 64] = [const { AtomicU64::new(EMPTY) }; 64];
 
-fn observe() {
-    let id = (__cpuid(1).ebx >> 24) as usize;
-    SEEN[id / 64].fetch_or(1 << (id % 64), Ordering::Relaxed);
+fn topology_leaf() -> u32 {
+    let max = __cpuid(0).eax;
+    for leaf in [0x1f, 0x0b] {
+        if max >= leaf && __cpuid_count(leaf, 0).ebx & 0xffff != 0 {
+            return leaf;
+        }
+    }
+    if __cpuid(0x8000_0000).eax >= 0x8000_001e && __cpuid(0x8000_0001).ecx & (1 << 22) != 0 {
+        return 0x8000_001e;
+    }
+    1
+}
+
+fn observe(leaf: u32) {
+    let cpu = __cpuid_count(leaf, 0);
+    record(match leaf {
+        1 => cpu.ebx >> 24,
+        0x8000_001e => cpu.eax,
+        _ => cpu.edx,
+    });
+}
+
+fn record(id: u32) {
+    let id = u64::from(id);
+    for slot in &SEEN {
+        match slot.load(Ordering::Relaxed) {
+            EMPTY => match slot.compare_exchange(EMPTY, id, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(other) if other == id => return,
+                Err(_) => (),
+            },
+            seen if seen == id => return,
+            _ => (),
+        }
+    }
 }
 
 fn count() -> usize {
     SEEN.iter()
-        .map(|word| word.load(Ordering::Relaxed).count_ones() as usize)
-        .sum()
+        .take_while(|slot| slot.load(Ordering::Relaxed) != EMPTY)
+        .count()
 }
 
 extern "C" fn worker(_: *mut u8) -> *mut u8 {
+    let leaf = topology_leaf();
     while !STOP.load(Ordering::Acquire) {
-        observe();
+        observe(leaf);
         spin_loop();
     }
     ptr::null_mut()
@@ -54,9 +88,10 @@ pub fn measure(cpus: usize) -> Option<usize> {
             }
             started += 1;
         }
+        let leaf = topology_leaf();
         let start = _rdtsc();
         while count() < cpus && _rdtsc().wrapping_sub(start) < 10_000_000_000 {
-            observe();
+            observe(leaf);
             spin_loop();
         }
         STOP.store(true, Ordering::Release);
@@ -65,5 +100,18 @@ pub fn measure(cpus: usize) -> Option<usize> {
             ok &= pthread_join(thread, ptr::null_mut()) == 0;
         }
         ok.then(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_apic_ids_with_identical_low_bytes() {
+        for id in [0xff, 0x1ff, 0xff, u32::MAX, 0x1ff] {
+            record(id);
+        }
+        assert_eq!(count(), 3);
     }
 }

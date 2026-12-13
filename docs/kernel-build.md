@@ -269,9 +269,11 @@ status through `wait4`, including process-group selection. PID 1 loads a static 
 The scheduler switches tasks on a local APIC timer tick, yield, sleep completion,
 blocking waits and exit. The x86 kernel runs musl pthreads with a shared
 address space and descriptor table, per-thread TLS and basic futex wait and
-wake. It discovers enabled CPUs with UEFI MP Services and reports the CPUs
-that started (up to 64) through `sched_getaffinity`. Without MP Services
-or two available low startup pages the kernel uses the boot CPU only.
+wake. It discovers healthy, enabled CPUs with UEFI MP Services and reports
+the CPUs that started (up to 64) through `sched_getaffinity`. Without MP
+Services or two available low startup pages the kernel uses the boot CPU
+only. If a processor does not start within one second, the kernel logs its
+APIC ID, stops starting processors and continues with those already online.
 
 The kernel maps one process at a time. On a timer tick, other processors
 can run user threads of that process in parallel. They return their
