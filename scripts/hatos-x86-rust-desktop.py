@@ -68,7 +68,7 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False,
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
     return subprocess.Popen([
         "qemu-system-x86_64", "-machine", machine, "-cpu", cpu, "-name", name,
-        "-smp", "1", "-m", memory, "-display", "gtk" if graphical else "none", *video,
+        "-smp", "4", "-m", memory, "-display", "gtk" if graphical else "none", *video,
         "-monitor", "none", "-nic", "none", "-no-reboot",
         "-serial", f"file:{directory / 'serial.log'}",
         "-qmp", f"unix:{qemu_path(scratch / 'qmp')},server=on,wait=off",

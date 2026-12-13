@@ -162,7 +162,7 @@ def verify_scanout(qmp: Path, screenshot: Path, width: int, height: int) -> None
             raise RuntimeError(f"Wrong scanout color at x={x}. See {screenshot}")
 
 
-def verify_sound(recording, periods):
+def verify_sound(recording, periods, *, idle_probe=False):
     finalize_qemu_wav(recording)
     with wave.open(str(recording), "rb") as audio:
         if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (2, 2, 48000):
@@ -176,7 +176,20 @@ def verify_sound(recording, periods):
     first_sample = frames.find(expected)
     if first_sample < 0 or first_sample % 4:
         raise RuntimeError(f"PCM recording lacks the complete test tone. See {recording}")
-    if any(frames[:first_sample]) or any(frames[first_sample + len(expected):]):
+    prefix = frames[:first_sample]
+    if idle_probe:
+        burst = expected[:4 * 4096]
+        start = prefix.find(burst)
+        gap = prefix[start + len(burst):]
+        # QEMU records only while RUN is set. Of the two-second idle
+        # interval, expect the silent tail before the 250 ms timer stop,
+        # not two seconds of samples. No repeated burst may precede resume.
+        if (start < 0 or start % 4 or any(prefix[:start]) or any(gap)
+                or not 2 * 4096 <= len(gap) < 24 * 4096):
+            raise RuntimeError(f"Missing HDA burst, idle silence or DMA stop. See {recording}")
+    elif any(prefix):
+        raise RuntimeError(f"PCM recording contains unexpected leading audio. See {recording}")
+    if any(frames[first_sample + len(expected):]):
         raise RuntimeError(f"PCM recording contains extra non-silent samples. See {recording}")
 
 
@@ -294,7 +307,7 @@ def main():
         qmp = Path(qmp_dir) / "qmp.sock"
         args = [
             "qemu-system-x86_64", "-machine", machine, "-cpu", "max",
-            "-smp", "1", "-m", memory, "-display", "none", "-monitor", "none",
+            "-smp", "4", "-m", memory, "-display", "none", "-monitor", "none",
             "-nic", "none", "-no-reboot", "-serial", f"file:{serial}",
             "-qmp", f"unix:{qmp},server=on,wait=off",
             "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(OVMF / 'OVMF_CODE.fd')}",
@@ -370,6 +383,8 @@ def main():
                 while time.monotonic() < deadline and vm.poll() is None:
                     if serial.is_file():
                         log = serial.read_text(errors="replace")
+                        if "HATOS x86 probe failed:" in log or "HATOS x86 kernel: exception vector=" in log:
+                            raise RuntimeError(f"Kernel stopped. See {serial}")
                         if any(line.startswith("HATOS x86 kernel: /init exit=")
                                and len(line.split("=")[-1]) == 16 and not line.endswith("0000000000000000")
                                for line in log.splitlines()):
@@ -385,6 +400,8 @@ def main():
                                 {"type": "rel", "data": {"axis": "x", "value": 19}},
                             ])
                             pointer_sent = True
+                        if "HATOS x86 kernel: /init exit=0000000000000000" in log and "HATOS x86 online CPUs=0000000000000004" not in log:
+                            raise RuntimeError(f"Not all four processors came online. See {serial}")
                         if hda and "HATOS x86 kernel: /init exit=0000000000000000" in log:
                             markers = ["HATOS HDA: analog", "HATOS HDA: drained bytes=0000000000060000",
                                        "HATOS PCM userspace: PASS"]
@@ -403,6 +420,7 @@ def main():
                                 and (not virtio_block or "VirtIO block read/write/flush: PASS" in log)
                                 and (not nvme_data or "HATOS x86 ext4 /data mounted" in log)
                                 and (not nic or "userspace HTTP: PASS" in log)
+                                and "HATOS x86 parallel pthreads: PASS" in log
                                 and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
@@ -433,7 +451,7 @@ def main():
                         vm.kill()
                         vm.wait()
         if virtio_sound or hda:
-            verify_sound(recording, 96 if hda else 8)
+            verify_sound(recording, 96 if hda else 8, idle_probe=hda)
         print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")
 
 

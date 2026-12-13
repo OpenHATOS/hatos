@@ -57,6 +57,8 @@ mod pci;
 mod pcicfg;
 #[path = "pcm.rs"]
 mod pcm;
+#[path = "processors.rs"]
+mod processors;
 #[path = "ps2.rs"]
 mod ps2;
 #[path = "random.rs"]
@@ -188,6 +190,11 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
     }
 
     clock::init(system_table);
+    // SAFETY: The EFI boot services pointer is still live at this point.
+    let processors = processors::prepare(
+        unsafe { system_table.add(12).read() as *const usize },
+        allocate_pages,
+    );
     let default_policy = if cfg!(feature = "x86-hardware") {
         kernel_core::gop::ModePolicy::Largest
     } else {
@@ -267,6 +274,7 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             #[cfg(feature = "x86-hardware")]
             hwprobe::run();
 
+            processors::start(processors, root);
             ps2::init();
             #[cfg(feature = "x86-hardware")]
             ps2::attach_usb();

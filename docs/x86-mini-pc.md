@@ -117,6 +117,24 @@ The built-in `CONFIG_CMDLINE` must not set `hatos.target`: the iPXE script sets
 `scripts/build-x86-netboot.sh` applies `config/x86-wifi.config` and embeds the
 vendored firmware.
 
+## CPU count and parallelism
+
+Run `nproc` in COSMIC Terminal. The image uses the BusyBox applet, which
+reports the scheduler affinity count. The Ryzen 5 5600U has 12 hardware
+threads. The session startup log also prints `HATOS COSMIC nproc=`.
+`just smoke-x86-installer` expects four in QEMU; `just smoke-x86-rust-uefi`
+also checks four processor IDs from CPU-bound pthreads. Run the same
+workload on all available CPUs with `/bin/hatos-cosmic-probe --cpus`.
+It reports how many distinct APIC IDs the threads observed. The kernel
+runs threads in one process in parallel, not multiple processes at once.
+
+On the Ryzen 5 5600U, the RAM-only Rust image started all 12 hardware
+threads. After USB login, COSMIC Terminal reported `12` from `nproc` and
+`CPUs available: 12, distinct APIC IDs observed: 12` from the probe.
+COSMIC Text Editor accepted `multicore 391` and `SMP` with Shift held.
+Short synthetic Shift transitions sometimes lost capitalization. This
+test did not replace the installed kernel on the NVMe disk.
+
 ## Native HD Audio
 
 The Rust hardware image probes PCI HD Audio controllers and exposes the
@@ -127,7 +145,8 @@ is a separate C-Media **USB** device, not an HD Audio output.
 Run `HATOS_X86_SMOKE_EFI_OUT="$PWD/build/hda.efi" just smoke-x86-rust-hda`
 to test QEMU playback and save the test image. For the microphone check,
 connect an audio-capable HDMI sink and netboot `build/hda.efi`. Record the
-speakers as the image starts. Check for a 750 Hz tone for 2.048 seconds.
+speakers as the image starts. Check for a brief burst, about two seconds of
+silence and a 750 Hz tone for 2.048 seconds.
 A completed DMA transfer without an audible tone does not verify the sink.
 The fixture is not the desktop and does not install anything on disk.
 
@@ -137,6 +156,10 @@ Serve the exported [network test file](#igc-i225-v-driver) beside the EFI.
 The fixture requests that file only after the userspace PCM writes and close
 succeed. Check `HATOS HDA: drained bytes=0000000000060000` on the console
 for DMA progress. Neither check replaces the microphone measurement.
+
+On the RAM-only SMP boot the kernel found AMD codec `1002:aa01` and
+reported no HDMI sink on pin 3, converter 2. The second controller
+(`1022:15e3`) reported no codecs. This checks discovery, not playback.
 
 QEMU recorded the exact stereo waveform. The first mini PC test fetched
 the EFI but gave no visible console result. The 48-second Flint recording
@@ -677,7 +700,8 @@ musl cannot `dlopen` the Wayland libraries. It needs musl's `libc.so`,
   and cargo sets timestamps. `kernel-core` ext4 and the AArch64 dispatcher
   already have these operations
   ([#410](https://github.com/OpenHATOS/hatos/issues/410)).
-- The kernel uses one CPU, so builds run one job at a time.
+- The original single-CPU test ran one build job at a time. The new scheduler
+  can run sibling threads concurrently, but still serializes separate processes.
 
 **Payload gaps.** There is no CA bundle (`/etc/ssl/certs/ca-certificates.crt`),
 nothing copies the DHCP DNS server into `/etc/resolv.conf`, and there is no

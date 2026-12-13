@@ -432,7 +432,10 @@ impl Manager {
                 false,
             );
             drop(journal);
-            eprintln!("UNIT EXIT {name} pid={pid}: {status}");
+            // Unbuffered stderr can issue a syscall per format argument.
+            // Keep the entire event together across timer preemption.
+            let event = format!("UNIT EXIT {name} pid={pid}: {status}\n");
+            eprint!("{event}");
             if let Err(error) = process::signal_group(pid, true) {
                 eprintln!("{name} cleanup: {error}");
             }
@@ -587,11 +590,12 @@ fn start(name: &str, runtime: &mut Runtime) -> io::Result<()> {
         "waiting for readiness"
     }
     .into();
-    eprintln!(
-        "HATOS init PID 1 starting {} pid={} unit={name}",
+    let event = format!(
+        "HATOS init PID 1 starting {} pid={} unit={name}\n",
         service.exec[0],
         child.id()
     );
+    eprint!("{event}");
     Ok(())
 }
 fn failed(runtime: &mut Runtime, detail: &str, success: bool) {
