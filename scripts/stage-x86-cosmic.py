@@ -178,23 +178,28 @@ def main():
     update_url = os.getenv("HATOS_X86_UPDATE_URL")
     update_pub = os.getenv("HATOS_X86_UPDATE_PUB")
     if update_url or update_pub:
-        if not (args.installed and update_url and update_pub):
-            parser.error("installed updates require HATOS_X86_UPDATE_URL and HATOS_X86_UPDATE_PUB")
-        url = urlsplit(update_url)
-        if (url.scheme != "http" or not url.hostname or not url.path or url.username is not None
-                or url.query or url.fragment or any(c.isspace() for c in update_url)):
-            parser.error("expected http://IPv4[:port]/file on the private provisioning network")
-        ipaddress.IPv4Address(url.hostname)
+        if not (args.installed and update_pub):
+            parser.error("installed updates require an installer and HATOS_X86_UPDATE_PUB")
+        service = "release-update.service"
+        if update_url:
+            url = urlsplit(update_url)
+            if (url.scheme != "http" or not url.hostname or not url.path or url.username is not None
+                    or url.query or url.fragment or any(c.isspace() for c in update_url)):
+                parser.error("expected http://IPv4[:port]/file on the private provisioning network")
+            ipaddress.IPv4Address(url.hostname)
+            (stage / "bench-url").write_text(update_url + "\n")
+            file("/etc/hatos/update/bench-url", stage / "bench-url")
+            service = "bench-update.service"
+        elif any(path.startswith("/etc/hatos/syslog/") for path in entries):
+            parser.error("unset HATOS_JOURNAL_TLS_DIR before building a public release")
         public = Path(update_pub).resolve(strict=True)
         if public.suffix != ".pub" or not re.fullmatch(rb"[a-fA-F0-9]{64}", public.read_bytes().strip()):
             parser.error("provide a hex Ed25519 .pub file, never the signing key")
-        (stage / "bench-url").write_text(update_url + "\n")
-        file("/etc/hatos/update/bench-url", stage / "bench-url")
         file("/etc/hatos/update/trusted.pub", public)
-        file("/etc/hatos/units/bench-update.service", config / "bench-update.service")
+        file(f"/etc/hatos/units/{service}", config / service)
         target = stage / "cosmic-probe.target"
         target.write_text((config / target.name).read_text().replace(
-            '"network.service"', '"network.service", "bench-update.service"'))
+            '"network.service"', f'"network.service", "{service}"'))
         file("/etc/hatos/units/cosmic-probe.target", target)
     if args.persistent_data:
         cmdline = stage / "x86-cmdline"
@@ -241,6 +246,20 @@ def main():
         raise ValueError("Unexpected Alpine D-Bus system configuration")
     system_bus.write_text(upstream.replace("<user>messagebus</user>", "", 1))
     file("/usr/share/dbus-1/system.conf", system_bus)
+
+    if update_pub and not update_url:
+        # Build both roots without ever writing private bytes into their ext4 blocks.
+        seed = ["dir /ssh 700 0 0"]
+        for name in ("shadow", "machine-id", "ssh/host_key", "ssh/authorized_keys"):
+            path = f"/etc/{name}"
+            fields = entries[path].split()
+            fields[1] = f"/{name}"
+            seed.append(" ".join(fields))
+            symlink(path, f"/var/lib/hatos/etc-local/{name}")
+        if any(path.startswith("/etc/ssh/") and line.startswith("file ")
+               for path, line in entries.items()):
+            parser.error("unexpected SSH material in the release image")
+        (stage / "guest.list.seed").write_text("\n".join(seed) + "\n")
 
     (stage / "guest.list").write_text("\n".join(entries.values()) + "\n")
 

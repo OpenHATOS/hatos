@@ -198,8 +198,10 @@ NVMe. `/home` and `/var` use the persistent data partition. On the mini PC,
 set NVMe first in Aptio's fixed boot order; otherwise PXE takes priority
 again after power-off.
 An opt-in [signed NVMe update](docs/x86-mini-pc.md#signed-nvme-updates)
-uses a private HTTP server and one trial boot. It replaces the inactive
-system slot, not the shared EFI. Use `just smoke-x86-update` on disposable media.
+uses the signed HTTPS release channel with a provisioned public key, or a
+private HTTP server with an explicit bench URL. It replaces the inactive
+system slot, not the shared EFI. Use `just smoke-x86-update` for disposable
+bench tests and `just smoke-x86-release GENERATION` for a published release.
 The mini PC reopened a file saved in COSMIC Text Editor across a cold boot.
 Allow several minutes for [the first login](https://github.com/OpenHATOS/hatos/issues/424).
 

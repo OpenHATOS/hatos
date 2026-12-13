@@ -11,7 +11,8 @@ use std::{
 
 use hatos_release::{
     Error, VerifyingKey,
-    channel::{CHANNEL_PATH, Channel, MAX_METADATA},
+    bundle::Platform,
+    channel::{Channel, MAX_METADATA},
     update::{self, Host},
 };
 use sha2::{Digest, Sha256};
@@ -33,39 +34,16 @@ pub(super) fn run(
     data: &Path,
     out: &mut impl Write,
 ) -> Result<(), Error> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    let agent: Agent = Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .proxy(None)
-        .timeout_global(Some(Duration::from_secs(600)))
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_body(Some(Duration::from_secs(BODY_GRACE_SECS)))
-        .tls_config(
-            TlsConfig::builder()
-                .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
-                .build(),
-        )
-        .build()
-        .into();
-    let channel = channel(&agent, key, now.as_secs())?;
-    let (confirmed, floor) = update::generations(host)?;
-    writeln!(
-        out,
-        "confirmed generation {confirmed}; channel release {} (generation {})",
-        channel.version, channel.generation
-    )?;
-    if channel.generation <= floor {
-        writeln!(out, "no release newer than generation {floor}")?;
+    let repo = Repository::public();
+    let platform = host.platform();
+    let Some(channel) = repo.newer(host, key, out)? else {
         return Ok(());
-    }
+    };
     if fetch {
         let mut file = tempfile::tempfile_in(data)?;
-        let url = format!("{ORIGIN}{}", channel.object_path());
-        download(&agent, &url, &channel, &mut file, out)?;
-        update::verify_bundle(&mut file, key)?;
+        let url = format!("{}{}", repo.origin, channel.object_path(platform));
+        download(&repo.agent, &url, &channel, &mut file, out)?;
+        update::verify_bundle(&mut file, key, platform)?;
         writeln!(out, "downloaded and verified {} bytes", channel.bundle_len)?;
         out.flush()?;
         file.rewind()?;
@@ -79,26 +57,152 @@ pub(super) fn run(
     Ok(())
 }
 
-fn channel(agent: &Agent, key: &VerifyingKey, now: u64) -> Result<Channel, Error> {
-    let mut reply = agent
-        .get(&format!("{ORIGIN}{CHANNEL_PATH}"))
-        .header("Cache-Control", "no-cache")
-        .header("Accept-Encoding", "identity")
-        .call()
-        .map_err(io::Error::other)?;
-    if reply.status() != StatusCode::OK {
-        return Err(Error::Refused(format!(
-            "update channel returned {}",
-            reply.status()
-        )));
+pub(super) struct Repository<'a> {
+    origin: &'a str,
+    agent: Agent,
+}
+
+impl Repository<'_> {
+    pub(super) fn public() -> Self {
+        let agent: Agent = Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(600)))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_body(Some(Duration::from_secs(BODY_GRACE_SECS)))
+            .tls_config(
+                TlsConfig::builder()
+                    .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
+                    .build(),
+            )
+            .build()
+            .into();
+        Self {
+            origin: ORIGIN,
+            agent,
+        }
     }
-    let mut signed = Vec::new();
-    reply
-        .body_mut()
-        .as_reader()
-        .take(MAX_METADATA + 1)
-        .read_to_end(&mut signed)?;
-    Channel::verify(&signed, key, now)
+
+    #[cfg(test)]
+    pub(super) fn loopback(origin: &str) -> Repository<'_> {
+        Repository {
+            origin,
+            agent: Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build()
+                .into(),
+        }
+    }
+
+    fn newer(
+        &self,
+        host: &mut dyn Host,
+        key: &VerifyingKey,
+        out: &mut impl Write,
+    ) -> Result<Option<Channel>, Error> {
+        let channel = self.channel(key, host.platform())?;
+        let (confirmed, floor) = update::generations(host)?;
+        writeln!(
+            out,
+            "confirmed generation {confirmed}; channel release {} (generation {})",
+            channel.version, channel.generation
+        )?;
+        if channel.generation <= floor {
+            writeln!(out, "no release newer than generation {floor}")?;
+            return Ok(None);
+        }
+        Ok(Some(channel))
+    }
+
+    pub(super) fn stage_nvme(
+        &self,
+        host: &mut dyn Host,
+        key: &VerifyingKey,
+        out: &mut impl Write,
+    ) -> Result<update::Staged, Error> {
+        let channel = self.newer(host, key, out)?.ok_or(Error::NotNewer)?;
+        out.flush()?;
+        let url = format!("{}{}", self.origin, channel.object_path(host.platform()));
+        let mut response = request(&self.agent, &url, channel.bundle_len)
+            .call()
+            .map_err(io::Error::other)?;
+        validate_response(&response, channel.bundle_len, 0, None)?;
+        let body = SignedBody {
+            reader: response.body_mut().as_reader(),
+            remaining: channel.bundle_len,
+            digest: Some(Sha256::new()),
+            expected: channel
+                .digest()
+                .ok_or_else(|| Error::Refused("invalid channel digest".into()))?,
+        };
+        update::stage_network(host, key, body, &channel)
+    }
+
+    fn channel(&self, key: &VerifyingKey, platform: Platform) -> Result<Channel, Error> {
+        let mut reply = self
+            .agent
+            .get(&format!("{}{}", self.origin, platform.channel_path()))
+            .header("Cache-Control", "no-cache")
+            .header("Accept-Encoding", "identity")
+            .call()
+            .map_err(io::Error::other)?;
+        if reply.status() != StatusCode::OK {
+            return Err(Error::Refused(format!(
+                "update channel returned {}",
+                reply.status()
+            )));
+        }
+        let mut signed = Vec::new();
+        reply
+            .body_mut()
+            .as_reader()
+            .take(MAX_METADATA + 1)
+            .read_to_end(&mut signed)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        Channel::verify(&signed, key, now.as_secs(), platform)
+    }
+}
+
+// The NVMe stager holds back block zero until the decoder checks EOF.
+// Check the encoded object at that boundary without a second copy on /data.
+struct SignedBody<R> {
+    reader: R,
+    remaining: u64,
+    digest: Option<Sha256>,
+    expected: [u8; 32],
+}
+
+impl<R: Read> Read for SignedBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let Some(digest) = self.digest.as_mut() else {
+            return Ok(0);
+        };
+        let n = self.reader.read(buf)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(n as u64)
+            .ok_or_else(|| io::Error::other("release exceeds signed size"))?;
+        if n != 0 {
+            digest.update(&buf[..n]);
+        } else if self.remaining != 0
+            || self
+                .digest
+                .take()
+                .is_none_or(|hash| hash.finalize()[..] != self.expected)
+        {
+            return Err(io::Error::other(
+                "release does not match signed size and digest",
+            ));
+        }
+        Ok(n)
+    }
 }
 
 fn download(
@@ -156,6 +260,23 @@ fn bundle_body_timeout(total: u64) -> Duration {
     Duration::from_secs(BODY_GRACE_SECS + total.div_ceil(BUNDLE_BYTES_PER_SEC))
 }
 
+fn request(
+    agent: &Agent,
+    url: &str,
+    total: u64,
+) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    // The origin can send the entire signed object even when resuming a range.
+    let body_timeout = bundle_body_timeout(total);
+    agent
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .config()
+        .timeout_recv_response(Some(Duration::from_secs(20)))
+        .timeout_recv_body(Some(body_timeout))
+        .timeout_global(Some(body_timeout + Duration::from_secs(30)))
+        .build()
+}
+
 fn download_attempt(
     agent: &Agent,
     url: &str,
@@ -164,16 +285,7 @@ fn download_attempt(
     etag: &mut Option<String>,
 ) -> Result<(), Error> {
     let offset = file.metadata()?.len();
-    // The origin can send the entire signed object even when resuming a range.
-    let body_timeout = bundle_body_timeout(total);
-    let mut request = agent
-        .get(url)
-        .header("Accept-Encoding", "identity")
-        .config()
-        .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(body_timeout))
-        .timeout_global(Some(body_timeout + Duration::from_secs(30)))
-        .build();
+    let mut request = request(agent, url, total);
     if let Some(validator) = etag.as_deref().filter(|_| offset > 0) {
         request = request
             .header("Range", format!("bytes={offset}-"))

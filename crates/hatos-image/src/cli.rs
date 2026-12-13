@@ -23,7 +23,7 @@ use crate::{
 pub const USAGE: &str = "usage:
   hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
       [--layout single|ab1 [--slot-kernel P] [--update-key P | --update-root-key P]]
-  hatos-image build-volume --out P (--rootfs-list P | --data-layout P) [--installed-volume system-a|system-b|data]
+  hatos-image build-volume --out P (--rootfs-list P | --data-layout P) [--installed-volume system-a|system-b|data] [--data-seed P]
   hatos-image fsck --image P [--check | --rollback]
   hatos-image extract --image P --part N --out F
   hatos-image probe --image P [--p1-only]
@@ -32,14 +32,15 @@ pub const USAGE: &str = "usage:
   hatos-image verify-card --image P --device P [--full] [--state-dir DIR]
   hatos-image recover-card --image P --device P --token TOKEN [--state-dir DIR]
   hatos-image release trust-policy --key P --epoch N --expires-unix N (--release-key P|--revoke) --out P
-  hatos-image release channel --bundle P --key P --out P --expires-unix N
+  hatos-image release channel --bundle P --key P --out P --expires-unix N [--x86-installed]
   hatos-image release keygen [--out-dir DIR] [--name NAME]
   hatos-image release build --root-image P --kernel P --key P --out P --version V [--generation N] [--min-slot-size BYTES] [--raw] [--x86-installed]
   hatos-image lock --image P --hold-seconds N
   hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
 
 /// The options that take a value; every other `--` word is a switch.
-const VALUE_OPTIONS: [&str; 30] = [
+const VALUE_OPTIONS: [&str; 31] = [
+    "--data-seed",
     "--installed-volume",
     "--image",
     "--rootfs-list",
@@ -213,6 +214,10 @@ fn cmd_build_volume(mut args: Args) -> io::Result<()> {
     let root = args.value_os("--rootfs-list")?.map(PathBuf::from);
     let data = args.value_os("--data-layout")?.map(PathBuf::from);
     let installed = args.value("--installed-volume")?;
+    let seed = args.value_os("--data-seed")?;
+    if seed.is_some() && installed.as_deref() != Some("data") {
+        return Err(usage("--data-seed requires --installed-volume data"));
+    }
     args.finish()?;
     let (entries, label, mib) = match (root, data) {
         (Some(path), None) => {
@@ -227,7 +232,29 @@ fn cmd_build_volume(mut args: Args) -> io::Result<()> {
             (entries, label, mib)
         }
         (None, Some(path)) => {
-            let layout = crate::parse_layout(&fs::read_to_string(path)?)?;
+            let mut layout = crate::parse_layout(&fs::read_to_string(path)?)?;
+            if let Some(seed) = seed {
+                let local = std::path::Path::new("var/lib/hatos/etc-local");
+                if !layout.dirs.iter().any(|dir| dir.path == local) {
+                    return Err(usage("data layout lacks /var/lib/hatos/etc-local"));
+                }
+                let declared = layout.dirs.len();
+                for mut entry in crate::parse_list(&fs::read_to_string(seed)?)? {
+                    entry.path = local.join(entry.path);
+                    // parse_list synthesizes parents at 0755. The volume layout
+                    // owns the mode of any directory it already declares.
+                    if layout.dirs[..declared]
+                        .iter()
+                        .any(|dir| dir.path == entry.path)
+                    {
+                        if entry.kind != crate::EntryKind::Dir {
+                            return Err(usage("seed file conflicts with a data directory"));
+                        }
+                        continue;
+                    }
+                    layout.dirs.push(entry);
+                }
+            }
             let mib = match installed.as_deref() {
                 None => 256,
                 Some("data") => 8192,

@@ -1,0 +1,8 @@
+description = "Check the signed NVMe release channel over HTTPS"
+requires = ["network.service"]
+after = ["network.service"]
+[service]
+exec = ["/bin/hatosctl", "update", "release"]
+kind = "oneshot"
+timeout_start_ms = 4800000
+console = true

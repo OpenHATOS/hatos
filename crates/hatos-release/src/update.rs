@@ -139,8 +139,12 @@ pub fn status(host: &mut dyn Host) -> Result<String, Error> {
 ///
 /// # Errors
 /// The bundle is rejected.
-pub fn verify_bundle(input: impl Read, trusted: &VerifyingKey) -> Result<Manifest, Error> {
-    let bundle = VerifiedBundle::open(input, trusted)?;
+pub fn verify_bundle(
+    input: impl Read,
+    trusted: &VerifyingKey,
+    platform: Platform,
+) -> Result<Manifest, Error> {
+    let bundle = VerifiedBundle::open_for(input, trusted, platform)?;
     let manifest = bundle.manifest().clone();
     stream_image(bundle.into_image(), &manifest, |_, _| Ok(()))?;
     Ok(manifest)
@@ -1020,7 +1024,7 @@ mod tests {
         let img = image(64 * 1024, 4);
         let good = bundle_of(&img, true, |_| {});
         assert_eq!(
-            verify_bundle(Cursor::new(&good), &trusted())
+            verify_bundle(Cursor::new(&good), &trusted(), Platform::Pi)
                 .unwrap()
                 .version,
             "2.0"
@@ -1028,7 +1032,7 @@ mod tests {
         let mut bad = good;
         let n = bad.len();
         bad[n - 50] ^= 1;
-        assert!(verify_bundle(Cursor::new(bad), &trusted()).is_err());
+        assert!(verify_bundle(Cursor::new(bad), &trusted(), Platform::Pi).is_err());
     }
 
     #[test]

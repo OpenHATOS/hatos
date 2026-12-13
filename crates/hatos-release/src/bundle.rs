@@ -40,7 +40,7 @@ pub enum Platform {
 }
 
 impl Platform {
-    const fn labels(self) -> (&'static str, &'static str) {
+    pub(crate) const fn labels(self) -> (&'static str, &'static str) {
         match self {
             Self::Pi => (BOARD, LAYOUT),
             Self::Nvme => ("x86-64", "nvme-ab1"),
