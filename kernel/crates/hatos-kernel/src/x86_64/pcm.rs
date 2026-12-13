@@ -3,7 +3,8 @@
 use super::hda;
 use super::virtio_sound;
 
-pub(super) const MAJOR: u32 = 240;
+// Major 240 belongs to the installed boot environment and inactive slot.
+pub(super) const MAJOR: u32 = 241;
 pub(super) const RDEV: u64 = (MAJOR as u64) << 8;
 
 pub(super) fn available() -> bool {

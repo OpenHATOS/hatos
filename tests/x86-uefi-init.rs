@@ -135,7 +135,7 @@ fn test_pcm() -> bool {
         for _ in 0..periods {
             let mut offset = 0;
             while offset < tone.len() {
-                let remaining = (tone.len() - offset).min(1536);
+                let remaining = (tone.len() - offset).min(if cfg!(hatos_hda) { 1535 } else { 1536 });
                 let Ok(written) = usize::try_from(write(fd, tone.as_ptr().add(offset), remaining))
                 else {
                     return false;

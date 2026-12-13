@@ -101,43 +101,63 @@ impl Codec {
             return None;
         }
         let digital = caps & (1 << 9) != 0;
-        if digital && !amd {
+        if (digital && !amd) || (!digital && self.verb(pin, 0xf1c00)? >> 30 == 1) {
             return None;
         }
         let connections = self.verb(pin, 0xf000e)?;
         if connections == 0 || connections >= 128 {
             return None;
         }
-        for index in 0..connections {
-            let dac = self.verb(pin, 0xf0200 | index)? & 0xff;
-            if !(1..128).contains(&dac) {
-                continue;
+        // A range entry includes the nodes following the previous entry
+        // through its own low seven bits. Selectors count expanded inputs.
+        let mut last = 0;
+        let mut index = 0;
+        for entry in 0..connections {
+            let encoded = self.verb(pin, 0xf0200 | entry)? & 0xff;
+            let end = encoded & 0x7f;
+            let start = if encoded & 0x80 == 0 {
+                end
+            } else if last == 0 || last >= end {
+                return None;
+            } else {
+                last + 1
+            };
+            for dac in start..=end {
+                if dac == 0 || index > 255 {
+                    return None;
+                }
+                if self.supports_stereo(group, dac, digital)? {
+                    let present = !digital || self.verb(pin, 0xf0900)? & (1 << 31) != 0;
+                    return Some(Route {
+                        codec: self,
+                        group,
+                        pin,
+                        dac,
+                        index,
+                        digital,
+                        present,
+                    });
+                }
+                index += 1;
             }
-            let widget = self.verb(dac, 0xf0009)?;
-            if widget >> 20 & 15 != 0 || widget & 1 == 0 {
-                continue;
-            }
-            let format_node = if widget & 0x10 != 0 { dac } else { group };
-            // AMD HDMI converters can omit mandatory stereo PCM formats
-            // from their capability response. Do not infer them on analog.
-            if !digital
-                && (self.verb(format_node, 0xf000a)? & 0x20040 != 0x20040
-                    || self.verb(format_node, 0xf000b)? & 1 == 0)
-            {
-                continue;
-            }
-            let present = !digital || self.verb(pin, 0xf0900)? & (1 << 31) != 0;
-            return Some(Route {
-                codec: self,
-                group,
-                pin,
-                dac,
-                index,
-                digital,
-                present,
-            });
+            last = end;
         }
         None
+    }
+
+    fn supports_stereo(self, group: u32, dac: u32, digital: bool) -> Option<bool> {
+        let widget = self.verb(dac, 0xf0009)?;
+        if widget >> 20 & 15 != 0 || widget & 1 == 0 {
+            return Some(false);
+        }
+        let format_node = if widget & 0x10 != 0 { dac } else { group };
+        // AMD HDMI converters can omit mandatory stereo PCM formats
+        // from their capability response. Do not infer them on analog.
+        Some(
+            digital
+                || (self.verb(format_node, 0xf000a)? & 0x20040 == 0x20040
+                    && self.verb(format_node, 0xf000b)? & 1 != 0),
+        )
     }
 
     fn find(self) -> Option<Route> {
@@ -202,6 +222,10 @@ impl Route {
             codec.verb(self.dac, 0x770b4)?; // PCM ramp rate 180
             codec.verb(self.dac, 0x72d01)?;
             codec.verb(self.dac, 0x70d01)?;
+        } else if codec.verb(self.pin, 0xf000c)? & (1 << 16) != 0 {
+            // Power the external amplifier without changing BTL or L/R swap.
+            let eapd = codec.verb(self.pin, 0xf0c00)? & 0xff;
+            codec.verb(self.pin, 0x70c00 | eapd | 2)?;
         }
         codec.verb(self.pin, 0x70740)?;
         codec.verb(self.dac, 0x20000 | u32::from(FORMAT))?;
@@ -358,7 +382,8 @@ impl Stream {
     fn played(&self) -> Option<usize> {
         let status = self.regs.read(0);
         let position = self.regs.read(4) as usize;
-        (status & (RUN | STATUS_ERRORS) == RUN && position < CAPACITY).then_some(position)
+        (status & (RUN | STATUS_ERRORS) == RUN && position <= CAPACITY)
+            .then_some(position % CAPACITY)
     }
 
     fn enqueue(&mut self, input: &[u8]) -> Option<usize> {
@@ -369,16 +394,21 @@ impl Stream {
         if self.running {
             // Leave the DMA cursor and its prefetched period alone. A late
             // writer starts a fresh stream rather than modifying live data.
-            let position = self.played()?;
-            let ahead = (offset + CAPACITY - position) % CAPACITY;
-            if !(PERIOD..CAPACITY / 2).contains(&ahead) {
-                self.prepare()?;
-                offset = 0;
-            } else if ahead >= PREFILL * PERIOD {
-                wait_until(|| {
-                    self.played()
-                        .is_some_and(|p| (offset + CAPACITY - p) % CAPACITY < PREFILL * PERIOD)
-                })?;
+            let deadline = clock::time_ns(1).ok()? + 100_000_000;
+            loop {
+                let ahead = (offset + CAPACITY - self.played()?) % CAPACITY;
+                if !(PERIOD..CAPACITY / 2).contains(&ahead) {
+                    self.prepare()?;
+                    offset = 0;
+                    break;
+                }
+                if ahead < PREFILL * PERIOD {
+                    break;
+                }
+                if clock::time_ns(1).ok()? >= deadline {
+                    return None;
+                }
+                spin_loop();
             }
         }
         let count = input.len().min(PERIOD - offset % PERIOD);
@@ -443,7 +473,11 @@ pub(super) fn poll() {
     }
 }
 
-pub(super) struct Playback;
+pub(super) struct Playback {
+    // Keep an incomplete stereo frame out of the ring across idle resets.
+    tail: [u8; 4],
+    used: usize,
+}
 
 impl Playback {
     pub(super) fn open() -> Result<Self, i64> {
@@ -455,25 +489,42 @@ impl Playback {
         stream.prepare().ok_or(-errno::EIO)?;
         stream.failed = false;
         stream.claimed = true;
-        Ok(Self)
+        Ok(Self {
+            tail: [0; 4],
+            used: 0,
+        })
     }
 
     pub(super) fn write(&mut self, input: &[u8]) -> Result<usize, i64> {
         let mut device = DEVICE.lock();
         let stream = device.as_mut().ok_or(-errno::ENODEV)?;
-        if !stream.failed
-            && let Some(count) = stream.enqueue(input)
-        {
-            return Ok(count);
+        if stream.failed {
+            return Err(-errno::EIO);
         }
-        stream.failed = true;
-        Err(-errno::EIO)
+        let written = if self.used == 0 && input.len() >= 4 {
+            stream.enqueue(&input[..input.len() & !3])
+        } else {
+            let count = input.len().min(4 - self.used);
+            self.tail[self.used..self.used + count].copy_from_slice(&input[..count]);
+            self.used += count;
+            if self.used < 4 {
+                return Ok(count);
+            }
+            self.used = 0;
+            stream.enqueue(&self.tail).map(|_| count)
+        };
+        stream.failed = written.is_none();
+        written.ok_or(-errno::EIO)
     }
 }
 
 impl Drop for Playback {
     fn drop(&mut self) {
         if let Some(stream) = DEVICE.lock().as_mut() {
+            if self.used != 0 && !stream.failed {
+                self.tail[self.used..].fill(0);
+                stream.failed = stream.enqueue(&self.tail).is_none();
+            }
             let drained = !stream.failed && stream.drain().is_some();
             if stream.stop().is_none() || !drained {
                 serial("HATOS HDA: stream failed\r\n");

@@ -1500,6 +1500,7 @@ impl Namespace {
                     0x0500 => self.open_controlling_terminal(flags)?,
                     #[cfg(feature = "x86-installed")]
                     0xf000 | 0xf001 => {
+                        const { assert!(!matches!(super::pcm::RDEV, 0xf000 | 0xf001)) };
                         if super::user::current_credentials().euid != 0 {
                             return Err(-errno::EACCES);
                         }
