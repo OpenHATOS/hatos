@@ -28,6 +28,9 @@ mod font;
 mod fs;
 #[path = "gop.rs"]
 mod gop;
+#[cfg(feature = "x86-hardware")]
+#[path = "hda.rs"]
+mod hda;
 #[path = "heap.rs"]
 mod heap;
 #[cfg(feature = "x86-hardware")]
@@ -52,6 +55,8 @@ mod pci;
 #[cfg(feature = "x86-hardware")]
 #[path = "pcicfg.rs"]
 mod pcicfg;
+#[path = "pcm.rs"]
+mod pcm;
 #[path = "ps2.rs"]
 mod ps2;
 #[path = "random.rs"]

@@ -36,8 +36,6 @@ const STREAM_PARAMS: [u32; 6] = [
     0,
     u32::from_le_bytes([CHANNELS, S16, RATE_48000, 0]),
 ];
-pub(super) const MAJOR: u32 = 240;
-pub(super) const RDEV: u64 = (MAJOR as u64) << 8;
 
 static COMMON: AtomicU64 = AtomicU64::new(0);
 static NOTIFY: AtomicU64 = AtomicU64::new(0);

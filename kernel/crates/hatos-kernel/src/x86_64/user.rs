@@ -4679,6 +4679,8 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     unsafe { READINESS_RESTART = false };
     super::fs::poll_periodic();
     super::net::poll_periodic();
+    #[cfg(feature = "x86-hardware")]
+    super::hda::poll();
     let mut result = dispatch(frame, number);
     loop {
         let control = pending_control_signal();

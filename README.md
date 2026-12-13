@@ -244,7 +244,10 @@ with Mesa software OpenGL. Its desktop entry runs the setup script through
 transport and verifies that QEMU can prepare and release a stereo PCM stream
 during boot. The opt-in sound smoke test sends a test tone and checks QEMU’s
 WAV recording. The COSMIC payload includes a GStreamer sink that sends Player
-audio to `/dev/hatos-pcm` when QEMU audio is enabled. Playback qualification is tracked in [#376](https://github.com/OpenHATOS/hatos/issues/376). Interactive
+audio to `/dev/hatos-pcm`. The [native HD Audio driver](docs/x86-mini-pc.md#native-hd-audio)
+uses that same device. `just smoke-x86-rust-hda` checks stereo output with
+QEMU `intel-hda` and `hda-duplex`. USB audio is not supported by the Rust kernel.
+Player qualification is tracked in [#376](https://github.com/OpenHATOS/hatos/issues/376). Interactive
 shells can seek in x86 RAM files such as their command history. PTY seeks return
 `ESPIPE`. The x86 PTY sends Ctrl+C to the foreground process group when
 terminal signal processing is enabled, including when the foreground command

@@ -130,10 +130,12 @@ fn test_pcm() -> bool {
         if fd < 0 {
             return false;
         }
-        for _ in 0..8 {
+        // Exercise ring wrap on HDA and leave a long enough tone for the bench mic.
+        let periods = if cfg!(hatos_hda) { 96 } else { 8 };
+        for _ in 0..periods {
             let mut offset = 0;
             while offset < tone.len() {
-                let remaining = (tone.len() - offset).min(1536);
+                let remaining = (tone.len() - offset).min(if cfg!(hatos_hda) { 1535 } else { 1536 });
                 let Ok(written) = usize::try_from(write(fd, tone.as_ptr().add(offset), remaining))
                 else {
                     return false;
@@ -283,13 +285,6 @@ extern "C" fn main(
             return 9;
         }
     }
-    #[cfg(hatos_net)]
-    {
-        let result = net::run();
-        if result != 0 {
-            return result;
-        }
-    }
     if command.is_some_and(|line| line.ends_with(b" hatos.pcm-fixture=1\n")) {
         if !test_pcm() {
             return 89;
@@ -297,6 +292,19 @@ extern "C" fn main(
         let marker = b"HATOS PCM userspace: PASS\n";
         // SAFETY: The static marker is readable for its complete length.
         unsafe { write(1, marker.as_ptr(), marker.len()) };
+    }
+    // A bench HTTP request also witnesses successful PCM writes if the
+    // display goes dark. It does not prove audio reached the speakers.
+    #[cfg(hatos_net)]
+    {
+        let result = net::run();
+        if result != 0 {
+            return result;
+        }
+    }
+    if cfg!(hatos_hda) {
+        // Preserve the playback diagnostics instead of drawing over them.
+        return 0;
     }
     if !test_metadata() || !test_statfs() {
         return 11;

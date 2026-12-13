@@ -117,6 +117,32 @@ The built-in `CONFIG_CMDLINE` must not set `hatos.target`: the iPXE script sets
 `scripts/build-x86-netboot.sh` applies `config/x86-wifi.config` and embeds the
 vendored firmware.
 
+## Native HD Audio
+
+The Rust hardware image probes PCI HD Audio controllers and exposes the
+same `/dev/hatos-pcm` endpoint as VirtIO sound. The driver supports direct
+stereo output routes and AMD HDMI. The front headphone jack on this machine
+is a separate C-Media **USB** device, not an HD Audio output.
+
+Run `HATOS_X86_SMOKE_EFI_OUT="$PWD/build/hda.efi" just smoke-x86-rust-hda`
+to test QEMU playback and save the test image. For the microphone check,
+connect an audio-capable HDMI sink and netboot `build/hda.efi`. Record the
+speakers as the image starts. Check for a 750 Hz tone for 2.048 seconds.
+A completed DMA transfer without an audible tone does not verify the sink.
+The fixture is not the desktop and does not install anything on disk.
+
+For a second signal independent of HDMI, set `HATOS_X86_SMOKE_NET=igb`
+and `HATOS_X86_NET_BENCH` to the bench IPv4 address on the same command.
+Serve the exported [network test file](#igc-i225-v-driver) beside the EFI.
+The fixture requests that file only after the userspace PCM writes and close
+succeed. Check `HATOS HDA: drained bytes=0000000000060000` on the console
+for DMA progress. Neither check replaces the microphone measurement.
+
+QEMU recorded the exact stereo waveform. The first mini PC test fetched
+the EFI but gave no visible console result. The 48-second Flint recording
+had no 750 Hz tone (peak 5 counts on 16-bit input). The bench microphone
+was disconnected. Native playback on the mini PC remains unverified.
+
 ## Sound on the Linux fallback (verified 2026-12-11)
 
 A kernel built with `config/x86-sound.config` loads both codecs:
@@ -599,6 +625,7 @@ access; the upstream `pci.rs` is VirtIO-only), `xhci.rs`, `igc.rs` and
 | Storage | [Installed NVMe boot](#live-installer) on the mini PC. `just smoke-x86-installer` checks both system slots in QEMU; `just smoke-x86-rust-nvme` checks data writes and flushes separately. |
 | Network stack | The [Intel Ethernet test](#igc-i225-v-driver) covers the DHCP lease, ICMP, UDP DNS and HTTP separately from the earlier discovery-only probe. |
 | Display path | Verified 1920x1080 COSMIC login on the mini PC and QEMU. Boot-time GOP selection, software rendering and [whole-frame copies](#display-modes-and-frame-copy-cost), no GPU acceleration. |
+| HD Audio | [Native PCM](#native-hd-audio) verified in QEMU only. The USB speaker path was tested on Linux, not the Rust kernel. |
 | Multi-process ABI | Verified by the COSMIC session above. |
 
 

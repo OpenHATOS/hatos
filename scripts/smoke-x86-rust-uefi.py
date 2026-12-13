@@ -162,28 +162,31 @@ def verify_scanout(qmp: Path, screenshot: Path, width: int, height: int) -> None
             raise RuntimeError(f"Wrong scanout color at x={x}. See {screenshot}")
 
 
-def verify_virtio_sound(recording):
+def verify_sound(recording, periods):
     finalize_qemu_wav(recording)
     with wave.open(str(recording), "rb") as audio:
         if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (2, 2, 48000):
-            raise RuntimeError(f"Unexpected VirtIO sound recording format. See {recording}")
+            raise RuntimeError(f"Unexpected PCM recording format. See {recording}")
         frames = audio.readframes(audio.getnframes())
-    # QEMU may prepend or append silence. The guest sends 128 complete square
-    # wave cycles, each with 32 positive and 32 negative stereo frames.
+    # QEMU may prepend or append silence. Each 4096-byte period has 16
+    # complete cycles with 32 positive and 32 negative stereo frames.
     positive = struct.pack("<hh", 4096, 4096)
     negative = struct.pack("<hh", -4096, -4096)
-    expected = (positive * 32 + negative * 32) * 128
+    expected = (positive * 32 + negative * 32) * (16 * periods)
     first_sample = frames.find(expected)
     if first_sample < 0 or first_sample % 4:
-        raise RuntimeError(f"VirtIO sound recording lacks the complete test tone. See {recording}")
+        raise RuntimeError(f"PCM recording lacks the complete test tone. See {recording}")
+    if any(frames[:first_sample]) or any(frames[first_sample + len(expected):]):
+        raise RuntimeError(f"PCM recording contains extra non-silent samples. See {recording}")
 
 
 def main():
     virtio_gpu = os.environ.get("HATOS_X86_SMOKE_VIRTIO_GPU") == "1"
     virtio_block = os.environ.get("HATOS_X86_SMOKE_VIRTIO_BLOCK") == "1"
     virtio_sound = os.environ.get("HATOS_X86_SMOKE_VIRTIO_SOUND") == "1"
-    pcm_userspace = os.environ.get("HATOS_X86_SMOKE_PCM_USERSPACE") == "1"
-    virtio_sound = virtio_sound or pcm_userspace
+    hda = os.environ.get("HATOS_X86_SMOKE_HDA") == "1"
+    pcm_userspace = hda or os.environ.get("HATOS_X86_SMOKE_PCM_USERSPACE") == "1"
+    virtio_sound = virtio_sound or (pcm_userspace and not hda)
     cosmic_memory = os.environ.get("HATOS_X86_SMOKE_COSMIC_MEMORY") == "1"
     desktop_memory = cosmic_memory or os.environ.get("HATOS_X86_SMOKE_DESKTOP_MEMORY") == "1"
     if cosmic_memory:
@@ -197,9 +200,11 @@ def main():
         raise ValueError("HATOS_X86_SMOKE_NET must be igb or virtio")
     nvme_data = os.environ.get("HATOS_X86_SMOKE_NVME") == "1"
     gop = os.environ.get("HATOS_X86_SMOKE_GOP_DISPLAY")
+    if hda and (virtio_gpu or virtio_block or virtio_sound or gop or nvme_data):
+        raise ValueError("Only the network fixture can follow the HD Audio fixture")
     if gop is not None and (virtio_gpu or not re.fullmatch(r"[1-9]\d{2,3}x[1-9]\d{2,3}", gop)):
         raise ValueError("GOP display needs WIDTHxHEIGHT and no VirtIO GPU")
-    hardware = os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data or nic == "igb" or bool(gop)
+    hardware = hda or os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data or nic == "igb" or bool(gop)
     if hardware:
         # Build the mini PC's physical-hardware drivers (xHCI, igc, GOP console)
         # and boot them under QEMU so a change is checked before a netboot.
@@ -224,6 +229,7 @@ def main():
             # A real keyboard needs minutes, not seconds, to deliver the fixture's key.
             *(("--cfg", "hatos_hardware_input") if os.environ.get("HATOS_X86_HARDWARE_INPUT_WAIT") == "1" else ()),
             *(("--cfg", "hatos_net") if nic else ()),
+            *(("--cfg", "hatos_hda") if hda else ()),
             "tests/x86-uefi-init.rs", env=rust_env,
         )
         manifest = work / "initramfs.list"
@@ -235,7 +241,7 @@ def main():
             + f"file /exec-sgid {init.relative_to(ROOT)} 2755 0 42\n"
             + "slink /init-link /init 777 0 0\n"
         )
-        if virtio_gpu or virtio_sound or virtio_block or nvme_data or gop:
+        if virtio_gpu or virtio_sound or hda or virtio_block or nvme_data or gop:
             cmdline = work / "cmdline"
             options = ["hatos.target=console.target"]
             if virtio_gpu or gop:
@@ -246,6 +252,8 @@ def main():
                 options.append("hatos.virtio-block-probe=1")
             if nvme_data:
                 options.append("hatos.nvme-data=1")
+            if hda:
+                options.append("hatos.display-mode=1920x1080")
             if pcm_userspace:
                 options.append("hatos.pcm-fixture=1")
             elif virtio_sound:
@@ -310,10 +318,13 @@ def main():
             # kernel's identity map; keep it in the 32-bit window like the Ryzen.
             args.extend(("-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
                          "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0"))
-        recording = results / "virtio-sound.wav"
-        if virtio_sound:
-            args.extend(("-audiodev", f"wav,id=smoke-audio,path={qemu_path(recording)},out.frequency=48000",
-                         "-device", "virtio-sound-pci,audiodev=smoke-audio,streams=1"))
+        recording = results / ("hda.wav" if hda else "virtio-sound.wav")
+        if virtio_sound or hda:
+            args.extend(("-audiodev", f"wav,id=smoke-audio,path={qemu_path(recording)},out.frequency=48000"))
+            if hda:
+                args.extend(("-device", "intel-hda", "-device", "hda-duplex,audiodev=smoke-audio"))
+            else:
+                args.extend(("-device", "virtio-sound-pci,audiodev=smoke-audio,streams=1"))
         if nvme_data:
             # A disposable NVMe disk with the installed HATOS GPT layout: one
             # hatos-data partition holding the ext4 data volume.
@@ -374,6 +385,14 @@ def main():
                                 {"type": "rel", "data": {"axis": "x", "value": 19}},
                             ])
                             pointer_sent = True
+                        if hda and "HATOS x86 kernel: /init exit=0000000000000000" in log:
+                            markers = ["HATOS HDA: analog", "HATOS HDA: drained bytes=0000000000060000",
+                                       "HATOS PCM userspace: PASS"]
+                            if nic:
+                                markers.append("userspace HTTP: PASS")
+                            if not all(marker in log for marker in markers):
+                                raise RuntimeError(f"Missing HDA playback evidence. See {serial}")
+                            break
                         if ((not virtio_gpu or "VirtIO GPU test scanout presented" in log)
                                 and (not virtio_sound or (
                                     "VirtIO sound config: jacks=0000000000000000 streams=0000000000000001" in log
@@ -413,8 +432,8 @@ def main():
                     except subprocess.TimeoutExpired:
                         vm.kill()
                         vm.wait()
-        if virtio_sound:
-            verify_virtio_sound(recording)
+        if virtio_sound or hda:
+            verify_sound(recording, 96 if hda else 8)
         print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")
 
 

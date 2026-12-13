@@ -1,10 +1,11 @@
 //! Physical-hardware bring-up probes, run after the kernel heap exists: PCI
-//! inventory, xHCI controllers (USB) and the Intel igc Ethernet controller.
+//! inventory, USB, Ethernet, storage and HD Audio controllers.
 //! Enabled by the `x86-hardware` feature, which the mini PC image uses.
 
-use super::{igc, nvme, pcicfg, serial, serial_hex, xhci};
+use super::{hda, igc, nvme, pcicfg, serial, serial_hex, xhci};
 
 pub(super) fn run() {
+    let mut audio = hda::Outputs::default();
     pcicfg::scan(|found| {
         serial("pci ");
         serial_hex(
@@ -15,6 +16,7 @@ pub(super) fn run() {
         serial(" class=");
         serial_hex(u64::from(found.class));
         serial("\r\n");
+        audio.probe(found);
         if let Some(report) = xhci::probe(found) {
             serial("xhci ");
             serial_hex(u64::from(report.location));
@@ -74,4 +76,5 @@ pub(super) fn run() {
             }
         }
     });
+    audio.activate();
 }

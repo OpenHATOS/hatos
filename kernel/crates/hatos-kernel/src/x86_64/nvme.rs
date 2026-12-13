@@ -65,47 +65,6 @@ fn find() -> Option<pci::Function> {
     found
 }
 
-/// Maps one controller's register BAR below the 4 GiB identity map.
-fn map_bar(function: pci::Function) -> Option<usize> {
-    let low = pci::read32(function.bus, function.device, function.function, 0x10);
-    let high = pci::read32(function.bus, function.device, function.function, 0x14);
-    // An I/O BAR, a 64-bit BAR above 4 GiB, or an unassigned BAR cannot be used.
-    if low & 1 != 0 || (low & 6 == 4 && high != 0) || low & !0xf == 0 {
-        return None;
-    }
-    let base = (low & !0xf) as usize;
-    // Memory space and bus mastering, and the same on the bridges above it.
-    let command = pci::read32(function.bus, function.device, function.function, 4);
-    pci::write32(
-        function.bus,
-        function.device,
-        function.function,
-        4,
-        command | 6,
-    );
-    enable_bridge_dma(function.bus);
-    Some(base)
-}
-
-/// Sets bus mastering on the PCI-to-PCI bridges whose bus range covers `bus`.
-fn enable_bridge_dma(bus: u8) {
-    for device in 0..32u8 {
-        for function in 0..8u8 {
-            if pci::read32(0, device, function, 0) & 0xffff == 0xffff {
-                continue;
-            }
-            if pci::read32(0, device, function, 0x0c) >> 16 & 0x7f != 1 {
-                continue;
-            }
-            let buses = pci::read32(0, device, function, 0x18);
-            if buses >> 8 & 0xff <= u32::from(bus) && u32::from(bus) <= buses >> 16 & 0xff {
-                let command = pci::read32(0, device, function, 4);
-                pci::write32(0, device, function, 4, command | 4);
-            }
-        }
-    }
-}
-
 fn rd32(base: usize, offset: usize) -> u32 {
     // SAFETY: `base` is the controller's register BAR below 4 GiB.
     unsafe { read_volatile((base + offset) as *const u32) }
@@ -198,7 +157,7 @@ impl Device {
 
     /// Opens the controller described by `function`.
     pub(super) fn open_at(function: pci::Function) -> Option<Self> {
-        let base = map_bar(function)?;
+        let base = pci::enable_bar0(function)?;
         let cap = rd64(base, CAP);
         let stride = 4usize << ((cap >> 32) & 0xf);
         // Disable the controller and wait for it to acknowledge.
