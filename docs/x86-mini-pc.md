@@ -391,12 +391,24 @@ installer, a bench bundle, `update.img`, the data volume or the signing key.
 ### Publish an NVMe release
 
 Use a clean checkout, the reviewed COSMIC payload and a new release key
-distinct from every bench key. On the signing machine, set `keys` to a
-private directory and run `hatos-image release keygen --out-dir "$keys"`
-once. Copy only `update.pub` to the build machine. Set `keys` there to the
+distinct from every bench key. On the signing machine, start in the checkout
+with the locked dependencies available. Generate the key **once**:
+
+```sh
+set -eu
+umask 077
+cargo build --release --locked --offline -p hatos-image --target-dir build/signer
+image="$PWD/build/signer/release/hatos-image"
+keys="$PWD/build/nvme-release-keys"
+"$image" release keygen --out-dir "$keys"
+```
+
+Copy only `update.pub` to the build machine. Set `keys` there to the
 directory containing that copy, and `payload` to the unpacked COSMIC root.
-The installer still prompts for its local password. Use that private
-installer to provision devices for this channel.
+**The build prompts for the COSMIC password.** Installation copies the
+prepared data volume without asking again. Reusing the installer duplicates
+the password, machine ID and SSH files. Build a private installer for each
+device in a separate checkout with its own `build/x86-linux/ssh` directory.
 
 ```sh
 set -eu
@@ -408,17 +420,18 @@ HATOS_COSMIC_ROOT="$payload" HATOS_X86_UPDATE_PUB="$keys/update.pub" just build-
 Take only `build/x86-installer/release-root.img` and the matching
 `build/x86-cosmic/kernel-target/x86_64-unknown-uefi/release/hatos-kernel-x86.efi`
 to the signing machine. Review the root for local additions first. Set
-`keys` to the offline key directory, `version` to the release name, and
-`generation` to a strictly increasing positive integer. Use a fresh output
-directory. These commands give the channel a seven-day lifetime:
+`image` and `keys` to the absolute paths from the signing step, `version`
+to the release name, and `generation` to a strictly increasing positive
+integer. Use a fresh output directory containing the two inputs. These
+commands give the channel a seven-day lifetime:
 
 ```sh
 set -eu
 umask 077
-hatos-image release build --x86-installed --kernel hatos-kernel-x86.efi \
+"$image" release build --x86-installed --kernel hatos-kernel-x86.efi \
   --root-image release-root.img --key "$keys/update.key" \
   --version "$version" --generation "$generation" --out release.hrel
-hatos-image release channel --x86-installed --bundle release.hrel \
+"$image" release channel --x86-installed --bundle release.hrel \
   --key "$keys/update.key" --expires-unix "$(date -u -d '+7 days' +%s)" \
   --out nvme-ab1.json
 ```
@@ -449,6 +462,12 @@ curl -fsS "$origin/$object" | cmp release.hrel -
 put "$pointer" nvme-ab1.json application/json no-store
 curl -fsS -H 'Cache-Control: no-cache' "$origin/$pointer" | cmp nvme-ab1.json -
 ```
+
+Before expiry, repeat only `release channel` on the signing machine with
+the same bundle and a fresh output filename. Verify that the public object
+still matches, then upload and compare only the new pointer at the same
+channel URL. Do not increment the generation for renewal. If the pointer
+expires, installed systems keep running but cannot fetch until renewal.
 
 Run `just smoke-x86-release "$generation"` with the matching private
 installer still in `build/x86-installer`. It installs on disposable KVM
