@@ -411,7 +411,12 @@ Verified 2026-12-12 with the Alpine 3.24.4 COSMIC payload:
 - Allow several minutes for the first login. The panel took about four
   minutes to appear and the USB injector temporarily stopped responding
   ([#424](https://github.com/OpenHATOS/hatos/issues/424)). The packaged
-  `cat` aborted on a missing file ([#423](https://github.com/OpenHATOS/hatos/issues/423)).
+  `cat` aborted on a missing file ([#423](https://github.com/OpenHATOS/hatos/issues/423)):
+  `rt_sigaction` returned `ENOSYS` for signals other than SIGBUS,
+  SIGPIPE, SIGALRM, SIGCHLD, SIGHUP, SIGINT, SIGABRT, SIGTERM and signal 34.
+  With the fix, uutils `cat` 0.13.0 over SSH
+  printed an existing file (exit status 0) and reported a missing one with
+  exit status 1 (Verified 2026-12-15).
   This run did not establish remote access: `sshd.service` exited with status 1.
   The x86 kernel rejected `SO_REUSEADDR`, which Tokio sets before every
   listener bind, with `ENOPROTOOPT`. The kernel now accepts the option.

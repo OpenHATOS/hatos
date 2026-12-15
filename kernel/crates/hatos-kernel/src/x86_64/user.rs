@@ -671,6 +671,7 @@ struct Context {
     sigpipe: [u64; 4],
     signals: UserSignals,
     saved_sigbus: [u64; 4],
+    saved_sigsegv: [u64; 4],
     wait_deadline: Option<i128>,
     readiness_restart: bool,
     futex: Option<FutexWait>,
@@ -686,6 +687,7 @@ struct Image {
     program_break: usize,
     shared: SharedMappings,
     sigbus: [u64; 4],
+    sigsegv: [u64; 4],
 }
 
 struct Task {
@@ -714,6 +716,7 @@ static mut NEXT_PID: i32 = 2;
 static mut SIGNAL_MASK: u64 = 0;
 static mut SIGPIPE_ACTION: [u64; 4] = [0; 4];
 static mut SIGBUS_ACTION: [u64; 4] = [0; 4];
+static mut SIGSEGV_ACTION: [u64; 4] = [0; 4];
 static mut WAIT_DEADLINE: Option<i128> = None;
 static mut READINESS_RESTART: bool = false;
 
@@ -791,6 +794,7 @@ fn new_image() -> Result<Image, i64> {
         program_break: BRK_BASE,
         shared: BTreeMap::new(),
         sigbus: [0; 4],
+        sigsegv: [0; 4],
     })
 }
 
@@ -811,6 +815,7 @@ fn exchange_image(image: &mut Image) {
         update_shared_pages(shared, false);
         core::mem::swap(shared, &mut image.shared);
         core::ptr::swap(addr_of_mut!(SIGBUS_ACTION), &raw mut image.sigbus);
+        core::ptr::swap(addr_of_mut!(SIGSEGV_ACTION), &raw mut image.sigsegv);
         update_shared_pages(shared, true);
     }
     refresh_user_pages();
@@ -849,6 +854,9 @@ fn reset_exec_address_space() {
         if SIGBUS_ACTION[0] > 1 {
             SIGBUS_ACTION = [0; 4];
         }
+        if SIGSEGV_ACTION[0] > 1 {
+            SIGSEGV_ACTION = [0; 4];
+        }
         &mut *addr_of_mut!(SHARED_MAPPINGS)
     };
     update_shared_pages(shared, false);
@@ -872,6 +880,7 @@ fn save_context(frame: &SyscallFrame, result: i64) -> Context {
             sigpipe: SIGPIPE_ACTION,
             signals: SIGNALS,
             saved_sigbus: SIGBUS_ACTION,
+            saved_sigsegv: SIGSEGV_ACTION,
             wait_deadline: WAIT_DEADLINE,
             readiness_restart: READINESS_RESTART,
             futex: FUTEX_WAIT,
@@ -1142,6 +1151,7 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         image.program_break = PROGRAM_BREAK;
         image.shared.clone_from(&*addr_of_mut!(SHARED_MAPPINGS));
         image.sigbus = SIGBUS_ACTION;
+        image.sigsegv = SIGSEGV_ACTION;
 
         let pid = NEXT_PID;
         let mut context = save_context(frame, 0);
@@ -1284,6 +1294,7 @@ fn new_vfork_image() -> Result<Image, i64> {
     let mut image = new_image()?;
     // SAFETY: This CPU owns the inherited disposition for the active child.
     image.sigbus = unsafe { SIGBUS_ACTION };
+    image.sigsegv = unsafe { SIGSEGV_ACTION };
     Ok(image)
 }
 
@@ -1414,6 +1425,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         // SAFETY: Only this dispatcher restores the vfork parent and queues the child.
         unsafe {
             SIGBUS_ACTION = parent.saved_sigbus;
+            SIGSEGV_ACTION = parent.saved_sigsegv;
             (*addr_of_mut!(RUNNABLE)).push_back(Task {
                 context: child,
                 image: Some(image),
@@ -1489,6 +1501,7 @@ fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
             }
             super::fs::switch_task(ACTIVE.tgid, parent.id.tgid, true);
             SIGBUS_ACTION = parent.saved_sigbus;
+            SIGSEGV_ACTION = parent.saved_sigsegv;
             return Some(restore_context(frame, &parent));
         }
         let runnable = &mut *addr_of_mut!(RUNNABLE);
@@ -2375,8 +2388,15 @@ fn sigaltstack(new: u64, old: u64, stack: u64) -> Result<i64, i64> {
 
 fn sigaction(args: &[u64; 6]) -> i64 {
     let [signal, new, old, mask_size, ..] = *args;
+    if mask_size != 8 || !(1..=64).contains(&signal) {
+        return -errno::EINVAL;
+    }
+    if matches!(signal, 9 | 19) {
+        return -errno::EINVAL;
+    }
     let disposition = match (signal, mask_size) {
         (7, 8) => addr_of_mut!(SIGBUS_ACTION),
+        (11, 8) => addr_of_mut!(SIGSEGV_ACTION),
         (13, 8) => addr_of_mut!(SIGPIPE_ACTION),
         // SAFETY: Only the syscall dispatcher accesses this task-owned action.
         (14, 8) => unsafe { addr_of_mut!(SIGNALS.alarm_action) },
@@ -2391,7 +2411,29 @@ fn sigaction(args: &[u64; 6]) -> i64 {
                     .add(index)
             }
         }
-        _ => return -errno::ENOSYS,
+        // Every other signal can hold the default disposition. The kernel has no
+        // delivery path for a real handler on them yet, and no code raises them.
+        _ => {
+            if new != 0 {
+                let Some(input) = user_buffer(new, 32, false) else {
+                    return -errno::EFAULT;
+                };
+                // SAFETY: The user range holds a complete Linux x86-64 sigaction.
+                let action = unsafe { input.cast::<[u64; 4]>().read_unaligned() };
+                if action[0] > 1 {
+                    return -errno::EOPNOTSUPP;
+                }
+            }
+            if old != 0 {
+                let Some(output) = user_buffer(old, 32, true) else {
+                    return -errno::EFAULT;
+                };
+                // SAFETY: The checked output is writable; the default disposition
+                // has no handler, flags or mask.
+                unsafe { output.cast::<[u64; 4]>().write_unaligned([0; 4]) };
+            }
+            return 0;
+        }
     };
     let mut next = None;
     if new != 0 {
