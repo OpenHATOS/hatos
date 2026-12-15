@@ -45,7 +45,7 @@ echo "  entries (files and directories): $entries (Hat Rack v1 limit 4096, befor
 echo "  file bytes: $file_bytes ($(mib "$file_bytes") MiB)"
 echo "  uncompressed ustar archive: $tar_bytes bytes ($(mib "$tar_bytes") MiB; Hat Rack v1 limit 256 MiB)"
 echo "  gzip archive: $gzip_bytes bytes ($(mib "$gzip_bytes") MiB; Hat Rack v1 limit 64 MiB)"
-if [ "$links" -ne 0 ]; then
+if [[ "$links" -ne 0 ]]; then
     echo "build-firefox-package: the payload contains symbolic links" >&2
     exit 1
 fi
