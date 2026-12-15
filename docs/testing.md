@@ -24,6 +24,17 @@ at exit, one line for the path and one for the option, then parses the log with
 `scripts/firefox_gaps.py`. The fixture is not run on the Linux fallback kernel, which has
 no such option. The format and limits are in [kernel-build.md](kernel-build.md#refused-request-log-contract-k8).
 
+## Firefox throwaway probe and gap run
+
+`just firefox-gaps` boots the THROWAWAY image from `just build-firefox-throwaway` on the Rust
+kernel with `hatos.syscall-log=1`. It waits for the probe's end line `FIREFOX PROBE END`, and it
+stops early at the first kernel exception line (`HATOS x86 kernel: exception vector=`). The probe
+itself runs Firefox headless for 60 seconds. The runner's default timeout is 600 seconds.
+This is a manual measurement, not a CI check: it needs KVM, OVMF, the payload and the COSMIC
+payload. The Linux relocation (`just firefox-relocate-linux`) is also manual. The Python tests for
+the stage planner, the gap runner and the relocation driver are `tests/test_firefox_*.py`, run by
+`just check-python`. The results are in [firefox](firefox.md#what-was-tested-and-where).
+
 ## x86-64 Linux VM
 
 Install the normal build dependencies, the Rust target

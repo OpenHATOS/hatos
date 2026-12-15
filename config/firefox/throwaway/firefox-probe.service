@@ -1,0 +1,5 @@
+description = "THROWAWAY Firefox headless probe (specs/001-firefox-on-hatos, T015); never shipped"
+[service]
+exec = ["/bin/sh", "/usr/bin/hatos-firefox-probe"]
+console = true
+timeout_start_ms = 180000

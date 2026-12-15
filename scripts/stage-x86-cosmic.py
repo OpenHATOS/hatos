@@ -12,6 +12,8 @@ import sys
 import time
 import uuid
 
+from firefox_stage import overlay_items, overlay_plan
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,7 +27,14 @@ def main():
     parser.add_argument("--installed", action="store_true")
     parser.add_argument("--wifi", action="store_true")
     parser.add_argument("--store-binary", type=Path)
+    # THROWAWAY (specs/001-firefox-on-hatos, T015): never shipped. The Firefox payload from
+    # `just build-firefox-package`, the kernel's gap log option and a headless probe run.
+    parser.add_argument("--firefox-payload", type=Path)
+    parser.add_argument("--syscall-log", action="store_true")
+    parser.add_argument("--firefox-probe", action="store_true")
     args = parser.parse_args()
+    if args.firefox_probe and args.firefox_payload is None:
+        parser.error("--firefox-probe needs --firefox-payload")
     alpine = args.alpine.resolve(strict=True)
     stage = args.stage.resolve(strict=True)
     if (
@@ -237,9 +246,41 @@ def main():
         target.write_text((config / target.name).read_text().replace(
             '"network.service"', f'"network.service", "{service}"'))
         file("/etc/hatos/units/cosmic-probe.target", target)
+    if args.firefox_payload is not None:
+        # THROWAWAY: the payload's own paths, with base files kept on a collision (research R1).
+        payload = args.firefox_payload.resolve(strict=True)
+        items = overlay_items((ROOT / "config/firefox/packages.lock").read_text(), payload)
+        base_symlinks = {path for path, line in entries.items() if line.startswith("slink ")}
+        plan = overlay_plan(items, set(entries), base_symlinks)
+        for guest, source in plan.to_add:
+            file(guest, source, "755" if source.stat().st_mode & 0o111 else "644")
+        report = ROOT / "build/firefox/throwaway-overlay.txt"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(
+            f"added {len(plan.to_add)} files from {payload}\n"
+            f"base kept {len(plan.base_kept)} paths\n"
+            f"duplicate lock records (same Alpine file) {len(plan.duplicates)}\n"
+            + "".join(f"base kept {path}\n" for path in plan.base_kept)
+        )
+        print(f"THROWAWAY Firefox overlay: {len(plan.to_add)} files added, {len(plan.base_kept)} base paths kept, "
+              f"{len(plan.duplicates)} duplicate lock records", file=sys.stderr)
+    if args.firefox_probe:
+        file("/usr/bin/hatos-firefox-probe", ROOT / "config/firefox/throwaway/hatos-firefox-probe.sh", "755")
+        file("/etc/hatos/units/firefox-probe.service", ROOT / "config/firefox/throwaway/firefox-probe.service")
+        target = stage / "cosmic-probe.target"
+        target.write_text((config / "cosmic-probe.target").read_text().replace(
+            '"sshd.service"', '"sshd.service", "firefox-probe.service"', 1))
+        if '"firefox-probe.service"' not in target.read_text():
+            raise ValueError("unexpected cosmic-probe.target requirements")
+        file("/etc/hatos/units/cosmic-probe.target", target)
+    cmdline_options = []
     if args.persistent_data:
+        cmdline_options.append("hatos.virtio-data=1")
+    if args.syscall_log:
+        cmdline_options.append("hatos.syscall-log=1")
+    if cmdline_options:
         cmdline = stage / "x86-cmdline"
-        cmdline.write_text((config / "x86-cmdline").read_text().strip() + " hatos.virtio-data=1\n")
+        cmdline.write_text(" ".join([(config / "x86-cmdline").read_text().strip(), *cmdline_options]) + "\n")
         file("/etc/hatos/x86-cmdline", cmdline)
     for path, name in {
         "/etc/greetd/start-greeter.sh": "start-greeter.sh",

@@ -21,12 +21,19 @@ Done so far (Phases 1 and 2 of [tasks.md](../specs/001-firefox-on-hatos/tasks.md
 - The kernel diagnostic option `hatos.syscall-log=1` (contract K8, T011), with the UEFI fixture
   and smoke `just smoke-x86-rust-syscall-log` (T012). See
   [refused-request log](kernel-build.md#refused-request-log-contract-k8) for its limits.
+- A **THROWAWAY** COSMIC image with the payload staged, never shipped: `just build-firefox-throwaway`
+  (T015). Its probe service runs `firefox-esr --headless` for 60 seconds.
+- `just firefox-gaps` boots that image on the Rust kernel with `hatos.syscall-log=1` and writes
+  the gap list. The measured result is in [Measured gap list](#measured-gap-list-t015-rust-kernel).
+- `just firefox-relocate-linux` runs the payload from a store layout on the Linux fallback
+  kernel (T016). It is a stand-in for a Rack store, because Rack refuses the payload. The
+  results are in [Relocation](#relocation-on-the-linux-fallback-kernel-t016).
 
-Not done: the bring-up run and gap list (`just firefox-gaps`, T015), the signed Hat Rack package
-and catalog (T059), the
-launcher (T057), and every smoke test. The `just` recipes `smoke-x86-firefox`,
-`smoke-x86-firefox-crash`, `smoke-x86-firefox-lifecycle` and `firefox-gaps` are still stubs
-that fail with "not implemented".
+Not done: the signed Hat Rack package and catalog (T059), the launcher (T057), and every smoke
+test. T015 and T016 are not checked off in [tasks.md](../specs/001-firefox-on-hatos/tasks.md):
+the Linux fallback kernel has no gap log, so it cannot produce gap lines, and Rack refuses the
+payload. The `just` recipes `smoke-x86-firefox`, `smoke-x86-firefox-crash` and
+`smoke-x86-firefox-lifecycle` are still stubs that fail with "not implemented".
 
 ## Build the payload
 
@@ -90,6 +97,75 @@ python3 scripts/firefox_gaps.py --run <run> --kernel rust --log serial.log \
 A malformed gap line makes the converter fail, names the line, and writes no file. Each entry
 starts with `"disposition": null`; a person sets it to `implement`, `tolerated` or `limitation`.
 
+### Measured gap list (T015, Rust kernel)
+
+Run `firefox-esr-153.8.0-r0-rust-headless-1dcee797c265-20261215T232720Z`, image
+`build/x86-cosmic/boot-firefox-throwaway.efi` (sha256 `5d180a49…`). Its outputs are
+`build/firefox/gaps/<run>.partial.json`, `<run>.summary.json` and `<run>.serial.log`.
+
+1. The image booted, and the probe service started `firefox-esr --headless`.
+2. Firefox loaded its libraries and printed `*** You are running in headless mode.`
+3. Firefox (pid 12) took a write page fault at address 0. The kernel halted, and the runner
+   stopped at that line (`probe_outcome: kernel-fault`). See K9.
+
+The gap list has 173 entries. For `firefox-esr` alone there are 128. That is the per-process
+limit, so the list is a **lower bound**:
+
+| Kind | Name | Result | Tracked |
+|---|---|---|---|
+| syscall | `readahead` (187) | `ENOSYS` | [#457](https://github.com/OpenHATOS/hatos/issues/457), K10 |
+| syscall | `membarrier` (324) | `ENOSYS` | [#458](https://github.com/OpenHATOS/hatos/issues/458), K10 |
+| option | `prctl` option 22, `PR_SET_SECCOMP` | `ENOSYS` (K7 says `EINVAL`) | #326, K11 |
+| path | `/proc/self/stat`, `/proc/self/task/17/stat` | `ENOENT` (K6 says they exist) | #101, K12 |
+| path | `/proc/self/ns/user` | `ENOENT` (as K6 states) | none needed |
+| path | 121 library search misses across 41 names | `ENOENT` (loader search order, not gaps) | none |
+| path | `/etc/ld-musl-x86_64.path` | `ENOENT` (optional musl file) | none |
+| fault | write to address 0, `pc=0x40175a36da` | halts the system | #139, #445, K9 |
+
+The other processes in the same run were refused other requests (the COSMIC probe, init, dbus,
+seatd and the greeter). Their entries are in the JSON and are not triaged here.
+
+**Limits of this measurement**
+
+- The kernel keeps at most 128 distinct keys per process and drops more without a count (K8).
+  Firefox reached the cap. The kernel printed `syscall unimplemented=0000000000000019` (`mremap`),
+  but the gap list has no entry for it. That is the dropped case, and other drops may be missing
+  too.
+- Count lines are written when a process exits. Firefox never exited, so none exist.
+- The gap line does not record call arguments, so the `membarrier` command and whether Firefox
+  made K7's `PR_SET_SECCOMP` call are not known.
+- The Linux fallback kernel has no gap log. Its control is the relocation below.
+- Earlier attempts are kept under `build/firefox/gaps/`, not used. `attempt-1-busybox-timeout`
+  used busybox `timeout`, which needs `vfork`, so Firefox never started. `attempt-2-timeout-old-runner`
+  used a runner that did not write the gap list at a kernel fault. `attempt-3-no-boot` did not
+  boot: firmware found no bootable device. The same image booted on the next run; the cause is
+  not known.
+
+## Relocation on the Linux fallback kernel (T016)
+
+`just firefox-relocate-linux` (`scripts/firefox_relocate_linux.py`) lays the payload out as a
+store, writes it into a test-only 1 GiB copy of the data volume with `debugfs`, boots the Linux
+fallback guest with `scripts/hatos-x86-linux.py`, and runs the variants. It records the result in
+`build/firefox/relocate/<run>.json`. It is **not** a Rack package: `rack-pack.py` refuses the
+payload (`libexec/glycin-loaders/2+`), so the store is a stand-in.
+
+The measured run is `firefox-esr-153.8.0-r0-linux-relocated-20261215T233242Z`:
+
+- The shipped launcher `bin/firefox-esr` is a `#!/bin/sh` script. It fails with `Exec format
+  error`, because the Linux guest has no `/bin/sh`.
+- `firefox-esr` and `glxtest` both request `/lib/ld-musl-x86_64.so.1`, which the guest does not
+  have. Direct exec returns status 127. The `glxtest` spawn fails with `ENOENT`.
+- With the loader in `lib/`, Firefox prints `Couldn't load XPCOM.`: it finds `libxul.so` through
+  `/proc/self/exe`, which under a loader is the loader itself. With a copy of the loader beside
+  `libxul.so`, `firefox-esr --version` prints `Mozilla Firefox 153.8.0esr` and exits 0.
+- In headless runs, `FONTCONFIG_FILE=<store>/etc/fonts/fonts.conf` is **needed**: without it
+  fontconfig reports `Cannot load default config file`. `XDG_DATA_DIRS` and
+  `GSETTINGS_SCHEMA_DIR` were set but not tested separately.
+- The guest's shell gave an empty pid for the background job, so the 60-second stop did nothing,
+  and the headless runs ended at guest poweroff. That is a limit of the harness.
+
+The full list of requirements is in [research R14](../specs/001-firefox-on-hatos/research.md).
+
 ## Install
 
 *Planned, not yet available.* Firefox will be installed from a terminal with Hat Rack,
@@ -114,6 +190,10 @@ replaces a pinned archive; an update then means regenerating the lock.
 - Firefox follows Alpine 3.25's ESR build, which can lag upstream ESR.
 - The package exceeds the Hat Rack v1 byte limits and uses `+` in paths (see
   [Known packaging limits](#known-packaging-limits)).
+- The measured gap list is a lower bound (128 keys per process; see
+  [Measured gap list](#measured-gap-list-t015-rust-kernel)).
+- The relocated store needs two layout changes: a loader beside `libxul.so`, and
+  `/lib/ld-musl-x86_64.so.1` (see [Relocation](#relocation-on-the-linux-fallback-kernel-t016)).
 
 ## What was tested and where
 
@@ -129,4 +209,11 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Gap-line crate lints and docs | `cargo clippy -p hatos-gap-line --all-targets --locked -- -D warnings`; `RUSTDOCFLAGS="-D warnings" cargo doc -p hatos-gap-line --no-deps --locked` | Pass |
 | Fuzz target for the gap line | `cargo +nightly fuzz run --fuzz-dir fuzz firefox_gap_line -- -max_total_time=30` | 1,094,867 runs in 31 s, no crash |
 | Payload build and measurement | `just build-firefox-package` | Built; figures above |
-| Bring-up gap list, QEMU smokes, mini PC | not yet | Not run |
+| Overlay planner for the throwaway image, 15 cases | `python3 -m unittest tests/test_firefox_stage.py` | Pass |
+| Gap runner: probe status, fault lines, waiting, outputs, refused arguments, 22 cases | `python3 -m unittest tests/test_firefox_gaps_run.py` | Pass |
+| Relocation: store layout, `debugfs` script, variants, size parser, 20 cases | `python3 -m unittest tests/test_firefox_relocate.py` | Pass |
+| Throwaway image | `just build-firefox-throwaway` | Built; contains `hatos.syscall-log=1` and the probe |
+| Gap list on the Rust kernel | `just firefox-gaps` (run used `--timeout 900`) | Ran; the probe reached its headless banner, then a kernel fault; list above |
+| Relocation on the Linux fallback kernel | `just firefox-relocate-linux` | Ran; headless start with `FONTCONFIG_FILE` and the loader beside `libxul.so` |
+| Rack packaging of the payload | `rack-pack.py` (run by the relocation) | Refused: `libexec/glycin-loaders/2+` |
+| Bring-up QEMU smokes, mini PC | not yet | Not run |

@@ -339,8 +339,42 @@ in `docs/adr/` in the pull request that implements it. No ADR for this feature e
     3.2 times the gzip limit, before the manifest. The limits must be raised (T055), or the
     set pruned. The link closure alone is 211 MB decoded, which fits the decoded limit. Its
     gzip size is not measured yet.
-  - *Not measured.* That two builds are byte-identical (T090), and whether the relocated
-    Firefox runs (T016).
+  - *Not measured.* That two builds are byte-identical (T090). A Rack store was not built:
+    `rack-pack.py` refuses the payload (below).
+  - *Relocation, measured 2026-12-15 (T016; `scripts/firefox_relocate_linux.py`, Linux fallback
+    kernel).* The payload was hard-linked into a store layout: Alpine's `/usr/lib` became `lib/`
+    and `/usr/lib/firefox-esr` became `lib/firefox-esr/`. The store was written into a test-only
+    1 GiB copy of the data volume with `debugfs`, and two files were read back at their exact
+    sizes. The shipped volume (256 MiB) is unchanged. The record is
+    `build/firefox/relocate/firefox-esr-153.8.0-r0-linux-relocated-20261215T233242Z.json`.
+    1. *Rack refusal.* `rack-pack.py` exits 1: `invalid payload path: libexec/glycin-loaders/2+`.
+    2. *Launcher.* `bin/firefox-esr` is Alpine's `/bin/sh` wrapper, which execs
+       `/usr/lib/firefox-esr/firefox-esr`. It fails with `Exec format error`, because the Linux
+       guest has no `/bin/sh`. The shipped launcher cannot be used. R14's "small static launcher"
+       is therefore a requirement, not a description of the current payload.
+    3. *Direct exec and `/lib/ld-musl-x86_64.so.1`.* `readelf` shows that `firefox-esr` and
+       `glxtest` both request `/lib/ld-musl-x86_64.so.1` as their interpreter. The Linux guest
+       has no file there. Direct exec returns status 127, and Firefox's spawn of `glxtest` fails
+       with `ENOENT`. Either the base image provides that loader, or the package runs its ELFs
+       through its own loader. This is not decided.
+    4. *Loader in `lib/`.* Running the store's loader with `--library-path` prints
+       `Couldn't load XPCOM.` and exits 255. Firefox finds `libxul.so` through `/proc/self/exe`,
+       which under a loader is the loader, so the search starts in `lib/`. Required layout: a
+       copy of `ld-musl-x86_64.so.1` in `lib/firefox-esr/`, beside `libxul.so`. This is a layout
+       change, not an environment setting.
+    5. *With the loader beside `libxul.so`.* `firefox-esr --version` prints
+       `Mozilla Firefox 153.8.0esr` and exits 0.
+    6. *Environment settings, headless runs.* `FONTCONFIG_FILE=<store>/etc/fonts/fonts.conf`
+       **is needed**: without it fontconfig prints `Cannot load default config file: File not
+       found`, and with it that line is absent. The file is in the payload. `XDG_DATA_DIRS` and
+       `GSETTINGS_SCHEMA_DIR` were set in the environment variant but **not tested separately**,
+       and the run shows no output that depends on them. The `glxtest` `ENOENT` in item 3 is
+       the only other path that fails.
+    7. *Stop step.* The guest's shell returns an empty pid for a background job, so the runner's
+       `kill` did nothing. The headless runs continued until the guest powered off. Their output
+       is taken from the log, not from a clean exit.
+    8. *Not verified.* The Rack store; GTK, pixbuf and NSS settings; child-process and GUI
+       behaviour beyond the headless start.
 - **Consequences elsewhere in this plan**:
   - R4 (shared file mappings) becomes a start blocker; the boot-archive interim is gone.
   - The package carries its own libraries, so it is pinned independently of the
@@ -353,11 +387,14 @@ in `docs/adr/` in the pull request that implements it. No ADR for this feature e
   - The ALSA plug-in (R10) ships inside the Firefox package's private runtime, because
     the private alsa-lib is the one that loads it. The PCM device change stays in the
     kernel.
-- **Not verified**: that a relocated Firefox finds everything through environment
-  settings alone (GTK settings schemas, fontconfig, NSS modules, pixbuf loaders, its
-  own child-process launches). Alpine builds it for fixed system paths. This is
-  checked first on the Linux fallback kernel, where Rack is already verified, so a
-  relocation problem is not mistaken for a kernel gap.
+- **Not verified, partly answered**: that a relocated Firefox finds everything through
+  environment settings alone. The measured relocation (above) shows that the loader must
+  sit beside `libxul.so`, which is a layout change, and that `/lib/ld-musl-x86_64.so.1` is
+  needed by two ELFs. Fontconfig is the only environment setting measured so far. Still
+  open: GTK settings schemas, NSS modules, pixbuf loaders and Firefox's own child-process
+  launches. Alpine builds it for fixed system paths. This is checked first on the Linux
+  fallback kernel, where Rack is already verified, so a relocation problem is not mistaken
+  for a kernel gap.
 - **Alternatives considered**:
   - *Unpack a tree under `/usr/local`, which system updates preserve.* Rejected: no
     signature, no rollback, no launcher integration, and it would be a second
@@ -433,7 +470,7 @@ None of these blocks planning; each has an owner step.
 
 | Unknown | Resolved by |
 |---|---|
-| Which missing system calls Firefox, GTK and Mesa actually make | R1 gap list |
+| Which missing system calls Firefox, GTK and Mesa actually make | Measured 2026-12-15 (T015, Rust kernel, headless): `firefox-esr` was refused `readahead` (#457), `membarrier` (#458) and `prctl(PR_SET_SECCOMP)` (#326, K11). Its list stops at 128 distinct keys (K8), so it is a lower bound. GTK and Mesa were not measured separately. |
 | How much of today's per-process window is populated lazily | Reading the allocator before R3 design |
 | Whether the 24-hour build target is reachable | First measured partial build (R11) |
 | How #433 pins the desktop payload | #433 |
@@ -441,6 +478,12 @@ None of these blocks planning; each has an owner step.
 | USB audio class version and rates of the front-jack device | Read its descriptors in M0 (R16) |
 | Whether 8 GiB of data volume holds Increment 1 | Compare with the measured package (R16) |
 | Size and entry count of a self-contained Firefox package | Measured 2026-12-15 (R14, measured block) |
-| Whether a relocated Firefox runs from a Rack payload | Run it on the Linux fallback kernel (R14) |
+| Whether a relocated Firefox runs from a Rack payload | Partly. The relocated store runs headless on the Linux fallback kernel (T016, R14), with two layout changes. `rack-pack.py` refuses the payload (`+` in a path, size limits), so the Rack-payload question stays open (T055). |
 | How the developer bundle is delivered | Measure it, then decide in M5 (R11) |
 | Scrolling rate with three CPU passes per frame | First run on the mini PC |
+| Whether the Rust kernel delivers a browser fault as a signal | Measured 2026-12-15 (T015): a write fault at address 0 in `firefox-esr` halted the machine (K9). Tracked by #139 and #445. |
+| Whether the Firefox gap list is complete | No. The kernel keeps 128 distinct keys per process and drops the rest without a count (K8). A later run needs a larger cap or a drop counter. |
+| Whether the Alpine launcher and its loader layout work on HATOS | Measured (R14, T016): the `/bin/sh` launcher fails on the guest; the loader must sit beside `libxul.so`; `/lib/ld-musl-x86_64.so.1` is needed by two ELFs. Decide, before T055, whether the base provides that loader or the package carries it. |
+| Which environment settings Firefox needs | Measured: `FONTCONFIG_FILE` (needed). Not tested separately: `XDG_DATA_DIRS`, `GSETTINGS_SCHEMA_DIR` (R14). |
+
+**Phase 4 and later, after T020.** The gap list adds two small syscall items, #457 (`readahead`) and #458 (`membarrier`), to Phase 4's kernel work. The fault is already in Phase 4 (#139). Two findings change the Rack work, not the phase order. The Rack format (T055) must accept `+` in paths, raise the size limits, and carry a static launcher and the loader layout from R14. The base-or-package choice for `/lib/ld-musl-x86_64.so.1` is a decision for the maintainer before T055 starts.

@@ -3,9 +3,12 @@
 Status: **payload recipe built; not yet a signed Hat Rack package.** This directory holds the
 recipe for the Firefox Hat Rack package described in
 [specs/001-firefox-on-hatos](../../specs/001-firefox-on-hatos/plan.md) (Increment 1). No
-file here is built into a system image. `just build-firefox-package` builds the payload tree
-under `build/firefox/payload/`, and `just firefox-gaps` and the smoke recipes are still stubs
-that fail with "not implemented" (see the justfile). See [docs/firefox.md](../../docs/firefox.md).
+file here is built into a shipped system image. `just build-firefox-package` builds the payload
+tree under `build/firefox/payload/`. `just build-firefox-throwaway` and `just firefox-gaps` use
+the files in `throwaway/` to build and measure a test-only image (T015), and
+`just firefox-relocate-linux` runs the payload from a store layout (T016). The smoke recipes are
+still stubs that fail with "not implemented" (see the justfile). See
+[docs/firefox.md](../../docs/firefox.md).
 
 ## Origin
 
@@ -33,6 +36,7 @@ that fail with "not implemented" (see the justfile). See [docs/firefox.md](../..
 | `hatos-prefs.js` | HATOS defaults, each with a reason | Planned (T058) |
 | `manifest.json.in` | Hat Rack manifest template | Planned (T059) |
 | `UPDATING.md` | Manual update procedure (within 14 days of an Alpine security update) | Planned (T098) |
+| `throwaway/hatos-firefox-probe.sh`, `throwaway/firefox-probe.service` | THROWAWAY probe for the gap run: runs `firefox-esr --headless` for 60 seconds and prints `FIREFOX PROBE START` and `FIREFOX PROBE END status=N`. Added to a test image only; never shipped | Written (T015) |
 
 ## Build
 
