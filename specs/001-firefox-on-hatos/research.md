@@ -1,0 +1,417 @@
+# Phase 0 Research: Firefox on HATOS
+
+**Date**: 2026-12-15 | **Spec**: [spec.md](./spec.md) | **Plan**: [plan.md](./plan.md)
+
+The source-level findings behind these decisions are in the audited wiki page
+[Firefox on HATOS: requirements](https://github.com/OpenHATOS/hatos/wiki/Firefox-on-HATOS).
+That page pins HATOS `main` at `5a0f9bb`, Firefox ESR 153.8.0 and Alpine 3.25, and links
+every source. This file records the decisions that follow from it. It does not repeat the
+evidence.
+
+**Status of the evidence.** Nothing has been run on HATOS. Each decision below that rests
+on a prediction says so, and decision R1 exists to replace predictions with measurements
+before the expensive work starts.
+
+Each decision marked **ADR** is significant under Constitution VII and must be recorded
+in `docs/adr/` in the pull request that implements it. No ADR for this feature exists yet.
+
+---
+
+## R1. Start with an instrumented bring-up, not with kernel work
+
+- **Decision**: The first deliverable is a measured gap list. Stage the unmodified Alpine
+  `firefox-esr` package into a throwaway COSMIC image (never shipped; see R14), boot it in QEMU on the Rust
+  kernel, and capture the serial log. Run the same image on the Linux fallback kernel as
+  a control. Before that, make the kernel log *every* refused request Firefox makes, not
+  only those that reach the current fallback path.
+- **Rationale**: The work order in the wiki is a prediction. The first run will halt at
+  the first fault, so the run must be repeated after each fix; each repetition is cheap.
+  The Linux control separates "HATOS kernel gap" from "payload or configuration gap",
+  which would otherwise be confused.
+- **Alternatives considered**: Implement the predicted four blockers first. Rejected:
+  an unmeasured list risks a month of work on the wrong item.
+- **Open point**: Whether the COSMIC payload boots on the Linux fallback kernel in QEMU
+  with the same file set is documented for the mini PC ("Linux COSMIC wireless RAM
+  boot") but was not re-checked here.
+
+## R2. Deliver process faults as Linux-compatible signals on x86-64 (ADR)
+
+- **Decision**: A user-mode #PF, #GP, #UD, #DE or other CPU exception that the kernel
+  cannot resolve becomes a signal to the faulting thread: SIGSEGV, SIGBUS, SIGILL,
+  SIGFPE or SIGTRAP, with Linux `siginfo` and a Linux x86-64 `rt_sigframe`
+  (`ucontext` with full `gregs` and FP state). With no handler, only that process ends,
+  with a death-by-signal wait status and a log line. `rt_sigreturn` honours a changed
+  instruction pointer. Handlers are accepted for every catchable signal.
+- **Rationale**: Spec Story 2 and FR-011. It is also the precondition for debugging
+  everything else: without it each defect freezes the machine. Firefox installs SIGSEGV
+  and SIGILL handlers when the first JS runtime is created and aborts if that fails.
+- **Layering**: The frame layout, the exception-to-signal mapping and the default-action
+  table are pure logic and go in `kernel-core` (next to `sigframe.rs`, which today
+  describes the AArch64 frame) with host unit tests. The IDT stubs and the user-stack
+  write stay in `hatos-kernel/src/x86_64/`.
+- **Alternatives considered**: (a) Kill the process on any fault but deliver no
+  signals. Rejected: Firefox's wasm and crash handling need real delivery, and it
+  aborts when it cannot install handlers. (b) Extend the existing 440-byte private
+  frame. Rejected: Firefox reads the standard `ucontext` offsets.
+- **Relation to issues**: #139 and #140 describe this for AArch64. File an x86-64 issue
+  that links them.
+
+## R3. Replace the fixed 768 MiB window with a sparse per-process address space (ADR)
+
+- **Decision**: Implement #408 properly: a per-process virtual address space of at
+  least 128 GiB in which a mapping consumes memory only when a page is first touched,
+  and a `PROT_NONE` or `MAP_NORESERVE` reservation consumes none. Memory is charged per
+  resident page against a per-process and a system limit, and exhaustion returns
+  `ENOMEM` or ends the offending process (FR-013).
+- **Rationale**: Three independent needs converge on this. Firefox reserves 2044 MiB
+  for JIT code in every process. WebAssembly reserves about 6 GiB per memory. And the
+  on-device build (Story 4) needs it regardless: the wiki's own measurement for rustc
+  shows single compiler runs above 800 MB, and linking the main Firefox library needs
+  several GiB. An interim workaround would be thrown away.
+- **Alternatives considered**:
+  - *JIT-disable pref.* Works for the parent process only in ESR 153 and turns off
+    WebAssembly, which FR-003 requires. Kept as a **bring-up aid only** (R1).
+  - *HATOS-patched Firefox with a smaller JIT reservation.* Rejected as the product
+    path: it runs a modified program instead of making HATOS compatible (R9), forces a
+    HATOS name (R8), and does not help the on-device build.
+  - *A larger fixed window.* Rejected: the docs say the window's backing is accounted
+    per process, so a multi-GiB window per process does not scale to a multi-process
+    browser on a 16 GiB machine. **Not verified** how much of today's window is
+    populated lazily; check before design.
+- **Layering**: Region bookkeeping (insert, split, merge, protect, account) goes in a
+  new `kernel-core` module with host unit tests and a fuzz target. Page-table writes
+  stay in `x86_64/`.
+
+## R4. Shared, demand-paged file mappings and a page cache (existing #409)
+
+- **Decision**: Treat #409 as a **start blocker**, in the same milestone as the address
+  space (R3). A file mapped by several processes is read once and shared read-only;
+  private writable pages are copied on write.
+- **Rationale**: Firefox is installed outside the base image (R14), so its files are
+  never in the boot archive, which is the only place the kernel maps in place today.
+  Every other file is copied whole into each process on `mmap`. Without this change
+  every Firefox process would copy a 158 MB library and archives of 43 MB and 54 MB.
+  The on-device build has the same need for every compiler run.
+- **Alternatives considered**: Put Firefox in the boot archive as an interim step. This
+  was the earlier plan. Rejected: it contradicts R14, and it would only postpone the
+  work. A throwaway boot-archive image is still allowed for the M0 measurement (R1),
+  because that image is never shipped.
+
+## R5. Shared memory for Firefox IPC: read-only reopen of memfd through `/proc/self/fd`
+
+- **Decision**: Make `open("/proc/self/fd/N", O_RDONLY)` return a second, read-only
+  description of the same memfd, and let `mmap` share a memfd read-only and at a hinted
+  address. Generate `/proc/self/fd` as a real directory.
+- **Rationale**: This is Firefox's preferred path and the smallest change. The fallback
+  (`/dev/shm` plus `fallocate`) needs more kernel surface.
+- **Alternatives considered**: Provide `/dev/shm` as tmpfs and `fallocate`. Deferred:
+  useful later, not needed first.
+
+## R6. A generated procfs and the small-syscall set are driven by the gap list
+
+- **Decision**: Do not implement the predicted list of missing calls up front.
+  Implement what the R1 gap list shows Firefox, GTK, GLib and Mesa actually request,
+  in the order the bring-up reaches them. Reuse `kernel-core::resource` (limits,
+  `getrusage`) and `kernel-core::procfs`, which already exist for AArch64, instead of
+  writing x86-only copies. Known in advance and cheap, so done first: a main-thread
+  stack of 8 MiB with a truthful `RLIMIT_STACK`, and `EINVAL` (not `ENOSYS`) for
+  `prctl(PR_SET_SECCOMP)`.
+- **Rationale**: The wiki lists these gaps as "not verified which ones Firefox calls
+  at startup". The 256 KiB stack is the exception: Firefox assumes at least 1 MiB.
+- **Constraint**: New x86 syscall behaviour must match the pinned Linux reference
+  (Constitution III; #321 tracks the x86-64 matrix).
+
+## R7. Use the unmodified Alpine `firefox-esr` build for Stories 1 to 3
+
+- **Decision**: The Firefox that HATOS installs first is Alpine's `firefox-esr` binary
+  package and its library closure, pinned by exact version and checksum, repackaged as
+  an optional application (R14). HATOS defaults are applied through a preferences file
+  in the application's defaults directory, not by rebuilding.
+- **Rationale**: It is the only musl build that exists, it is unmodified, and it
+  separates "does Firefox run on HATOS" from "can HATOS build Firefox".
+- **Pinning**: Because the package carries its own libraries (R14), its package set is
+  pinned independently of the desktop payload. It no longer has to wait for #433, but
+  it uses the same pinning method so the two do not diverge.
+- **Defaults to set** (all verified to exist in ESR 153.8.0): software rendering
+  only (`widget.dmabuf.enabled=false`, `media.hardware-video-decoding.enabled=false`),
+  portal file chooser (`widget.use-xdg-desktop-portal.file-picker=1`), WebAssembly
+  huge memory off until R3 lands (`javascript.options.wasm_disable_huge_memory=true`),
+  HTTP/3 off until `sendmmsg`/`recvmmsg` exist (`network.http.http3.enable=false`).
+  Crash reporter disabled by environment (`MOZ_CRASHREPORTER_DISABLE=1`).
+- **Alternatives considered**: Build on the host from source first. Rejected as the
+  first step: it adds a build pipeline before anything is known to run. It remains the
+  fallback if Alpine's package cannot be pinned or lags too far (FR-017, SC-010).
+- **Update cadence** (maintainer, 2026-12-15): a new package within 14 days of
+  Alpine publishing a security update, by a documented manual procedure (FR-017).
+  HATOS follows Alpine, not Mozilla: Alpine 3.25 was one ESR release behind upstream on
+  2026-12-15, and that lag is outside this commitment. The documentation says so.
+
+## R8. Naming and provenance (ADR)
+
+- **Decision** (maintainer, 2026-12-15): HATOS publishes the Firefox-branded binary
+  that Alpine Linux distributes, byte-for-byte unmodified, under the Firefox name, with
+  its distributor, exact version and checksum recorded. The maintainer accepts
+  responsibility for that reading of Mozilla's trademark terms; this research did not
+  assess it. Any Firefox that HATOS builds or modifies, including the on-device build,
+  is built **without official branding** and under a HATOS name, following the
+  project's rules for modified upstream code.
+- **Consequence**: HATOS settings are applied only through files beside the binary
+  (the preferences file and the launcher's environment). The package build verifies
+  the binary's checksum against the pinned Alpine package, so an accidental change
+  cannot be published under the Firefox name.
+- **Licences**: Alpine records the package as
+  `GPL-3.0-only AND LGPL-2.1-only AND LGPL-3.0-only AND MPL-2.0`. Each library in the
+  package's private set needs its own entry in `config/licenses/`.
+
+## R9. Linux application compatibility comes first; reducing C and C++ is follow-on work (ADR)
+
+- **Decision** (maintainer, 2026-12-15): HATOS has two intentions that compete here:
+  keeping C and C++ to a minimum, and running Linux applications. **This feature serves
+  Linux compatibility.** The goal is that the stock Linux Firefox, its stock libraries
+  and its stock build toolchain run on HATOS unchanged. Replacing or removing the C and
+  C++ they bring is a separate, future effort and is not a requirement, a gate or a
+  success criterion of this feature.
+- **Consequences for this plan**:
+  - When Firefox or one of its tools needs something, the fix goes in HATOS (kernel,
+    procfs, payload), not in a patched or substituted program. A HATOS change to
+    Firefox's source is a last resort and needs its own justification.
+  - C and C++ third-party binaries in the optional payload are accepted without
+    case-by-case justification: Firefox, GTK, NSS, ICU, the compilers, Python and
+    Node.js. So is the small C glue that stock interfaces require (R10).
+  - Kernel behaviour is judged against Linux: each contract clause is run on the Linux
+    fallback kernel as the reference.
+- **What does not change**: HATOS's own code stays Rust. `just check-no-c` keeps its
+  current scope (HATOS guest crates and tools) and must keep passing. Licences and
+  provenance for everything shipped are still recorded (R8).
+- **Follow-on**: record the C and C++ this feature adds (packages and the plug-in) in
+  one tracking issue, so the later reduction effort starts from a list.
+- **Constitution impact**: Principle IV says guest userspace must not compile C except
+  through approved, statically linked native libraries. That wording does not state
+  the compatibility intention or the optional third-party payload. The ADR records this
+  decision; the maintainer may also want a constitution amendment so that later
+  features do not have to re-argue it. Tracked in the plan's Complexity Tracking table.
+
+## R10. Audio: an ALSA plug-in that writes to the HATOS PCM device
+
+- **Decision**: Add a small alsa-lib I/O plug-in and an `asound.conf` that make the
+  default ALSA device write to `/dev/hatos-pcm`, built in the payload container the
+  same way as the existing GStreamer sink (`gst-hatos-pcm.c`). Add the delay and
+  writable-space queries the plug-in needs to the PCM device.
+- **Rationale**: Alpine's Firefox is built with the PulseAudio and ALSA backends.
+  ALSA needs one library that Firefox already requires (`libasound.so.2`); PulseAudio
+  would need a daemon.
+- **Alternatives considered**: A PulseAudio-protocol shim. Rejected: larger, and a new
+  daemon. A Rust-only audio path. Rejected under R9: it would need a modified Firefox.
+- **Scope note**: Sound output on the mini PC itself is not verified today (#390).
+  Per the 2026-12-15 clarification, delivery is measured on the mini PC, so #390 is a
+  blocker for Increment 1, not a follow-up.
+  FR-008 applies only "where HATOS audio output is verified", so this item is tested in
+  QEMU first and labelled so.
+
+## R11. On-device build: a pinned developer bundle outside the base, staged progressively (ADR)
+
+- **Decision**:
+  1. The build tools come from a second, optional, checksum-pinned Alpine file set
+     ("developer bundle": clang, lld, Rust, cargo, cbindgen, Python, Node.js, the WASI
+     sysroot, make, and the development headers Firefox needs). Like Firefox, it is
+     **not** part of the base image (R14, by inference). It is installed on the
+     persistent data volume. The Firefox source tree and build output live there too.
+  2. The build uses Alpine's recipe as the reference with PGO, LTO, debug symbols and
+     tests off, and without official branding (R8).
+  3. Capability is proven in steps, each with its own check, so that a failure names
+     one tool: C compile and link; Rust compile; a cargo project; Python and Node.js
+     start; Firefox `configure`; the standalone JavaScript shell; the full browser.
+  4. The browser a developer builds is installed the same way as the prebuilt one: as
+     a local package outside the base.
+- **Rationale**: FR-019 requires every build tool to run on HATOS, and FR-020 requires
+  a documented, repeatable way to obtain them. The stepwise proof follows R1.
+- **Open design point**: how the bundle is delivered. A toolchain is several GiB and
+  tens of thousands of files, far beyond Hat Rack v1's limits even after R14 raises
+  them for Firefox, and compilers expect fixed paths for headers and libraries. The
+  two candidates are a Hat Rack package class for large developer bundles, or a signed
+  archive unpacked to a fixed prefix on the data volume with the tools pointed at it by
+  a sysroot setting. **Not decided**: it needs the bundle's size and file count
+  measured, and a check that the tools run from a non-standard prefix. Decide in M5.
+- **Alternatives considered**:
+  - *Put the tools in a developer variant of the base image.* This was the earlier
+    plan. Rejected: it contradicts R14.
+  - *Run a package manager on HATOS against the root.* Rejected: the root is an
+    atomic image.
+  - *Cross-build on the host and call it done.* Rejected: it does not meet the request.
+- **Known requirements beyond Stories 1 to 3** (predictions, to be measured):
+  R3 and R4 at full strength; hard links, symlinks and timestamps (#410); far more
+  process slots and descriptors than 64 and 512; the on-device Rust toolchain work in
+  #412; and a JIT-capable runtime for Node.js, which has the same fault, signal and
+  address-space needs as Firefox.
+- **Largest unknown**: build time. Threads of one process run in parallel, but
+  separate processes do not run at the same time today. A Firefox build is thousands of separate compiler processes, so on
+  one effective CPU the 24-hour target in SC-007 may not be reachable. Concurrent
+  scheduling of separate processes is therefore planned as part of Story 4, and SC-007
+  is confirmed or revised after the first measured partial build.
+- **Resources**: Mozilla states 4 GB of memory minimum, 8 GB recommended, and 30 GB of
+  disk. The mini PC's firmware reports 16 GiB.
+
+## R12. Verification strategy
+
+- **Decision**: Three layers, matching Constitution II and III.
+  1. **Host unit tests** in `kernel-core` for all new pure logic (signal frames, fault
+     mapping, address-space regions, procfs text, limits), with fuzz targets for the
+     parsers and the region map.
+  2. **x86 UEFI fixtures**: small static test programs run by the existing
+     `smoke-x86-rust-uefi` harness, one per kernel capability, each also run on Linux
+     as a control.
+  3. **Desktop smokes**: `smoke-x86-firefox` starts Firefox in the COSMIC session in
+     QEMU and passes when a local test server in the guest has received both the page
+     request and a second request made by a script on that page; `smoke-x86-firefox-crash`
+     sends a fatal signal to a content process and then to the parent and checks that
+     the desktop and a second application survive (FR-028).
+  Mini PC results are recorded separately and only after a run on the hardware.
+- **Rationale**: A request made by page script proves the network, TLS-free page load,
+  layout and JavaScript in one observable event, without depending on screenshots.
+- **Alternatives considered**: Screenshot comparison. Kept as supporting evidence only;
+  software rendering makes pixel comparison brittle.
+- **Not verified**: Firefox's built-in crash-trigger pages in ESR 153. The smoke uses
+  signals, which do not depend on them.
+
+## R13. Sandbox: out of scope, recorded as a limitation
+
+- **Decision**: Per the maintainer's answer on 2026-12-15, the first delivery runs
+  without the content sandbox. Firefox detects this itself. File a `limitation` issue
+  that links #326, #324 and #104, state it in the user documentation with usage advice,
+  and add the `EINVAL` fix from R6 so that non-release builds also start.
+- **Rationale**: FR-015 and FR-016.
+
+## R14. Firefox is installed outside the atomic base image, as a Hat Rack package (ADR)
+
+- **Decision** (maintainer, 2026-12-15, for the "outside the base" part): Firefox is
+  not in the base image or the boot archive. It is an optional application installed on
+  the persistent data volume. The mechanism is **Hat Rack**, the project's existing
+  optional-application manager: signed packages, a store under `/var/lib/hatos/rack`,
+  generations with rollback, launcher entries, and a base that stays read-only
+  ([docs/hat-rack-format.md](../../docs/hat-rack-format.md)).
+- **How Firefox fits the format**: Hat Rack already defines the pattern this needs:
+  "An app that needs shared libraries can supply a static entry point that starts its
+  private runtime from the payload. The package must include that runtime's complete
+  library set and any app-specific trust material it needs." The packaged RustyWX uses
+  it with private Wayland, XKB and libc libraries. The Firefox package is therefore a
+  small static launcher plus Alpine's Firefox directory and its complete library set,
+  with the launcher setting the library, schema, font and data paths to the payload.
+- **Changes Hat Rack needs** (each is a format or policy change, so each belongs in the
+  ADR and in `docs/hat-rack-format.md`):
+  1. *Size limits.* V1 allows 64 MiB compressed, 256 MiB decoded and 4,096 entries per
+     package. Firefox's own directory is 268 MB before any library. The limits must be
+     raised, or a large-package class added. The package's real size and entry count
+     are **not yet measured**: the earlier figure of 38 extra libraries assumed the
+     desktop's libraries could be shared, and a complete private set is larger (it
+     includes GTK's full closure and, if Firefox needs it, the software GL stack).
+  2. *Scope.* V1 "handles optional first-party applications". Firefox is third-party.
+  3. *Desktop integration.* Rack's launcher integration is verified with the HATOS
+     compositor. Listing and starting Rack applications from the COSMIC launcher is
+     open work. Per the 2026-12-15 clarification, this feature delivers only the
+     launcher entry (FR-009): Rack publishes a desktop entry and icon for an installed
+     application where COSMIC looks for them, and withdraws them on removal. Install
+     stays a terminal command (FR-009a). The graphical store is #356 and is not a
+     dependency.
+- **Consequences elsewhere in this plan**:
+  - R4 (shared file mappings) becomes a start blocker; the boot-archive interim is gone.
+  - The package carries its own libraries, so it is pinned independently of the
+    desktop payload (R7), and a base update cannot silently change what Firefox links
+    against (FR-024a).
+  - Hat Rack's base-API check is the place where a base that is too old or too new for
+    the Firefox package is detected (FR-024a).
+  - Fonts: the package carries the fonts Firefox needs that the base lacks, or the base
+    gains them. Undecided; FR-007 is met either way.
+  - The ALSA plug-in (R10) ships inside the Firefox package's private runtime, because
+    the private alsa-lib is the one that loads it. The PCM device change stays in the
+    kernel.
+- **Not verified**: that a relocated Firefox finds everything through environment
+  settings alone (GTK settings schemas, fontconfig, NSS modules, pixbuf loaders, its
+  own child-process launches). Alpine builds it for fixed system paths. This is
+  checked first on the Linux fallback kernel, where Rack is already verified, so a
+  relocation problem is not mistaken for a kernel gap.
+- **Alternatives considered**:
+  - *Unpack a tree under `/usr/local`, which system updates preserve.* Rejected: no
+    signature, no rollback, no launcher integration, and it would be a second
+    installer beside Hat Rack.
+  - *Depend on the desktop payload's libraries to keep the package small.* Rejected:
+    Hat Rack packages "do not supply ... shared runtime dependencies" and do not
+    consume unversioned ones; a base update could then break Firefox (FR-024a).
+  - *A separate system-extension image.* Rejected: a new mechanism for one application.
+
+## R15. Acceptance is on the physical mini PC
+
+- **Decision** (maintainer, 2026-12-15): every success criterion of Increment 1 is
+  measured on the mini PC under the Rust kernel. QEMU is for automated regression
+  checks and for closing kernel gaps repeatably; a QEMU pass does not count as delivery.
+- **Consequences**: mini PC hardware support that Firefox needs becomes a blocker for
+  Increment 1: sound output (#390), networking, and a persistent data volume for the
+  Rack store and the profile. The recorded state of the mini PC is in R16. A manual mini PC validation run is added to each milestone from M2.
+- **Alternatives considered**: emulator acceptance with a mini PC core-path check.
+  Offered and declined.
+
+## R16. Mini PC readiness for acceptance (read from the project's own records)
+
+Source: [docs/x86-mini-pc.md](../../docs/x86-mini-pc.md). Nothing here was re-run for
+this plan.
+
+| Need | State recorded in the docs | Consequence |
+|---|---|---|
+| Installed system on the Rust kernel | Verified 2026-12-12: boots from NVMe to the 1920x1080 COSMIC greeter; base mounted read-only; `hatos-data` at `/data`; `/home` and `/var` on it. | Sufficient. |
+| Persistent storage | Verified: a file saved in `/home/cosmic` survived a cold power cycle. | Sufficient for the Rack store and profile. Unclean power-off (SC-006) is not recorded as tested. |
+| Data volume size | 8 GiB partition; the rest of the 512 GB drive is unallocated. | Expected to hold Increment 1; confirm against the measured package. Too small for Increment 2. |
+| Wired network | Verified: Ethernet lease in the installed system; SSH key login on 2026-12-14. | Sufficient. HTTPS to a public site from the COSMIC session is not recorded as tested. |
+| Wireless network | Verified on the Linux fallback only. | Not needed: wired is enough for acceptance. |
+| Sound | Native HD Audio driver covers AMD HDMI. Audible HDMI output is **Not verified**; the bench's capture sink carries no audio. The front jack is a C-Media USB audio device, which the native kernel does not drive. Issue #390 is open. | **Blocker for Increment 1** (FR-026b, SC-003). Both outputs are to be made to work. |
+| CPUs | 12 hardware threads started; threads of one process run in parallel, separate processes do not. | Firefox's processes share one CPU's worth of time between them. Affects SC-001, SC-004 and SC-005; measure before judging. |
+| Login time | The panel took about four minutes to appear on first login (#424). | SC-001 is timed from the launcher, so it is not directly affected. |
+
+- **Decision** (maintainer, 2026-12-15): do both. Enable the front jack, and make HDMI
+  carry audible sound. Both are part of Increment 1 (FR-026b).
+- **Front jack (USB audio)**: the jack is a C-Media USB audio device (`0d8c:0014`).
+  HATOS already has a USB Audio Class 1.0 playback driver for the Pi's USB controller
+  (`drivers/usb_audio.rs`, with descriptor parsing in `kernel-core/src/usb_class.rs`).
+  The x86 xHCI driver handles HID boot devices only and has no isochronous transfer
+  code. The work is therefore isochronous endpoints in the xHCI driver, the existing
+  class logic made usable from x86 (shared, not copied), and the device exposed behind
+  the existing PCM endpoint. Whether this device is class 1.0 and which rates it
+  offers are **not checked**; read its descriptors first. A class 2.0 device would
+  need new parsing. This takes #390's "USB audio is out of scope" line into this
+  feature.
+- **HDMI**: `x86_64/hda.rs` already routes AMD HDMI stereo, and QEMU playback is
+  tested, but audible output on hardware is Not verified. Two things are unknown and
+  are separated in M0: whether the existing driver already produces sound on a sink
+  that accepts audio (the bench capture card does not), and whether the display side
+  sends audio at all without a native GPU driver. The mini PC docs record that on the
+  Linux fallback the capture sink advertised no audio and no audio stream was sent. If
+  the firmware-set display mode does not carry audio, HDMI sound needs display-side
+  work (enabling audio on the HDMI output and sending the audio description the sink
+  expects), which is larger than a codec fix. **This is the main schedule risk in
+  Increment 1.**
+- **Bench** (maintainer, 2026-12-15): the attached monitor has a built-in speaker and
+  is the HDMI sink; a set of speakers is on the front jack; HDMI audio can be detected
+  through the Flint capture card; either set of speakers can be detected through the
+  webcam microphone. Earlier records (docs and #390) say the Flint advertised no audio
+  and the native driver logged "no sink detected". Those predate this setup and are
+  re-run in M0. Issue #390 was updated on 2026-12-15 to cover both outputs.
+- **Output selection**: with two outputs, the PCM device needs a way to list and choose
+  an output, and the desktop needs to show it. The smallest form is a default (front
+  jack when present) plus a documented switch; the design is decided in M3.
+- **Alternatives considered**: HDMI only, as recommended earlier. Overruled.
+
+## Unknowns that remain after Phase 0
+
+None of these blocks planning; each has an owner step.
+
+| Unknown | Resolved by |
+|---|---|
+| Which missing system calls Firefox, GTK and Mesa actually make | R1 gap list |
+| How much of today's per-process window is populated lazily | Reading the allocator before R3 design |
+| Whether the 24-hour build target is reachable | First measured partial build (R11) |
+| How #433 pins the desktop payload | #433 |
+| Whether HDMI carries audio without a native GPU driver | Test on an audio-capable sink in M0 (R16) |
+| USB audio class version and rates of the front-jack device | Read its descriptors in M0 (R16) |
+| Whether 8 GiB of data volume holds Increment 1 | Compare with the measured package (R16) |
+| Size and entry count of a self-contained Firefox package | Build it once on the host (R14) |
+| Whether a relocated Firefox runs from a Rack payload | Run it on the Linux fallback kernel (R14) |
+| How the developer bundle is delivered | Measure it, then decide in M5 (R11) |
+| Scrolling rate with three CPU passes per frame | First run on the mini PC |

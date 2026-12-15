@@ -734,3 +734,30 @@ check-wincompat:
     cargo clippy -p hatos-pe -p hatos-winsrv -p hatos-win32 --all-targets --locked -- -D warnings
     cargo nextest run -p hatos-pe -p hatos-winsrv -p hatos-win32 --locked
     python3 -m unittest tests/test_wincompat_oracle.py -v
+
+# Firefox on HATOS (specs/001-firefox-on-hatos). The recipes below are stubs until they are implemented.
+
+# Build the Firefox Hat Rack package and a signed offline catalog under build/firefox/ (not implemented).
+build-firefox-package:
+    @echo "build-firefox-package: not implemented (specs/001-firefox-on-hatos, T003)" >&2
+    @exit 1
+
+# In QEMU, install Firefox with rack, start it in COSMIC and load a local test page (not implemented).
+smoke-x86-firefox:
+    @echo "smoke-x86-firefox: not implemented (specs/001-firefox-on-hatos, T003)" >&2
+    @exit 1
+
+# In QEMU, force a content-process failure and a whole-browser failure (not implemented).
+smoke-x86-firefox-crash:
+    @echo "smoke-x86-firefox-crash: not implemented (specs/001-firefox-on-hatos, T003)" >&2
+    @exit 1
+
+# In QEMU, install, update, roll back, apply a base update and remove Firefox (not implemented).
+smoke-x86-firefox-lifecycle:
+    @echo "smoke-x86-firefox-lifecycle: not implemented (specs/001-firefox-on-hatos, T003)" >&2
+    @exit 1
+
+# Run the bring-up scenario with the kernel syscall log and write a gap list under build/firefox/gaps/ (not implemented).
+firefox-gaps:
+    @echo "firefox-gaps: not implemented (specs/001-firefox-on-hatos, T003)" >&2
+    @exit 1
