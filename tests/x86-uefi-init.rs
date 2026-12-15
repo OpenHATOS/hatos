@@ -111,6 +111,30 @@ fn test_nvme_data() -> bool {
     }
 }
 
+/// Resets the disposition of every catchable signal, the sequence the Rust
+/// runtime performs at startup (SIGSEGV through `uucore`, SIGQUIT in shells).
+fn test_sigaction() -> bool {
+    let action = [0_u64; 4]; // SIG_DFL, no flags, empty mask.
+    let mut old = [0_u64; 4];
+    for signal in (1_i64..=64).filter(|signal| !matches!(*signal, 9 | 19)) {
+        // SAFETY: The buffers are live and sigsetsize is 8 as Linux x86-64
+        // requires; each call writes only the queried disposition.
+        if unsafe {
+            syscall(
+                13,
+                signal,
+                action.as_ptr() as u64,
+                old.as_mut_ptr() as u64,
+                8_u64,
+            )
+        } != 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn test_pcm() -> bool {
     let mut tone = [0_u8; 4096];
     for (index, frame) in tone.chunks_exact_mut(4).enumerate() {
@@ -270,6 +294,9 @@ extern "C" fn main(
     }) || unsafe { close(fd) } != 0
     {
         return 6;
+    }
+    if !test_sigaction() {
+        return 7;
     }
     if command.is_some_and(|line| {
         line.split(u8::is_ascii_whitespace)
