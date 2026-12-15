@@ -399,6 +399,15 @@ HATOS_COSMIC_ROOT="$payload" just build-x86-cosmic
 just run-x86-cosmic
 ```
 
+**The payload is not reproducible.** The `alpine:3.25.0` tag stays fixed, but
+`apk add` installs the current repository versions. On 2026-12-14 a fresh
+build installed `cosmic-comp` 1.12.0 and libinput 1.32.0. Four libraries in
+`alpine-files.list` had new sonames, and `lcms2` was no longer installed.
+With the list updated to match, the installed system stopped with
+`Failed to initialize libinput backend` and did not show the greeter. The
+tested package set has `cosmic-comp` 1.0.15, libinput 1.31.3, Mesa 26.1.6
+and LLVM 22.1. Keep a payload with those versions and reuse it.
+
 The same Alpine payload supplies the optional [Linux Wi-Fi RAM
 boot](x86-mini-pc.md#provision-a-cosmic-wi-fi-ram-boot). Only
 `just build-x86-cosmic-wifi` stages the wireless tools and sealed configuration.

@@ -198,21 +198,7 @@ fn prepare_devices_and_directories() -> io::Result<()> {
     // The native Rust kernel has no such file; fall back to its fixed PS/2 layout.
     let devices = fs::read_to_string("/proc/bus/input/devices")
         .unwrap_or_else(|_| "H: Handlers=kbd event0\n\nB: REL=3\nH: Handlers=event1\n".to_owned());
-    for block in devices.split("\n\n") {
-        let Some(event) = block
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix("event"))
-            .and_then(|number| number.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let class = if block.contains(" kbd") || block.contains("=kbd") {
-            "E:ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1"
-        } else if block.contains("REL=") {
-            "E:ID_INPUT_MOUSE=1"
-        } else {
-            continue;
-        };
+    for (event, class) in input_classes(&devices) {
         fs::write(
             format!("/run/udev/data/c13:{}", 64 + event),
             format!("I:1\nE:ID_INPUT=1\n{class}\nE:ID_SEAT=seat0\nG:seat\nQ:seat\nV:1\n"),
@@ -271,4 +257,47 @@ fn grant_device_access(directory: &str, prefix: &str, gid: u32, mode: u32) -> io
         }
     }
     Ok(())
+}
+
+/// Returns each input event number with its udev classification, from
+/// `/proc/bus/input/devices` text. A handler list can start right after
+/// `Handlers=`, as in `H: Handlers=event1`, so split on `=` as well.
+fn input_classes(devices: &str) -> Vec<(u32, &'static str)> {
+    devices
+        .split("\n\n")
+        .filter_map(|block| {
+            let words = || block.split(|c: char| c.is_whitespace() || c == '=');
+            let event = words().find_map(|word| word.strip_prefix("event")?.parse().ok())?;
+            let class = if words().any(|word| word == "kbd") {
+                "E:ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1"
+            } else if block.contains("REL=") {
+                "E:ID_INPUT_MOUSE=1"
+            } else {
+                return None;
+            };
+            Some((event, class))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::input_classes;
+
+    const KEYBOARD: &str = "E:ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1";
+    const MOUSE: &str = "E:ID_INPUT_MOUSE=1";
+
+    #[test]
+    fn rust_kernel_fallback_tags_keyboard_and_pointer() {
+        let devices = "H: Handlers=kbd event0\n\nB: REL=3\nH: Handlers=event1\n";
+        assert_eq!(input_classes(devices), [(0, KEYBOARD), (1, MOUSE)]);
+    }
+
+    #[test]
+    fn linux_handler_lists_in_either_order() {
+        let devices = "I: Bus=0003\nH: Handlers=sysrq kbd leds event3\nB: EV=120013\n\n\
+                       I: Bus=0003\nH: Handlers=event4 mouse0\nB: REL=103\n\n\
+                       I: Bus=0019\nH: Handlers=event5\nB: EV=3\n";
+        assert_eq!(input_classes(devices), [(3, KEYBOARD), (4, MOUSE)]);
+    }
 }

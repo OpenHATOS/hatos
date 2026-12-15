@@ -139,10 +139,11 @@ backlog campaigns and one-issue-at-a-time work.
 
 - The ruleset requires a pull request (no approving review is required) and these
   status checks to pass before it merges: the CI `check` job (`just check`), the
-  SonarCloud `scan` job, the `SonarCloud Code Analysis` quality gate, the
-  `CodeRabbit` check, and the `snyk` job. The Aikido checks (`Aikido Security:
-  check code` and `Aikido Security: Deep Review`) are optional and do not block a
-  merge. It also blocks force pushes and deletion of `main`. Repository admins can
+  SonarCloud `scan` job, the `SonarCloud Code Analysis` quality gate, and the
+  `CodeRabbit` check. The `snyk` job and the Snyk app's `code/snyk` check are
+  optional: the Snyk plan's test limit can fail them without a code problem.
+  The Aikido checks (`Aikido Security: check code` and `Aikido Security: Deep
+  Review`) are also optional and do not block a merge. It also blocks force pushes and deletion of `main`. Repository admins can
   bypass the ruleset when merging a pull request, and only then; use that only when
   the maintainer asks for it. The `scan` job is skipped on fork pull requests, so a passing
   check there does not prove it ran. Run `just check` and the relevant smoke
