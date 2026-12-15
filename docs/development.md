@@ -128,6 +128,39 @@ revision in the merged PR, or record that the review found no changes.
 If publication is blocked, record the outstanding pages and blocker in
 the merged PR for follow-up.
 
+## Architecture decision records
+
+Record each significant architecture decision as an ADR in
+[docs/adr/](adr/README.md). A decision is significant when it is hard to
+reverse or constrains other work: a kernel or ABI design choice, a crate or
+layer boundary, an on-disk or wire format, a new dependency family, a
+supported target, or a process or tooling policy. Routine implementation
+choices do not need one.
+
+ADRs use [MADR 4.0.0](https://adr.github.io/madr/) with YAML front matter. The
+[`adrs`](https://github.com/joshrotenberg/adrs) CLI manages them; install it with
+`cargo install adrs`. The repository-root [adrs.toml](../adrs.toml) selects the
+`docs/adr` directory, the MADR template, front-matter mode, and non-interactive
+creation, so run `adrs` from anywhere in the checkout.
+
+| Task | Command |
+| --- | --- |
+| Create an ADR (status `proposed`) and update the index | `just adr-new "Use X for Y"` |
+| Create an ADR that supersedes ADR 3 | `just adr-new "Use Z for Y" --supersedes 3` |
+| Read or list ADRs | `just adr-list`, `adrs search TEXT`, or open the file |
+| Edit an ADR | Edit `docs/adr/NNNN-*.md` directly (or `adrs edit N`) |
+| Change status | `adrs status N accepted` (or `deprecated`, `superseded`) |
+| Link related ADRs | `adrs link 4 Amends 2` |
+| Check records | `just adr-doctor` |
+| Regenerate the index | `just adr-toc` |
+
+Do not delete an accepted ADR. Mark it `deprecated` or supersede it so its
+history stays visible. Commit the ADR in the same pull request as the change
+it records, with the status set to `accepted` once the decision is agreed.
+Design specs in [superpowers/specs/](superpowers/specs/) and Spec Kit plans
+under `specs/` hold detailed designs; link them to the ADR rather than
+repeating its rationale.
+
 ## Unsafe and error handling
 
 Workspace lint settings deny unsafe code and require documented unsafe blocks.

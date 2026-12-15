@@ -19,6 +19,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just sd-flash-plan DEVICE` | No | Checks the removable disk, its fingerprint and current use, and prints a token if ready |
 | `just sd-flash DEVICE TOKEN` | No | Writes the staged Pi image to the approved card and verifies the result |
 | `just sd-verify DEVICE [IMAGE]` | No | Checks a released card against the recorded fingerprint and source image |
+| `just adr-new TITLE [ARGS]` / `just adr-list` / `just adr-doctor` / `just adr-toc` | No | Creates, lists, checks, and indexes MADR architecture decision records in `docs/adr/` with the `adrs` CLI (see [development](development.md#architecture-decision-records)) |
 | `just imager-targets` / `just imager-catalog` / `just imager-devices` | No | Runs the `hatos-imager` CLI to list supported targets, images, and safe removable destinations |
 | `just check-imager` | No | Formats, lints, tests, documents, and runs the Iced GUI self-check across `hatos-imager-{core,cli,gui}` |
 | `just imager-package-rpm` / `just imager-package-dnf` | Yes (release) | Builds an `.rpm` under `build/packages/` (and a local DNF repo with `createrepo_c`) |

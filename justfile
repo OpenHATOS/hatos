@@ -163,6 +163,23 @@ semgrep:
 vet:
     cargo vet --locked
 
+# Create a MADR architecture decision record in docs/adr (requires `cargo install adrs`).
+adr-new title *args:
+    adrs new {{args}} "{{title}}"
+    just adr-toc
+
+# List architecture decision records.
+adr-list:
+    adrs list
+
+# Check architecture decision records for structural problems.
+adr-doctor:
+    adrs doctor
+
+# Regenerate the docs/adr/README.md index.
+adr-toc:
+    adrs generate toc --intro docs/adr/.index-intro.md > docs/adr/README.md
+
 # Run short cargo-fuzz smoke across all parser fuzz targets (requires nightly + cargo-fuzz).
 fuzz seconds="10":
     for target in pe_parse fsprobe_parse syslog_frame service_ipc kernel_elf_cpio; do cargo +nightly fuzz run --target x86_64-unknown-linux-gnu --fuzz-dir fuzz "$target" -- -max_total_time={{seconds}} || exit 1; done

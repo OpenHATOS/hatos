@@ -127,6 +127,15 @@ are legal obligations, not optional hygiene.
 - Public Rust items MUST have rustdoc; `cargo doc` MUST build with `-D warnings`.
 - Known limits and deferred work MUST be recorded as GitHub issues (labels such as
   `limitation`, `testing`) and kept in step with the README "Limits" section.
+- Significant architecture decisions (hard to reverse, or constraining other work:
+  kernel and ABI design, crate and layer boundaries, on-disk and wire formats,
+  dependency families, supported targets, and process or tooling policy) MUST be
+  recorded as an ADR in `docs/adr/` in MADR 4.0.0 format, in the same pull request as
+  the change. ADRs MUST be created and maintained with the `adrs` CLI as configured by
+  `adrs.toml`, MUST pass `just adr-doctor`, and MUST be listed in the index regenerated
+  by `just adr-toc`. An accepted ADR MUST NOT be deleted; it is deprecated or superseded.
+- Design specs (`docs/superpowers/specs/`) and Spec Kit plans (`specs/`) MUST link to the
+  ADRs that record their key decisions rather than restating the rationale.
 - Discoveries, root causes, and measurements belong in `docs/`, commit messages, or
   GitHub issues; the retired `worklog.md` MUST NOT be recreated.
 - Each PR MUST record which GitHub Wiki pages it affects (or that none are affected);
@@ -161,8 +170,9 @@ context; stale documentation is a defect.
   gate (≥80% new-line coverage, ≤3% duplication, A ratings, hotspots reviewed), and
   CodeRabbit. Snyk, Aikido, and `qemu-smoke` are advisory but their findings MUST be
   triaged.
-- Reviews MUST check compliance with Principles I–VII. Any deviation MUST be justified in
-  the PR description, and recorded as a GitHub issue when it defers work.
+- Reviews MUST check compliance with Principles I–VII, including that significant
+  architecture decisions have an ADR. Any deviation MUST be justified in the PR
+  description, and recorded as a GitHub issue when it defers work.
 - Backlog work follows the HATOS backlog skill; issues requiring cybersecurity research
   are skipped, and held issues stay on hold until the maintainer resumes them.
 
@@ -173,7 +183,8 @@ context; stale documentation is a defect.
   where they conflict, the conflict MUST be resolved by amending one or the other in
   the same pull request.
 - Amendments are made by pull request that edits `.specify/memory/constitution.md`,
-  states the rationale, updates the version and Last Amended date, and updates any
+  states the rationale (with an ADR when the amendment records an architecture or
+  process decision), updates the version and Last Amended date, and updates any
   dependent templates, `AGENTS.md`, and docs in the same change. The maintainer approves
   amendments.
 - Versioning follows semantic versioning: MAJOR for removing or redefining a principle
@@ -182,4 +193,4 @@ context; stale documentation is a defect.
 - Compliance is reviewed on every pull request and at each `/speckit-plan` Constitution
   Check. Complexity or exceptions MUST be justified in writing.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-15 | **Last Amended**: 2026-12-15
+**Version**: 1.1.0 | **Ratified**: 2026-12-15 | **Last Amended**: 2026-12-15
