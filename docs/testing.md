@@ -461,14 +461,12 @@ existing exemptions to the new versions ([#436](https://github.com/OpenHATOS/hat
 upgraded dependencies must be covered by trusted imports, audited in
 `supply-chain/audits.toml`, or explicitly exempted during review.
 The guest OTLP HTTP client adds Hyper’s `want` and `try-lock` dependencies.
-Both are tracked as version-specific exemptions. The `memchr` exemption tracks
-the version already pinned on `main`.
+Both are tracked as version-specific exemptions.
 
 The lockfile uses `p521` 0.14.1 and its required `ecdsa` 0.17.1 patch
 for [RUSTSEC-2026-0662](https://rustsec.org/advisories/RUSTSEC-2026-0662.html).
 The configured audit sources do not cover these patch releases, so the
-existing exemptions move to those exact versions. `memchr` uses the existing
-exempt version 2.8.3.
+existing exemptions move to those exact versions.
 
 Run `just fuzz` (or `just fuzz <seconds>`, requires `nightly` toolchain and
 `cargo-fuzz`) to fuzz-test the standalone `fuzz/` crate (`hatos-fuzz`) across
