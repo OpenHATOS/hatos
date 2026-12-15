@@ -1,0 +1,78 @@
+name: Renovate cargo-vet exemptions
+
+# Renovate upgrades Cargo dependencies without touching supply-chain/, so
+# the Cargo Vet workflow fails on its pull requests and later on main. This
+# job moves the existing exemptions to the upgraded versions and pushes the
+# result to the Renovate branch. It pushes with a GitHub App token because a
+# push made with GITHUB_TOKEN does not start the required checks.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: renovate-vet-${{ github.head_ref }}
+  cancel-in-progress: true
+
+jobs:
+  exemptions:
+    runs-on: ubuntu-latest
+    # Only Renovate branches in this repository; forks cannot read the secrets.
+    if: >-
+      github.event.pull_request.user.login == 'renovate[bot]' &&
+      startsWith(github.head_ref, 'renovate/') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-vet
+      - name: Regenerate exemptions
+        id: vet
+        shell: bash
+        run: |
+          if cargo vet --locked; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cargo vet regenerate exemptions
+          cargo vet --locked
+          if git diff --quiet -- supply-chain; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create app token
+        if: steps.vet.outputs.changed == 'true'
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.VET_APP_ID }}
+          private-key: ${{ secrets.VET_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Push exemptions to the Renovate branch
+        if: steps.vet.outputs.changed == 'true'
+        shell: bash
+        env:
+          TOKEN: ${{ steps.token.outputs.token }}
+          BRANCH: ${{ github.head_ref }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          # renovate.json lists this author in gitIgnoredAuthors, so Renovate
+          # keeps rebasing the branch after this commit.
+          git config user.name "HATOS supply-chain bot"
+          git config user.email "supply-chain-bot@openhatos.invalid"
+          git commit -m "Move cargo-vet exemptions to the upgraded versions" -- supply-chain
+          git push "https://x-access-token:${TOKEN}@github.com/${REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"

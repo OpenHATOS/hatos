@@ -6,6 +6,9 @@
   "platformAutomerge": true,
   "automergeStrategy": "squash",
   "minimumReleaseAge": "3 days",
+  "gitIgnoredAuthors": [
+    "supply-chain-bot@openhatos.invalid"
+  ],
   "packageRules": [
     {
       "matchUpdateTypes": [

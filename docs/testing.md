@@ -462,6 +462,19 @@ The guest OTLP HTTP client adds Hyper’s `want` and `try-lock` dependencies.
 Both are tracked as version-specific exemptions. The `memchr` exemption tracks
 the version already pinned on `main`.
 
+The `Renovate cargo-vet exemptions` workflow
+(`.github/workflows/renovate-vet.yml`) keeps Renovate pull requests passing
+this check. On a pull request that Renovate opened from a `renovate/` branch,
+it runs `cargo vet --locked`. If that fails, it runs `cargo vet regenerate
+exemptions` and pushes the `supply-chain/` change to the branch. It pushes
+with a GitHub App token, because a push made with `GITHUB_TOKEN` does not
+start the required checks. The app needs only Contents read and write on this
+repository; its ID and private key are the `VET_APP_ID` and
+`VET_APP_PRIVATE_KEY` repository secrets. The commit author
+`supply-chain-bot@openhatos.invalid` is listed in `gitIgnoredAuthors` in
+`renovate.json`, so Renovate keeps rebasing the branch. Exemptions added this
+way are not audits: review them with the upgrade.
+
 The lockfile uses `p521` 0.14.1 and its required `ecdsa` 0.17.1 patch
 for [RUSTSEC-2026-0662](https://rustsec.org/advisories/RUSTSEC-2026-0662.html).
 The configured audit sources do not cover these patch releases, so the
