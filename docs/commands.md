@@ -19,6 +19,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just sd-flash-plan DEVICE` | No | Checks the removable disk, its fingerprint and current use, and prints a token if ready |
 | `just sd-flash DEVICE TOKEN` | No | Writes the staged Pi image to the approved card and verifies the result |
 | `just sd-verify DEVICE [IMAGE]` | No | Checks a released card against the recorded fingerprint and source image |
+| `just adr-new TITLE [ARGS]` / `just adr-list` / `just adr-doctor` / `just adr-toc` / `just check-adr` | No | Creates, lists, checks, and indexes MADR architecture decision records in `docs/adr/` with the `adrs` CLI (see [development](development.md#architecture-decision-records)) |
 | `just imager-targets` / `just imager-catalog` / `just imager-devices` | No | Runs the `hatos-imager` CLI to list supported targets, images, and safe removable destinations |
 | `just check-imager` | No | Formats, lints, tests, documents, and runs the Iced GUI self-check across `hatos-imager-{core,cli,gui}` |
 | `just imager-package-rpm` / `just imager-package-dnf` | Yes (release) | Builds an `.rpm` under `build/packages/` (and a local DNF repo with `createrepo_c`) |
@@ -36,7 +37,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just sd-fsck-check` | No | Checks the data partition without writing |
 | `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image until a later build or reset retires it |
 | `just sd-reset` | Yes | Recreates the image and discards its saved data |
-| `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, `kernel/` checks, and dependency licence checks (needs `cargo-nextest` and `cargo-deny`; CI selects profile `ci`) |
+| `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, `kernel/` checks, and dependency licence checks, Python tests, and ADR checks (needs `cargo-nextest`, `cargo-deny`, and `adrs`; CI selects profile `ci`) |
 | `just check-licenses` | No guest image | Checks locked dependency licences and policy fixtures with `cargo-deny` |
 | `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`, `diffutils`) compile any C code |
 | `just abi-reference` / `just abi-reference-check` | No | Regenerates or verifies [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/linux-7.3.7-arm64-abi.json) from `config/qemu-pi3.config` and `HATOS_LINUX_SRC` |

@@ -1,0 +1,18 @@
+# Configuration for the `adrs` CLI (https://github.com/joshrotenberg/adrs).
+# HATOS records architecture decisions in MADR 4.0.0 format with YAML
+# front matter (NextGen mode). See docs/adr/README.md.
+adr_dir = "docs/adr"
+mode = "ng"
+no_edit = true
+
+[templates]
+format = "madr"
+variant = "full"
+
+[generate]
+toc_prefix = "./"
+
+[doctor]
+# `just check-adr` (part of `just check` and CI) fails on warnings too, such as
+# template placeholder text left in a section.
+warnings_as_errors = true

@@ -133,7 +133,7 @@ just gui            # Build and launch the graphical QEMU Raspberry Pi 3 B VM
 just boot-gui       # Replace the GUI VM using existing artifacts
 just run            # Build and start the headless serial shell
 just boot           # Start headless QEMU from the existing SD image
-just check          # Check userspace, Rust kernel, dependency licences, and Python UI comparison tests
+just check          # Check userspace, Rust kernel, dependency licences, Python UI comparison tests, and ADRs
 just check-licenses # Check dependency licence policy and fixtures
 just audit          # Audit userspace, kernel, and bootcode lockfiles with cargo-audit (RustSec)
 just lint-workflows # Lint GitHub Actions workflows with zizmor
@@ -142,6 +142,7 @@ just miri           # Run Miri UB checks on host-testable crates (requires night
 just geiger         # Report unsafe Rust counts across userspace and kernel crates
 just semgrep        # Run Semgrep CE rulesets (Rust, Python, GitHub Actions)
 just vet            # Check Cargo dependency audits with cargo-vet
+just adr-doctor     # Check MADR architecture decision records in docs/adr (requires adrs)
 just fuzz           # Run short cargo-fuzz smoke across parser targets (requires nightly + cargo-fuzz)
 just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell, silent unimplemented-syscall ENOSYS)
 ```
@@ -274,7 +275,7 @@ Unix socket send path validates the sender credentials used by GDBus. The COSMIC
 VM mounts procfs so same-user services can open a live process’s root directory.
 The image includes the COSMIC desktop portal for native app file dialogs.
 
-`just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
+`just check` requires `cargo-nextest`, `cargo-deny`, and `adrs` (`cargo install adrs`); CI runs nextest with the `ci` profile.
 The justfile sets `RUSTC_WRAPPER` to `sccache` when it is on `PATH` (install it with `cargo binstall sccache`); an existing `RUSTC_WRAPPER` takes precedence, and `RUSTC_WRAPPER= just ...` turns it off. The wrapper applies to `just` recipes and the scripts they call, not to bare `cargo` commands. CI caches both Cargo workspaces (`.` and `kernel/`) with `Swatinem/rust-cache`. The dev profile uses `debug = "line-tables-only"` (backtraces keep file and line, but debuggers lose variable info), and the userspace workspace also uses `split-debuginfo = "unpacked"`. Release profiles are unchanged. Not done: a faster cross linker for `aarch64-unknown-linux-musl` (needs `lld` or `mold` installed) and a reduced-optimization local release profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
 licences listed in [deny.toml](deny.toml). It excludes the GPLv3 family by

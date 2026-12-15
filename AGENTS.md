@@ -46,6 +46,15 @@ check that documented build, test, and launch commands match the implementation.
   publishing is blocked, record the outstanding pages and the blocker in the
   merged PR so a maintainer can finish the update.
 
+## Architecture decision records
+
+Record significant architecture decisions (hard to reverse, or constraining
+other work) as MADR 4.0.0 ADRs in `docs/adr/`. Manage them with the `adrs` CLI
+configured by `adrs.toml` (`just adr-new "Title"`, `adrs status`, `adrs link`,
+`just adr-doctor`, `just adr-toc`). `just check` and CI run `just check-adr`,
+which fails on `adrs doctor` warnings or a stale `docs/adr/README.md`. Supersede or deprecate an accepted ADR
+instead of deleting it. See [docs/development.md](docs/development.md#architecture-decision-records).
+
 ## Engineering journal (retired)
 
 `worklog.md` was removed; it remains in git history (`git log --follow -- worklog.md`).

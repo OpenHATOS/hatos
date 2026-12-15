@@ -25,6 +25,7 @@ current limits.
 | Understand the boot chain and crate boundaries | [Architecture](architecture.md) |
 | Implement packages for optional HATOS apps | [Hat Rack v1 format](hat-rack-format.md) |
 | Add a Rust application or reusable library | [Creating crates](creating-crates.md) |
+| Find or record an architecture decision | [Architecture decision records](adr/README.md) |
 | Change the GUI or Wayland protocol path | [GUI and Wayland development](gui-wayland.md) |
 | Add or interpret a system reading | [Telemetry](telemetry.md) |
 | Change the kernel or guest image | [Kernel and image build](kernel-build.md) |
