@@ -1171,6 +1171,7 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
             context,
             image: Some(image),
         });
+        super::gap_log::forked(ACTIVE.tgid, pid);
         NEXT_PID = next;
         Ok(i64::from(pid))
     }
@@ -1263,6 +1264,7 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             ..previous
         };
         SIGNALS.deadline = None;
+        super::gap_log::forked(previous.tgid, ACTIVE.tgid);
         NEXT_PID = next;
         WAIT_DEADLINE = None;
         CLEAR_CHILD_TID = 0;
@@ -1415,6 +1417,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         write_msr(0xc000_0100, 0);
     }
     super::fs::finish_exec(executable);
+    super::gap_log::exec_image(path.as_bytes());
     if let Some(mut image) = previous_image {
         let child = save_context(frame, 0);
         // SAFETY: This is the vfork parent observed before the address-space swap.
@@ -4572,6 +4575,8 @@ fn finish_task(frame: &mut SyscallFrame, wait_status: i32, group_exit: bool, sta
     if let Some(result) = leave_thread(frame, group_exit) {
         return result;
     }
+    // No sibling thread remains, so the process ends here (contract K8 count lines).
+    super::gap_log::exited();
     if let Some(result) = exit_child(frame, wait_status) {
         return result;
     }
@@ -4789,7 +4794,12 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     super::net::poll_periodic();
     #[cfg(feature = "x86-hardware")]
     super::hda::poll();
+    // Contract K8: copy the arguments and pid only when the diagnostic option is on.
+    let logged = super::gap_log::enabled().then_some((frame.args, current_pid()));
     let result = dispatch(frame, number);
+    if let Some((args, pid)) = logged {
+        super::gap_log::observe(number, args, result, pid, read_path);
+    }
     deliver_pending(frame, result)
 }
 

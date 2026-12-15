@@ -185,6 +185,10 @@ only the memory it writes. Files in the boot archive are shared copy-on-write.
 echo, DNS and HTTP from musl userspace over QEMU `igb` and VirtIO-net.
 The same userspace checks passed on the mini PC's [Intel I225-V](docs/x86-mini-pc.md#igc-i225-v-driver).
 The driver polls one interface. Desktop resolver configuration is separate.
+With `hatos.syscall-log=1` on the kernel command line, the Rust kernel prints one serial
+gap line for each refused system call, unknown `prctl` option and missing path, with a count
+line at exit. `just smoke-x86-rust-syscall-log` checks this and parses the log with
+`scripts/firefox_gaps.py`. See [refused-request log](docs/kernel-build.md#refused-request-log-contract-k8).
 
 `HATOS_X86_SMOKE_GOP_DISPLAY=1920x1080 just smoke-x86-rust-uefi` checks
 the firmware framebuffer, two DRM page flips and their pixel output.

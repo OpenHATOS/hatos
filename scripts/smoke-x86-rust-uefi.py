@@ -17,6 +17,7 @@ import zlib
 import time
 import wave
 
+from firefox_gaps import GapLineError, build_gap_list
 from hatos_launch import finalize_qemu_wav, qmp_request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -193,6 +194,37 @@ def verify_sound(recording, periods, *, idle_probe=False):
         raise RuntimeError(f"PCM recording contains extra non-silent samples. See {recording}")
 
 
+GAP_LOG_EXPECTED = {
+    # (kind, name, result, process) -> total count, from tests/x86-k8-gap-log.rs.
+    ("syscall", "9999", "ENOSYS", "init"): 3,
+    ("path", "/hatos-k8-missing", "ENOENT", "init"): 1,
+    ("option", "157:0:9999", "ENOSYS", "init"): 1,
+}
+
+
+def verify_gap_log(serial):
+    """Check contract K8 on the serial log: the lines, their counts, and the parser."""
+    text = serial.read_text(errors="replace")
+    try:
+        document = build_gap_list("k8-syscall-log", "rust", text)
+    except GapLineError as error:
+        raise RuntimeError(f"Malformed gap line: {error}. See {serial}") from None
+    counts = {(entry["kind"], entry["name"], entry["result"], entry["process"]): entry["count"]
+              for entry in document["entries"]}
+    for key, expected in GAP_LOG_EXPECTED.items():
+        if counts.get(key) != expected:
+            raise RuntimeError(f"Gap {key} counted {counts.get(key)}, expected {expected}. See {serial}")
+    # The repeated system call prints its first line once, then one count line at exit.
+    repeated = [line for line in text.splitlines() if line.startswith("HATOS gap: kind=syscall name=9999 ")]
+    if repeated != [
+        "HATOS gap: kind=syscall name=9999 result=ENOSYS pid=1 comm=init",
+        "HATOS gap: kind=syscall name=9999 result=ENOSYS pid=1 comm=init count=3",
+    ]:
+        raise RuntimeError(f"Repeated refusal was not de-duplicated. See {serial}")
+    serial.with_name("gap-list.json").write_text(json.dumps(document, indent=2) + "\n")
+    print(f"PASS: K8 syscall log: {len(document['entries'])} gap entries parsed by firefox_gaps.py")
+
+
 def main():
     virtio_gpu = os.environ.get("HATOS_X86_SMOKE_VIRTIO_GPU") == "1"
     virtio_block = os.environ.get("HATOS_X86_SMOKE_VIRTIO_BLOCK") == "1"
@@ -217,7 +249,11 @@ def main():
         raise ValueError("Only the network fixture can follow the HD Audio fixture")
     if gop is not None and (virtio_gpu or not re.fullmatch(r"[1-9]\d{2,3}x[1-9]\d{2,3}", gop)):
         raise ValueError("GOP display needs WIDTHxHEIGHT and no VirtIO GPU")
+    syscall_log = os.environ.get("HATOS_X86_SMOKE_SYSCALL_LOG") == "1"
     hardware = hda or os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data or nic == "igb" or bool(gop)
+    if syscall_log and (hardware or virtio_gpu or virtio_block or virtio_sound or pcm_userspace
+                        or nic or cosmic_memory or desktop_memory):
+        raise ValueError("HATOS_X86_SMOKE_SYSCALL_LOG runs alone: unset the other HATOS_X86_SMOKE_ options")
     if hardware:
         # Build the mini PC's physical-hardware drivers (xHCI, igc, GOP console)
         # and boot them under QEMU so a change is checked before a netboot.
@@ -243,7 +279,7 @@ def main():
             *(("--cfg", "hatos_hardware_input") if os.environ.get("HATOS_X86_HARDWARE_INPUT_WAIT") == "1" else ()),
             *(("--cfg", "hatos_net") if nic else ()),
             *(("--cfg", "hatos_hda") if hda else ()),
-            "tests/x86-uefi-init.rs", env=rust_env,
+            "tests/x86-k8-gap-log.rs" if syscall_log else "tests/x86-uefi-init.rs", env=rust_env,
         )
         manifest = work / "initramfs.list"
         archive = work / "initramfs.cpio"
@@ -254,9 +290,11 @@ def main():
             + f"file /exec-sgid {init.relative_to(ROOT)} 2755 0 42\n"
             + "slink /init-link /init 777 0 0\n"
         )
-        if virtio_gpu or virtio_sound or hda or virtio_block or nvme_data or gop:
+        if virtio_gpu or virtio_sound or hda or virtio_block or nvme_data or gop or syscall_log:
             cmdline = work / "cmdline"
             options = ["hatos.target=console.target"]
+            if syscall_log:
+                options.append("hatos.syscall-log=1")
             if virtio_gpu or gop:
                 options.append("hatos.virtio-gpu-probe=1")
             if gop:
@@ -402,6 +440,9 @@ def main():
                             pointer_sent = True
                         if "HATOS x86 kernel: /init exit=0000000000000000" in log and "HATOS x86 online CPUs=0000000000000004" not in log:
                             raise RuntimeError(f"Not all four processors came online. See {serial}")
+                        if syscall_log and "HATOS K8 gap log: PASS" in log and "HATOS x86 kernel: /init exit=0000000000000000" in log:
+                            verify_gap_log(serial)
+                            break
                         if hda and "HATOS x86 kernel: /init exit=0000000000000000" in log:
                             markers = ["HATOS HDA: analog", "HATOS HDA: drained bytes=0000000000060000",
                                        "HATOS PCM userspace: PASS"]

@@ -88,3 +88,24 @@ the measured gap list are appended as K9 onwards during implementation.
   one serial log line in the gap-list format
   ([commands.md](./commands.md#gap-list-log-line)).
 - Without the option, behaviour is as today.
+
+### Implementation status (T011, x86-64 Rust kernel)
+
+- The option is `hatos.syscall-log=1` on the boot command line
+  (`/etc/hatos/x86-cmdline`).
+- Implemented: `kind=syscall` for each `ENOSYS`; `kind=option` for `prctl` refused
+  with `ENOSYS` or `EOPNOTSUPP`, named `157:0:<option>` (prctl has no level, so the
+  level is 0); `kind=path` for `ENOENT` from `open`, `openat`, `stat`, `lstat`,
+  `newfstatat`, `access`, `faccessat` and `faccessat2`, with the path encoded as in
+  commands.md.
+- Not implemented yet: `kind=option` lines for `setsockopt`, `ioctl` and `fcntl`, and
+  `kind=fault`. An `ENOSYS` from one of those calls is logged as `kind=syscall` under
+  the call's number, not as an option; any other errno from them is not logged. A
+  `kind=path` line is not written when the path is not valid UTF-8.
+- Each process records at most 128 distinct keys. Refusals of further keys are not
+  printed or counted. An `exec` replaces the comm used for new keys; keys already
+  reported keep their comm, so each key's lines agree. The count lines are written when
+  the process ends, and before `/init exit=` for PID 1.
+- Checked by `just smoke-x86-rust-syscall-log`, which runs
+  `tests/x86-k8-gap-log.rs` and parses the serial log with `scripts/firefox_gaps.py`.
+  The Linux fallback kernel has no such option and does not run this fixture.

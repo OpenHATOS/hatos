@@ -26,6 +26,8 @@ mod fb;
 mod font;
 #[path = "fs.rs"]
 mod fs;
+#[path = "gap_log.rs"]
+mod gap_log;
 #[path = "gop.rs"]
 mod gop;
 #[cfg(feature = "x86-hardware")]
@@ -530,6 +532,8 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool,
         fail("select the VirtIO probe or the persistent data mount");
     }
     let sound = probe(b"hatos.virtio-sound-probe=1");
+    // Contract K8: refused requests are logged to the serial console only when asked for.
+    gap_log::enable(probe(b"hatos.syscall-log=1"));
     fs::init(
         root,
         command,
