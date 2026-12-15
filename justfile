@@ -121,7 +121,12 @@ rack-catalog *args:
     python3 scripts/rack-catalog.py "$@"
 
 # Check userspace, kernel, and dependency licences.
-check: check-userspace check-kernel check-licenses check-python
+check: check-userspace check-kernel check-licenses check-python check-adr
+
+# Check ADRs with adrs doctor and that docs/adr/README.md matches `just adr-toc` (requires adrs).
+check-adr:
+    adrs doctor
+    adrs generate toc --intro docs/adr/.index-intro.md | diff -u docs/adr/README.md - || (echo "docs/adr/README.md is stale: run just adr-toc" >&2; exit 1)
 
 # Test host-side smoke-script comparison logic.
 check-python:

@@ -152,7 +152,15 @@ creation, so run `adrs` from anywhere in the checkout.
 | Change status | `adrs status N accepted` (or `deprecated`, `superseded`) |
 | Link related ADRs | `adrs link 4 Amends 2` |
 | Check records | `just adr-doctor` |
+| Check records and index freshness, as CI does | `just check-adr` |
 | Regenerate the index | `just adr-toc` |
+
+`just check-adr` is part of `just check`, so the required CI `check` job fails
+when `adrs doctor` reports a problem (warnings count, including template
+placeholder text left in a section) or when `docs/adr/README.md` is stale.
+CI installs `adrs` 0.13.1 with `taiki-e/install-action`. Fill in every section
+of a new ADR, or delete the optional sections you do not use, before you
+push.
 
 Do not delete an accepted ADR. Mark it `deprecated` or supersede it so its
 history stays visible. Commit the ADR in the same pull request as the change

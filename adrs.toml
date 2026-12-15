@@ -11,3 +11,8 @@ variant = "full"
 
 [generate]
 toc_prefix = "./"
+
+[doctor]
+# `just check-adr` (part of `just check` and CI) fails on warnings too, such as
+# template placeholder text left in a section.
+warnings_as_errors = true

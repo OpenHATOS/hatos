@@ -54,7 +54,7 @@ named `NNNN-kebab-case-title.md`. `docs/adr/README.md` is the index.
   keeps the index current.
 * Good, because design specs, Spec Kit plans, and PRs can link to an ADR
   instead of restating its rationale.
-* Neutral, because contributors who change ADRs need `adrs` installed
+* Neutral, because `just check` and CI need `adrs` installed
   (`cargo install adrs`); the files remain plain Markdown.
 * Bad, because there is one more document to write for significant changes.
 
@@ -62,7 +62,8 @@ named `NNNN-kebab-case-title.md`. `docs/adr/README.md` is the index.
 
 The project constitution (Principle VII) requires an ADR for significant
 architecture decisions. Pull request review checks that such changes add or
-update an ADR, and `just adr-doctor` reports malformed records.
+update an ADR. `just check-adr`, part of `just check` and the required CI
+`check` job, fails on `adrs doctor` warnings or a stale index.
 
 ## Pros and Cons of the Options
 

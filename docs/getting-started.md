@@ -119,7 +119,7 @@ application.
 Run automated checks separately:
 
 ```sh
-just check          # userspace + Rust kernel checks and dependency licences
+just check          # userspace + Rust kernel checks, dependency licences, and ADRs
 just smoke          # Rust kernel headless boot (PID 1, 4 CPUs, shell)
 just smoke-gui      # Rust kernel graphical.target + Iced screendump
 just smoke-hid      # Rust kernel DWC2 USB HID keyboard -> compositor

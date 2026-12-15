@@ -274,8 +274,10 @@ reaping can interfere between tests. Nextest isolates each test in a process.
 just check
 ```
 
-`just check` runs `just check-userspace`, `just check-kernel`, and
-`just check-licenses`:
+`just check` runs `just check-userspace`, `just check-kernel`,
+`just check-licenses`, `just check-python`, and `just check-adr`. The last
+runs `adrs doctor` (warnings are errors) and fails if `docs/adr/README.md`
+differs from `just adr-toc` output. The Rust checks are:
 formatting, Clippy on all workspace targets with warnings denied (host userspace,
 host `kernel-core`, and bare-metal `aarch64-unknown-none-softfloat`), workspace
 tests with `cargo-nextest`, doctests separately with `cargo test --doc`

@@ -132,7 +132,7 @@ are legal obligations, not optional hygiene.
   dependency families, supported targets, and process or tooling policy) MUST be
   recorded as an ADR in `docs/adr/` in MADR 4.0.0 format, in the same pull request as
   the change. ADRs MUST be created and maintained with the `adrs` CLI as configured by
-  `adrs.toml`, MUST pass `just adr-doctor`, and MUST be listed in the index regenerated
+  `adrs.toml`, MUST pass `just check-adr` (part of `just check` and CI), and MUST be listed in the index regenerated
   by `just adr-toc`. An accepted ADR MUST NOT be deleted; it is deprecated or superseded.
 - Design specs (`docs/superpowers/specs/`) and Spec Kit plans (`specs/`) MUST link to the
   ADRs that record their key decisions rather than restating the rationale.
@@ -193,4 +193,4 @@ context; stale documentation is a defect.
 - Compliance is reviewed on every pull request and at each `/speckit-plan` Constitution
   Check. Complexity or exceptions MUST be justified in writing.
 
-**Version**: 1.1.0 | **Ratified**: 2026-12-15 | **Last Amended**: 2026-12-15
+**Version**: 1.1.1 | **Ratified**: 2026-12-15 | **Last Amended**: 2026-12-15
