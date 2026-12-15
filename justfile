@@ -397,6 +397,10 @@ smoke-x86-rust-uefi:
 smoke-x86-rust-hda:
     HATOS_X86_SMOKE_HDA=1 python3 scripts/smoke-x86-rust-uefi.py
 
+# Check contract K8: refused calls and missing paths log gap lines with hatos.syscall-log=1.
+smoke-x86-rust-syscall-log:
+    HATOS_X86_SMOKE_SYSCALL_LOG=1 python3 scripts/smoke-x86-rust-uefi.py
+
 # Check the shared IPv4 socket stack and both x86 Ethernet transports.
 smoke-x86-rust-net:
     HATOS_X86_SMOKE_NET=igb python3 scripts/smoke-x86-rust-uefi.py

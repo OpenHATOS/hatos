@@ -95,6 +95,11 @@ HATOS gap: kind=<syscall|option|path|fault> name=<name-or-number> result=<errno-
 - The final count is the same line with ` count=<n>` appended, one per rate-limited
   (pid, kind, name). `n` is the total for that key, including the lines that were not printed.
   Without such a line, each printed line counts once.
+- Encoding (implemented by `kernel_core::gap_log`): a path is written with each byte
+  outside `0x21`-`0x7e`, and each `%`, as `%XX` in uppercase hex, so it has no spaces;
+  an empty path is `%00`; `comm` is the last component of the executable path, with
+  each byte outside `0x21`-`0x7e` written as `_`. The kernel cuts long values to the
+  limits below.
 - Field limits: `pid` is an unsigned 32-bit decimal; `comm` is 1 to 15 printable ASCII
   characters without spaces; `name` is 1 to 4096 printable ASCII characters without spaces;
   `result` is an errno name (`E` followed by uppercase letters or digits); `count`, when

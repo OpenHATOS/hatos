@@ -378,6 +378,37 @@ permission. It also checks the interpreter and honors `no_new_privs` and
 `nosuid`. The COSMIC image uses that support for Alpine’s `unix_chkpwd`
 helper. The desktop account retains its ordinary group membership.
 
+### Refused-request log (contract K8)
+
+Add `hatos.syscall-log=1` to `/etc/hatos/x86-cmdline` and the Rust kernel writes one
+serial line for each refused request, in the Firefox gap-list format
+([commands.md](../specs/001-firefox-on-hatos/contracts/commands.md#gap-list-log-line)):
+
+```text
+HATOS gap: kind=syscall name=9999 result=ENOSYS pid=1 comm=init
+```
+
+- `kind=syscall`: a system call that returned `ENOSYS`, named by its number.
+- `kind=option`: `prctl` refused with `ENOSYS` or `EOPNOTSUPP`, named `157:0:<option>`
+  (prctl has no level, so the level is 0).
+- `kind=path`: `ENOENT` from `open`, `openat`, `stat`, `lstat`, `newfstatat`, `access`,
+  `faccessat` or `faccessat2`, named by the encoded path.
+
+The first refusal of each (pid, kind, name) prints its line. Later repeats are counted,
+and when the process ends each repeated key prints the same line with ` count=<n>`.
+PID 1's count lines appear before `HATOS x86 kernel: /init exit=`. Without the option
+the kernel writes no gap lines, and the existing `syscall unimplemented=` line is unchanged.
+
+Limits: `setsockopt`, `ioctl` and `fcntl` option refusals and `kind=fault` are not logged
+yet; a process tracks at most 128 distinct keys; paths that are not valid UTF-8 are not
+logged. The rules are in `kernel/crates/kernel-core/src/gap_log.rs`, with unit tests run
+by `just check-kernel`.
+
+`HATOS_X86_SMOKE_SYSCALL_LOG=1 just smoke-x86-rust-uefi` (or `just smoke-x86-rust-syscall-log`)
+boots `tests/x86-k8-gap-log.rs` with the option set. The smoke checks each line and count,
+parses the serial log with `scripts/firefox_gaps.py`, and writes `gap-list.json` beside
+the serial log in `build/x86-rust-kernel/run-*/`. This mode runs alone.
+
 The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
 system bus, session service, account daemon, and greetd. It uses Alpine x86-64 packages for
 COSMIC, Mesa, PAM, seatd, and D-Bus. QEMU runs with KVM, OVMF, a VirtIO GPU,

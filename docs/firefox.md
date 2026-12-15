@@ -18,9 +18,12 @@ Done so far (Phases 1 and 2 of [tasks.md](../specs/001-firefox-on-hatos/tasks.md
   size and entry count.
 - The gap-list converter `scripts/firefox_gaps.py` and its Rust counterpart for the same line
   format, `crates/hatos-gap-line`, with a fuzz target.
+- The kernel diagnostic option `hatos.syscall-log=1` (contract K8, T011), with the UEFI fixture
+  and smoke `just smoke-x86-rust-syscall-log` (T012). See
+  [refused-request log](kernel-build.md#refused-request-log-contract-k8) for its limits.
 
-Not done: the kernel diagnostic option (`hatos.syscall-log=1`, T011), the bring-up run and
-gap list (`just firefox-gaps`, T015), the signed Hat Rack package and catalog (T059), the
+Not done: the bring-up run and gap list (`just firefox-gaps`, T015), the signed Hat Rack package
+and catalog (T059), the
 launcher (T057), and every smoke test. The `just` recipes `smoke-x86-firefox`,
 `smoke-x86-firefox-crash`, `smoke-x86-firefox-lifecycle` and `firefox-gaps` are still stubs
 that fail with "not implemented".

@@ -1,0 +1,565 @@
+//! Gap-list lines for the x86-64 kernel (contract K8 in
+//! `specs/001-firefox-on-hatos/contracts/kernel-abi.md`).
+//!
+//! This module is pure logic. It formats one serial line per refused request in the
+//! grammar of `specs/001-firefox-on-hatos/contracts/commands.md`, encodes each field so
+//! that the grammar holds, and remembers what each process has already reported. The
+//! x86-64 glue in `hatos-kernel/src/x86_64/gap_log.rs` supplies the events and writes
+//! the returned lines to the serial console.
+//!
+//! Rules:
+//! - The first refusal of a `(pid, kind, name)` returns one line.
+//! - Later refusals of the same key are counted and return nothing.
+//! - When the process ends, each key refused more than once returns its total as the
+//!   same line with ` count=<n>` appended.
+//! - A process tracks at most [`KEYS_PER_PROCESS`] distinct keys. Refusals of further
+//!   keys are neither printed nor counted. This is a documented limit (see the K8
+//!   clause and `docs/kernel-build.md`).
+//! - Each key keeps the comm it was first printed with, so a line and its count line
+//!   always name the same process name, even after an `exec`.
+
+extern crate alloc;
+
+use crate::abi::errno;
+use alloc::{format, string::String, vec::Vec};
+
+/// Prefix that marks a gap line on the serial console.
+pub const PREFIX: &str = "HATOS gap: ";
+/// Most distinct keys tracked for one process before further keys are dropped.
+pub const KEYS_PER_PROCESS: usize = 128;
+/// Longest `comm` the grammar accepts.
+const COMM_MAX: usize = 15;
+/// Longest encoded `name` the grammar accepts.
+const NAME_MAX: usize = 4096;
+
+/// The category of a refused request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A system call that returned `ENOSYS`.
+    Syscall,
+    /// An option the kernel refused, written as `<call>:<level>:<option>`.
+    Option,
+    /// A path that was not found.
+    Path,
+}
+
+impl Kind {
+    /// The `kind=` value in the log line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Syscall => "syscall",
+            Self::Option => "option",
+            Self::Path => "path",
+        }
+    }
+}
+
+/// Errno name for a positive error number, or `EUNKNOWN` for one not listed here.
+#[must_use]
+pub fn errno_name(value: i64) -> &'static str {
+    match value {
+        errno::EPERM => "EPERM",
+        errno::ENOENT => "ENOENT",
+        errno::ESRCH => "ESRCH",
+        errno::EINTR => "EINTR",
+        errno::EIO => "EIO",
+        errno::EBADF => "EBADF",
+        errno::EAGAIN => "EAGAIN",
+        errno::ENOMEM => "ENOMEM",
+        errno::EACCES => "EACCES",
+        errno::EFAULT => "EFAULT",
+        errno::EEXIST => "EEXIST",
+        errno::ENOTDIR => "ENOTDIR",
+        errno::EISDIR => "EISDIR",
+        errno::EINVAL => "EINVAL",
+        errno::EMFILE => "EMFILE",
+        errno::ENOSPC => "ENOSPC",
+        errno::ESPIPE => "ESPIPE",
+        errno::EROFS => "EROFS",
+        errno::EPIPE => "EPIPE",
+        errno::ENAMETOOLONG => "ENAMETOOLONG",
+        errno::ENOSYS => "ENOSYS",
+        errno::ENOTEMPTY => "ENOTEMPTY",
+        errno::ELOOP => "ELOOP",
+        errno::EOPNOTSUPP => "EOPNOTSUPP",
+        errno::EAFNOSUPPORT => "EAFNOSUPPORT",
+        errno::ETIMEDOUT => "ETIMEDOUT",
+        _ => "EUNKNOWN",
+    }
+}
+
+/// Whether a byte may appear unescaped in a gap-line field.
+const fn is_graphic(byte: u8) -> bool {
+    matches!(byte, 0x21..=0x7e)
+}
+
+fn hex_digit(nibble: u8) -> char {
+    char::from(b"0123456789ABCDEF"[usize::from(nibble & 0xf)])
+}
+
+/// Encodes a raw path as one printable word.
+///
+/// Bytes outside `0x21..=0x7e`, and `%` itself, become `%XX` with uppercase hex, so
+/// the encoding is reversible. An empty path becomes `%00`; a raw NUL never reaches
+/// this function because paths come from C strings. The result is cut to 4096 bytes.
+#[must_use]
+pub fn encode_name(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::from("%00");
+    }
+    let mut out = String::new();
+    for &byte in raw {
+        if is_graphic(byte) && byte != b'%' {
+            if out.len() + 1 > NAME_MAX {
+                break;
+            }
+            out.push(char::from(byte));
+        } else {
+            // Never cut an escape in half: stop instead of writing a partial one.
+            if out.len() + 3 > NAME_MAX {
+                break;
+            }
+            out.push('%');
+            out.push(hex_digit(byte >> 4));
+            out.push(hex_digit(byte));
+        }
+    }
+    out
+}
+
+/// Sanitises a process name: bytes outside `0x21..=0x7e` become `_`, the result is cut
+/// to 15 bytes, and an empty name becomes `unknown`.
+#[must_use]
+pub fn comm_name(raw: &[u8]) -> String {
+    let out: String = raw
+        .iter()
+        .take(COMM_MAX)
+        .map(|&byte| {
+            if is_graphic(byte) {
+                char::from(byte)
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        String::from("unknown")
+    } else {
+        out
+    }
+}
+
+/// The `comm` for an executable path: its last component, sanitised by [`comm_name`].
+#[must_use]
+pub fn comm_from_path(path: &[u8]) -> String {
+    let last = path.rsplit(|&byte| byte == b'/').next().unwrap_or(&[]);
+    comm_name(last)
+}
+
+/// Formats one gap line without a line terminator.
+///
+/// `name` and `comm` must already satisfy the grammar, as returned by [`encode_name`]
+/// and [`comm_name`]. `count`, when given, is at least 1 and is appended as ` count=<n>`.
+#[must_use]
+pub fn format_line(
+    kind: Kind,
+    name: &str,
+    errno: &str,
+    pid: u32,
+    comm: &str,
+    count: Option<u64>,
+) -> String {
+    let line = format!(
+        "{PREFIX}kind={} name={name} result={errno} pid={pid} comm={comm}",
+        kind.as_str()
+    );
+    match count {
+        Some(count) => format!("{line} count={count}"),
+        None => line,
+    }
+}
+
+/// Per-process record of which requests were already reported.
+#[derive(Debug, Default)]
+pub struct GapLog {
+    processes: Vec<Process>,
+}
+
+#[derive(Debug)]
+struct Process {
+    pid: u32,
+    comm: String,
+    keys: Vec<Key>,
+}
+
+#[derive(Debug)]
+struct Key {
+    kind: Kind,
+    name: String,
+    errno: &'static str,
+    comm: String,
+    count: u64,
+}
+
+impl GapLog {
+    /// An empty log with no processes.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            processes: Vec::new(),
+        }
+    }
+
+    /// Start tracking `pid` with the given comm, which must come from [`comm_name`] or
+    /// [`comm_from_path`]. Replaces any earlier entry for `pid`. If memory for the
+    /// table cannot be reserved, the process is not tracked.
+    pub fn start(&mut self, pid: u32, comm: &str) {
+        let process = Process {
+            pid,
+            comm: String::from(comm),
+            keys: Vec::new(),
+        };
+        if let Some(index) = self.position(pid) {
+            self.processes[index] = process;
+        } else if self.processes.try_reserve(1).is_ok() {
+            self.processes.push(process);
+        }
+    }
+
+    /// Give a forked child its parent's comm and an empty key table.
+    pub fn fork(&mut self, parent: u32, child: u32) {
+        let comm = self.position(parent).map_or_else(
+            || String::from("unknown"),
+            |index| self.processes[index].comm.clone(),
+        );
+        self.start(child, &comm);
+    }
+
+    /// Replace the comm used for keys first refused after this call. Keys already
+    /// reported keep the comm they were printed with, so each key's lines agree.
+    pub fn exec(&mut self, pid: u32, comm: &str) {
+        if let Some(process) = self.process_mut(pid) {
+            process.comm = String::from(comm);
+        }
+    }
+
+    /// Record one refused request. Returns the line to print when the key is new.
+    /// `name` must already be encoded, as returned by [`encode_name`].
+    pub fn record(
+        &mut self,
+        pid: u32,
+        kind: Kind,
+        name: &str,
+        errno: &'static str,
+    ) -> Option<String> {
+        let process = self.process_mut(pid)?;
+        if let Some(key) = process
+            .keys
+            .iter_mut()
+            .find(|key| key.kind == kind && key.name == name)
+        {
+            key.count = key.count.saturating_add(1);
+            return None;
+        }
+        if process.keys.len() >= KEYS_PER_PROCESS {
+            return None;
+        }
+        process.keys.try_reserve(1).ok()?;
+        let comm = process.comm.clone();
+        let line = format_line(kind, name, errno, pid, &comm, None);
+        process.keys.push(Key {
+            kind,
+            name: String::from(name),
+            errno,
+            comm,
+            count: 1,
+        });
+        Some(line)
+    }
+
+    /// End `pid`: forget it and return the count line for each key refused more than
+    /// once, in the order the keys were first seen.
+    pub fn exit(&mut self, pid: u32) -> Vec<String> {
+        let Some(index) = self.position(pid) else {
+            return Vec::new();
+        };
+        let process = self.processes.swap_remove(index);
+        process
+            .keys
+            .iter()
+            .filter(|key| key.count >= 2)
+            .map(|key| {
+                format_line(
+                    key.kind,
+                    &key.name,
+                    key.errno,
+                    pid,
+                    &key.comm,
+                    Some(key.count),
+                )
+            })
+            .collect()
+    }
+
+    fn position(&self, pid: u32) -> Option<usize> {
+        self.processes.iter().position(|process| process.pid == pid)
+    }
+
+    /// The entry for `pid`, created with the comm `unknown` if it was never started.
+    fn process_mut(&mut self, pid: u32) -> Option<&mut Process> {
+        let index = if let Some(index) = self.position(pid) {
+            index
+        } else {
+            self.processes.try_reserve(1).ok()?;
+            self.processes.push(Process {
+                pid,
+                comm: String::from("unknown"),
+                keys: Vec::new(),
+            });
+            self.processes.len() - 1
+        };
+        self.processes.get_mut(index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::{format, vec};
+
+    #[test]
+    fn names_that_are_already_printable_are_unchanged() {
+        assert_eq!(encode_name(b"/proc/self/fd/3"), "/proc/self/fd/3");
+    }
+
+    #[test]
+    fn spaces_and_percent_signs_are_percent_encoded() {
+        assert_eq!(encode_name(b"a b%c"), "a%20b%25c");
+    }
+
+    #[test]
+    fn bytes_outside_printable_ascii_are_uppercase_hex() {
+        assert_eq!(encode_name(&[b'x', 0xff, 0x7f]), "x%FF%7F");
+    }
+
+    #[test]
+    fn an_empty_path_is_written_as_percent_zero_zero() {
+        assert_eq!(encode_name(b""), "%00");
+    }
+
+    #[test]
+    fn an_encoded_name_is_cut_to_4096_bytes() {
+        let long = vec![b'a'; 5000];
+        let encoded = encode_name(&long);
+        assert_eq!(encoded.len(), NAME_MAX);
+        assert!(encoded.bytes().all(|byte| byte == b'a'));
+    }
+
+    #[test]
+    fn a_name_cut_inside_an_escape_is_not_left_half_written() {
+        // 4095 printable bytes, then a byte that would encode to three characters.
+        let mut raw = vec![b'a'; 4095];
+        raw.push(b' ');
+        let encoded = encode_name(&raw);
+        assert!(encoded.len() <= NAME_MAX);
+        assert!(!encoded.ends_with('%'));
+        assert!(!encoded.ends_with("%2"));
+    }
+
+    #[test]
+    fn comm_replaces_spaces_and_bytes_outside_printable_ascii() {
+        assert_eq!(comm_name(b"my app"), "my_app");
+        assert_eq!(comm_name(&[b'a', 0x01, b'b']), "a_b");
+    }
+
+    #[test]
+    fn comm_is_cut_to_fifteen_bytes() {
+        assert_eq!(comm_name(b"sixteen-chars!!!"), "sixteen-chars!!");
+    }
+
+    #[test]
+    fn an_empty_comm_is_unknown() {
+        assert_eq!(comm_name(b""), "unknown");
+    }
+
+    #[test]
+    fn comm_from_path_is_the_last_component() {
+        assert_eq!(
+            comm_from_path(b"/usr/lib/firefox/firefox-bin"),
+            "firefox-bin"
+        );
+        assert_eq!(comm_from_path(b"/init"), "init");
+        assert_eq!(comm_from_path(b"init"), "init");
+    }
+
+    #[test]
+    fn comm_from_a_path_ending_in_a_slash_is_unknown() {
+        assert_eq!(comm_from_path(b"/usr/bin/"), "unknown");
+        assert_eq!(comm_from_path(b"/"), "unknown");
+    }
+
+    #[test]
+    fn errno_names_cover_the_refusals_the_kernel_reports() {
+        assert_eq!(errno_name(38), "ENOSYS");
+        assert_eq!(errno_name(2), "ENOENT");
+        assert_eq!(errno_name(95), "EOPNOTSUPP");
+        assert_eq!(errno_name(22), "EINVAL");
+        assert_eq!(errno_name(999), "EUNKNOWN");
+    }
+
+    #[test]
+    fn a_syscall_line_has_the_contract_fields_in_order() {
+        assert_eq!(
+            format_line(Kind::Syscall, "9999", "ENOSYS", 1, "init", None),
+            "HATOS gap: kind=syscall name=9999 result=ENOSYS pid=1 comm=init"
+        );
+    }
+
+    #[test]
+    fn a_count_is_appended_after_the_comm() {
+        assert_eq!(
+            format_line(Kind::Path, "/missing", "ENOENT", 40, "WebContent", Some(3)),
+            "HATOS gap: kind=path name=/missing result=ENOENT pid=40 comm=WebContent count=3"
+        );
+    }
+
+    #[test]
+    fn an_option_name_is_written_as_given() {
+        assert_eq!(
+            format_line(Kind::Option, "157:0:9999", "ENOSYS", 1, "init", None),
+            "HATOS gap: kind=option name=157:0:9999 result=ENOSYS pid=1 comm=init"
+        );
+    }
+
+    #[test]
+    fn the_first_refusal_prints_and_repeats_are_counted_until_exit() {
+        let mut log = GapLog::new();
+        log.start(1, "init");
+        let first = log.record(1, Kind::Syscall, "9999", "ENOSYS");
+        assert_eq!(
+            first.as_deref(),
+            Some("HATOS gap: kind=syscall name=9999 result=ENOSYS pid=1 comm=init")
+        );
+        assert_eq!(log.record(1, Kind::Syscall, "9999", "ENOSYS"), None);
+        assert_eq!(log.record(1, Kind::Syscall, "9999", "ENOSYS"), None);
+        assert_eq!(
+            log.exit(1),
+            vec!["HATOS gap: kind=syscall name=9999 result=ENOSYS pid=1 comm=init count=3"]
+        );
+    }
+
+    #[test]
+    fn a_key_refused_once_prints_no_count_line() {
+        let mut log = GapLog::new();
+        log.start(1, "init");
+        assert!(log.record(1, Kind::Path, "/x", "ENOENT").is_some());
+        assert_eq!(log.exit(1), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_same_name_in_another_process_is_its_own_first_refusal() {
+        let mut log = GapLog::new();
+        log.start(1, "init");
+        log.start(2, "sh");
+        assert!(log.record(1, Kind::Syscall, "9999", "ENOSYS").is_some());
+        let second = log.record(2, Kind::Syscall, "9999", "ENOSYS");
+        assert_eq!(
+            second.as_deref(),
+            Some("HATOS gap: kind=syscall name=9999 result=ENOSYS pid=2 comm=sh")
+        );
+    }
+
+    #[test]
+    fn the_same_name_under_another_kind_is_a_separate_key() {
+        let mut log = GapLog::new();
+        log.start(1, "init");
+        assert!(log.record(1, Kind::Syscall, "157", "ENOSYS").is_some());
+        assert!(log.record(1, Kind::Option, "157", "ENOSYS").is_some());
+    }
+
+    #[test]
+    fn a_fork_child_takes_the_parent_comm() {
+        let mut log = GapLog::new();
+        log.start(1, "init");
+        log.fork(1, 2);
+        let line = log.record(2, Kind::Path, "/x", "ENOENT");
+        assert_eq!(
+            line.as_deref(),
+            Some("HATOS gap: kind=path name=/x result=ENOENT pid=2 comm=init")
+        );
+    }
+
+    #[test]
+    fn exec_changes_the_comm_for_new_keys_only() {
+        let mut log = GapLog::new();
+        log.start(1, "init");
+        assert!(log.record(1, Kind::Path, "/x", "ENOENT").is_some());
+        log.exec(1, "sh");
+        // Already reported: still deduplicated, so no second first line.
+        assert_eq!(log.record(1, Kind::Path, "/x", "ENOENT"), None);
+        // New key after exec uses the new comm.
+        assert_eq!(
+            log.record(1, Kind::Path, "/y", "ENOENT").as_deref(),
+            Some("HATOS gap: kind=path name=/y result=ENOENT pid=1 comm=sh")
+        );
+        // The count line for the old key keeps the comm it was printed with.
+        assert_eq!(
+            log.exit(1),
+            vec!["HATOS gap: kind=path name=/x result=ENOENT pid=1 comm=init count=2"]
+        );
+    }
+
+    #[test]
+    fn a_process_never_started_is_tracked_as_unknown() {
+        let mut log = GapLog::new();
+        assert_eq!(
+            log.record(7, Kind::Syscall, "1", "ENOSYS").as_deref(),
+            Some("HATOS gap: kind=syscall name=1 result=ENOSYS pid=7 comm=unknown")
+        );
+    }
+
+    #[test]
+    fn exit_forgets_the_process() {
+        let mut log = GapLog::new();
+        log.start(1, "init");
+        assert!(log.record(1, Kind::Syscall, "9999", "ENOSYS").is_some());
+        assert!(log.record(1, Kind::Syscall, "9999", "ENOSYS").is_none());
+        let _ = log.exit(1);
+        assert_eq!(log.exit(1), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_process_stops_tracking_new_keys_at_the_limit_but_still_counts_old_ones() {
+        let mut log = GapLog::new();
+        log.start(1, "init");
+        for number in 0..KEYS_PER_PROCESS {
+            assert!(
+                log.record(1, Kind::Syscall, &format!("{number}"), "ENOSYS")
+                    .is_some()
+            );
+        }
+        assert_eq!(log.record(1, Kind::Syscall, "5000", "ENOSYS"), None);
+        assert_eq!(log.record(1, Kind::Syscall, "0", "ENOSYS"), None);
+        let lines = log.exit(1);
+        assert_eq!(
+            lines,
+            vec!["HATOS gap: kind=syscall name=0 result=ENOSYS pid=1 comm=init count=2"]
+        );
+    }
+
+    #[test]
+    fn every_printed_line_matches_the_grammar_limits() {
+        let mut log = GapLog::new();
+        log.start(1, &comm_from_path(b"/usr/bin/a very long program name"));
+        let raw_path = [b'/', b' ', 0xe9, b'x'];
+        let name = encode_name(&raw_path);
+        let line = log
+            .record(1, Kind::Path, &name, "ENOENT")
+            .expect("first refusal prints");
+        assert_eq!(
+            line,
+            "HATOS gap: kind=path name=/%20%E9x result=ENOENT pid=1 comm=a_very_long_pro"
+        );
+    }
+}

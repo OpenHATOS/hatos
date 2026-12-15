@@ -1,0 +1,135 @@
+//! Contract K8 for the x86-64 kernel: one gap-list line for each refused request, written
+//! to the serial console when the kernel command line sets `hatos.syscall-log=1`.
+//!
+//! The rules and the line grammar live in `kernel_core::gap_log`. This module holds the
+//! boot flag and the per-process table, and supplies events from the dispatcher and from
+//! the fork, exec and exit paths in `user.rs`. With the option absent every hook returns
+//! at once, so behaviour is unchanged.
+#![expect(
+    unsafe_code,
+    reason = "the process table is a static that only the single-CPU syscall dispatcher touches"
+)]
+
+use alloc::{format, string::String};
+use core::sync::atomic::{AtomicBool, Ordering};
+use kernel_core::abi::errno;
+use kernel_core::gap_log::{self, GapLog, Kind};
+
+/// Set once while the boot command line is read.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Per-process record of what has been reported. Accessed only through [`with_log`].
+static mut LOG: GapLog = GapLog::new();
+
+/// prctl. Unknown options are reported as `kind=option`, named `157:0:<option>`.
+const PRCTL: u64 = 157;
+
+/// Index of the path argument for each call whose missing path is reported.
+fn path_argument(number: u64) -> Option<usize> {
+    match number {
+        // open, stat, lstat, access: the path is the first argument.
+        2 | 4 | 6 | 21 => Some(0),
+        // openat, newfstatat, faccessat, faccessat2: the path follows the directory.
+        257 | 262 | 269 | 439 => Some(1),
+        _ => None,
+    }
+}
+
+/// Turns the option on or off. Called while the boot command line is read, before any
+/// user process runs. Pid 1 is `/init`, so it starts with the comm `init`.
+pub(super) fn enable(requested: bool) {
+    ENABLED.store(requested, Ordering::Relaxed);
+    if requested {
+        with_log(|log| log.start(1, &gap_log::comm_from_path(b"/init")));
+    }
+}
+
+/// Whether the option is on. The dispatcher checks this before copying system call
+/// arguments, so the option costs nothing when it is off.
+pub(super) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Called after each system call. `result` is what the caller receives, `args` are the
+/// arguments it passed, and `pid` is the process that made the call. `read_path` copies
+/// a NUL-terminated path from user memory.
+///
+/// A call that switched to another process (sleep, wait, a blocking read, a vfork
+/// hand-off) returns that process's saved result. It is not this call's refusal, and
+/// the path would be read from the other address space, so such calls are skipped.
+pub(super) fn observe(
+    number: u64,
+    args: [u64; 6],
+    result: i64,
+    pid: i32,
+    read_path: fn(u64) -> Result<String, i64>,
+) {
+    if !ENABLED.load(Ordering::Relaxed) || current_pid() != pid.cast_unsigned() {
+        return;
+    }
+    let Some(error) = result.checked_neg().filter(|error| *error > 0) else {
+        return;
+    };
+    let (kind, name) = if number == PRCTL && (error == errno::ENOSYS || error == errno::EOPNOTSUPP)
+    {
+        (Kind::Option, format!("{PRCTL}:0:{}", args[0]))
+    } else if error == errno::ENOSYS {
+        (Kind::Syscall, format!("{number}"))
+    } else if error == errno::ENOENT {
+        let Some(index) = path_argument(number) else {
+            return;
+        };
+        let Ok(path) = read_path(args[index]) else {
+            return;
+        };
+        (Kind::Path, gap_log::encode_name(path.as_bytes()))
+    } else {
+        return;
+    };
+    let pid = current_pid();
+    let line = with_log(|log| log.record(pid, kind, &name, gap_log::errno_name(error)));
+    if let Some(Some(line)) = line {
+        emit(&line);
+    }
+}
+
+/// Called when a process gains a new program image through exec.
+pub(super) fn exec_image(path: &[u8]) {
+    let comm = gap_log::comm_from_path(path);
+    with_log(|log| log.exec(current_pid(), &comm));
+}
+
+/// Called when `parent` creates `child` by fork or vfork.
+pub(super) fn forked(parent: i32, child: i32) {
+    with_log(|log| log.fork(parent.cast_unsigned(), child.cast_unsigned()));
+}
+
+/// Called when the current process ends. Writes the count lines for its repeated keys.
+pub(super) fn exited() {
+    let pid = current_pid();
+    if let Some(lines) = with_log(|log| log.exit(pid)) {
+        for line in lines {
+            emit(&line);
+        }
+    }
+}
+
+fn current_pid() -> u32 {
+    super::user::current_pid().cast_unsigned()
+}
+
+fn emit(line: &str) {
+    super::serial(&format!("{line}\r\n"));
+}
+
+/// Runs `use_log` on the table, or does nothing when the option is off.
+fn with_log<T>(use_log: impl FnOnce(&mut GapLog) -> T) -> Option<T> {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: Every caller runs inside the single-CPU syscall dispatcher, or on the boot
+    // path before any user process exists. Nothing else holds a reference to LOG, and
+    // `use_log` does not call back into this module.
+    let log = unsafe { &mut *core::ptr::addr_of_mut!(LOG) };
+    Some(use_log(log))
+}
