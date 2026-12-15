@@ -62,13 +62,13 @@ it fail before the implementation task that makes it pass.
 
 **⚠️ CRITICAL**: The gap list and the package measurements decide the content of Phases 4 to 6.
 
-- [ ] T008 [P] Write unit tests for the gap-list parser in `tests/test_firefox_gaps.py`, covering the log line format in [contracts/commands.md](./contracts/commands.md) and the fields `data-model.md` Gap list.`run`, Gap list.`kernel` and Gap list.`entries`
-- [ ] T009 Implement the parser in `scripts/firefox_gaps.py` (serial log to JSON gap list), satisfying T008
-- [ ] T010 Add a fuzz target for the gap-list log line in `fuzz/fuzz_targets/firefox_gap_line.rs` and register it in `fuzz/Cargo.toml`
+- [X] T008 [P] Write unit tests for the gap-list parser in `tests/test_firefox_gaps.py`, covering the log line format in [contracts/commands.md](./contracts/commands.md) and the fields `data-model.md` Gap list.`run`, Gap list.`kernel` and Gap list.`entries`
+- [X] T009 Implement the parser in `scripts/firefox_gaps.py` (serial log to JSON gap list), satisfying T008
+- [X] T010 Add a fuzz target for the gap-list log line in `fuzz/fuzz_targets/firefox_gap_line.rs` and register it in `fuzz/Cargo.toml`
 - [ ] T011 Add the kernel diagnostic option `hatos.syscall-log=1` in `kernel/crates/hatos-kernel/src/x86_64/user.rs`: one log line for each refused syscall, option value and missing path, deduplicated per process (contract K8)
 - [ ] T012 Add a UEFI fixture for K8 in `tests/x86-k8-gap-log.rs` and run it from `scripts/smoke-x86-rust-uefi.py`
-- [ ] T013 Write `config/firefox/Containerfile` and `config/firefox/packages.lock`: pinned Alpine 3.25 `firefox-esr` and its complete private library set, with exact versions and checksums per `data-model.md` Supporting file set.`package`, the file list per `data-model.md` Supporting file set.`entries`, and files not found by following library dependencies marked per `data-model.md` Supporting file set.`loaded_at_run_time`
-- [ ] T014 Write `scripts/build-firefox-package.sh` to produce the payload tree and print the package size and entry count per `data-model.md` Firefox package.`size`, `entries`; record both figures in `specs/001-firefox-on-hatos/research.md` R14
+- [X] T013 Write `config/firefox/Containerfile` and `config/firefox/packages.lock`: pinned Alpine 3.25 `firefox-esr` and its complete private library set, with exact versions and checksums per `data-model.md` Supporting file set.`package`, the file list per `data-model.md` Supporting file set.`entries`, and files not found by following library dependencies marked per `data-model.md` Supporting file set.`loaded_at_run_time`
+- [X] T014 Write `scripts/build-firefox-package.sh` to produce the payload tree and print the package size and entry count per `data-model.md` Firefox package.`size`, `entries`; record both figures in `specs/001-firefox-on-hatos/research.md` R14
 - [ ] T015 Build a throwaway COSMIC image with Firefox staged (never shipped) and implement `just firefox-gaps` in `justfile` to boot it with T011 enabled on both kernels and write `build/firefox/gaps/<run>.json`
 - [ ] T016 Run the relocated payload from a Rack store on the Linux fallback kernel with `scripts/hatos-x86-linux.py`; record which paths needed environment settings in `specs/001-firefox-on-hatos/research.md` R14
 - [ ] T017 Append clauses K9 onwards to `specs/001-firefox-on-hatos/contracts/kernel-abi.md` from the measured gap list, and open one GitHub issue per gap not covered by #408 to #412

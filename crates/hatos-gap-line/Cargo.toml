@@ -1,0 +1,12 @@
+[package]
+name = "hatos-gap-line"
+description = "Parser for the Firefox-on-HATOS gap-list log line (kernel option hatos.syscall-log=1, contract K8)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true

@@ -1,32 +1,71 @@
 # Firefox package recipe
 
-Status: **planned, not built.** This directory holds the recipe for the Firefox Hat Rack
-package described in
+Status: **payload recipe built; not yet a signed Hat Rack package.** This directory holds the
+recipe for the Firefox Hat Rack package described in
 [specs/001-firefox-on-hatos](../../specs/001-firefox-on-hatos/plan.md) (Increment 1). No
-file here is built into a system image yet. The `just` recipes that will use it are
-stubs that fail with "not implemented" (see the justfile).
+file here is built into a system image. `just build-firefox-package` builds the payload tree
+under `build/firefox/payload/`, and `just firefox-gaps` and the smoke recipes are still stubs
+that fail with "not implemented" (see the justfile). See [docs/firefox.md](../../docs/firefox.md).
 
 ## Origin
 
 - **Upstream**: Mozilla Firefox ESR 153.8.0, as packaged by Alpine Linux 3.25 in the
-  `firefox-esr` package, with its complete private library set.
-- **Distributor**: Alpine Linux. HATOS takes Alpine's binary unmodified, so the package
-  build checks the binary's checksum against the pinned Alpine package before it
-  publishes anything under the Firefox name.
-- **Pinning**: the exact versions and checksums will be in `packages.lock`, which is not
-  written yet (task T013).
+  `firefox-esr` package (153.8.0-r0, community repository), with its complete private library set.
+- **Distributor**: Alpine Linux. HATOS takes Alpine's binary unmodified. The lock pins each
+  archive's repository URL and SHA-256, and the payload build fails if an archive differs.
+- **Base image**: `docker.io/library/alpine@sha256:9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8d0b44381464e26b8b8d0d`
+  (Alpine 3.25.0). The Containerfile pins it by digest.
 - **Scope**: this is third-party, unmodified C and C++ in an optional package outside the
   base image. Constitution v1.2.0, Principle IV, permits it when an ADR records the
   decision and a tracking issue lists the added C and C++. See
   [ADR 0002](../../docs/adr/0002-linux-compatibility-before-c-and-c-reduction-naming-and-provenance.md)
   and the tracking issue below.
 
+## Files
+
+| File | Purpose | Status |
+|---|---|---|
+| `packages.lock` | Every package (123) with version, repository URL, SHA-256 and licence; every file and link with its payload path, mode and owner; `runtime=yes` for entries not reached by link dependencies | Written (T013) |
+| `Containerfile` | Pinned Alpine stage that builds the payload from the lock | Written (T013) |
+| `payload-tree.sh` | Fetches, checks and unpacks each archive, then copies the locked files; links become copies | Written (T014) |
+| `launcher.rs` | Static launcher that sets the library, schema, font and data paths | Planned (T057) |
+| `alsa-hatos-pcm.c` | alsa-lib I/O plug-in that writes to `/dev/hatos-pcm` | Planned (T078) |
+| `hatos-prefs.js` | HATOS defaults, each with a reason | Planned (T058) |
+| `manifest.json.in` | Hat Rack manifest template | Planned (T059) |
+| `UPDATING.md` | Manual update procedure (within 14 days of an Alpine security update) | Planned (T098) |
+
+## Build
+
+```sh
+just build-firefox-package
+```
+
+This needs `podman`. It writes `build/firefox/payload/` and prints the entry count and the size
+as a plain tar and as gzip, each compared with the Hat Rack v1 limit. The figures and the
+packaging limits are in [docs/firefox.md](../../docs/firefox.md#build-the-payload).
+
+## Regenerate the lock
+
+`packages.lock` is generated, not edited. It is generated inside the pinned base image, so
+apk resolves against Alpine's signed index:
+
+```sh
+podman run --rm -v "$PWD/scripts:/gen:ro,Z" \
+  docker.io/library/alpine@sha256:9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8d0b44381464e26b8b8d0d \
+  sh -c 'apk add --no-cache python3 binutils >/dev/null && python3 -I /gen/firefox_lock.py' \
+  > config/firefox/packages.lock
+```
+
+The generator's statistics go to standard error. Review the diff before committing a new lock.
+An update means a new firefox-esr version, so the lock changes with it.
+
 ## Licence set
 
 Alpine records the `firefox-esr` package as
-`GPL-3.0-only AND LGPL-2.1-only AND LGPL-3.0-only AND MPL-2.0`. Each library in the
-private set needs its own file in [config/licenses/](../licenses/), and the package
-build fails if one is missing.
+`GPL-3.0-only AND LGPL-2.1-only AND LGPL-3.0-only AND MPL-2.0`. The lock records each
+package's own licence, as apk reports it. Each library in the private set needs its own file
+in [config/licenses/](../licenses/), and the package build fails if one is missing. That check
+and those files are T097 and T045, and are not written yet.
 
 ## Not part of the base payload
 
@@ -39,15 +78,3 @@ crates, so `just check-no-c` keeps its current scope.
 
 The C and C++ this feature adds are listed in
 [the tracking issue, #452](https://github.com/OpenHATOS/hatos/issues/452).
-
-## Planned contents
-
-| File | Purpose |
-|---|---|
-| `Containerfile` | Pinned Alpine stage that builds the payload |
-| `packages.lock` | Exact package versions and checksums |
-| `launcher.rs` | Static launcher that sets the library, schema, font and data paths |
-| `alsa-hatos-pcm.c` | alsa-lib I/O plug-in that writes to `/dev/hatos-pcm` |
-| `hatos-prefs.js` | HATOS defaults, each with a reason |
-| `manifest.json.in` | Hat Rack manifest template |
-| `UPDATING.md` | Manual update procedure (within 14 days of an Alpine security update) |

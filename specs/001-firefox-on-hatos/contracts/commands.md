@@ -59,6 +59,9 @@ Rules:
 - The manifest declares the base API the package needs. `rack` refuses to activate it
   on an incompatible base.
 - The user's profile is outside the package, in the user's home.
+- Symbolic links are not carried. Hat Rack v1 rejects them, so the payload stores each one as a
+  copy of the file it resolves to (research R14). `config/firefox/packages.lock` records
+  each link with its target.
 
 ## User-facing commands
 
@@ -89,12 +92,22 @@ HATOS gap: kind=<syscall|option|path|fault> name=<name-or-number> result=<errno-
 - `name` for `kind=option` is `<call>:<level>:<option>` in decimal.
 - Lines are rate-limited per (pid, kind, name); the final count is printed when the
   process exits.
+- The final count is the same line with ` count=<n>` appended, one per rate-limited
+  (pid, kind, name). `n` is the total for that key, including the lines that were not printed.
+  Without such a line, each printed line counts once.
+- Field limits: `pid` is an unsigned 32-bit decimal; `comm` is 1 to 15 printable ASCII
+  characters without spaces; `name` is 1 to 4096 printable ASCII characters without spaces;
+  `result` is an errno name (`E` followed by uppercase letters or digits); `count`, when
+  present, is 1 or more. A line that starts with `HATOS gap: ` and breaks these rules is
+  malformed, and the converter refuses the whole log.
+- The grammar is implemented twice, by `scripts/firefox_gaps.py` and by `crates/hatos-gap-line`,
+  and both read `tests/fixtures/firefox_gap_lines.txt`.
 
 ## Gap list file
 
 `build/firefox/gaps/<run>.json`: the fields of
 [data-model.md](../data-model.md#gap-list). `scripts/` contains the tool that turns a
-serial log into this file; it has host unit tests.
+serial log into this file; it has host unit tests. Each entry's `disposition` is `null` until a person triages it.
 
 ## Failure record log line
 
