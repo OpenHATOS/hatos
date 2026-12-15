@@ -287,7 +287,7 @@ version = "0.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.crypto-bigint]]
-version = "0.7.11"
+version = "0.7.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.crypto-common]]
@@ -455,7 +455,7 @@ version = "2.1.0"
 criteria = "safe-to-run"
 
 [[exemptions.env_logger]]
-version = "0.11.12"
+version = "0.11.13"
 criteria = "safe-to-run"
 
 [[exemptions.equivalent]]
@@ -579,7 +579,7 @@ version = "0.3.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.getrandom]]
-version = "0.4.3"
+version = "0.4.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.ghash]]
@@ -923,7 +923,7 @@ version = "0.4.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.hyper]]
-version = "1.13.0"
+version = "1.13.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.hyper-util]]
@@ -1159,7 +1159,7 @@ version = "0.8.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.memchr]]
-version = "2.8.3"
+version = "2.8.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.memmap2]]
@@ -1183,11 +1183,11 @@ version = "1.2.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.ml-kem]]
-version = "0.3.4"
+version = "0.3.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.module-lattice]]
-version = "0.2.4"
+version = "0.2.6"
 criteria = "safe-to-deploy"
 
 [[exemptions.naga]]
@@ -1443,7 +1443,7 @@ version = "5.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.r-efi]]
-version = "6.0.0"
+version = "7.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rand]]
@@ -1651,15 +1651,15 @@ version = "1.0.28"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_core]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_derive]]
-version = "1.0.229"
+version = "1.0.230"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_derive_internals]]
