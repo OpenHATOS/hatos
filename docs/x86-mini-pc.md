@@ -415,8 +415,10 @@ Verified 2026-12-12 with the Alpine 3.24.4 COSMIC payload:
   This run did not establish remote access: `sshd.service` exited with status 1.
   The x86 kernel rejected `SO_REUSEADDR`, which Tokio sets before every
   listener bind, with `ENOPROTOOPT`. The kernel now accepts the option.
-  In QEMU, `hatos-sshd` reports `SSH READY` and accepts a key login. This
-  fix is Not verified on the mini PC.
+  With that fix, a reinstalled mini PC accepted a key login as `hatos` at
+  its DHCP address (Verified 2026-12-14). Booting from NVMe is faster than
+  iPXE: resetting the injector 20 seconds after power-on once froze the
+  machine on the firmware logo. A boot without that reset started normally.
 
 ## Signed NVMe updates
 
@@ -630,9 +632,19 @@ Things that broke on real hardware and how they were fixed:
   unit was used for SSH diagnosis.
 - **Input.** The VM init tags `event0` as keyboard and `event1` as mouse. Here
   `event0` is a USB audio device, so the keyboard was tagged as a mouse and
-  nothing typed. The init must classify devices from `/proc/bus/input/devices`.
-  This change is only in a local scratch copy of `init.rs`; it still has to be
-  merged into the VM image sources.
+  nothing typed. `config/cosmic-vm/init.rs` now classifies devices from
+  `/proc/bus/input/devices` and writes a udev record for each keyboard and
+  pointer. The Rust kernel has no such file, so the init uses a built-in
+  description of `event0` (keyboard) and `event1` (pointer). Until 2026-12-14
+  the parser skipped `Handlers=event1`, because the event name follows `=`
+  directly. The installed system wrote no record for `event1`, so COSMIC
+  ignored the pointer while the keyboard worked. Reading `event1` over SSH
+  showed the kernel delivering `EV_REL` motion from the injector. With the
+  parser fixed and the system reinstalled (2026-12-14), the injector moved
+  the pointer at the greeter and in the logged-in session. A left click on
+  the panel clock opened the calendar (Verified on the Flint capture).
+  After a click on **Applications**, that panel button disappeared and no
+  launcher opened. The cause is Not verified.
 - **HID injector.** Opening the serial port resets the ESP32. Put all commands
   for one action in one helper run and use `--delay`/`WAIT` to order them around
   the reset and the compositor restart.
