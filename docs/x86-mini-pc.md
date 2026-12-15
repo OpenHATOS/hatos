@@ -413,6 +413,10 @@ Verified 2026-12-12 with the Alpine 3.24.4 COSMIC payload:
   ([#424](https://github.com/OpenHATOS/hatos/issues/424)). The packaged
   `cat` aborted on a missing file ([#423](https://github.com/OpenHATOS/hatos/issues/423)).
   This run did not establish remote access: `sshd.service` exited with status 1.
+  The x86 kernel rejected `SO_REUSEADDR`, which Tokio sets before every
+  listener bind, with `ENOPROTOOPT`. The kernel now accepts the option.
+  In QEMU, `hatos-sshd` reports `SSH READY` and accepts a key login. This
+  fix is Not verified on the mini PC.
 
 ## Signed NVMe updates
 
@@ -704,8 +708,8 @@ provides `igb` (82576), not an I225-V model. The first boot uses that
 device with the Intel advanced descriptor driver, the second uses modern
 VirtIO-net. The fixture reads the DHCP lease from `/proc/net/ip`, sends
 an ICMP echo to the QEMU gateway, queries an isolated DNS zone over UDP
-and downloads and checks 128 KiB over TCP. It sets `TCP_NODELAY`, configures
-send and receive timeouts, and checks that a blocking read before the request
+and downloads and checks 128 KiB over TCP. It sets `TCP_NODELAY` and
+`SO_REUSEADDR`, configures send and receive timeouts, and checks that a blocking read before the request
 expires with `EAGAIN`. The DNS and HTTP services use
 a temporary high port on host loopback. This does not test an upstream
 resolver, the public Internet or the mini PC's PHY.

@@ -383,6 +383,7 @@ pub mod sock {
     pub const SOCK_NONBLOCK: u64 = 0o4000;
     pub const SOCK_CLOEXEC: u64 = 0o200_0000;
     pub const SOL_SOCKET: u64 = 1;
+    pub const SO_REUSEADDR: u64 = 2;
     pub const SO_ERROR: u64 = 4;
     pub const SO_PEERCRED: u64 = 17;
     pub const SO_RCVTIMEO: u64 = 20;

@@ -172,7 +172,11 @@ fn tcp_edges() -> bool {
     // SAFETY: The option values and sockaddr remain live for each syscall.
     unsafe {
         let listener = syscall(41, 2_i32, 1_i32, 6_i32) as i32;
+        // SO_REUSEADDR precedes every Tokio and Rust std listener bind.
         if listener < 0
+            || syscall(54, listener, 1_u64, 2_u64, &raw const nodelay, 2_u64) != -1
+            || *__errno_location() != 22
+            || syscall(54, listener, 1_u64, 2_u64, &raw const nodelay, 4_u64) != 0
             || syscall(50, listener, 4_i32) != 0
             || syscall(54, listener, 6_u64, 1_u64, &raw const nodelay, 4_u64) != 0
             || close(listener) != 0

@@ -3267,6 +3267,16 @@ fn inet_option([fd, level, option, address, length, _]: [u64; 6]) -> Result<i64,
             let enabled = unsafe { ptr.cast::<i32>().read_unaligned() } != 0;
             super::fs::inet(fd, |s| s.set_nodelay(enabled))?;
         }
+        (sock::SOL_SOCKET, sock::SO_REUSEADDR) => {
+            // Tokio and the Rust standard library set this before every TCP
+            // listener bind. The stack never refuses a port held by another
+            // socket, so reuse is already allowed and the flag changes nothing.
+            if length < 4 {
+                return Err(-errno::EINVAL);
+            }
+            user_buffer(address, 4, false).ok_or(-errno::EFAULT)?;
+            super::fs::inet(fd, |_| Ok(()))?;
+        }
         (sock::SOL_SOCKET, sock::SO_RCVTIMEO | sock::SO_SNDTIMEO) => {
             if length < 16 {
                 return Err(-errno::EINVAL);
