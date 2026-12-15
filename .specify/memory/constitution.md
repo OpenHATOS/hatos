@@ -64,6 +64,13 @@ target it was tested on.
   unsafe usage with `just geiger`.
 - Guest userspace MUST NOT compile C code except through explicitly approved, statically
   linked native libraries; `just check-no-c` MUST pass for guest tools.
+- That rule governs HATOS's own guest code. Linux application compatibility is a
+  separate project intention: an optional third-party application, or the developer
+  toolchain needed to build one, installed outside the base image MAY be unmodified C or
+  C++ software, together with the small glue its
+  stock interfaces require, when an ADR records the decision and the added C and C++ is
+  listed in a tracking issue. Such software MUST NOT enter the base image, MUST NOT
+  change the scope of `just check-no-c`, and MUST have its licences recorded.
 - All input crossing a trust boundary (syscall arguments, user pointers, files, network
   data, IPC) MUST be validated and bounds-checked before use; failures MUST return errors,
   not panic or corrupt state.
@@ -193,4 +200,4 @@ context; stale documentation is a defect.
 - Compliance is reviewed on every pull request and at each `/speckit-plan` Constitution
   Check. Complexity or exceptions MUST be justified in writing.
 
-**Version**: 1.1.1 | **Ratified**: 2026-12-15 | **Last Amended**: 2026-12-15
+**Version**: 1.2.0 | **Ratified**: 2026-12-15 | **Last Amended**: 2026-12-15
