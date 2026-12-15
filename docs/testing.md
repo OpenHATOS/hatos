@@ -455,18 +455,18 @@ workflow (`.github/workflows/cargo-vet.yml`) runs this check on pull requests,
 pushes to `main`, weekly schedules, and `workflow_dispatch`. Trusted audit
 sets are imported from `google` and `mozilla`; existing unaudited crates are
 tracked in `supply-chain/config.toml` `exemptions` (baseline: 51 fully audited,
-588 exempted on `2026-12-08`). Under this report-only baseline policy, new or
+590 exempted on `2026-12-15`). Merged dependency upgrades that skip this step
+make the workflow fail on `main`; on 2026-12-15, 11 such upgrades moved their
+existing exemptions to the new versions ([#436](https://github.com/OpenHATOS/hatos/issues/436)). Under this report-only baseline policy, new or
 upgraded dependencies must be covered by trusted imports, audited in
 `supply-chain/audits.toml`, or explicitly exempted during review.
 The guest OTLP HTTP client adds Hyper’s `want` and `try-lock` dependencies.
-Both are tracked as version-specific exemptions. The `memchr` exemption tracks
-the version already pinned on `main`.
+Both are tracked as version-specific exemptions.
 
 The lockfile uses `p521` 0.14.1 and its required `ecdsa` 0.17.1 patch
 for [RUSTSEC-2026-0662](https://rustsec.org/advisories/RUSTSEC-2026-0662.html).
 The configured audit sources do not cover these patch releases, so the
-existing exemptions move to those exact versions. `memchr` uses the existing
-exempt version 2.8.3.
+existing exemptions move to those exact versions.
 
 Run `just fuzz` (or `just fuzz <seconds>`, requires `nightly` toolchain and
 `cargo-fuzz`) to fuzz-test the standalone `fuzz/` crate (`hatos-fuzz`) across
