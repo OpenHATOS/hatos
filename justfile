@@ -187,7 +187,7 @@ adr-toc:
 
 # Run short cargo-fuzz smoke across all parser fuzz targets (requires nightly + cargo-fuzz).
 fuzz seconds="10":
-    for target in pe_parse fsprobe_parse syslog_frame service_ipc kernel_elf_cpio; do cargo +nightly fuzz run --target x86_64-unknown-linux-gnu --fuzz-dir fuzz "$target" -- -max_total_time={{seconds}} || exit 1; done
+    for target in pe_parse fsprobe_parse syslog_frame service_ipc kernel_elf_cpio firefox_gap_line; do cargo +nightly fuzz run --target x86_64-unknown-linux-gnu --fuzz-dir fuzz "$target" -- -max_total_time={{seconds}} || exit 1; done
 
 # Scan Cargo dependencies and code with Snyk, then apply the reviewed gate (needs `snyk auth` or SNYK_TOKEN).
 snyk:
@@ -737,10 +737,9 @@ check-wincompat:
 
 # Firefox on HATOS (specs/001-firefox-on-hatos). The recipes below are stubs until they are implemented.
 
-# Build the Firefox Hat Rack package and a signed offline catalog under build/firefox/ (not implemented).
+# Build the Firefox ESR payload from config/firefox/packages.lock under build/firefox/payload and print its size and entry count. The signed package and catalog are not built yet (T059).
 build-firefox-package:
-    @echo "build-firefox-package: not implemented (specs/001-firefox-on-hatos, T003)" >&2
-    @exit 1
+    bash scripts/build-firefox-package.sh
 
 # In QEMU, install Firefox with rack, start it in COSMIC and load a local test page (not implemented).
 smoke-x86-firefox:

@@ -1,0 +1,29 @@
+# Gap-list log lines shared by two implementations of the same grammar:
+#   tests/test_firefox_gaps.py       (scripts/firefox_gaps.py)
+#   crates/hatos-gap-line            (fuzz target fuzz/fuzz_targets/firefox_gap_line.rs)
+# Format: one case per line, "<VERDICT> <log line>", where VERDICT is
+#   OK    the line is a gap line and must parse,
+#   ERR   the line starts with "HATOS gap:" but is malformed and must be rejected,
+#   NONE  the line is not a gap line and must be ignored.
+# Comment lines start with "#". Lines must not have trailing spaces.
+OK HATOS gap: kind=syscall name=318 result=ENOSYS pid=12 comm=firefox
+OK HATOS gap: kind=syscall name=getrandom result=ENOSYS pid=1 comm=init
+OK HATOS gap: kind=option name=38:1:15 result=EINVAL pid=77 comm=WebContent
+OK HATOS gap: kind=path name=/proc/self/fd/3 result=ENOENT pid=40 comm=WebContent
+OK HATOS gap: kind=fault name=11 result=EFAULT pid=9 comm=firefox-bin
+OK HATOS gap: kind=syscall name=1234 result=ENOSYS pid=5 comm=x count=7
+OK HATOS gap: kind=path name=/dev/shm/a=b result=ENOENT pid=4294967295 comm=fifteen-chars!!
+ERR HATOS gap: kind=bogus name=1 result=ENOSYS pid=1 comm=x
+ERR HATOS gap: kind=syscall name=1 result=enosys pid=1 comm=x
+ERR HATOS gap: kind=syscall name=1 result=ENOSYS pid=x comm=x
+ERR HATOS gap: kind=syscall name=1 result=ENOSYS pid=1 comm=sixteen-chars!!!
+ERR HATOS gap: kind=option name=38:1 result=EINVAL pid=1 comm=x
+ERR HATOS gap: kind=option name=38:1:x result=EINVAL pid=1 comm=x
+ERR HATOS gap: kind=syscall name=1 result=ENOSYS comm=x pid=1
+ERR HATOS gap: kind=syscall name=1 result=ENOSYS pid=1 comm=x count=0
+ERR HATOS gap: kind=syscall name=1 result=ENOSYS pid=1 comm=x extra=1
+ERR HATOS gap: kind=path name= result=ENOENT pid=1 comm=x
+ERR HATOS gap: kind=syscall name=1 result=ENOSYS pid=-1 comm=x
+ERR HATOS gap: kind=syscall name=1 result=ENOSYS pid=1 comm=
+NONE kernel: something else
+NONE HATOS fault: pid=1 tid=1 comm=x signal=SIGSEGV cause=bad address address=0x0 pc=0x0

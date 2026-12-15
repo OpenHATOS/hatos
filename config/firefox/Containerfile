@@ -1,0 +1,12 @@
+# Firefox ESR payload for HATOS (specs/001-firefox-on-hatos, research R14, tasks T013 and T014).
+#
+# The base image is pinned by digest. Every package is pinned in packages.lock by version,
+# repository URL and SHA-256, and payload-tree.sh fails if an archive differs. The tools in
+# this stage (busybox, wget, tar, install) are build tools and are not shipped: the payload
+# holds only the files that the lock names.
+#
+# Build with scripts/build-firefox-package.sh, which copies out /hatos/payload.
+FROM docker.io/library/alpine@sha256:9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8d0b44381464e26b8b8d0d AS payload
+
+COPY packages.lock payload-tree.sh /hatos/
+RUN sh /hatos/payload-tree.sh /hatos/packages.lock /hatos/payload

@@ -90,6 +90,7 @@ sessions. See [networking and SSH](networking-ssh.md).
 | `hatos-service` | Library | Unit definitions, readiness helper, local control protocol |
 | `hatosctl` | Binary | Service control, poweroff/reboot, journal client, and `play` H.264/PCM media player |
 | `hatos-syslog` | Library | TLS identity loading and octet-counted framing |
+| `hatos-gap-line` | Host library | Parser for the Firefox gap-list serial line written with `hatos.syscall-log=1` |
 | `hatos-logd` | Host binary | Local TLS syslog listener, SQLite FTS, and compressed retention |
 | `hatos-otel-collector` | Guest binary | OTLP/HTTP input, journal export, and HTTPS forwarding |
 | `hatos-console` | Binary | VT text/keyboard setup, then exec diagnostic shell |

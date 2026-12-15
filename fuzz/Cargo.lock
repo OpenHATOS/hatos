@@ -404,6 +404,7 @@ name = "hatos-fuzz"
 version = "0.0.0"
 dependencies = [
  "hatos-fsprobe",
+ "hatos-gap-line",
  "hatos-pe",
  "hatos-service",
  "hatos-syslog",
@@ -412,6 +413,10 @@ dependencies = [
  "serde_json",
  "toml",
 ]
+
+[[package]]
+name = "hatos-gap-line"
+version = "0.1.0"
 
 [[package]]
 name = "hatos-pe"

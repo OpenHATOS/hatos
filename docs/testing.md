@@ -485,11 +485,13 @@ existing exemptions move to those exact versions.
 
 Run `just fuzz` (or `just fuzz <seconds>`, requires `nightly` toolchain and
 `cargo-fuzz`) to fuzz-test the standalone `fuzz/` crate (`hatos-fuzz`) across
-five untrusted-input parser targets: `pe_parse` (`hatos-pe` PE32+ & unwind
+six untrusted-input parser targets: `pe_parse` (`hatos-pe` PE32+ & unwind
 metadata), `fsprobe_parse` (`hatos-fsprobe` ext4 superblock, swap header, and
 CRC32C), `syslog_frame` (`hatos-syslog` RFC 5425 octet-counted framing),
 `service_ipc` (`hatos-service` control `Request` JSON and TOML `Unit` parsing),
-and `kernel_elf_cpio` (`kernel-core` ELF64 and CPIO initramfs parsers). The
+`kernel_elf_cpio` (`kernel-core` ELF64 and CPIO initramfs parsers), and
+`firefox_gap_line` (`hatos-gap-line`, the Firefox gap-list serial line; see
+[firefox](firefox.md#gap-list)). The
 non-required `Fuzz` workflow (`.github/workflows/fuzz.yml`) runs `just fuzz 10`
 on pull requests and `main` pushes, and `just fuzz 60` on weekly schedules and
 `workflow_dispatch`.
