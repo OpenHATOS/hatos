@@ -4,7 +4,9 @@ from io import StringIO
 from itertools import product
 from pathlib import Path
 from shutil import copytree
+import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -14,7 +16,8 @@ SPEC = importlib.util.spec_from_file_location(
     "stage_x86_cosmic", ROOT / "scripts/stage-x86-cosmic.py",
 )
 STAGER = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(STAGER)
+with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+    SPEC.loader.exec_module(STAGER)
 
 
 class CosmicManifestTests(unittest.TestCase):
@@ -33,7 +36,12 @@ class CosmicManifestTests(unittest.TestCase):
             stage.mkdir(mode=0o700, parents=True)
             base = root / "build/x86-linux/stage/guest.list"
             base.parent.mkdir(parents=True)
-            base.touch()
+            base.write_text(
+                "file /bin/hatos-net /fixture/net 755 0 0\n"
+                "file /etc/hatos/units/network.service /fixture/network.service 644 0 0\n"
+            )
+            for obj in ("Scrt1.o", "crti.o", "crtn.o"):
+                (stage / obj).touch()
             (stage / "init").touch()
             (stage / "verify-editor").touch()
             (stage / "session-service").touch()
@@ -47,6 +55,7 @@ class CosmicManifestTests(unittest.TestCase):
             (alpine / "usr/bin/cosmic-panel-button").symlink_to("/usr/bin/cosmic-applets")
             (alpine / "usr/bin/cosmic-applet-status-area").symlink_to("/usr/bin/cosmic-applets")
             files = {
+                "etc/ssl/certs/ca-certificates.crt": "fixture bundle",
                 "usr/share/cosmic/theme/v1/name": "example",
                 "usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/system_actions":
                     '(LockScreen: "loginctl lock-session",)',
@@ -81,12 +90,16 @@ class CosmicManifestTests(unittest.TestCase):
             default = alpine / background
             default.parent.mkdir(parents=True)
             default.write_text(f'(source: Path("/{wallpaper}"))')
-            for proof, store in product((False, True), repeat=2):
-                with self.subTest(proof=proof, store=store):
+            for proof, store, profile in product(
+                (False, True), (False, True), (None, "--persistent-data", "--installed"),
+            ):
+                with self.subTest(proof=proof, store=store, profile=profile):
                     if proof:
                         (alpine / wallpaper).parent.mkdir(parents=True, exist_ok=True)
                         (alpine / wallpaper).touch()
                     args = ["stage-x86-cosmic.py", str(alpine), str(stage)]
+                    if profile:
+                        args.append(profile)
                     if proof:
                         args.append("--editor-proof")
                     if store:
@@ -102,6 +115,7 @@ class CosmicManifestTests(unittest.TestCase):
                     }
                     self.assertIn("/usr/share/cosmic/theme/v1/name", entries)
                     manifest = (stage / "guest.list").read_text()
+                    self.check_toolchain(manifest, entries, profile)
                     self.assertIn("/usr/bin/hatos-cosmic-session-service", entries)
                     self.assertIn("/etc/pam.d/cosmic-greeter", entries)
                     self.assertIn(f"file /etc/shadow {stage}/shadow 640 0 42", manifest)
@@ -174,3 +188,24 @@ class CosmicManifestTests(unittest.TestCase):
                         "/usr/share/licenses/hatos-cosmic-store-probe/LICENSE",
                     ):
                         self.assertEqual(entry in entries, store)
+
+    def check_toolchain(self, manifest, entries, profile):
+        for path in (
+            "/.cargo/config.toml", "/etc/ssl/certs/ca-certificates.crt",
+            "/usr/lib/Scrt1.o", "/usr/lib/crti.o", "/usr/lib/crtn.o",
+            "/usr/lib/libc.so", "/usr/lib/libgcc_s.so",
+        ):
+            self.assertEqual(path in entries, bool(profile), path)
+        if profile:
+            self.assertIn("slink /usr/lib/libc.so ../../lib/ld-musl-x86_64.so.1 ", manifest)
+            self.assertIn("slink /usr/lib/libgcc_s.so libgcc_s.so.1 ", manifest)
+            self.assertIn("slink /etc/resolv.conf ../run/hatos/resolv.conf ", manifest)
+
+    def test_musl_config(self):
+        config = tomllib.loads((ROOT / "config/cosmic-vm/cargo-config.toml").read_text())
+        target = "x86_64-unknown-linux-musl"
+        self.assertEqual(config["target"][target], {"linker": "rust-lld"})
+        args = config["alias"]["musl-dynamic"]
+        self.assertEqual(args[:4], ["rustc", "--target", target, "--"])
+        self.assertIn("-Ctarget-feature=-crt-static", args)
+        self.assertIn("-Clink-arg=--dynamic-linker=/lib/ld-musl-x86_64.so.1", args)

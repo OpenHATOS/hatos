@@ -222,6 +222,8 @@ The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
 uses the Rust kernel and HATOS PID 1 with a separately packaged Alpine COSMIC
 payload, including Compose tables for the en_US.UTF-8 greeter and session.
 The local greeter does not wait for DHCP or SSH.
+Persistent COSMIC images include [musl linker files and Cargo settings](docs/kernel-build.md#cargo-in-the-cosmic-data-vm).
+The data VM can opt into VirtIO Ethernet. The Rust toolchain itself is separate.
 The image bundles COSMIC Files, Terminal, Text Editor, and Player, with the
 shared MIME database, COSMIC desktop associations, and Alpine Git for
 Text Editor’s local project tools. The guest includes `notify-send` for

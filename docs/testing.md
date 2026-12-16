@@ -241,6 +241,28 @@ root preflight and checks that it starts the recovery console. The serial logs a
 `build/rust-ext4-smoke.log`, `build/rust-sd-readonly-handoff.log`, and
 `build/rust-sd-readonly-recovery.log`.
 
+### COSMIC data image and musl linking
+
+Run `just check-python` for the image manifest and VM networking tests.
+Build the [data image](kernel-build.md#cargo-in-the-cosmic-data-vm) with
+the tested Alpine payload and boot with `--network`. In COSMIC Terminal,
+check the session path, resolver, CA bundle and linker inputs.
+
+```sh
+echo "$PATH"
+/bin/busybox cat /etc/resolv.conf /.cargo/config.toml
+/bin/busybox ls -l /etc/ssl/certs/ca-certificates.crt /usr/lib/Scrt1.o /usr/lib/crti.o /usr/lib/crtn.o /usr/lib/libc.so /usr/lib/libgcc_s.so
+```
+
+An instrumented KVM boot with an 8 GiB ext4 data disk and 6 GiB RAM
+reported `nameserver 10.0.2.3`, read the CA bundle and linker inputs,
+and ran a dynamic Rust hello-world program. The host built that program
+using the Cargo alias with the library directory redirected to a copy of
+the guest files. A UID 1001 session probe recorded `/home/cosmic/.cargo/bin`
+first in the environment passed to the D-Bus launcher. The ordinary image
+reached the greeter. These checks do not establish public HTTPS access,
+interactive Terminal behavior or an in-guest Cargo build.
+
 ### COSMIC desktop smoke test
 
 Follow the [COSMIC VM build and launch instructions](kernel-build.md#cosmic-login-and-editor-vm).
