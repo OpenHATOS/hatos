@@ -643,6 +643,14 @@ HATOS gap: kind=syscall name=9999 result=ENOSYS pid=1 comm=init
   (ARCH_SET_GS). That code is implemented now, so it no longer appears.
 - `kind=path`: `ENOENT` from `open`, `openat`, `stat`, `lstat`, `newfstatat`, `access`,
   `faccessat` or `faccessat2`, named by the encoded path.
+- `kind=process` (K20): a `fork` (57), `clone` (56) or `execve` (59) that the kernel refused, named
+  `<call>:<reason>`, where the reason is the check that refused it (`process-slots`,
+  `runnable-limit`, `exited-limit`, `vfork-pending`, `flags`, `address`, `load`, `threaded`, and so on: the list is
+  `kernel_core::gap_log::reason`). The result is the errno the call returned. The first refusal of
+  each key in a process also writes `HATOS process refusal: call=<n> reason=<class> errno=<E> pid=<n>`
+  followed by the counts it was measured against: the runnable queue, the live process groups, the
+  unreaped exits and the parents holding them (`exited_by_parent=<pid>:<count>,...`), whether a vfork
+  child is pending, and the frame pool. That line is not a gap line.
 
 The first refusal of each (pid, kind, name) prints its line. Later repeats are counted,
 and when the process ends each repeated key prints the same line with ` count=<n>`.
@@ -1039,6 +1047,16 @@ x86-64. The fixture is `tests/x86-k19-pwritev2.rs`, registered as contract `k19`
 `scripts/smoke-x86-rust-uefi.py`. `pwritev` (296), `preadv` (295) and `preadv2` (327) are not
 routed on this path. Clause and limits: [K19](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k19-pwritev2-328-writes-a-vector-at-an-offset-or-at-the-file-position-when-the-offset-is--1).
 
+### Fork refusal and unreaped exits (contract K20)
+
+`fork` (57), `clone` (56) and `execve` (59) log each refusal as `kind=process` (see the refused-request
+log above). The fix for issue #481 is in `user.rs`: `slot_refusal` counts live process groups
+against `PROCESS_SLOTS` only, and `EXITED_CHILDREN` is a `Vec` of unreaped exits, one 440-byte
+`ChildExit` each, which an exit always appends to. Before the fix the exits were subtracted from the
+slots, so a few unreaped exits refused a fork that the live processes did not. The fixture is
+`tests/x86-k20-fork-zombies.rs`, registered as contract `k20` in `scripts/smoke-x86-rust-uefi.py`.
+Clause, measurement and limits: [K20](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k20-a-fork-is-refused-only-when-the-live-process-or-task-limit-is-reached).
+
 ### Process, task and descriptor limits (T053)
 
 The limits are compile-time constants. The `x86-cosmic-memory` feature (the COSMIC throwaway and
@@ -1046,14 +1064,43 @@ installed images) implies `x86-desktop-memory`, so the cosmic column applies the
 
 | Limit | Where | no memory feature | `x86-desktop-memory` | `x86-cosmic-memory` |
 |---|---|---|---|---|
-| `PROCESS_SLOTS`: exited-child slots and process groups | `user.rs` | 32 | 64 | 64 |
-| `RUNNABLE_LIMIT`: runnable tasks | `user.rs` | 64 | 256 | 512 |
+| `PROCESS_SLOTS`: live process groups (K20) | `user.rs` | 32 | 64 | 64 |
+| `RUNNABLE_LIMIT`: runnable tasks, threads included | `user.rs` | 64 | 256 | 512 |
 | `FD_LIMIT`: open descriptors per process | `fs.rs` | 128 | 128 | 512 |
 
-Status: **not changed**. The Firefox gap run does not show whether Firefox reaches any of them.
-The kernel logs `ENOSYS`, `ENOENT`, prctl and setsockopt and arch_prctl refusals, but not
-`EMFILE`, `EAGAIN`, `ENOMEM` or `ENFILE`. T053 stays open until a run or a logging change shows
-a limit being hit.
+What each one costs, and what it counts:
+
+- `PROCESS_SLOTS` counts live process groups in the runnable queue and the active process. It
+  does not count exited children (K20). Before K20 it also held the exited children, one
+  `Option<ChildExit>` of 440 bytes per slot, in a static array of `PROCESS_SLOTS` entries. Now
+  an exited child that its parent has not waited for is one 440-byte `ChildExit` on the kernel
+  heap, and it takes no live slot. An exit does not fail for lack of a slot.
+- `RUNNABLE_LIMIT` costs one `Task` per entry in the runnable queue. A `Task` is 5,952 bytes
+  (measured with `-Zprint-type-sizes` on the x86-uefi build; the type does not depend on the memory
+  features), so the cosmic limit of 512 is about 3 MB of heap when it is full. A raised limit costs 5,952 bytes per task.
+- `FD_LIMIT` is per process. Its cost is not measured here.
+
+Measured (K20, issue #481, Firefox headless probe, `x86-cosmic-memory`; runs
+`...k20-before-20261216T075619Z` and `...k20-after-20261216T080306Z`, see
+[research.md R14](../specs/001-firefox-on-hatos/research.md#re-measurement-after-the-k20-fix-481)):
+
+- The refused fork was `process-slots`, not a runnable, vfork or memory limit. At the first refusal
+  the runnable queue held 118 of 512 tasks, 19 live process groups were counted against
+  `PROCESS_SLOTS` (64), and 45 unreaped exits were subtracted from it. The old limit was 64 − 45 = 19.
+  The limit was not raised, because the exits were the cause. The fix is the accounting, not a
+  bigger number.
+- Unreaped exits are kept in a heap list so a parent can still reap them. A fork is refused with
+  `EAGAIN` (reason `exited-limit`) once 4,096 are waiting (`EXITED_LIMIT`, about 1.8 MiB), so a
+  parent that forks and never waits cannot grow the kernel heap without bound. The bound is not yet
+  covered by a fixture.
+- The frame pool was 6 % used at the refusal (106,003 of 1,751,602 frames), so frames were not
+  the limit.
+- `FD_LIMIT` (`EMFILE`) and `RUNNABLE_LIMIT` (`EAGAIN` from the runnable queue) were not refused
+  in either run. The after-run refused no fork at all.
+
+Status: the process-slot cause is fixed by K20. T053 stays open until a run shows a descriptor
+limit or the runnable limit being hit. `EMFILE` from `open` and the other descriptor calls is not
+logged by K8, so that check needs a logging change.
 
 ## Linux fallback inputs and generated outputs
 

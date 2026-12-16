@@ -42,6 +42,9 @@ pub enum Kind {
     Option,
     /// A path that was not found.
     Path,
+    /// A fork, clone or execve the kernel refused, named `<call>:<reason>` (see [`reason`]).
+    /// HATOS: added for contract K20 so the cause of a refused fork is measured, not guessed.
+    Process,
 }
 
 impl Kind {
@@ -52,6 +55,7 @@ impl Kind {
             Self::Syscall => "syscall",
             Self::Option => "option",
             Self::Path => "path",
+            Self::Process => "process",
         }
     }
 }
@@ -74,7 +78,13 @@ pub fn errno_name(value: i64) -> &'static str {
         errno::ENOTDIR => "ENOTDIR",
         errno::EISDIR => "EISDIR",
         errno::EINVAL => "EINVAL",
+        errno::ENFILE => "ENFILE",
         errno::EMFILE => "EMFILE",
+        errno::E2BIG => "E2BIG",
+        errno::ENOEXEC => "ENOEXEC",
+        errno::ECHILD => "ECHILD",
+        errno::ENOBUFS => "ENOBUFS",
+        errno::ECONNREFUSED => "ECONNREFUSED",
         errno::ENOSPC => "ENOSPC",
         errno::ESPIPE => "ESPIPE",
         errno::EROFS => "EROFS",
@@ -89,6 +99,47 @@ pub fn errno_name(value: i64) -> &'static str {
         errno::ETIMEDOUT => "ETIMEDOUT",
         _ => "EUNKNOWN",
     }
+}
+
+/// Reason classes for a refused fork, clone or execve. The name of a [`Kind::Process`] line is
+/// `<call>:<reason>`, so each class says which check refused the call. HATOS: added for K20.
+pub mod reason {
+    /// fork or clone while a vfork child is pending. The vfork gate is one global slot.
+    pub const VFORK_PENDING: &str = "vfork-pending";
+    /// The runnable queue (threads and processes) is at its limit (`RUNNABLE_LIMIT`).
+    pub const RUNNABLE_LIMIT: &str = "runnable-limit";
+    /// The process groups in the runnable queue, less exited children, reach `PROCESS_SLOTS`.
+    pub const PROCESS_SLOTS: &str = "process-slots";
+    /// Exited children that no parent has reaped reach `EXITED_LIMIT`.
+    pub const EXITED_LIMIT: &str = "exited-limit";
+    /// No process or task id is left in the counter.
+    pub const PID_SPACE: &str = "pid-space";
+    /// Reserving a slot in the runnable queue failed.
+    pub const RESERVE: &str = "reserve";
+    /// Creating the new empty address space failed.
+    pub const SPACE: &str = "space";
+    /// Copying the parent's address space into the new one failed.
+    pub const COPY: &str = "copy";
+    /// Saving the descriptor table for the new process failed.
+    pub const FILES: &str = "files";
+    /// The clone flags are not one the kernel implements.
+    pub const FLAGS: &str = "flags";
+    /// A pointer argument is not valid user memory.
+    pub const ADDRESS: &str = "address";
+    /// execve from a process that has other threads.
+    pub const THREADED: &str = "threaded";
+    /// execve from pid 1, which never execs.
+    pub const PID_ONE: &str = "pid-1";
+    /// Reading or measuring the argument and environment vectors failed.
+    pub const ARGUMENTS: &str = "arguments";
+    /// Reading, validating or loading the program image failed.
+    pub const LOAD: &str = "load";
+}
+
+/// The name of a [`Kind::Process`] line: the call number and its reason class.
+#[must_use]
+pub fn refusal_name(call: u64, reason: &str) -> String {
+    format!("{call}:{reason}")
 }
 
 /// Whether a byte may appear unescaped in a gap-line field.
@@ -580,5 +631,84 @@ mod tests {
             line,
             "HATOS gap: kind=path name=/%20%E9x result=ENOENT pid=1 comm=a_very_long_pro"
         );
+    }
+}
+
+#[cfg(test)]
+mod process_refusal_tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn a_process_refusal_is_named_by_its_call_and_reason_class() {
+        assert_eq!(refusal_name(57, reason::VFORK_PENDING), "57:vfork-pending");
+        assert_eq!(refusal_name(59, reason::LOAD), "59:load");
+    }
+
+    #[test]
+    fn a_process_refusal_line_has_the_contract_fields_in_order() {
+        assert_eq!(
+            format_line(
+                Kind::Process,
+                &refusal_name(57, reason::RUNNABLE_LIMIT),
+                "EAGAIN",
+                151,
+                "firefox-esr",
+                None
+            ),
+            "HATOS gap: kind=process name=57:runnable-limit result=EAGAIN pid=151 comm=firefox-esr"
+        );
+    }
+
+    #[test]
+    fn the_process_kind_is_written_as_process() {
+        assert_eq!(Kind::Process.as_str(), "process");
+    }
+
+    #[test]
+    fn enfile_has_its_errno_name() {
+        assert_eq!(errno_name(23), "ENFILE");
+    }
+
+    #[test]
+    fn errnos_that_exec_and_socket_calls_return_are_named() {
+        // The before run of K20 logged one refused execve as EUNKNOWN (issue #481).
+        assert_eq!(errno_name(8), "ENOEXEC");
+        assert_eq!(errno_name(7), "E2BIG");
+        assert_eq!(errno_name(10), "ECHILD");
+        assert_eq!(errno_name(105), "ENOBUFS");
+        assert_eq!(errno_name(111), "ECONNREFUSED");
+    }
+
+    #[test]
+    fn every_reason_class_is_a_printable_word_without_spaces() {
+        let reasons = [
+            reason::VFORK_PENDING,
+            reason::RUNNABLE_LIMIT,
+            reason::PROCESS_SLOTS,
+            reason::PID_SPACE,
+            reason::RESERVE,
+            reason::SPACE,
+            reason::COPY,
+            reason::FILES,
+            reason::FLAGS,
+            reason::ADDRESS,
+            reason::THREADED,
+            reason::PID_ONE,
+            reason::ARGUMENTS,
+            reason::LOAD,
+        ];
+        let mut seen: Vec<&str> = Vec::new();
+        for class in reasons {
+            assert!(!class.is_empty() && class.len() <= 24, "{class}");
+            assert!(
+                class
+                    .bytes()
+                    .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b':'),
+                "{class}"
+            );
+            assert!(!seen.contains(&class), "{class} is named twice");
+            seen.push(class);
+        }
     }
 }

@@ -495,7 +495,8 @@ What the before run showed, and what changed:
   opened, and their misses are `ENOENT`. Neither run shows a Firefox window, and both load only
   `about:blank`. A page load is not reached. The end marker and `about:blank` do not prove a window.
 
-**The top remaining blocker: a `fork` refused in a Firefox child.** In both runs a child
+**The top remaining blocker: a `fork` refused in a Firefox child (resolved by K20; see the next
+section).** In both runs a child
 `firefox-esr` (pid 151, and pid 448 in the before run) takes SIGSEGV at address 0 with
 `pc=0x100173dbc29`. The main process does not fail. Symbolised with
 `build/firefox/payload/firefox-esr/libxul.so`: the mapping base is `0x10012e00000`, so the PC is
@@ -532,6 +533,71 @@ Limits of this re-measurement:
 - The 1 minute probe is short, so counts after 60 s are not measured.
 - `PR_SET_NAME` (option 15) is still refused: 1027 times before, 657 after. #470 tracks it.
   `PR_SET_VMA` (option `1398164801`) is refused 155 and 182 times.
+
+### Re-measurement after the K20 fix (#481)
+
+Issue #481 asked which limit refuses the child's `fork`. The K8 gap log now records every refused
+`fork`, `clone` and `execve` with its errno and a reason class (`kind=process`, contract K8 and K20),
+and a `HATOS process refusal:` line gives the counts the refusal was measured against. The first
+run with that logging is the **before** run (`...k20-before-20261216T075619Z`, the tree at `5f4d242`
+plus the logging, before the fix). The **after** run (`...k20-after-20261216T080306Z`) is the same
+probe on the fixed tree. Each run rebuilt the throwaway image (about 3 min 45 s) and ran the probe
+for 60 s (`scripts/firefox_gaps_run.py`, wall time 74.6 s and 76.9 s).
+
+The refusal, from the before run's serial log:
+
+```text
+HATOS gap: kind=process name=57:process-slots result=EAGAIN pid=151 comm=firefox-esr
+HATOS process refusal: call=57 reason=process-slots errno=EAGAIN pid=151 runnable=118 runnable_limit=512 groups=19 process_slots=64 exited=45 vfork_pending=false frames_used=106003 frames_total=1751602
+HATOS gap: kind=process name=57:process-slots result=EAGAIN pid=467 comm=firefox-esr
+HATOS process refusal: call=57 reason=process-slots errno=EAGAIN pid=467 runnable=122 runnable_limit=512 groups=19 process_slots=64 exited=45 vfork_pending=false frames_used=104973 frames_total=1751602
+```
+
+Reading the numbers:
+
+- **The limit that refused it is `PROCESS_SLOTS`, through the unreaped exits.** The old check
+  allowed `groups < PROCESS_SLOTS − exited`, so `64 − 45 = 19`, and the nineteenth live process
+  group was refused. The live count was 19 and the limit was exactly reached. Those 45 exited
+  children had not been waited for. They are not live, so they should not have counted (K20).
+- **The other limits were not reached.** The runnable queue held 118 and 122 of 512 tasks. No
+  vfork child was pending. The frame pool was 6 % used, so the eager copy on fork (`copy_from`) did
+  not run out of frames. No fork was refused with `ENOMEM`.
+- **The cause is a logic error in the accounting, not a limit to raise.** A bigger `PROCESS_SLOTS`
+  would have delayed the refusal only. The fix (K20) counts live process groups only, and keeps
+  an unreaped exit as one 440-byte `ChildExit` on the kernel heap. The table is no longer a static
+  array of `PROCESS_SLOTS` entries, so an exit cannot fail for lack of a slot. No ADR was needed,
+  because the interface and the limit values are unchanged. The memory note is in
+  [kernel-build.md](../../../docs/kernel-build.md#process-task-and-descriptor-limits-t053).
+- **Who held the exits is not known.** The before run did not record which parent held the 45
+  exits, because the `exited_by_parent` field was added with the fix. In the after run the census
+  points show 1 or 2 unreaped exits, held by parents 2 and 11 (`2:1,11:1`). Pid 1 reaps adopted
+  children every 50 ms (`crates/hatos-init/src/process.rs`). The fork no longer depends on the
+  answer, but a follow-up should find which live parents do not wait for their children.
+
+Before and after (the same probe, 60 s, `x86-cosmic-memory`):
+
+| Measure | Before (`...075619Z`, no fix) | After (`...080306Z`, K20) |
+|---|---|---|
+| Probe outcome and status | ended, 143 | ended, 143 |
+| Kernel fault lines (`HATOS x86 kernel: exception`) | 0 | 0 |
+| `HATOS failure` records (child SIGSEGV) | 2 (pid 151 and pid 467, at address 0 in libxul, `MOZ_CRASH(failed to fork)`) | 0 |
+| Refused `fork` | 2, `57:process-slots` `EAGAIN` | 0 |
+| `kind=process` keys | `57:process-slots` ×2, `59:load` `ENOENT` ×2 and `EUNKNOWN` (exec of `sh`, now `ENOEXEC`) | `59:load` `ENOENT` (cosmic-greeter, dbus), `ENOEXEC` (sh) |
+| `firefox-esr` processes (distinct pids) | 92 (highest pid 729) | 480 (highest pid 2999) |
+| `firefox-esr` keys (distinct) | 1025 | 1022 |
+| Entries in the gap list | 1819 | 1925 |
+| Total `ENOSYS` refusals of `firefox-esr` | 575 | 1893 |
+
+The after-fix run is not a regression of the refusal counts: its higher `ENOSYS` total comes from
+Firefox running for the whole 60 s instead of stopping at the child's abort. The remaining
+`ENOSYS` list is the next work (K16, K17): `prctl` option 15 (`PR_SET_NAME`, 4,605 times), syscalls
+95, 140, 247, 281, 229, 98, 93 and 202. Firefox still does not load a page: the probe loads only
+`about:blank`, so the first page load (the acceptance criterion in #481) is not measured yet.
+
+The K20 fixture reproduces the cause without Firefox: `tests/x86-k20-fork-zombies.rs` (contract
+`k20`, plain x86-uefi build with 32 slots). Twenty unreaped exits leave 12 live slots, and the
+thirteenth live fork was refused (`HATOS K20 fork zombies: live fork refused, index 13`) before the
+fix. After it, all sixteen forks succeed.
 
 ## R15. Acceptance is on the physical mini PC
 

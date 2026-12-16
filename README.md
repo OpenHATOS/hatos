@@ -173,7 +173,8 @@ unread event counter, a Unix98 pseudo-terminal round trip, and a
 pathname Unix datagram exchange. It also covers Unix stream pairs and pathname listeners with peer credentials and file-descriptor passing, anonymous
 pipes, descriptor duplication and redirection, working directories, directory reads, RAM file writes, resizing, positioned reads and writes, rename and unlink, clock queries and
 timer waits, and the no-child wait result. A successful child exec releases its vfork parent. Child exec can load a musl interpreter and map shared libraries. Services can spawn and reap their own children. The x86 scheduler supports
-32 child-process slots and a 64-task runnable limit, subject to available memory. See the
+32 live child-process slots (exited children that are not reaped yet do not take one, contract K20)
+and a 64-task runnable limit, subject to available memory. See the
 [x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel). The x86 initramfs can
 select a boot target through `/etc/hatos/x86-cmdline`. Each process has a sparse 128 GiB address space, where a reservation costs no memory and committed memory is limited to 4 GiB per process. The kernel logs supported
 OVMF framebuffer modes during boot and exposes a supported mode as `/dev/fb0`.
@@ -188,9 +189,9 @@ echo, DNS and HTTP from musl userspace over QEMU `igb` and VirtIO-net.
 The same userspace checks passed on the mini PC's [Intel I225-V](docs/x86-mini-pc.md#igc-i225-v-driver).
 The driver polls one interface. Desktop resolver configuration is separate.
 With `hatos.syscall-log=1` on the kernel command line, the Rust kernel prints one serial
-gap line for each refused system call, unknown `prctl` option and missing path, with a count
-line at exit. `just smoke-x86-rust-syscall-log` checks this and parses the log with
-`scripts/firefox_gaps.py`. See [refused-request log](docs/kernel-build.md#refused-request-log-contract-k8).
+gap line for each refused system call, unknown `prctl` option, missing path, and refused `fork`,
+`clone` or `execve` (with its reason class), with a count line at exit. `just smoke-x86-rust-syscall-log`
+checks this and parses the log with `scripts/firefox_gaps.py`. See [refused-request log](docs/kernel-build.md#refused-request-log-contract-k8).
 
 `HATOS_X86_SMOKE_GOP_DISPLAY=1920x1080 just smoke-x86-rust-uefi` checks
 the firmware framebuffer, two DRM page flips and their pixel output.

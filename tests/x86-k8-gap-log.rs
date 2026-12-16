@@ -4,7 +4,10 @@
 //! `scripts/smoke-x86-rust-uefi.py` runs this with `HATOS_X86_SMOKE_SYSCALL_LOG=1`, which
 //! adds `hatos.syscall-log=1` to the kernel command line. The fixture makes three refused
 //! requests of the same unimplemented system call, one missing path and one unknown
-//! prctl option, then exits. The smoke expects one serial line for each key, the count
+//! prctl option, then exits. It also makes two refused process requests (contract K20): a
+//! forked child's execve of a missing path, refused with ENOENT and logged as
+//! `kind=process name=59:load`, and a clone with no stack, refused with EFAULT and logged as
+//! `kind=process name=56:address`. The smoke expects one serial line for each key, the count
 //! line for the repeated system call, and a log that scripts/firefox_gaps.py parses.
 #![no_std]
 #![no_main]
@@ -23,7 +26,19 @@ unsafe extern "C" {
     fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, length: u32) -> c_int;
     fn write(fd: c_int, data: *const u8, length: usize) -> isize;
     fn __errno_location() -> *mut c_int;
+    fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn _exit(status: c_int) -> !;
 }
+
+/// fork (57) and clone (56), called directly: musl's fork uses fork (57), and clone takes the
+/// flags CLONE_VM, CLONE_VFORK and SIGCHLD, which are fixed here.
+const SYS_FORK: c_long = 57;
+const SYS_CLONE: c_long = 56;
+const CLONE_VM: c_long = 0x100;
+const CLONE_VFORK: c_long = 0x4000;
+const SIGCHLD: c_long = 17;
+const EFAULT: c_int = 14;
 
 /// SOL_SOCKET, and a socket option no kernel defines. Refused with ENOPROTOOPT, logged as
 /// `kind=option` named `54:1:32767` (setsockopt is call 54, level 1).
@@ -94,6 +109,7 @@ extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *cons
     // SAFETY: arch_prctl takes an integer code and an address; an unknown code reads nothing.
     let arch = unsafe { syscall(ARCH_PRCTL, UNKNOWN_ARCH_CODE, ZERO) };
     passed &= arch == -1 && errno() == EINVAL;
+    passed &= refused_process_requests();
     if passed {
         say(b"HATOS K8 gap log: PASS\n");
         0
@@ -101,6 +117,40 @@ extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *cons
         say(b"HATOS K8 gap log: FAIL\n");
         1
     }
+}
+
+/// Makes the two refused process requests and checks each errno. Returns whether both held.
+fn refused_process_requests() -> bool {
+    // A forked child execs a path that does not exist. The exec is refused with ENOENT, and the
+    // child exits with status 0 to show that the refusal left it running. Only the child reaches
+    // the exit, so the parent's status check tests the child's exit status.
+    let argv: [*const c_char; 2] = [MISSING_PATH.as_ptr(), core::ptr::null()];
+    let envp: [*const c_char; 1] = [core::ptr::null()];
+    // SAFETY: fork takes no arguments and returns in both processes. The child uses only the
+    // NUL-terminated path, the argument vector and the empty environment, which outlive the call.
+    let child = unsafe { syscall(SYS_FORK, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO) };
+    if child == 0 {
+        // SAFETY: As above. execve returns only when it is refused, and then the child exits.
+        unsafe {
+            execve(MISSING_PATH.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            _exit(ZERO as c_int);
+        }
+    }
+    if child < 0 {
+        return false;
+    }
+    let mut status: c_int = -1;
+    // SAFETY: `status` is a writable c_int for the duration of the call.
+    let reaped = unsafe { waitpid(child as c_int, &raw mut status, 0) };
+    let child_exited_zero = reaped == child as c_int && status == 0;
+    // A clone with no stack is refused with EFAULT before it creates anything, and it is logged
+    // as `kind=process name=56:address`. The flags are the vfork form, so no other path is taken.
+    // SAFETY: The arguments are passed as the kernel reads them. The zero stack is never used,
+    // because the call is refused before the kernel reads it.
+    let cloned = unsafe {
+        syscall(SYS_CLONE, CLONE_VM | CLONE_VFORK | SIGCHLD, ZERO, ZERO, ZERO, ZERO, ZERO)
+    };
+    child_exited_zero && cloned == -1 && errno() == EFAULT
 }
 
 #[panic_handler]

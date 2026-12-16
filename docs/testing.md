@@ -18,10 +18,12 @@ See [the hardware limits](x86-mini-pc.md#igc-i225-v-driver).
 Run `just smoke-x86-rust-syscall-log`, which sets `HATOS_X86_SMOKE_SYSCALL_LOG=1`.
 The smoke boots the static musl fixture `tests/x86-k8-gap-log.rs` with
 `hatos.syscall-log=1` on the kernel command line. The fixture makes three calls to an
-unimplemented system call, one `open` of a missing path and one unknown `prctl` option.
+unimplemented system call, one `open` of a missing path and one unknown `prctl` option. It also
+makes two refused process calls (K20): a forked child's `execve` of a missing path, logged as
+`kind=process name=59:load`, and a `clone` with no stack, logged as `kind=process name=56:address`.
 The smoke requires one serial line for the system call, the count line `count=3` written
-at exit, one line for the path and one for the option, then parses the log with
-`scripts/firefox_gaps.py`. The fixture is not run on the Linux fallback kernel, which has
+at exit, one line for the path, one for the option and one for each refused process call, then
+parses the log with `scripts/firefox_gaps.py`. The fixture is not run on the Linux fallback kernel, which has
 no such option. The format and limits are in [kernel-build.md](kernel-build.md#refused-request-log-contract-k8).
 
 ## Firefox throwaway probe and gap run

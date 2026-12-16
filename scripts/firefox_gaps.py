@@ -28,7 +28,7 @@ from typing import Iterable, Optional
 
 
 PREFIX = "HATOS gap: "
-KINDS = frozenset({"syscall", "option", "path", "fault"})
+KINDS = frozenset({"syscall", "option", "path", "fault", "process"})
 KERNELS = ("linux", "rust")
 RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 RESULT_RE = re.compile(r"E[A-Z0-9]+")
