@@ -60,7 +60,32 @@ subsequent `just sd-fsck` creates a new rollable backup; `just sd-fsck-rollback`
 still requires a writable `.pre-fsck`. Host tests verify read-only `.pre-fsck`
 retirement on local Linux ext4; the fallback requires exclusive `flock(2)` on a
 read-only descriptor and fails safely without modifying the image if the
-filesystem rejects that lock (for example, NFS lock emulation).
+filesystem rejects that lock.
+
+### Read-only backups on NFS
+
+Use local ext4 for builds that need to retire a read-only `.pre-fsck`.
+On Linux 7.3.6 with NFSv4.2 over TCP and `local_lock=none`, the shared
+OFD read lock succeeded but exclusive `flock` on the read-only descriptor
+returned `EBADF`. The builder stops before changing the image or backup.
+Rollback still requires a writable backup.
+
+In a disposable VM, two independent opens of a writable sibling correctly
+serialized competing retirees. Keeping the shared OFD lock on the backup
+also excluded a writer. However, the same mount rejected
+`renameat2(RENAME_NOREPLACE)` with `EINVAL` even with an absent destination.
+The production code keeps the original locking and atomic no-overwrite
+rename requirements. The sibling lock exists only in the test. This result
+covers one Linux client and server, without cross-client qualification.
+
+To reproduce [#181](https://github.com/OpenHATOS/hatos/issues/181), use a
+non-root account and a writable test directory on an existing NFSv4.2
+mount with server-side locking. Run `just test-image-nfs DIR` from the
+repository root, substituting that directory for `DIR`. The test creates
+a unique temporary subdirectory, uses small regular files and checks the
+production refusal, competing locks, rollback and no-overwrite rename.
+It expects the Linux refusal behavior. A different result needs review
+before claiming support on that mount.
 
 ## Prepare a Pi 3 B image
 
