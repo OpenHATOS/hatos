@@ -416,9 +416,11 @@ Counts come from `build/firefox/gaps/<run>.json`, taking entries whose `process`
 | `...f1ec262c002b-20261216T031604Z` | HEAD, cap 128 | 128 (cap reached) | SIGSEGV at address 0, `pc=0x100175a36da` in libxul (`MOZ_CRASH` after the socketpair check) |
 | `...f1ec262c002b-20261216T032152Z` | cap 1024, fault map | 243 | same `pc` and region |
 | `...f1ec262c002b-20261216T034722Z` | final (K10, K13, K14, K15 refusal logged) | 736 | SIGSEGV at address 0, `pc=0x10000036909` in `firefox-esr` (`mozalloc_abort`) |
+| `...b77c933b6c57-20261216T050706Z` | HEAD `b77c933` (K10 to K14) plus K15 (`ARCH_SET_GS`, `ARCH_GET_GS`) | 1025 | no abort. The probe did not reach its end marker in 601.9 s (`outcome timeout`). Two child SIGSEGVs, see below |
 
-The run IDs are the image's commit (`f1ec262`), not the working tree. The image was built
-from the working tree each time, so the run includes the changes.
+The run IDs are the image's commit (`f1ec262` for the first three runs, `b77c933` for the last),
+not the working tree. The image was built from the working tree each time, so the run includes
+the changes.
 
 What changed for Firefox between the first and last run:
 
@@ -431,8 +433,9 @@ What changed for Firefox between the first and last run:
   `arch_prctl(ARCH_SET_GS)`, which the kernel refuses with `EINVAL` (`kind=option
   name=158:0:4097`). The runtime then prints `wasm_rt_syscall_set_segue_base error: Invalid
   argument` and `Redirecting call to abort() to mozalloc_abort`, which writes to address 0.
-  This is K15, not implemented: a per-thread GS base needs saving and restoring on every
-  switch, on the application processors too.
+  This was K15. K15 is now implemented (`ARCH_SET_GS` and `ARCH_GET_GS`, with a per-thread GS
+  base). The run `...b77c933b6c57` no longer logs `158:0:4097`, and it no longer stops in the
+  WebAssembly abort.
 - A child process, `firefox-esr` pid 142, also took SIGSEGV earlier in that run, at address
   0x18 in libxul (`pc=0x10015e99932`). It was not triaged. The main process (pid 11) was
   the one that aborted.
@@ -449,7 +452,17 @@ Limits of this measurement:
   (K8). It does not record `EMFILE`, `EAGAIN`, `ENOMEM` or `ENFILE`, so the process, task
   and descriptor limits (T053) cannot be checked from this run. Their values are in
   `docs/kernel-build.md`.
-- The run stops at the first abort, so Firefox's later behaviour is not measured.
+- The run `...b77c933b6c57` stopped at a timeout, not at an abort. The probe's end marker did not
+  appear within 601.9 s (`outcome timeout`), and the `summary.json` reports `fault lines 0`, which
+  counts kernel faults only. Its partial gap list has 1822 keys, 1025 for `firefox-esr`: 1005 paths,
+  17 ENOSYS syscalls and 3 options. The serial log has two child SIGSEGVs: `pid=143 tid=155` at
+  address `0x1b8` (`pc=0x10015e99936`) and `pid=149` at address 0 (`pc=0x100173dbc29`). Pid 11, the
+  main process, has no failure line. The serial log also repeats `syscall unimplemented=0x82`
+  467,280 times, which looks like a loop. It is not triaged. The run does not show whether
+  Firefox would have reached its end marker with more time.
+- The application-processor path of the GS base is not proven by the K15 fixture: a wrong base
+  written on an application processor was not detected. See
+  [kernel build notes](../../../docs/kernel-build.md#per-thread-gs-base-contract-k15).
 - Only the headless path was run. The Linux fallback kernel has no gap log, so T015 is not
   complete (it needs both kernels).
 

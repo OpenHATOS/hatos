@@ -630,7 +630,8 @@ HATOS gap: kind=syscall name=9999 result=ENOSYS pid=1 comm=init
   (prctl has no level, so the level is 0).
 - `kind=option` for `setsockopt` refused with `ENOPROTOOPT`, named `54:<level>:<option>`.
 - `kind=option` for `arch_prctl` refused with `EINVAL`, named `158:0:<code>` (the same
-  level-0 convention as prctl). Firefox's WebAssembly runtime logs `158:0:4097` (ARCH_SET_GS).
+  level-0 convention as prctl). Before K15, Firefox's WebAssembly runtime logged `158:0:4097`
+  (ARCH_SET_GS). That code is implemented now, so it no longer appears.
 - `kind=path`: `ENOENT` from `open`, `openat`, `stat`, `lstat`, `newfstatat`, `access`,
   `faccessat` or `faccessat2`, named by the encoded path.
 
@@ -920,6 +921,47 @@ See [the combined VM test in #357](https://github.com/OpenHATOS/hatos/issues/357
   `tests/x86-k14-blocking-receive.rs` (contracts `k10`, `k13`, `k14`). The `k4` fixture
   (SCM_RIGHTS between processes) depends on K14. The pure rules are in
   `kernel/crates/kernel-core/src/advisory.rs` and `abi.rs`, with unit tests run by `just check-kernel`.
+
+### Per-thread GS base (contract K15)
+
+- `arch_prctl(ARCH_SET_GS)` (`0x1001`) sets the calling thread's GS base. `arch_prctl(ARCH_GET_GS)`
+  (`0x1004`) writes the base to the user word named by the second argument. A base at or above
+  `TASK_SIZE_MAX` (`0x7ffffffff000`) returns `EPERM` and leaves the base unchanged, as Linux does.
+  An unwritable output word returns `EFAULT`. `ARCH_GET_FS` (`0x1003`) and the other codes still
+  return `EINVAL`, and `ARCH_SET_FS` is unchanged.
+- Kernel code runs with `IA32_GS_BASE` (`0xC0000101`) holding the thread's user GS base.
+  `IA32_KERNEL_GS_BASE` (`0xC0000102`) holds the per-CPU `Local` pointer. Only the `swapgs` pairs
+  read it: `syscall_stack!` in `user.rs`, and `finish` on the application processors in
+  `parallel.rs`. Timer and exception entries do not swap, so they keep the same convention.
+  [ADR 0007](../docs/adr/0007-per-thread-gs-base-on-x86-64.md) records the decision.
+- The dispatcher saves the base in `Context` (`save_context`) and restores it (`restore_context`),
+  as it does the FS base. A fork and a thread creation copy it. Exec resets it to 0 (`exec_child`).
+  An application processor receives it in `Transfer` (`post`), and `park` writes it before the
+  `iretq`. A signal frame carries selectors only, and `rt_sigreturn` does not load a base, so
+  delivery cannot change it.
+- `CR4.FSGSBASE` is cleared on every CPU (`gs_base::forbid_user_writes`, called from `init_local`),
+  so user code changes the base only through `arch_prctl`. The clear is not tested by itself.
+- Code: `kernel/crates/hatos-kernel/src/x86_64/gs_base.rs` (MSR access and the two codes) and
+  `kernel/crates/kernel-core/src/thread_base.rs` (the codes and the `TASK_SIZE_MAX` rule). The pure
+  rule has unit tests, run by `just check-kernel`.
+- Checked by `tests/x86-k15-gs-base.rs` (contract `k15`) in `just smoke-x86-rust-uefi`. It checks nine
+  things: a new process has base 0; set, get and `%gs:0`/`%gs:8` access agree; `EPERM` at and above the
+  limit, with the base unchanged; the highest base below the limit is accepted; `EFAULT` for an
+  unwritable output word; three threads, on four processors, keep their own bases across
+  `sched_yield`, busy loops and direct `%gs` accesses, and a new thread starts with its creator's
+  base; a fork inherits the base and a change in the child stays there; exec clears the base; a
+  SIGINT handler in a fork child sees the base, and the base is unchanged after `rt_sigreturn`.
+- Known limits:
+  - The application-processor handoff is not proven. A mutation that removes the GS restore on the
+    BSP dispatcher is caught: the thread and fork checks fail. A mutation that writes a wrong base
+    on an application processor is not caught. The processor's `IA32_GS_BASE` does hold the value it
+    was given (a read-back shows it, and a kernel-mode `%gs` read through it works), but user `%gs`
+    on that processor still returned the thread's own buffer. The cause is not established, so the
+    fixture does not yet show that the application-processor write matters. Physical x86 hardware
+    has not been tested.
+  - `kill(2)` delivers only the control signals HATOS supports, and it refuses PID 1. The signal check
+    therefore runs in a fork child with SIGINT. `kill(2)` returns `EOPNOTSUPP` for SIGUSR1, because
+    SIGUSR1 is not one of the control signals HATOS delivers. That is a separate gap.
 
 ### Process, task and descriptor limits (T053)
 

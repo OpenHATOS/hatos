@@ -52,6 +52,7 @@ struct Transfer {
     frame: SyscallFrame,
     fp: FloatingPointState,
     fs: u64,
+    gs: u64,
     position: usize,
 }
 
@@ -120,6 +121,7 @@ fn init_local(index: usize, idt: *mut [u64; 2]) {
         write_msr(0xc000_0082, entry as *const () as u64);
         write_msr(0xc000_0084, 0x40700); // AC, DF, IF, TF
     }
+    super::gs_base::forbid_user_writes();
 }
 
 fn post(index: usize, position: usize, context: &Context) {
@@ -132,6 +134,7 @@ fn post(index: usize, position: usize, context: &Context) {
             frame,
             fp: context.floating_point,
             fs: context.fs_base,
+            gs: context.gs_base,
             position,
         })
     };
@@ -223,6 +226,8 @@ pub(in super::super) fn park(index: usize) -> ! {
             unsafe {
                 let data = (*mailbox.data.get()).assume_init_ref();
                 write_msr(0xc000_0100, data.fs);
+                // SAFETY: `gs` was read from a context's base, which is 0 or canonical (ADR 0007).
+                super::gs_base::write(data.gs);
                 asm!("mov {tmp}, cr3", "mov cr3, {tmp}", tmp = out(reg) _, options(nostack));
                 mailbox.state.store(RUNNING, Ordering::Release);
                 asm!("fxrstor64 [{fp}]", "mov rsp, {frame}", restore_registers!(),

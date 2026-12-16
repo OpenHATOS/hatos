@@ -11,6 +11,7 @@ use core::{
 };
 use kernel_core::abi::{auxv, clock_id};
 use kernel_core::advisory;
+use kernel_core::thread_base;
 use kernel_core::vmspace::{Placement, Prot};
 use kernel_core::{
     abi::{CMsgHdr, IoVec, MsgHdr, StatFs, UCred, errno, sock},
@@ -98,6 +99,8 @@ macro_rules! restore_registers {
 #[path = "parallel.rs"]
 mod parallel;
 pub(super) use parallel::{ap_stack, init_ap, park};
+#[path = "gs_base.rs"]
+mod gs_base;
 
 #[derive(Clone, Copy)]
 pub(super) struct Entry {
@@ -573,6 +576,7 @@ struct Context {
     frame: SyscallFrame,
     floating_point: FloatingPointState,
     fs_base: u64,
+    gs_base: u64,
     clear_child_tid: u64,
     result: i64,
     signal_mask: u64,
@@ -734,6 +738,7 @@ fn save_context(frame: &SyscallFrame, result: i64) -> Context {
             frame: *frame,
             floating_point: FLOATING_POINT_STATE,
             fs_base: (u64::from(high) << 32) | u64::from(low),
+            gs_base: gs_base::read(),
             clear_child_tid: CLEAR_CHILD_TID,
             result,
             signal_mask: SIGNAL_MASK,
@@ -761,6 +766,7 @@ fn restore_context(frame: &mut SyscallFrame, context: &Context) -> i64 {
         READINESS_RESTART = context.readiness_restart;
         FUTEX_WAIT = context.futex;
         write_msr(0xc000_0100, context.fs_base);
+        gs_base::write(context.gs_base);
     }
     context.result
 }
@@ -1343,6 +1349,8 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         FUTEX_WAIT = None;
         WAIT_DEADLINE = None;
         write_msr(0xc000_0100, 0);
+        // Exec starts the image with the default GS base, as it does the FS base (ADR 0007).
+        gs_base::write(0);
     }
     // The previous space of a process that exec replaced is released here. A vfork child's
     // previous space is the empty placeholder.
@@ -4971,6 +4979,9 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
             // SAFETY: Userspace requested a checked, canonical FS base.
             unsafe { write_msr(0xc000_0100, args[1]) };
             0
+        }
+        158 if matches!(args[0], thread_base::ARCH_SET_GS | thread_base::ARCH_GET_GS) => {
+            gs_base::arch_prctl(args[0], args[1])
         }
         158 => -22,
         218 => {
