@@ -32,9 +32,16 @@ def main():
     parser.add_argument("--firefox-payload", type=Path)
     parser.add_argument("--syscall-log", action="store_true")
     parser.add_argument("--firefox-probe", action="store_true")
+    # SMOKE (specs/001-firefox-on-hatos, T061): never shipped. The guest probe that installs
+    # the Firefox package from the data volume with rack and starts it against the test page.
+    # The base gets no Firefox file; the package is only on the data volume.
+    parser.add_argument("--firefox-smoke", action="store_true")
     args = parser.parse_args()
     if args.firefox_probe and args.firefox_payload is None:
         parser.error("--firefox-probe needs --firefox-payload")
+    if args.firefox_smoke:
+        if not args.persistent_data or args.installed or args.wifi or args.firefox_payload or args.firefox_probe:
+            parser.error("--firefox-smoke needs --persistent-data and no other Firefox or install option")
     alpine = args.alpine.resolve(strict=True)
     stage = args.stage.resolve(strict=True)
     if (
@@ -284,6 +291,18 @@ def main():
         target.write_text((config / "cosmic-probe.target").read_text().replace(
             '"sshd.service"', '"sshd.service", "firefox-probe.service"', 1))
         if '"firefox-probe.service"' not in target.read_text():
+            raise ValueError("unexpected cosmic-probe.target requirements")
+        file("/etc/hatos/units/cosmic-probe.target", target)
+    if args.firefox_smoke:
+        # SMOKE (T061): never shipped. The probe is a unit of the COSMIC probe target, as the
+        # throwaway probe is. It waits for the network unit it requires.
+        smoke = ROOT / "config/firefox/smoke"
+        file("/usr/bin/hatos-firefox-smoke", smoke / "hatos-firefox-smoke.sh", "755")
+        file("/etc/hatos/units/firefox-smoke.service", smoke / "firefox-smoke.service")
+        target = stage / "cosmic-probe.target"
+        target.write_text((config / "cosmic-probe.target").read_text().replace(
+            '"sshd.service"', '"sshd.service", "firefox-smoke.service"', 1))
+        if '"firefox-smoke.service"' not in target.read_text():
             raise ValueError("unexpected cosmic-probe.target requirements")
         file("/etc/hatos/units/cosmic-probe.target", target)
     cmdline_options = []

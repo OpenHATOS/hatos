@@ -44,6 +44,19 @@ It builds an isolated Linux reference under `build/x86-abi/` and records both
 serial logs and machine-readable results. Use `just check-python` to check the
 reviewed baseline and result parser without booting the VMs.
 
+## Firefox guest smoke (T061)
+
+`just smoke-x86-firefox` builds the Firefox package and the smoke image, then boots the COSMIC VM on
+the Rust kernel with a data volume and a VirtIO NIC. The guest imports the signed catalog, installs
+Firefox with `rack`, starts it headless and loads a page that the host serves on the loopback interface
+(the guest reaches it at `10.0.2.2`). The smoke passes only when the base has no Firefox file (FR-028),
+the page and its script are each requested once or more, Firefox is alive after 60 seconds, the probe
+ends with status 0 and the serial log has no kernel exception line. It is a manual check: it needs KVM,
+OVMF and the COSMIC payload, and one run takes about 6 minutes. Outputs go to `build/firefox/smoke/`.
+Its unit tests are `tests/test_smoke_x86_firefox.py`, run by `just check-python`; they cover the marker
+and request parsing, the base archive reader, the checks, the page server and the argument checks, and
+they do not start QEMU. The status and the blockers are in [firefox](firefox.md#guest-smoke-t061).
+
 ## x86-64 Linux VM
 
 Install the normal build dependencies, the Rust target

@@ -37,11 +37,16 @@ Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-
   kernel (T016). It is a stand-in for a Rack store, because Rack refuses the payload. The
   results are in [Relocation](#relocation-on-the-linux-fallback-kernel-t016).
 
-Not done: any run of the package on a guest or on the mini PC. The launcher has never started
-Firefox, and the install has been checked only in an Alpine container (see
-[What was tested](#what-was-tested-and-where)). The `just` recipes `smoke-x86-firefox`,
+- The guest smoke harness (T061): `just smoke-x86-firefox`, and the smoke image that it boots,
+  `just build-firefox-smoke-image`. In the COSMIC VM on the Rust kernel, rack imports, installs and
+  verifies the package on the data volume, and the launcher starts Firefox. The smoke does not pass
+  yet: Firefox dies of SIGSEGV at address 0 before any request reaches the test page. See
+  [Guest smoke (T061)](#guest-smoke-t061).
+
+Not done: a passing guest smoke, on the COSMIC session or headless. The `just` recipes
 `smoke-x86-firefox-crash` and `smoke-x86-firefox-lifecycle` are still stubs that fail with
-"not implemented" (T061 to T063). T015 and T016 are not checked off in
+"not implemented" (T062 and T063, and Story 5). Nothing has run on the mini PC (T065). T015 and
+T016 are not checked off in
 [tasks.md](../specs/001-firefox-on-hatos/tasks.md): the Linux fallback kernel has no gap log, so
 it cannot produce gap lines, and Rack refused the payload when T016 ran.
 
@@ -234,9 +239,76 @@ The measured run is `firefox-esr-153.8.0-r0-linux-relocated-20261215T233242Z`:
 
 The full list of requirements is in [research R14](../specs/001-firefox-on-hatos/research.md).
 
+## Guest smoke (T061)
+
+```sh
+just smoke-x86-firefox
+```
+
+The recipe builds the package and the smoke image, then runs
+[scripts/smoke-x86-firefox.py](../scripts/smoke-x86-firefox.py) in QEMU on the Rust kernel with KVM and
+OVMF. One run takes about 6 minutes. It does the following:
+
+1. Reads the names in the base archive that the smoke image embeds, and checks that no Firefox file
+   is there (FR-028). The archive is found by its cpio entries; the smoke image has 2,206 entries and
+   no Firefox file. The harness's own two files are excluded by name. The guest checks the base again.
+2. Builds a data volume (`hatos-image build-volume --installed-volume data`) and writes the signed
+   catalog `hatos-firefox.tar`, `trust.json`, the page URL and the alive time to it.
+3. Serves a test page on the host's loopback interface. The page loads one script, so a successful load
+   makes two requests, `/` and `/app.js`. The guest reaches the host at `10.0.2.2` through QEMU's user
+   network.
+4. The guest probe (`config/firefox/smoke/hatos-firefox-smoke.sh`, unit `firefox-smoke.service`, staged
+   only into the smoke image) imports the catalog, installs Firefox with `rack`, verifies it, and runs
+   `rack run firefox --headless` against the page. The store is `/var/lib/hatos/rack`, which is
+   `/data/var` on the data volume (see [config/fstab](../config/fstab)).
+5. Passes only if every check in the summary passes. It writes `build/firefox/smoke/<run>/serial.log`,
+   `server.log` (one line per request) and `summary.json`. A failing run keeps its data volume under
+   `build/firefox/smoke/vm-<pid>/`.
+
+`python3 scripts/smoke-x86-firefox.py --url about:blank` is a diagnostic run. It loads another URL, so
+the request checks fail by design. It shows whether a fault depends on the page load.
+
+Results, 2026-12-16 (the image with the kernel's refused-request log, `hatos.syscall-log=1`, from the
+third run on):
+
+| Check | Page `…091553Z` | Page, gap log `…093219Z` | Diagnostic `about:blank` `…092403Z` |
+|---|---|---|---|
+| Base image has no Firefox file (host) | pass | pass | pass |
+| Base has no Firefox file (guest, FR-028) | pass | pass | pass |
+| `rack import` of the signed catalog | pass | pass | pass |
+| `rack install firefox`, `rack verify firefox` | pass | pass | pass |
+| Firefox starts from `rack run` | pass (pid 69) | pass (pid 69) | pass (pid 69) |
+| Firefox alive after 60 s | fail: dead, `status=139` | fail: dead, `status=139` | fail: dead, `status=139` |
+| Page requests / script requests | 0 / 0 | 0 / 0 | 0 / 0 |
+| Probe end status | 1 | 1 | 1 |
+| No kernel exception line | pass | pass | pass |
+
+What the logs show, in order:
+
+- Firefox prints `*** You are running in headless mode.` and creates its profile under
+  `/data/firefox-smoke-profile`. At the fault, `.startup-incomplete` is still there.
+- A crash-reporter child starts. `prctl(PR_SET_PTRACER)` and `symlink` return `ENOSYS`, the open K17
+  gaps in [#470](https://github.com/OpenHATOS/hatos/issues/470).
+- The GPU helper `glxtest` cannot load `libXrandr.so.2`, and its `XRR*` and `gdk` symbols do not
+  resolve. The libraries are in the package but outside its loader search. See
+  [#488](https://github.com/OpenHATOS/hatos/issues/488).
+- The main process takes `SIGSEGV` at address 0. The PC is in libxul's text, at about VA `0x429d1c7`.
+  It is the same PC with `about:blank`, so the fault does not depend on the page load or the network.
+  The throwaway probe ran `about:blank` for 60 seconds with the base loader and `/usr/bin/firefox-esr`,
+  so the cause is probably in the rack launch path (the package's loader and libraries) or in a kernel
+  gap. That is not yet known. See [#487](https://github.com/OpenHATOS/hatos/issues/487), which is
+  distinct from the child-thread fault in [#482](https://github.com/OpenHATOS/hatos/issues/482).
+- The store is on the data volume: after the diagnostic run, the volume holds `/var/lib/hatos/rack`
+  with `catalogs`, `archives`, `objects`, `generations` and `active.json`.
+
+Not checked yet: a window in the COSMIC session (the smoke is headless and has no screendump),
+Firefox running as the COSMIC user (uid 1001; the probe runs it as root), and the desktop launcher
+entry.
+
 ## Install
 
-*Not yet run on a guest.* Firefox is installed from a terminal with Hat Rack, from the signed,
+*Run in the guest by the T061 smoke on 2026-12-16: import, install and verify pass, and the browser
+then fails (see [Guest smoke (T061)](#guest-smoke-t061)).* Firefox is installed from a terminal with Hat Rack, from the signed,
 offline catalog that the build writes. It is not part of the base image, so it does not change
 the base system. The CLI name is `firefox`, and the launcher entry appears in COSMIC after install
 (FR-009, T093). The steps, in a guest, are:
@@ -286,12 +358,15 @@ replaces a pinned archive; an update then means regenerating the lock.
   texts (T097).
 - The package is built with a development signing key by default. A release catalog needs a
   release key (T108).
-- The launcher has not started Firefox on a guest. The unit tests cover its paths, its messages
-  and its environment, not a running browser (T061 and T065).
+- On a guest, Firefox starts from `rack run` but takes SIGSEGV at address 0 before its first
+  request ([#487](https://github.com/OpenHATOS/hatos/issues/487)). The GPU helper cannot load its
+  libraries ([#488](https://github.com/OpenHATOS/hatos/issues/488)). Until both are fixed, the browser
+  does not load a page in the guest (T061, T065).
+- The smoke is headless and runs Firefox as root. It has no COSMIC window and no screendump yet.
 
 ## What was tested and where
 
-*Not yet run on HATOS.* Results are recorded here with the command that produced each one.
+Results are recorded here with the command that produced each one. Guest results are in [Guest smoke (T061)](#guest-smoke-t061).
 Hardware results (the mini PC) and QEMU regression results are reported separately.
 
 | Check | Command | Result (2026-12-15) |
@@ -319,3 +394,9 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Relocation on the Linux fallback kernel | `just firefox-relocate-linux` | Ran; headless start with `FONTCONFIG_FILE` and the loader beside `libxul.so` |
 | Rack packaging of the payload | `rack-pack.py` (run by the relocation) | Refused: `libexec/glycin-loaders/2+` |
 | Bring-up QEMU smokes, mini PC | not yet | Not run |
+| Smoke harness: markers, request counts, archive names, checks, page server, arguments, volume commands, 37 cases | `python3 -m unittest tests/test_smoke_x86_firefox.py` | Pass (2026-12-16) |
+| Python suite, including the smoke tests | `just check-python` | 278 tests pass (2026-12-16) |
+| Smoke image, without a Firefox file in the base | `just build-firefox-smoke-image` | Built (2026-12-16); 0 Firefox files in its base archive |
+| Guest smoke, page load | `just smoke-x86-firefox` | Fail (2026-12-16): Firefox dies of SIGSEGV at address 0 before any request ([#487](https://github.com/OpenHATOS/hatos/issues/487)) |
+| Guest smoke, `about:blank` diagnostic | `python3 scripts/smoke-x86-firefox.py --url about:blank` | Fail (2026-12-16): the same fault at the same PC |
+| UEFI regression, after the smoke changes to `boot()` and the build script | `just smoke-x86-rust-uefi` | Pass (2026-12-16): exit 0, 55 PASS lines |

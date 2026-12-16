@@ -1,0 +1,6 @@
+description = "SMOKE Firefox install and headless page load (specs/001-firefox-on-hatos, T061); never shipped"
+requires = ["network.service"]
+[service]
+exec = ["/bin/sh", "/usr/bin/hatos-firefox-smoke"]
+console = true
+timeout_start_ms = 900000

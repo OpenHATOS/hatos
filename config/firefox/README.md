@@ -1,13 +1,15 @@
 # Firefox package recipe
 
-Status: **the signed Hat Rack package and offline catalog are built; the guest smoke test is not
-written yet (T061).** This directory holds the recipe for the Firefox Hat Rack package described in
+Status: **the signed Hat Rack package and offline catalog are built. The guest smoke test
+(`just smoke-x86-firefox`, T061) runs the package in the COSMIC VM; it does not pass yet, because
+Firefox dies of SIGSEGV at address 0 at startup (see [docs/firefox.md](../../docs/firefox.md#guest-smoke-t061)).** This directory holds the recipe for the Firefox Hat Rack package described in
 [specs/001-firefox-on-hatos](../../specs/001-firefox-on-hatos/plan.md) (Increment 1). No file here
 is built into a shipped system image. `just build-firefox-package` builds the payload, the package
 and the catalog under `build/firefox/`. `just build-firefox-throwaway` and `just firefox-gaps` use
 the files in `throwaway/` to build and measure a test-only image (T015), and
-`just firefox-relocate-linux` runs the payload from a store layout (T016). The smoke recipes are
-still stubs that fail with "not implemented" (see the justfile). See
+`just firefox-relocate-linux` runs the payload from a store layout (T016). `just smoke-x86-firefox`
+(T061) installs the package with rack in a smoke image and starts it headless. The crash and lifecycle
+smoke recipes are still stubs that fail with "not implemented" (see the justfile). See
 [docs/firefox.md](../../docs/firefox.md).
 
 ## Origin
@@ -36,6 +38,7 @@ still stubs that fail with "not implemented" (see the justfile). See
 | `hatos-prefs.js` | HATOS defaults, each with a reason; installed as `browser/defaults/preferences/hatos.js` | Written (T058) |
 | `manifest.json.in` | Hat Rack manifest template, filled in by the build | Written (T059) |
 | `UPDATING.md` | Manual update procedure (within 14 days of an Alpine security update) | Planned (T098) |
+| `smoke/hatos-firefox-smoke.sh`, `smoke/firefox-smoke.service` | SMOKE (T061) guest probe: base check, `rack import`, `install`, `verify`, `run firefox --headless` against the test page, and an alive check. Added to the smoke image only; never shipped | Written (T061); the run fails (see docs/firefox.md) |
 | `throwaway/hatos-firefox-probe.sh`, `throwaway/firefox-probe.service` | THROWAWAY probe for the gap run: runs `firefox-esr --headless` for 60 seconds and prints `FIREFOX PROBE START` and `FIREFOX PROBE END status=N`. Added to a test image only; never shipped | Written (T015) |
 
 ## Build
