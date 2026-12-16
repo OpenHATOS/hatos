@@ -114,9 +114,7 @@ fn early_cmdline() -> &'static [u8] {
 
 const INVALID_PARAMETER: usize = (1 << 63) | 2;
 const FOUR_GIB: usize = 1 << 32;
-const IDENTITY_DIRECTORIES: usize = user::USER_BASE >> 30;
-const USER_DIRECTORY: usize = 2 + IDENTITY_DIRECTORIES;
-const USER_TABLE_START: usize = USER_DIRECTORY + 1;
+const IDENTITY_DIRECTORIES: usize = vm::IDENTITY_END >> 30;
 
 type AllocatePages = unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize;
 type GetMemoryMap =
@@ -127,7 +125,7 @@ type ExitBootServices = unsafe extern "efiapi" fn(usize, usize) -> usize;
 struct MemoryMap([u8; 65536]);
 
 #[repr(C, align(4096))]
-struct PageTables([[u64; 512]; USER_TABLE_START + user::USER_LEAF_TABLES]);
+struct PageTables([[u64; 512]; 2 + IDENTITY_DIRECTORIES]);
 
 #[repr(C, packed)]
 struct DescriptorTable {
@@ -136,7 +134,7 @@ struct DescriptorTable {
 }
 
 static mut MEMORY_MAP: MemoryMap = MemoryMap([0; 65536]);
-static mut TABLES: PageTables = PageTables([[0; 512]; USER_TABLE_START + user::USER_LEAF_TABLES]);
+static mut TABLES: PageTables = PageTables([[0; 512]; 2 + IDENTITY_DIRECTORIES]);
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
 #[path = "display.rs"]
 mod display;
@@ -160,6 +158,8 @@ mod virtio_net;
 mod virtio_pci;
 #[path = "virtio_sound.rs"]
 mod virtio_sound;
+#[path = "vm.rs"]
+mod vm;
 #[path = "volume.rs"]
 mod volume;
 
@@ -267,11 +267,9 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             // range holding the firmware stack this function still runs on.
             unsafe {
                 let map = core::slice::from_raw_parts(addr_of!(MEMORY_MAP).cast::<u8>(), size);
-                lazy::init(map, entry_size, user::USER_BASE as u64, stack, root);
+                lazy::init(map, entry_size, vm::IDENTITY_END as u64, stack, root);
                 heap::init(dma);
             }
-            #[cfg(feature = "x86-desktop-memory")]
-            user::allocate_initial_backing();
             serial("HATOS x86 kernel: RAM frames=");
             serial_hex(lazy::usage().0);
             serial("\r\n");
@@ -303,11 +301,11 @@ fn early_paging() -> *mut u64 {
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
     }
     if cr4 & (1 << 12) != 0
-        || stack >= user::USER_BASE
-        || root as usize + size_of::<PageTables>() > user::USER_BASE
-        || enter_kernel as *const () as usize >= user::USER_BASE
-        || addr_of!(MEMORY_MAP) as usize >= user::USER_BASE
-        || addr_of!(IDT) as usize >= user::USER_BASE
+        || stack >= vm::IDENTITY_END
+        || root as usize + size_of::<PageTables>() > vm::IDENTITY_END
+        || enter_kernel as *const () as usize >= vm::IDENTITY_END
+        || addr_of!(MEMORY_MAP) as usize >= vm::IDENTITY_END
+        || addr_of!(IDT) as usize >= vm::IDENTITY_END
     {
         fail("requires OVMF four-level paging and a low-memory image and stack");
     }
@@ -326,7 +324,8 @@ fn early_paging() -> *mut u64 {
             }
         }
         user::enable_nx();
-        user::map(root);
+        vm::init(root);
+        gop::init_pages();
         asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
         // CR0.WP: kernel writes to read-only pages fault, which is how a shared
         // file page gets its private copy.

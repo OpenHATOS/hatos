@@ -32,7 +32,7 @@ pub(super) unsafe fn map_region(root: *mut u64, region: Region, slot: usize) -> 
         || offset + u64::from(region.length) > PAGE_SIZE
         || !offset.is_multiple_of(4)
         || physical >= 1 << 52
-        || tables.addr() + size_of::<Tables>() > super::user::USER_BASE
+        || tables.addr() + size_of::<Tables>() > super::vm::IDENTITY_END
     {
         return None;
     }

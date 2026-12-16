@@ -131,7 +131,7 @@ This story does not need Firefox and starts in parallel with Phase 2.
 ### Tests for User Story 1
 
 - [X] T039 [P] [US1] Unit tests and a fuzz target for the address-space region map in `kernel/crates/kernel-core/src/vmspace.rs` and `fuzz/fuzz_targets/vmspace_regions.rs` (reserve, commit, split, merge, `MAP_FIXED_NOREPLACE`, accounting)
-- [ ] T040 [P] [US1] UEFI fixture `tests/x86-k3-address-space.rs`: several 8 GiB `PROT_NONE` reservations, commit by `mprotect`, `ENOMEM` at the limit with the system still responsive. Written; not passing until T047 lands (`HATOS_X86_SMOKE_CONTRACT=k3`)
+- [X] T040 [P] [US1] UEFI fixture `tests/x86-k3-address-space.rs`: several 8 GiB `PROT_NONE` reservations, commit by `mprotect`, `ENOMEM` at the limit with the system still responsive. Passes in `just smoke-x86-rust-uefi` (`HATOS_X86_SMOKE_CONTRACT=k3`) since T047 landed
 - [ ] T041 [P] [US1] UEFI fixture `tests/x86-k4-shared-memory.rs`: memfd read-only reopen through `/proc/self/fd/N`, `MAP_SHARED` at an offset, `SCM_RIGHTS` passing, cross-process visibility
 - [ ] T042 [P] [US1] UEFI fixture `tests/x86-k6-procfs.rs`: every file named in contract K6
 - [ ] T043 [P] [US1] UEFI fixture `tests/x86-shared-file-map.rs`: two processes map one large file from ext4 read-only and share its pages; private writes are copied (#409)
@@ -141,14 +141,14 @@ This story does not need Firefox and starts in parallel with Phase 2.
 ### Implementation for User Story 1
 
 - [X] T046 [US1] Implement `kernel/crates/kernel-core/src/vmspace.rs`, satisfying T039
-- [ ] T047 [US1] Implement per-process page tables for a sparse address space in new module `kernel/crates/hatos-kernel/src/x86_64/vm.rs`, replacing the fixed 768 MiB window; move `mmap`, `munmap`, `mprotect` and `brk` in `user.rs` onto it (K3, #408)
-- [ ] T048 [US1] Add `mremap` and `madvise` on the new address space in `kernel/crates/hatos-kernel/src/x86_64/vm.rs`
+- [X] T047 [US1] Implement per-process page tables for a sparse address space in new module `kernel/crates/hatos-kernel/src/x86_64/vm.rs`, replacing the fixed 768 MiB window; move `mmap`, `munmap`, `mprotect` and `brk` in `user.rs` onto it (K3, #408)
+- [X] T048 [US1] Add `mremap` and `madvise` on the new address space in `kernel/crates/hatos-kernel/src/x86_64/vm.rs`
 - [ ] T049 [US1] Implement shared, demand-paged, read-only file pages with copy on private write for files outside the boot archive in `kernel/crates/hatos-kernel/src/x86_64/lazy.rs` (#409, research R4)
 - [ ] T050 [US1] Implement read-only memfd descriptions and the `/proc/self/fd/N` reopen in `kernel/crates/hatos-kernel/src/x86_64/memfd.rs` and `fs.rs` (K4, research R5)
 - [ ] T051 [US1] Generate the K6 process information files in `kernel/crates/kernel-core/src/procfs.rs` and mount them from `kernel/crates/hatos-kernel/src/x86_64/fs.rs`
 - [ ] T052 [US1] Implement the remaining calls from the measured gap list (clauses K9 onwards) in `kernel/crates/hatos-kernel/src/x86_64/user.rs`, each with a fixture under `tests/x86-k*.rs`
 - [ ] T053 [US1] Raise the process-slot, task-queue and descriptor limits to what the gap list shows Firefox needs in `kernel/crates/hatos-kernel/src/x86_64/user.rs` and `fs.rs`, and record the new values in `docs/kernel-build.md`
-- [ ] T054 [US1] Write ADR 2 "Sparse per-process address space" in `docs/adr/` and link it from `specs/001-firefox-on-hatos/plan.md`
+- [X] T054 [US1] Write ADR 2 "Sparse per-process address space" in `docs/adr/` and link it from `specs/001-firefox-on-hatos/plan.md`
 - [X] T055 [US1] Raise the package limits in `crates/hatos-rack/src/catalog.rs`, `package.rs` and `ustar.rs` to values set from the T014 measurements, and allow third-party packages with required origin and licence fields; mirror the limits in `scripts/rack-pack.py` and `scripts/rack-catalog.py`, satisfying T044 Done: limits 256 MiB gzip, 768 MiB decoded, 8,192 entries, 1 MiB manifest; `+` allowed; symlinks stay refused and are copied (ADR 0004).
 - [X] T056 [US1] Update `docs/hat-rack-format.md` with the new limits and the third-party scope, and write ADR 5 "Firefox as a Hat Rack package outside the atomic base" in `docs/adr/` Done: `docs/hat-rack-format.md` updated; ADR is `docs/adr/0004-firefox-as-a-hat-rack-package-outside-the-atomic-base.md` (the file number; "ADR 5" was a working label), status `proposed`; `just check-adr` passes.
 - [X] T057 [US1] Write the static launcher `config/firefox/launcher.rs` per `data-model.md` Firefox package.`entry` and the rules in [contracts/commands.md](./contracts/commands.md); add its build to `scripts/build-firefox-package.sh` Done: `config/firefox/launcher.rs`, 9 unit tests and clippy pedantic pass; built into `bin/firefox` by the build. The running-Firefox message check is T064 (QEMU).

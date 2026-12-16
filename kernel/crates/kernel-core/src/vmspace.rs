@@ -126,6 +126,19 @@ pub struct VmSpace {
 }
 
 impl VmSpace {
+    /// A window that holds nothing and may commit nothing. It stands in for a process
+    /// slot that has no address space yet, and every call on it fails.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            base: 0,
+            end: 0,
+            limit: 0,
+            committed: 0,
+            regions: BTreeMap::new(),
+        }
+    }
+
     /// Creates an empty window `[base, end)` that may commit at most `limit` bytes.
     ///
     /// # Errors
@@ -250,6 +263,28 @@ impl VmSpace {
             .next_back()
             .map(|(_, region)| *region)
             .filter(|region| address < region.end)
+    }
+
+    /// Whether every byte of `[address, address + length)` lies in some region.
+    #[must_use]
+    pub fn is_covered(&self, address: u64, length: u64) -> bool {
+        self.window_range(address, length)
+            .is_ok_and(|(start, end)| self.is_mapped(start, end))
+    }
+
+    /// The protection that every byte of `[address, address + length)` has, when the range is
+    /// fully mapped and all of it has one protection. `None` otherwise.
+    #[must_use]
+    pub fn uniform_protection(&self, address: u64, length: u64) -> Option<Prot> {
+        let (start, end) = self.window_range(address, length).ok()?;
+        if !self.is_mapped(start, end) {
+            return None;
+        }
+        let mut overlapping = self.overlapping(start, end).into_iter();
+        let first = overlapping.next()?.prot;
+        overlapping
+            .all(|region| region.prot == first)
+            .then_some(first)
     }
 
     /// Every region, in address order.
@@ -429,6 +464,101 @@ impl VmSpace {
             region.end = next.end;
         }
         self.regions.insert(region.start, region);
+    }
+}
+
+/// x86-64 leaf page-table entry bit: the page is present.
+pub const X86_PTE_PRESENT: u64 = 1;
+/// x86-64 leaf page-table entry bit: the page is writable.
+pub const X86_PTE_WRITE: u64 = 2;
+/// x86-64 leaf page-table entry bit: user mode may access the page.
+pub const X86_PTE_USER: u64 = 4;
+/// Software bit 9 of a leaf entry: the frame is a shared kernel-image page. It is
+/// mapped read-only and copied on the first write (contract K4, research R4).
+pub const X86_PTE_SHARED: u64 = 1 << 9;
+/// x86-64 leaf page-table entry bit 63: instruction fetch is forbidden.
+pub const X86_PTE_NX: u64 = 1 << 63;
+
+/// The leaf entry bits (without the frame address) for a page of a region with `prot`.
+///
+/// A reservation has no entry at all, so it yields 0. A committed page is user
+/// accessible. Its write bit follows `prot`, except for a shared page, which stays
+/// read-only until a write copies it. The execute permission is the NX bit's inverse.
+#[must_use]
+pub const fn x86_leaf_flags(prot: Prot, shared: bool) -> u64 {
+    if !prot.is_committed() {
+        return 0;
+    }
+    let mut flags = X86_PTE_PRESENT | X86_PTE_USER;
+    if prot.bits() & 2 != 0 && !shared {
+        flags |= X86_PTE_WRITE;
+    }
+    if shared {
+        flags |= X86_PTE_SHARED;
+    }
+    if prot.bits() & 4 == 0 {
+        flags |= X86_PTE_NX;
+    }
+    flags
+}
+
+/// The table indices of `address` in a four-level walk below its PML4 slot: the PDPT,
+/// page-directory and page-table indices, each in `0..512`.
+#[must_use]
+pub const fn x86_indices(address: u64) -> [usize; 3] {
+    [
+        ((address >> 30) & 511) as usize,
+        ((address >> 21) & 511) as usize,
+        ((address >> 12) & 511) as usize,
+    ]
+}
+
+#[cfg(test)]
+mod x86_tests {
+    use super::*;
+
+    #[test]
+    fn reservation_has_no_entry() {
+        assert_eq!(x86_leaf_flags(Prot::NONE, false), 0);
+        assert_eq!(x86_leaf_flags(Prot::NONE, true), 0);
+    }
+
+    #[test]
+    fn committed_private_page_is_user_writable_and_no_exec() {
+        let flags = x86_leaf_flags(Prot::READ_WRITE, false);
+        assert_eq!(
+            flags,
+            X86_PTE_PRESENT | X86_PTE_USER | X86_PTE_WRITE | X86_PTE_NX
+        );
+    }
+
+    #[test]
+    fn executable_read_only_page_has_no_nx_and_no_write() {
+        let read_exec = Prot::from_bits(5).expect("PROT_READ | PROT_EXEC");
+        let flags = x86_leaf_flags(read_exec, false);
+        assert_eq!(flags, X86_PTE_PRESENT | X86_PTE_USER);
+        assert_eq!(flags & X86_PTE_WRITE, 0);
+        assert_eq!(flags & X86_PTE_NX, 0);
+    }
+
+    #[test]
+    fn shared_page_is_read_only_even_when_the_region_is_writable() {
+        let flags = x86_leaf_flags(Prot::READ_WRITE, true);
+        assert_eq!(flags & X86_PTE_WRITE, 0);
+        assert_ne!(flags & X86_PTE_SHARED, 0);
+        assert_ne!(flags & X86_PTE_PRESENT, 0);
+    }
+
+    #[test]
+    fn indices_split_the_address_into_three_levels() {
+        // The user window starts at 1 TiB, the first entry of its PML4 slot.
+        assert_eq!(x86_indices(1 << 40), [0, 0, 0]);
+        assert_eq!(
+            x86_indices((1 << 40) + (3 << 30) + (5 << 21) + (7 << 12)),
+            [3, 5, 7]
+        );
+        // The last page of a 128 GiB window is entry 127 of its PDPT.
+        assert_eq!(x86_indices((1 << 40) + (128 << 30) - 4096)[0], 127);
     }
 }
 
@@ -900,5 +1030,59 @@ mod tests {
         assert_eq!(VmError::Invalid.errno(), errno::EINVAL);
         assert_eq!(VmError::NoMemory.errno(), errno::ENOMEM);
         assert_eq!(VmError::Exists.errno(), errno::EEXIST);
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    const KIB: u64 = 1024;
+    const GIB: u64 = 1024 * 1024 * KIB;
+    const BASE: u64 = 4 * GIB;
+
+    fn space() -> VmSpace {
+        VmSpace::new(BASE, BASE + 64 * GIB, 16 * GIB).expect("valid window")
+    }
+
+    #[test]
+    fn coverage_needs_every_page_mapped() {
+        let mut window = space();
+        window
+            .map(Placement::Fixed(BASE), 8 * KIB, Prot::READ_WRITE)
+            .expect("mapped");
+        assert!(window.is_covered(BASE, 8 * KIB));
+        assert!(window.is_covered(BASE + 4 * KIB, 4 * KIB));
+        assert!(!window.is_covered(BASE, 12 * KIB));
+        assert!(!window.is_covered(BASE + 8 * KIB, 4 * KIB));
+        assert!(!window.is_covered(BASE + 1, 4 * KIB));
+        assert!(!window.is_covered(BASE, 0));
+    }
+
+    #[test]
+    fn uniform_protection_reports_one_protection_or_none() {
+        let mut window = space();
+        window
+            .map(Placement::Fixed(BASE), 8 * KIB, Prot::READ_WRITE)
+            .expect("mapped");
+        assert_eq!(
+            window.uniform_protection(BASE, 8 * KIB),
+            Some(Prot::READ_WRITE)
+        );
+        window
+            .map(Placement::Fixed(BASE + 8 * KIB), 4 * KIB, Prot::READ)
+            .expect("adjacent mapping");
+        assert_eq!(
+            window.uniform_protection(BASE, 8 * KIB),
+            Some(Prot::READ_WRITE)
+        );
+        assert_eq!(window.uniform_protection(BASE, 12 * KIB), None);
+        assert_eq!(
+            window.uniform_protection(BASE + 8 * KIB, 4 * KIB),
+            Some(Prot::READ)
+        );
+        assert_eq!(window.uniform_protection(BASE + 16 * KIB, 4 * KIB), None);
+        assert_eq!(window.uniform_protection(BASE + 1, 4 * KIB), None);
+        assert_eq!(window.uniform_protection(BASE, 0), None);
     }
 }

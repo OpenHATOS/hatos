@@ -268,6 +268,16 @@ pub mod mremap {
     pub const DONTUNMAP: u64 = 4;
 }
 
+/// `madvise` advice values (Linux numbering).
+pub mod madv {
+    pub const NORMAL: u64 = 0;
+    pub const RANDOM: u64 = 1;
+    pub const SEQUENTIAL: u64 = 2;
+    pub const WILLNEED: u64 = 3;
+    pub const DONTNEED: u64 = 4;
+    pub const FREE: u64 = 8;
+}
+
 /// `AArch64` `openat` flags (matching `musl/b64/aarch64`).
 pub mod open_flags {
     pub const AT_FDCWD: i32 = -100;
@@ -1056,6 +1066,12 @@ mod tests {
         assert_eq!(mremap::MAYMOVE, 1);
         assert_eq!(mremap::FIXED, 2);
         assert_eq!(mremap::DONTUNMAP, 4);
+        assert_eq!(madv::NORMAL, 0);
+        assert_eq!(madv::RANDOM, 1);
+        assert_eq!(madv::SEQUENTIAL, 2);
+        assert_eq!(madv::WILLNEED, 3);
+        assert_eq!(madv::DONTNEED, 4);
+        assert_eq!(madv::FREE, 8);
     }
 
     #[test]

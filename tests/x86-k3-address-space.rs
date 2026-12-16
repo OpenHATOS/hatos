@@ -9,11 +9,11 @@
 //! reserved page ends with SIGSEGV. Then the process commits the third reservation 16 MiB
 //! at a time until `mprotect` fails with `ENOMEM` at its limit. The system must still
 //! answer: a new reservation succeeds, `fork` and `waitpid` work, and releasing committed
-//! memory lets a commit succeed again.
+//! memory lets a commit succeed again. The last commit uses `MAP_FIXED` over the released
+//! chunk, because `mprotect` of an unmapped range fails with `ENOMEM` on Linux too.
 //!
-//! The kernel writes one failure record for the SIGSEGV child. The fixture fails on the
-//! current kernel: a 768 MiB or 64 MiB window cannot hold an 8 GiB reservation. It passes
-//! once the sparse per-process address space (T047) lands.
+//! The kernel writes one failure record for the SIGSEGV child. The per-process space
+//! (ADR 0005, T047) holds the 8 GiB reservations, so the fixture passes on the x86-64 kernel.
 #![no_std]
 #![no_main]
 
@@ -245,12 +245,26 @@ fn check_address_space() -> bool {
         return false;
     }
 
-    // Releasing committed memory gives back its charge, so a commit succeeds again.
+    // Releasing committed memory gives back its charge, so a commit succeeds again. The range
+    // is unmapped after munmap, and mprotect of an unmapped range fails with ENOMEM, so the
+    // commit is made by MAP_FIXED over the released chunk.
     // SAFETY: The range is the first chunk that this process committed.
     let released = unsafe { munmap(third as *mut c_void, CHUNK) };
+    // SAFETY: MAP_FIXED replaces pages inside this process's own reservation.
+    let recommitted = unsafe {
+        mmap(
+            third as *mut c_void,
+            CHUNK,
+            PROT_READ_WRITE,
+            MAP_FIXED_ANONYMOUS,
+            -1,
+            0,
+        )
+    } as usize
+        == third;
     check(
         b"releasing committed memory lets a commit succeed",
-        released == 0 && protect(third, CHUNK, PROT_READ_WRITE).is_ok(),
+        released == 0 && recommitted,
     )
 }
 

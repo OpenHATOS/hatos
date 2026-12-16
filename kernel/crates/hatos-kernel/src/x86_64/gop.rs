@@ -79,6 +79,8 @@ pub(super) fn discover(system_table: *const usize, policy: ModePolicy) -> Option
         }
         (free_pool, gop.as_ref()?)
     };
+    // SAFETY: `gop_ref` is the live protocol that boot services returned, and its mode table is
+    // read before ExitBootServices.
     let mode = unsafe { gop_ref.mode.as_ref()? };
     let previous = mode.current;
 
@@ -160,7 +162,7 @@ fn validate_current(gop_ref: &Protocol) -> Option<Framebuffer> {
     if usize::try_from(length).ok()? > mode.framebuffer_size
         || mode.framebuffer_base == 0
         || !mode.framebuffer_base.is_multiple_of(4096)
-        || mode.framebuffer_base.checked_add(u64::from(length))? > super::user::USER_BASE as u64
+        || mode.framebuffer_base.checked_add(u64::from(length))? > super::vm::IDENTITY_END as u64
     {
         return None;
     }
@@ -193,7 +195,8 @@ impl Framebuffer {
     }
 }
 
-pub(super) const USER_FB_BASE: usize = super::user::USER_BASE + super::user::USER_SIZE;
+/// Start of the framebuffer aperture: the first address after the user window (ADR 0005).
+pub(super) const USER_FB_BASE: usize = super::vm::USER_END;
 const PAGE_BYTES: usize = 4096;
 const TABLES: usize = if cfg!(feature = "x86-desktop-memory") {
     64
@@ -201,7 +204,6 @@ const TABLES: usize = if cfg!(feature = "x86-desktop-memory") {
     32
 };
 const PAGES_PER_TABLE: usize = 512;
-const _: () = assert!(super::user::USER_LEAF_TABLES + TABLES <= PAGES_PER_TABLE);
 
 #[repr(C, align(4096))]
 struct FbPages([u64; TABLES * PAGES_PER_TABLE]);
@@ -239,20 +241,36 @@ impl Mapping {
     }
 }
 
-pub(super) unsafe fn init_pages(directory: *mut u64) {
+/// The page directory of the framebuffer aperture. Every process's PDPT links to it, so the
+/// aperture has one set of tables for all of them.
+#[repr(C, align(4096))]
+struct ApertureDirectory([u64; PAGES_PER_TABLE]);
+
+static mut APERTURE_DIRECTORY: ApertureDirectory = ApertureDirectory([0; PAGES_PER_TABLE]);
+
+/// Points the aperture directory at the aperture's page tables.
+///
+/// # Safety
+/// Called once at boot, before any address space is created.
+pub(super) unsafe fn init_pages() {
     let pages = (&raw mut FB_PAGES).cast::<u64>();
-    if pages.addr() + size_of::<FbPages>() > super::user::USER_BASE {
+    if pages.addr() + size_of::<FbPages>() > super::vm::IDENTITY_END {
         super::fail("framebuffer page tables above the identity map");
     }
-    let first = (USER_FB_BASE - super::user::USER_BASE) / (PAGE_BYTES * PAGES_PER_TABLE);
-    // SAFETY: The caller owns the user page directory before CR3 is installed.
+    let directory = (&raw mut APERTURE_DIRECTORY).cast::<u64>();
+    // SAFETY: Boot is single-threaded, and the directory is a static that nothing else writes.
     unsafe {
         for table in 0..TABLES {
             directory
-                .add(first + table)
+                .add(table)
                 .write(pages.add(table * PAGES_PER_TABLE) as u64 | 7);
         }
     }
+}
+
+/// Physical address of the aperture's page directory, linked into each new PDPT.
+pub(super) fn aperture_directory() -> u64 {
+    (&raw const APERTURE_DIRECTORY).addr() as u64
 }
 
 pub(super) fn set_mapping(offset: usize, length: usize, mapping: Option<&Mapping>) {

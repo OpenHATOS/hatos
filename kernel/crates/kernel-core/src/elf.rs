@@ -111,8 +111,14 @@ fn read_u64(bytes: &[u8], off: usize) -> Result<u64, ElfError> {
     ]))
 }
 
-fn checked_load_bytes(start: u64, end: u64, memsz: usize, total: u64) -> Result<u64, ElfError> {
-    if end > USER_VA_LIMIT || start >= USER_VA_LIMIT {
+fn checked_load_bytes(
+    start: u64,
+    end: u64,
+    memsz: usize,
+    total: u64,
+    va_limit: u64,
+) -> Result<u64, ElfError> {
+    if end > va_limit || start >= va_limit {
         return Err(ElfError::InvalidSegment);
     }
     if memsz == 0 {
@@ -185,6 +191,20 @@ fn image_bias(bytes: &[u8], machine: Machine, bias: u64) -> Result<u64, ElfError
 /// # Errors
 /// Returns [`ElfError`] if the ELF headers or segment ranges are invalid.
 pub fn parse_with_bias(bytes: &[u8], machine: Machine, bias: u64) -> Result<ElfImage, ElfError> {
+    parse_with_bias_below(bytes, machine, bias, USER_VA_LIMIT)
+}
+
+/// As [`parse_with_bias`], but every segment must end below `va_limit`. The x86-64 kernel's
+/// user window lies above the shared `USER_VA_LIMIT` bring-up bound, so it names its own limit.
+///
+/// # Errors
+/// Returns [`ElfError`] if the ELF header or `PT_LOAD` segments are invalid or unsupported.
+pub fn parse_with_bias_below(
+    bytes: &[u8],
+    machine: Machine,
+    bias: u64,
+    va_limit: u64,
+) -> Result<ElfImage, ElfError> {
     let load_bias = image_bias(bytes, machine, bias)?;
     let e_entry = read_u64(bytes, 24)?
         .checked_add(load_bias)
@@ -254,7 +274,7 @@ pub fn parse_with_bias(bytes: &[u8], machine: Machine, bias: u64) -> Result<ElfI
         let seg_end = p_vaddr
             .checked_add(p_memsz as u64)
             .ok_or(ElfError::InvalidSegment)?;
-        load_bytes = checked_load_bytes(p_vaddr, seg_end, p_memsz, load_bytes)?;
+        load_bytes = checked_load_bytes(p_vaddr, seg_end, p_memsz, load_bytes, va_limit)?;
         highest_vaddr = highest_vaddr.max(seg_end);
 
         segments[segment_count] = LoadSegment {

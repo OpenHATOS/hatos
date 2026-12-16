@@ -212,9 +212,7 @@ CONTRACT_FIXTURES = {
 }
 # Fixtures that are run only when selected by name, because they need kernel work that has not
 # landed. A plain run prints a SKIP line for each. Remove an entry when its task is done.
-PENDING_CONTRACT_FIXTURES = {
-    "k3": "needs the sparse per-process address space (T047); the current window is 768 MiB or 64 MiB",
-}
+PENDING_CONTRACT_FIXTURES = {}
 SIGNAL_NAMES = {4: "SIGILL", 5: "SIGTRAP", 7: "SIGBUS", 8: "SIGFPE", 11: "SIGSEGV"}
 # One failure record per process-ending fault (data-model.md, Failure record). Hex fields
 # use the kernel's 16-digit style; an absent address is "-".

@@ -118,7 +118,7 @@ impl Device {
             return None;
         }
         let queue = addr_of_mut!(QUEUE);
-        if queue.addr() + size_of::<Queue>() > super::user::USER_BASE {
+        if queue.addr() + size_of::<Queue>() > super::vm::IDENTITY_END {
             return None;
         }
         // SAFETY: The aligned static queue is identity-mapped RAM reserved for the block device.

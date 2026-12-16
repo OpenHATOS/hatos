@@ -97,7 +97,8 @@ pub(super) fn usage() -> (u64, u64) {
     (pool.total, pool.used)
 }
 
-fn allocate_frame() -> Option<u64> {
+/// A zeroed frame from the pool, below the identity map.
+pub(super) fn allocate_frame() -> Option<u64> {
     let pool = pool();
     let frame = if pool.free != 0 {
         let frame = pool.free;
@@ -124,7 +125,8 @@ fn allocate_frame() -> Option<u64> {
     Some(frame)
 }
 
-fn free_frame(frame: u64) {
+/// Returns a frame to the pool. The caller has unmapped it.
+pub(super) fn free_frame(frame: u64) {
     let pool = pool();
     // SAFETY: The caller unmapped this identity-mapped frame.
     unsafe { (frame as *mut u64).write(pool.free) };
@@ -188,35 +190,6 @@ pub(super) fn resolve_shared(pointer: *const u8) -> (u64, bool) {
         (value & ADDRESS) | (address & (PAGE - 1)) as u64,
         value & SHARED != 0,
     )
-}
-
-/// Maps the lazy page at `pointer` to the kernel-image page at `physical`,
-/// read-only. Returns `false` if `pointer` is outside the lazy region.
-///
-/// # Safety
-/// `physical` must be a page of the kernel image that is never written, and
-/// nothing may hold a reference to the page at `pointer`.
-pub(super) unsafe fn alias(pointer: *mut u8, physical: u64) -> bool {
-    let address = pointer as usize;
-    if !contains(address) {
-        return false;
-    }
-    let Some(slot) = entry(address, true) else {
-        out_of_memory()
-    };
-    // SAFETY: `entry` returned a live page-table entry; the old translation is
-    // flushed before its frame is reused.
-    unsafe {
-        let old = slot.read();
-        slot.write((physical & ADDRESS) | PRESENT | SHARED | NX);
-        if old & PRESENT != 0 {
-            asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
-            if old & SHARED == 0 {
-                free_frame(old & ADDRESS);
-            }
-        }
-    }
-    true
 }
 
 /// Gives a shared page its own writable copy. Returns `false` if the page at
