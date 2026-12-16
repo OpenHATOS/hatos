@@ -260,9 +260,8 @@ def storage_faults(kernel, image, env, artifacts, run):
 
 def root_preflight(kernel, image, env, artifacts, run):
     run(f"sd-image-{kernel}")
-    if kernel == "linux":
-        for case in ("no-drive", "no-root-selector"):
-            framebuffer_recovery(case, image, env, artifacts / case)
+    for case in ("no-drive", "no-root-selector"):
+        framebuffer_recovery(kernel, case, image, env, artifacts / case)
 
     directory, binary, dtb = kernel_artifacts(kernel)
     source = (directory / "rootfs.list").read_text().splitlines()
@@ -301,6 +300,8 @@ def root_preflight(kernel, image, env, artifacts, run):
             "--boot", f"raspi3b.dtb={dtb}", "--boot", f"generation={directory / 'generation'}",
             "--boot", "cmdline.txt=config/cmdline.txt",
         ], cwd=ROOT, check=True, timeout=120)
+        if name == "missing-init":
+            framebuffer_recovery(kernel, name, image, env, artifacts / name)
         boot(recipe, kernel, recovery_commands, env, artifacts / name, recovery_detail=reason)
         print(f"PASS [{kernel}]: {name} was refused before switching root", flush=True)
 
@@ -319,19 +320,53 @@ def gui_poweroff(stream):
     qmp_key(stream, "ret")
 
 
-def framebuffer_recovery(case, image, env, artifacts):
+def recovery_prompt(screen):
+    # Golden 8x13 bitmap of "hatos>" at the start of a text row.
+    glyphs = [bytes.fromhex(bits) for bits in (
+        "00004040405c62424242420000", "00000000003c023e42463a0000",
+        "00000020207c202020221c0000", "00000000003c424242423c0000",
+        "00000000003c42300c423c0000", "00004020100804081020400000",
+    )]
+    header = b"P6\n1024 768\n255\n"
+    if not screen.startswith(header):
+        return False
+    rows = [bytes(248 if bits & (128 >> x) else 0 for bits in row for x in range(8))
+            for row in zip(*glyphs)]
+    # QEMU PPM uses packed RGB. RGB565 white expands to (248, 252, 248).
+    stride = 1024 * 3
+    for start in range(len(header), len(screen) - stride * 12, stride * 13):
+        if all(screen[pos:pos + len(row) * 3:3] == row
+               for pos, row in zip(range(start, len(screen), stride), rows)):
+            return True
+    return False
+
+
+def wait_for_prompt(stream, image, artifacts, case):
+    screen = image.with_suffix(".ppm")
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        qmp_request(stream, "screendump", {"filename": str(screen)})
+        if recovery_prompt(screen.read_bytes()):
+            return
+        time.sleep(0.5)
+    artifacts.mkdir(parents=True, exist_ok=True)
+    screen.replace(artifacts / "tty1.ppm")
+    raise RuntimeError(f"{case}: no visible hatos> prompt in {artifacts}")
+
+
+def framebuffer_recovery(kernel, case, image, env, artifacts):
     monitor = image.with_suffix(".qmp")
     monitor.unlink(missing_ok=True)
     with build_lock(False):
-        generation = checked_generation("linux", image)
-        command = qemu_command("linux", image, generation, env["HATOS_SSH_PORT"], True, None)
+        generation = checked_generation(kernel, image)
+        command = qemu_command(kernel, image, generation, env["HATOS_SSH_PORT"], True, None)
         command[command.index("-serial") + 1] = "none"
         command[command.index("-display") + 1] = "none"
         command.remove("-daemonize")
         if case == "no-drive":
             drive = command.index("-drive")
             del command[drive:drive + 2]
-        else:
+        elif case == "no-root-selector":
             append = command.index("-append") + 1
             command[append] = command[append].replace(" hatos.root=LABEL=hatos-root", "")
         # Keep QEMU open after the guest powers off so QMP can report its run state.
@@ -352,6 +387,8 @@ def framebuffer_recovery(case, image, env, artifacts):
                     if "QMP" not in json.loads(stream.readline()):
                         raise RuntimeError("QEMU monitor did not identify itself")
                     qmp_request(stream, "qmp_capabilities")
+                    if kernel == "rust":
+                        wait_for_prompt(stream, image, artifacts, case)
                     deadline = time.monotonic() + 60
                     while time.monotonic() < deadline:
                         qmp_key(stream, "ctrl", "u")
@@ -371,7 +408,7 @@ def framebuffer_recovery(case, image, env, artifacts):
             if guest.poll() is None:
                 guest.kill()
                 guest.wait()
-    print(f"PASS [linux]: {case} recovered on tty1 and accepted USB poweroff with serial disabled", flush=True)
+    print(f"PASS [{kernel}]: {case} recovered on tty1 and accepted USB poweroff with serial disabled", flush=True)
 
 
 def graphical_storage_failure(kernel, image, env, artifacts, run):
@@ -385,7 +422,11 @@ def graphical_storage_failure(kernel, image, env, artifacts, run):
     with build_lock(False):
         generation = checked_generation(kernel, image)
         args = qemu_command(kernel, image, generation, env["HATOS_SSH_PORT"], True, None)
-        args[args.index("-append") + 1] = args[args.index("-append") + 1].replace("console=tty1", "console=ttyAMA0,115200")
+        # Linux needs a serial console for the markers. Rust keeps the UART
+        # active on tty1 boots, so exercise its normal graphical handoff.
+        if kernel == "linux":
+            append = args.index("-append") + 1
+            args[append] = args[append].replace("console=tty1", "console=ttyAMA0,115200")
         args[args.index("-display") + 1] = "none"
         args[args.index("-serial") + 1] = "stdio"
         args.remove("-daemonize")

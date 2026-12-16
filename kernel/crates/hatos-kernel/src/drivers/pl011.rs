@@ -231,6 +231,14 @@ pub fn write_bytes(src: &[u8]) {
     }
 }
 
+/// Drop bytes received while the boot console was reading USB input.
+pub(super) fn discard_rx() {
+    drain_rx();
+    if let Some(queue) = RX_QUEUE.lock().as_mut() {
+        queue.clear();
+    }
+}
+
 /// Return whether buffered serial RX bytes are available to read.
 #[must_use]
 pub fn has_rx_data() -> bool {

@@ -196,9 +196,7 @@ def checked_generation(kernel, image):
 
 def qemu_command(kernel, image, token, port, graphical, pidfile, *, defer_checkpoint=False):
     _, binary, dtb = artifacts(kernel, graphical)
-    console = "ttyAMA0,115200"
-    if graphical and kernel == "linux":
-        console = "tty1"
+    console = "tty1" if graphical else "ttyAMA0,115200"
     target = "graphical.target" if graphical else "console.target"
     cmdline = f"console={console} rdinit=/init hatos.root=LABEL=hatos-root hatos.target={target} hatos.generation={token}"
     if address := os.environ.get("HATOS_JOURNAL_FORWARD"):

@@ -63,9 +63,20 @@ layout mismatch may require backing up the data and recreating the image with
 
 `starting recovery` means PID 1 is still in the boot initramfs. Read the preceding
 reason for a missing root or failed preflight. Preflight names the missing or
-invalid boot-critical file or service. Look on serial for Rust and for headless
-Linux. The Linux graphical QEMU recipe uses the emulated display (`tty1`).
-Type recovery commands there with the guest's USB keyboard.
+invalid boot-critical file or service. On headless Pi QEMU boots use serial.
+Graphical boots select `console=tty1` on either kernel. At the `hatos>` prompt,
+type `help` with the virtual USB keyboard. Use `/bin/hatosctl poweroff` to exit.
+
+On the Rust kernel, the last `console=` argument selects the input device.
+The direct Pi SD staging recipe lists serial last. With `tty1` last and a USB
+boot keyboard detected at startup, the embedded archive mirrors output to the
+1024×768 RGB565 framebuffer and serial. Only the USB keyboard supplies input
+during graphical recovery. With no keyboard detected at startup, input and
+output stay on serial. Selection is fixed until the root switch or reboot.
+The recovery console supports printable US ASCII, Shift, Backspace, Ctrl-U
+(clear line), and Enter, with up to 255 input bytes per line. A successful root
+switch ends framebuffer recovery and clears buffered input before the desktop
+takes over. External initrds and post-switch rescue shells retain serial I/O.
 
 If the guest reached the SD root but the launcher shows a storage warning,
 run `hatosctl logs storage.service` in the guest. A pending journal normally

@@ -147,6 +147,7 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     } else {
         if !INITRAMFS.is_empty() {
             kprintln!("vfs: using embedded boot initramfs");
+            drivers::recovery::init(&full_cmdline);
         }
         INITRAMFS
     };

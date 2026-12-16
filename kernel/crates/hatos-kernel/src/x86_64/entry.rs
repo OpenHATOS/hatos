@@ -22,8 +22,7 @@ mod ethernet;
 #[path = "fb.rs"]
 mod fb;
 #[cfg(feature = "x86-hardware")]
-#[path = "font.rs"]
-mod font;
+use kernel_core::font;
 #[path = "fs.rs"]
 mod fs;
 #[path = "gap_log.rs"]
