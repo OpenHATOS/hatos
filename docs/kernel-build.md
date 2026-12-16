@@ -378,6 +378,29 @@ permission. It also checks the interpreter and honors `no_new_privs` and
 `nosuid`. The COSMIC image uses that support for Alpine’s `unix_chkpwd`
 helper. The desktop account retains its ordinary group membership.
 
+### Fault mapping and signal frames (contracts K1, K2)
+
+`kernel-core` holds the pure logic for turning a user-mode CPU exception into a Linux
+signal and for building the x86-64 signal frame. The kernel does not use it yet.
+
+- `kernel/crates/kernel-core/src/fault.rs` maps a vector, error code and fault address to
+  a signal, `si_code`, `si_addr` and failure-record cause, following
+  `arch/x86/kernel/traps.c` and `arch/x86/mm/fault.c` in `linux/`. Not mapped: `#DB`,
+  `#NM`, `#MF` and `#XM` (their `si_code` needs FPU or debug-register state the function
+  does not receive), and NMI, `#DF` and `#MC` (fatal in Linux). A `#PF` on a page that is
+  not present but whose mapping forbids the access must be reported as `SEGV_ACCERR` by the
+  virtual-memory layer.
+- `kernel/crates/kernel-core/src/sigframe.rs`, module `x86_64`, defines `stack_t`,
+  `sigcontext`, `ucontext`, `siginfo_t` and `rt_sigframe` with the Linux UAPI sizes and
+  offsets. It also builds a frame from saved registers, checks and parses one back for
+  `rt_sigreturn`, and computes the frame and FP-state placement. The FP state is only the
+  FXSAVE size and alignment; the XSAVE layout is not included.
+
+Both files have host unit tests in `kernel-core`, run by `just check-kernel`. The x86
+kernel still halts on a user-mode fault (contract K9) until the IDT and signal glue
+(tasks T029 to T033 in `specs/001-firefox-on-hatos/tasks.md`) is written. The decision is
+recorded in [ADR 0003](adr/0003-x86-64-fault-delivery-and-the-linux-signal-frame-abi.md).
+
 ### Refused-request log (contract K8)
 
 Add `hatos.syscall-log=1` to `/etc/hatos/x86-cmdline` and the Rust kernel writes one

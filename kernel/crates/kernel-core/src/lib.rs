@@ -12,6 +12,7 @@ pub mod entropy;
 pub mod ext2;
 pub mod ext4;
 pub mod fat32;
+pub mod fault;
 pub mod frame;
 pub mod gap_log;
 pub mod gop;
