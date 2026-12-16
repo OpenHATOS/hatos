@@ -466,6 +466,73 @@ Limits of this measurement:
 - Only the headless path was run. The Linux fallback kernel has no gap log, so T015 is not
   complete (it needs both kernels).
 
+### Re-measurement after K18 and the K19 fix (T052, T053)
+
+Headless `python3 scripts/firefox_gaps_run.py` (the body of `just firefox-gaps`) on the x86-64 Rust
+kernel. The run IDs carry HEAD `b30713e`. The "before" image was built from that HEAD, and the
+"after" image from HEAD plus the K19 change, which is not yet committed. Each run rebuilt the
+throwaway image first, with `just build-firefox-throwaway` (about 3m45s), and took about 1m20s to 1m40s.
+
+| Run | Kernel state | `firefox-esr` keys | Where Firefox stops |
+|---|---|---|---|
+| `...b30713ec49a9-20261216T072712Z` (before) | K15 and K18, no pwritev2 | 1021 | Probe ended (status 143, the probe's own `kill` after 60 s). Two child SIGSEGVs and no page. |
+| `...b30713ec49a9-20261216T074332Z` (after) | as before, plus K19 | 1023 | Probe ended (status 143). One child SIGSEGV, the same `MOZ_CRASH(failed to fork)`. No page. |
+
+What the before run showed, and what changed:
+
+- **`rt_sigsuspend` (130) is gone.** The before run has 0 `unimplemented=0x82` lines, against
+  460,629 in the older log `...b77c933b6c57-20261216T050706Z` (issue #474 quotes 467,280 for
+  another run). K18 fixed this loop.
+- **`pwritev2` (328) was the largest loop.** The before run refused it with `ENOSYS` 5,301 times,
+  all in the main process (pid 11), from just after its `cache2/index.tmp` open. The K19 change
+  takes it to 0 (contract K19). The caller was not identified, and Firefox's behaviour after the
+  change is shown only by the counts above.
+- **Probe end.** The probe (`config/firefox/throwaway/hatos-firefox-probe.sh`) runs
+  `firefox-esr --headless --no-remote --profile /tmp/hatos-firefox-probe about:blank`, sleeps 60
+  s, and sends SIGTERM. Status 143 is the normal end. The probe does reach its end marker.
+- **Banner, profile and window.** The banner `*** You are running in headless mode.` prints in
+  both runs. The profile directory is in use: `cache2`, `storage` and `chrome/idb` paths are
+  opened, and their misses are `ENOENT`. Neither run shows a Firefox window, and both load only
+  `about:blank`. A page load is not reached. The end marker and `about:blank` do not prove a window.
+
+**The top remaining blocker: a `fork` refused in a Firefox child.** In both runs a child
+`firefox-esr` (pid 151, and pid 448 in the before run) takes SIGSEGV at address 0 with
+`pc=0x100173dbc29`. The main process does not fail. Symbolised with
+`build/firefox/payload/firefox-esr/libxul.so`: the mapping base is `0x10012e00000`, so the PC is
+`libxul+0x45dbc29`. The instructions there store a `MOZ_CRASH` message pointer, then write the line
+number `0x10e` (270) to address 0. The message is the string literal `MOZ_CRASH(failed to fork)`.
+So the child's `fork` returned an error and Firefox aborted. The kernel does not log the error:
+K8 records `ENOSYS`, `ENOENT`, options and some `setsockopt` results, but not `EAGAIN` or `ENOMEM`
+(R14, "Limits of this measurement"). The candidates in `hatos-kernel/src/x86_64/user.rs` are:
+
+- `fork_child` (about line 1068): `EAGAIN` when `VFORK_PARENT` is set, or when
+  `process_slots_full` is true. That check counts process groups of runnable tasks against
+  `PROCESS_SLOTS` (64 in the COSMIC image, because `x86-cosmic-memory` implies
+  `x86-desktop-memory`), minus the exited children not yet reaped. Its runnable cap is
+  `RUNNABLE_LIMIT` (512), and the runnable queue counts threads as well as processes.
+- `ENOMEM` from `runnable.try_reserve`, `new_image` or `space.copy_from`.
+
+Which one applies is not established. The next step is to log the refused `fork` with its errno
+and the counts, then decide. Raising `PROCESS_SLOTS` or `RUNNABLE_LIMIT` (T053) or changing the
+single global `VFORK_PARENT` gate is a design choice. It is not made here. The fault at pid 145
+(address `0x1b8`, pc `0x10015e99936`, `libxul+0x3019936`, seen once, in the before run) is not
+explained by this and is tracked separately.
+
+**The throwaway measurement tool.** `scripts/firefox_gaps_run.py` exited 2 in the before run.
+QEMU was stopped with its last serial line half written (`HATOS gap: kind=path na`), and
+`firefox_gaps.build_gap_list` rejects that line, so no gap list was written. The `summary.json`
+reports `fault lines 0` for that run, although the log has a SIGSEGV failure record. The fault
+count looks only for `HATOS x86 kernel: exception vector=` lines. For the before run the gap list
+was rebuilt from the same serial log with the partial final line dropped. The after run wrote its
+gap list normally. Both problems are in #455.
+
+Limits of this re-measurement:
+
+- One run each, with `about:blank` only. The probe has no page load and no window check.
+- The 1 minute probe is short, so counts after 60 s are not measured.
+- `PR_SET_NAME` (option 15) is still refused: 1027 times before, 657 after. #470 tracks it.
+  `PR_SET_VMA` (option `1398164801`) is refused 155 and 182 times.
+
 ## R15. Acceptance is on the physical mini PC
 
 - **Decision** (maintainer, 2026-12-15): every success criterion of Increment 1 is

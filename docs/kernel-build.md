@@ -1028,6 +1028,17 @@ See [the combined VM test in #357](https://github.com/OpenHATOS/hatos/issues/357
     [#474](https://github.com/OpenHATOS/hatos/issues/474) tracks `rt_sigtimedwait`.
   - Only the x86-64 Rust kernel has this. The Linux fallback kernel does not run the fixture.
 
+### Positional vectored write (contract K19)
+
+`pwritev2` (x86-64 328) is in `kernel/crates/hatos-kernel/src/x86_64/user.rs`. It gathers the
+iovecs with the same checks as `writev` and writes them with `fs::pwrite` at the offset, or with
+`writev` when the position is -1. The argument rules (any nonzero flag returns EOPNOTSUPP; a
+negative position other than -1 returns EINVAL) are pure functions in
+`kernel/crates/kernel-core/src/vectored.rs`, with unit tests. Only `pos_l` is used, as on Linux
+x86-64. The fixture is `tests/x86-k19-pwritev2.rs`, registered as contract `k19` in
+`scripts/smoke-x86-rust-uefi.py`. `pwritev` (296), `preadv` (295) and `preadv2` (327) are not
+routed on this path. Clause and limits: [K19](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k19-pwritev2-328-writes-a-vector-at-an-offset-or-at-the-file-position-when-the-offset-is--1).
+
 ### Process, task and descriptor limits (T053)
 
 The limits are compile-time constants. The `x86-cosmic-memory` feature (the COSMIC throwaway and
