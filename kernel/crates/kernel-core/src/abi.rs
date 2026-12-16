@@ -396,6 +396,8 @@ pub mod sock {
     pub const SOL_SOCKET: u64 = 1;
     pub const SO_REUSEADDR: u64 = 2;
     pub const SO_ERROR: u64 = 4;
+    pub const SO_SNDBUF: u64 = 7;
+    pub const SO_RCVBUF: u64 = 8;
     pub const SO_PASSCRED: u64 = 16;
     pub const SO_PEERCRED: u64 = 17;
     pub const SO_RCVTIMEO: u64 = 20;

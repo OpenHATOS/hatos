@@ -716,6 +716,32 @@ on the current payload) ran Firefox headless for 60 seconds with the same missin
 What makes it fatal on HATOS is not measured. Also not measured: `SIGTERM` gives status 0 on Linux and
 143 on HATOS, which suggests Firefox's shutdown handler is not installed or not run on HATOS.
 
+### Guest smoke after K25: the IPC refusals are gone; the page's script is not requested (#492, 2026-12-16)
+
+Runs are in `build/firefox/smoke/`. Each is one `just smoke-x86-firefox`.
+
+| Run | Kernel state | Result |
+|---|---|---|
+| `...111644Z` | before K25 (measurement) | `getsockopt(SO_SNDBUF)` refused as `55:1:7` `ENOPROTOOPT` 67 times, with 65 `pipe error: Not supported`. The refused `sendmsg` calls passed `SOCK_SEQPACKET` descriptors (`file=seqpacket`). Page requests: 0. |
+| `...112759Z` | K25 | Clean run. Base image, base guest, import, install, firefox-start (pid 69), alive for 60 s, page request **PASS**. Script request **FAIL** (0). Overall FAIL. |
+| `...113916Z` | K25, plus the thread-aware gap-log check | The probe hit its 600 s timeout while the host load average was 15 to 24 (other projects' builds). Alive FAIL (no ALIVE marker), page request 1 (`/`), script request 0. It does not replace the run above. |
+
+What the clean run (`...112759Z`) shows:
+
+- The IPC errors are gone. The serial log has no `pipe error`, no `Unable to determine pipe buffer size`,
+  no `55:1:7` and no `sendmsg` refusal. The socket buffer options and descriptor passing are the fix (K25).
+- Firefox reaches the host test server. `server.log` has one request, `{"path": "/"}`.
+- The page has one script, `/app.js`, and Firefox never requests it. The gap log does not show a refusal that
+  explains this. The cause is not established. It is filed as [#493](https://github.com/OpenHATOS/hatos/issues/493).
+- Four `Exiting due to channel error.` lines remain, after the alive check. Their cause is not established.
+
+The `recvmsg` lines (`47:0:1073741824`) that looked like refusals in the first two runs were not this call's
+results. The K8 check compared process ids, so a blocking `recvmsg` that switched threads logged another
+thread's saved result. The check now compares thread ids. The third run has no such line (see K25 in
+`contracts/kernel-abi.md`). The run does not show whether the saved results reached userspace.
+
+T061 stays open. `smoke-x86-firefox` does not pass.
+
 ## R15. Acceptance is on the physical mini PC
 
 - **Decision** (maintainer, 2026-12-15): every success criterion of Increment 1 is

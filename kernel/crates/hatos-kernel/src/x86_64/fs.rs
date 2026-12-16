@@ -31,6 +31,7 @@ use kernel_core::{
         walk_with_search,
     },
     pty::{PTY_COUNT_MAX, PtyPair},
+    socket_buffer::{DEFAULT_SIZE, stored_size},
     vfs::{DirEntry, MemFs, parse_tmpfs_size},
 };
 
@@ -84,6 +85,42 @@ struct DatagramSocket {
     flags: u32,
     // HATOS: SO_PASSCRED (contract K13). Kept and read back; no credential record is delivered.
     pass_credentials: bool,
+    // HATOS: SO_SNDBUF and SO_RCVBUF (contract K25).
+    buffers: Buffers,
+}
+
+/// The stored send and receive buffer sizes of an AF_UNIX socket (contract K25). They are the
+/// values `getsockopt` returns, already doubled as Linux stores them (`stored_size`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Buffers {
+    send: u32,
+    receive: u32,
+}
+
+impl Buffers {
+    const DEFAULT: Self = Self {
+        send: DEFAULT_SIZE,
+        receive: DEFAULT_SIZE,
+    };
+
+    /// The stored size for `option`, or `None` when `option` is not a buffer size.
+    fn get(self, level: u64, option: u64) -> Option<u32> {
+        match (level, option) {
+            (sock::SOL_SOCKET, sock::SO_SNDBUF) => Some(self.send),
+            (sock::SOL_SOCKET, sock::SO_RCVBUF) => Some(self.receive),
+            _ => None,
+        }
+    }
+
+    /// Stores a request for `level`/`option`. Returns `false` when `option` is not a buffer size.
+    fn set(&mut self, level: u64, option: u64, requested: u32) -> bool {
+        match (level, option) {
+            (sock::SOL_SOCKET, sock::SO_SNDBUF) => self.send = stored_size(requested),
+            (sock::SOL_SOCKET, sock::SO_RCVBUF) => self.receive = stored_size(requested),
+            _ => return false,
+        }
+        true
+    }
 }
 
 impl DatagramSocket {
@@ -245,6 +282,8 @@ enum File {
         // HATOS: SO_PASSCRED (contract K13). The flag is kept and read back; credential
         // records are not delivered (see kernel-build.md, socket options).
         pass_credentials: bool,
+        // HATOS: SO_SNDBUF and SO_RCVBUF (contract K25).
+        buffers: Buffers,
     },
     Inet(RefCell<Socket>, u32),
     Datagram(DatagramSocket),
@@ -255,6 +294,8 @@ enum File {
         backlog: Option<usize>,
         pending: VecDeque<u64>,
         flags: u32,
+        // HATOS: SO_SNDBUF and SO_RCVBUF (contract K25).
+        buffers: Buffers,
     },
     Directory {
         location: Loc,
@@ -1343,6 +1384,7 @@ impl Namespace {
                 incoming: VecDeque::new(),
                 flags: open_flags::O_RDWR,
                 pass_credentials: false,
+                buffers: Buffers::DEFAULT,
             },
         );
         self.files.insert(
@@ -1356,6 +1398,7 @@ impl Namespace {
                 incoming: VecDeque::new(),
                 flags: flags | open_flags::O_RDWR,
                 pass_credentials: false,
+                buffers: Buffers::DEFAULT,
             },
         );
         Ok(())
@@ -1405,6 +1448,10 @@ impl Namespace {
             -errno::ECONNREFUSED
         };
         let peer = socket.peer.ok_or(-89)?;
+        // HATOS: rights in a packet may not reach its receiver, as for a stream (K25).
+        if !files.is_empty() && self.queued_rights_reach(&files, peer) {
+            return Err(-errno::ETOOMANYREFS);
+        }
         let Some(File::Datagram(target)) = self.files.get_mut(&peer) else {
             return Err(missing_peer);
         };
@@ -1947,8 +1994,9 @@ impl Namespace {
         for &fd in descriptors {
             let fd = u64::try_from(fd).map_err(|_| -errno::EBADF)?;
             let descriptor = self.descriptors.get(&fd).ok_or(-errno::EBADF)?;
+            let file = self.files.get(&descriptor.file);
             if !matches!(
-                self.files.get(&descriptor.file),
+                file,
                 Some(
                     File::Regular { .. }
                         | File::Null { .. }
@@ -1959,8 +2007,11 @@ impl Namespace {
                         | File::Memfd(_)
                         | File::Listener { .. }
                         | File::Stream { .. }
+                        | File::Datagram(_)
                 )
             ) {
+                // HATOS: K25 measures which kind of descriptor a sendmsg cannot pass.
+                super::gap_log::rights_refused(file_kind(file), fd);
                 return Err(-errno::EOPNOTSUPP);
             }
             files.push(descriptor.file);
@@ -1990,6 +2041,10 @@ impl Namespace {
                 }
                 Some(File::Stream { rights, .. }) if visited.insert(id) => {
                     pending.extend(rights.iter().flat_map(|message| &message.files));
+                }
+                // HATOS: K25 lets datagram sockets carry descriptors, so their packets count too.
+                Some(File::Datagram(socket)) if visited.insert(id) => {
+                    pending.extend(socket.queue.iter().flat_map(|packet| &packet.files));
                 }
                 _ => {}
             }
@@ -3990,6 +4045,7 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
             queue: VecDeque::new(),
             flags,
             pass_credentials: false,
+            buffers: Buffers::DEFAULT,
         }),
         sock::SOCK_STREAM => File::Listener {
             bound: None,
@@ -3998,6 +4054,7 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
             backlog: None,
             pending: VecDeque::new(),
             flags,
+            buffers: Buffers::DEFAULT,
         },
         _ => return -93,
     };
@@ -4007,6 +4064,38 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
         i64::try_from(fd).map_err(|_| -errno::EINVAL)
     })
     .unwrap_or_else(|error| error)
+}
+
+/// The kind of an open file, for the `HATOS rights refusal:` detail line (contract K25).
+fn file_kind(file: Option<&File>) -> &'static str {
+    match file {
+        None => "none",
+        Some(File::Epoll(_)) => "epoll",
+        Some(File::UeventMonitor { .. }) => "uevent",
+        Some(File::Inotify(..)) => "inotify",
+        Some(File::Signal { .. }) => "signalfd",
+        Some(File::EventCounter { .. }) => "eventfd",
+        Some(File::Timer { .. }) => "timerfd",
+        Some(File::Input(..)) => "input",
+        Some(File::Console { .. }) => "console",
+        Some(File::Framebuffer { .. }) => "framebuffer",
+        Some(File::DrmCard(_)) => "drm",
+        Some(File::Playback(_)) => "playback",
+        #[cfg(feature = "x86-installed")]
+        Some(File::Update(_)) => "update",
+        Some(File::Memfd(_)) => "memfd",
+        Some(File::DmaBuf { .. }) => "dmabuf",
+        Some(File::Null { .. }) => "null",
+        Some(File::Random { .. }) => "random",
+        Some(File::Stream { .. }) => "stream",
+        Some(File::Inet(..)) => "inet",
+        Some(File::Datagram(socket)) if socket.seqpacket => "seqpacket",
+        Some(File::Datagram(_)) => "dgram",
+        Some(File::Listener { .. }) => "listener",
+        Some(File::Directory { .. }) => "directory",
+        Some(File::Regular { .. }) => "regular",
+        Some(File::Terminal { .. }) => "terminal",
+    }
 }
 
 fn socket_status(kind: u64) -> u32 {
@@ -4057,10 +4146,25 @@ pub(super) fn socket_option(fd: u64, level: u64, option: u64, value: u32) -> Res
                 _ => return Err(-errno::ENOPROTOOPT),
             },
             File::Stream {
-                pass_credentials, ..
-            } => set_pass_credentials(pass_credentials, level, option, value)?,
+                pass_credentials,
+                buffers,
+                ..
+            } => {
+                if !buffers.set(level, option, value) {
+                    set_pass_credentials(pass_credentials, level, option, value)?;
+                }
+            }
             File::Datagram(socket) => {
-                set_pass_credentials(&mut socket.pass_credentials, level, option, value)?;
+                if !socket.buffers.set(level, option, value) {
+                    set_pass_credentials(&mut socket.pass_credentials, level, option, value)?;
+                }
+            }
+            // HATOS: an unbound stream socket takes the buffer options (contract K25); its other
+            // options stay ENOTSOCK, as before.
+            File::Listener { buffers, .. } => {
+                if !buffers.set(level, option, value) {
+                    return Err(-errno::ENOTSOCK);
+                }
             }
             _ => return Err(-errno::ENOTSOCK),
         }
@@ -4074,6 +4178,24 @@ fn set_pass_credentials(flag: &mut bool, level: u64, option: u64, value: u32) ->
     }
     *flag = value != 0;
     Ok(())
+}
+
+/// The stored `SO_SNDBUF` or `SO_RCVBUF` of a socket, for `getsockopt` (contract K25). Any other
+/// option is `ENOPROTOOPT`. A descriptor that is not a socket is `ENOTSOCK`.
+pub(super) fn socket_buffer_size(fd: u64, level: u64, option: u64) -> Result<u32, i64> {
+    with_root(|ns| {
+        let buffers = match ns.file(fd)? {
+            File::Stream { buffers, .. }
+            | File::Listener { buffers, .. }
+            | File::Datagram(DatagramSocket { buffers, .. }) => *buffers,
+            File::UeventMonitor { buffer_size, .. } => Buffers {
+                send: *buffer_size,
+                receive: *buffer_size,
+            },
+            _ => return Err(-errno::ENOTSOCK),
+        };
+        buffers.get(level, option).ok_or(-errno::ENOPROTOOPT)
+    })
 }
 
 /// The `SO_PASSCRED` flag of a socket, for `getsockopt`. Only the socket kinds that
@@ -4388,6 +4510,7 @@ fn datagram_pair(kind: u64, peer_cred: Option<UCred>) -> Result<[i32; 2], i64> {
                     queue: VecDeque::new(),
                     flags: socket_status(kind),
                     pass_credentials: false,
+                    buffers: Buffers::DEFAULT,
                 }),
                 kind & sock::SOCK_CLOEXEC != 0,
             );
@@ -4438,6 +4561,7 @@ fn stream_pair(
                     incoming: VecDeque::new(),
                     flags: flags | access,
                     pass_credentials: false,
+                    buffers: Buffers::DEFAULT,
                 },
                 close_on_exec,
             );

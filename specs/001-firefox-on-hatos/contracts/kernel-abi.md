@@ -103,10 +103,17 @@ the measured gap list are appended as K9 onwards during implementation.
 - Implemented for K20: `kind=process` for each `fork` (57), `clone` (56) or `execve` (59) that the
   kernel refuses, named `<call>:<reason>` and written with the errno the call returned (see K20).
   A refused `clone` that is `ENOSYS` is also logged as `kind=syscall`, as before.
-- Not implemented yet: `kind=option` lines for `ioctl` and `fcntl`, and `kind=fault`.
+- Implemented for K25: `kind=option` for any errno from `sendmsg` (46, named `46:0:<flags>`),
+  `recvmsg` (47, `47:0:<flags>`), `getsockopt` (55, `55:<level>:<option>`, for ENOPROTOOPT) and
+  `fcntl` (72, `72:<command>:<argument>`). The name is `kernel_core::gap_log::option_name`.
+  The errno is part of the key, so one request that fails with two errnos has two lines.
+- Not implemented yet: `kind=option` lines for `ioctl`, and `kind=fault`.
   An `ENOSYS` from one of those calls is logged as `kind=syscall` under the call's
   number, not as an option; any other errno from them is not logged. A `kind=path`
   line is not written when the path is not valid UTF-8.
+- Diagnostic, not a gap line: the first `sendmsg` refusal per descriptor kind prints
+  `HATOS rights refusal: pid=<n> fd=<n> file=<kind>` (at most 64 lines), which names the file
+  kind that cannot be passed (K25).
 - Each process records at most 1024 distinct keys (raised from 128 by #455, because
   the Firefox run reached 128 and hid the rest). Refusals of further keys are not
   printed or counted. An `exec` replaces the comm used for new keys; keys already
@@ -449,6 +456,42 @@ the measured gap list are appended as K9 onwards during implementation.
   (the directory two levels up is not searched).
 - The Linux fallback control does not run this fixture. On Linux cases A, B, E and F fail with
   `ENOENT`, by design (see the deliberate difference above).
+
+## K25. Socket buffer options, and descriptors that are SOCK_SEQPACKET or SOCK_DGRAM sockets
+
+- `getsockopt(SOL_SOCKET, SO_SNDBUF)` and `getsockopt(SOL_SOCKET, SO_RCVBUF)` on an AF_UNIX
+  stream, seqpacket or datagram socket, or on an unbound stream socket, return the stored size in a
+  4-byte int. A new socket reports `212992` (Linux `wmem_default` and `rmem_default`).
+- `setsockopt` with the same options stores what Linux stores: the request is capped at `212992`
+  (`wmem_max` and `rmem_max`), then doubled, and the result is never below `4608`
+  (`SOCK_MIN_SNDBUF`). A negative request is an unsigned value above the cap. A later
+  `getsockopt` returns the stored value. A request of `4096` reads back as `8192`, and a request
+  above the cap reads back as `425984`.
+- `sendmsg` with `SCM_RIGHTS` may pass a descriptor of an AF_UNIX `SOCK_SEQPACKET` or `SOCK_DGRAM`
+  socket, as Linux does. Before K25 the call returned `EOPNOTSUPP`. A packet whose rights reach its
+  receiver returns `ETOOMANYREFS`, as a stream does.
+- Limit: the other descriptor kinds (for example `inet`, `epoll`, `eventfd`, `timerfd`, `signalfd`,
+  `inotify` and `uevent`) still return `EOPNOTSUPP` from `sendmsg`. They are not sent by Firefox's
+  IPC in the measured run. `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` are not implemented. The uevent
+  monitor keeps its own buffer rule, unchanged.
+- Measured (before this clause, Firefox run `firefox-esr-153.8.0-r0-cosmic-smoke-20261216T111644Z`):
+  the content and IPC processes logged `55:1:7` `ENOPROTOOPT` (`getsockopt(SO_SNDBUF)`), which
+  Chromium reports as `Unable to determine pipe buffer size`. The run printed 65 `pipe error: Not
+  supported` lines, and the first 64 refusals each logged `HATOS rights refusal: ... file=seqpacket`
+  (the detail line is capped at 64). So the `EOPNOTSUPP` came from `sendmsg` passing a
+  `SOCK_SEQPACKET` descriptor. The flags were `64` (MSG_DONTWAIT, no MSG_NOSIGNAL), which the
+  kernel accepts.
+- Logger artifact, not a kernel refusal: the `recvmsg` lines with flags `0x40000000`
+  (`47:0:1073741824`) that show `EOPNOTSUPP` in run `...111644Z`, and `EINVAL`, `ENOENT` and
+  `EUNKNOWN` in run `...112759Z`, were not this call's results. A blocking `recvmsg` that waits
+  switches to another thread of the same process, and `restore_context` returns that thread's
+  saved result. The K8 check compared only process ids, so it passed the other thread's result
+  to this call. The check now compares thread ids (`x86_64/gap_log.rs::observe`). In run
+  `...113916Z`, made after that change, no such line appears; the only `47` lines are `EAGAIN`.
+  Whether the saved results reach userspace was not measured. The code path is the only evidence.
+- Checked by `tests/x86-k25-ipc-sockets.rs` (contract `k25`), which `scripts/smoke-x86-rust-uefi.py`
+  runs. The buffer rule is `kernel_core::socket_buffer`, with host unit tests run by
+  `just check-kernel`.
 
 ## Gap-list scope for K9 to K12
 

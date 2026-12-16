@@ -4271,6 +4271,12 @@ fn getsockopt(args: &[u64; 6]) -> Result<i64, i64> {
             bytes[..4].copy_from_slice(&i32::from(super::fs::pass_credentials(fd)?).to_le_bytes());
             4
         }
+        // HATOS: buffer sizes as Linux stores them (contract K25).
+        (sock::SOL_SOCKET, sock::SO_SNDBUF | sock::SO_RCVBUF) => {
+            let size = super::fs::socket_buffer_size(fd, level, option)?;
+            bytes[..4].copy_from_slice(&size.to_le_bytes());
+            4
+        }
         (sock::SOL_SOCKET, sock::SO_PEERCRED) => {
             let peer = super::fs::peer_credentials(fd)?;
             bytes[..4].copy_from_slice(&peer.pid.to_le_bytes());
@@ -5183,11 +5189,11 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     super::net::poll_periodic();
     #[cfg(feature = "x86-hardware")]
     super::hda::poll();
-    // Contract K8: copy the arguments and pid only when the diagnostic option is on.
-    let logged = super::gap_log::enabled().then_some((frame.args, current_pid()));
+    // Contract K8: copy the arguments and thread only when the diagnostic option is on.
+    let logged = super::gap_log::enabled().then_some((frame.args, current_tid()));
     let result = dispatch(frame, number);
-    if let Some((args, pid)) = logged {
-        super::gap_log::observe(number, args, result, pid, read_path);
+    if let Some((args, tid)) = logged {
+        super::gap_log::observe(number, args, result, tid, read_path);
     }
     let result = deliver_pending(frame, result);
     end_temporary_mask();

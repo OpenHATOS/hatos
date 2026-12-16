@@ -11,7 +11,7 @@
 )]
 
 use alloc::{format, string::String};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use kernel_core::abi::errno;
 use kernel_core::gap_log::{self, GapLog, Kind};
 
@@ -21,14 +21,12 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Per-process record of what has been reported. Accessed only through [`with_log`].
 static mut LOG: GapLog = GapLog::new();
 
-/// prctl. Unknown options are reported as `kind=option`, named `157:0:<option>`.
-const PRCTL: u64 = 157;
-/// setsockopt. An option refused with ENOPROTOOPT is reported as `kind=option`, named
-/// `54:<level>:<option>` (contract K8, K7).
-const SETSOCKOPT: u64 = 54;
-/// arch_prctl. A code the kernel does not implement is refused with EINVAL, reported as
-/// `kind=option`, named `158:0:<code>` like prctl (contract K8).
-const ARCH_PRCTL: u64 = 158;
+/// Refused `sendmsg` calls whose descriptors cannot be passed get a detail line, printed this
+/// many times at most (contract K25). A process that sends many such descriptors cannot flood
+/// the console.
+const RIGHTS_DETAIL_LIMIT: u32 = 64;
+/// Detail lines printed so far for [`rights_refused`].
+static RIGHTS_DETAILS: AtomicU32 = AtomicU32::new(0);
 
 /// Index of the path argument for each call whose missing path is reported.
 fn path_argument(number: u64) -> Option<usize> {
@@ -57,35 +55,31 @@ pub(super) fn enabled() -> bool {
 }
 
 /// Called after each system call. `result` is what the caller receives, `args` are the
-/// arguments it passed, and `pid` is the process that made the call. `read_path` copies
+/// arguments it passed, and `tid` is the thread that made the call. `read_path` copies
 /// a NUL-terminated path from user memory.
 ///
-/// A call that switched to another process (sleep, wait, a blocking read, a vfork
-/// hand-off) returns that process's saved result. It is not this call's refusal, and
-/// the path would be read from the other address space, so such calls are skipped.
+/// A call that switched to another thread (sleep, wait, a blocking read or recvmsg, a vfork
+/// hand-off) returns that thread's saved result. It is not this call's refusal, and the
+/// path would be read from the other address space, so such calls are skipped. The check
+/// is per thread: a switch between threads of one process keeps the process id, so
+/// comparing only processes logged other threads' saved results (HATOS: K25 measurement).
 pub(super) fn observe(
     number: u64,
     args: [u64; 6],
     result: i64,
-    pid: i32,
+    tid: i32,
     read_path: fn(u64) -> Result<String, i64>,
 ) {
-    if !ENABLED.load(Ordering::Relaxed) || current_pid() != pid.cast_unsigned() {
+    if !ENABLED.load(Ordering::Relaxed) || super::user::current_tid() != tid {
         return;
     }
     let Some(error) = result.checked_neg().filter(|error| *error > 0) else {
         return;
     };
-    let (kind, name) = if number == PRCTL && (error == errno::ENOSYS || error == errno::EOPNOTSUPP)
-    {
-        (Kind::Option, format!("{PRCTL}:0:{}", args[0]))
-    } else if number == SETSOCKOPT && error == errno::ENOPROTOOPT {
-        (
-            Kind::Option,
-            format!("{SETSOCKOPT}:{}:{}", args[1], args[2]),
-        )
-    } else if number == ARCH_PRCTL && error == errno::EINVAL {
-        (Kind::Option, format!("{ARCH_PRCTL}:0:{}", args[0]))
+    // HATOS: options and the calls K25 measures (sendmsg, recvmsg, getsockopt, fcntl) are named by
+    // `gap_log::option_name`, so their refusals are counted by errno as well.
+    let (kind, name) = if let Some(name) = gap_log::option_name(number, args, error) {
+        (Kind::Option, name)
     } else if error == errno::ENOSYS {
         (Kind::Syscall, format!("{number}"))
     } else if error == errno::ENOENT {
@@ -124,6 +118,23 @@ pub(super) fn refused(number: u64, reason: &str, error: i64, detail: impl FnOnce
         emit(&format!(
             "HATOS process refusal: call={number} reason={reason} errno={errno} pid={pid} {}",
             detail()
+        ));
+    }
+}
+
+/// Called when a `sendmsg` carries a descriptor the kernel cannot pass to another process
+/// (contract K25). `file` names the kind of the refused file and `descriptor` is the number
+/// the caller sent. The refusal itself is counted as `kind=option` by [`observe`]. This line
+/// is a detail, not a gap line: the gap grammar does not read it. Only the first
+/// [`RIGHTS_DETAIL_LIMIT`] refusals print.
+pub(super) fn rights_refused(file: &str, descriptor: u64) {
+    if !enabled() {
+        return;
+    }
+    if RIGHTS_DETAILS.fetch_add(1, Ordering::Relaxed) < RIGHTS_DETAIL_LIMIT {
+        emit(&format!(
+            "HATOS rights refusal: pid={} fd={descriptor} file={file}",
+            current_pid()
         ));
     }
 }

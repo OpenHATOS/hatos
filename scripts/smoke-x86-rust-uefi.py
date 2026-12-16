@@ -224,6 +224,7 @@ CONTRACT_FIXTURES = {
     "k22": ("tests/x86-k22-wait-epoll.rs", "HATOS K22 wait epoll: PASS", []),
     "k23": ("tests/x86-k23-device-paths.rs", "HATOS K23 device paths: PASS", []),
     "k24": ("tests/x86-k24-interp-fallback.rs", "HATOS K24 interp fallback: PASS", []),
+    "k25": ("tests/x86-k25-ipc-sockets.rs", "HATOS K25 IPC sockets: PASS", []),
 }
 # K24 (ADR 0008): helper programs and the directory layout the fixture execs. The programs'
 # PT_INTERP is K24_MISSING_INTERP, which is never created, or K24_PRESENT_INTERP, which the

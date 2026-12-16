@@ -406,6 +406,28 @@ What still blocks the page load: the IPC channel fails, and no page is requested
 What this run does not show: a page load, a window, a crash of the content process (none happened), or
 which of the refusals above matters for the IPC channel.
 
+### After the K25 socket fix (#492, 2026-12-16)
+
+Runs in `build/firefox/smoke/`. Each is one `just smoke-x86-firefox`.
+
+| Run | Kernel state | Result |
+|---|---|---|
+| `firefox-esr-153.8.0-r0-cosmic-smoke-20261216T111644Z` | before K25 | Socket buffer reads refused (`getsockopt(SO_SNDBUF)`, `ENOPROTOOPT`), and `sendmsg` refused descriptors of `SOCK_SEQPACKET` sockets. Page requests: 0. |
+| `firefox-esr-153.8.0-r0-cosmic-smoke-20261216T112759Z` | K25 | Base image, base guest, import, install, firefox-start (pid 69), alive 60 s, and page request PASS. Script request FAIL (0). **Overall FAIL**, so T061 stays open. |
+| `firefox-esr-153.8.0-r0-cosmic-smoke-20261216T113916Z` | K25 and the thread-aware gap-log check | Did not finish cleanly. The host load average was 15 to 24 (other projects' builds), and the probe hit its 600 s timeout. Alive FAIL (no ALIVE marker), page request 1, script request 0. |
+
+Measured in the clean run (`...112759Z`):
+
+- The IPC errors are gone: no `pipe error`, no `Unable to determine pipe buffer size`, and no refused
+  `sendmsg` or `getsockopt`.
+- Firefox reaches the test server. `server.log` has one request, `{"path": "/"}`.
+- The test page loads one script, `/app.js`, and Firefox does not request it. The cause is not established.
+  It is filed as [#493](https://github.com/OpenHATOS/hatos/issues/493). The page-load umbrella is #446.
+- Four `Exiting due to channel error.` lines remain after the alive check. Their cause is not established.
+
+The `recvmsg` lines that looked like refusals in the earlier runs were logger artifacts, and the K8 check now
+compares thread ids. See contract K25 in `specs/001-firefox-on-hatos/contracts/kernel-abi.md`.
+
 ## Install
 
 *Run in the guest by the T061 smoke on 2026-12-16: import, install and verify pass, and the browser

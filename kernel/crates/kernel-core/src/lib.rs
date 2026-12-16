@@ -38,6 +38,7 @@ pub mod select;
 pub mod sigframe;
 pub mod sigmask;
 pub mod sigqueue;
+pub mod socket_buffer;
 pub mod swap;
 pub mod text_console;
 pub mod task_name;

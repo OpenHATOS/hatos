@@ -8,7 +8,8 @@
 //! the returned lines to the serial console.
 //!
 //! Rules:
-//! - The first refusal of a `(pid, kind, name)` returns one line.
+//! - The first refusal of a `(pid, kind, name, errno)` returns one line. The errno is part of
+//!   the key, so one request that fails with two errnos has two keys, each counted apart.
 //! - Later refusals of the same key are counted and return nothing.
 //! - When the process ends, each key refused more than once returns its total as the
 //!   same line with ` count=<n>` appended.
@@ -140,6 +141,44 @@ pub mod reason {
 #[must_use]
 pub fn refusal_name(call: u64, reason: &str) -> String {
     format!("{call}:{reason}")
+}
+
+/// Call numbers (x86-64 Linux) whose refusals are logged as `kind=option` (contracts K8 and
+/// K25). HATOS: K25 added the four socket and descriptor calls, so their refusals are measured.
+pub mod call {
+    /// setsockopt. An option refused with ENOPROTOOPT is named `54:<level>:<option>`.
+    pub const SETSOCKOPT: u64 = 54;
+    /// getsockopt. An option refused with ENOPROTOOPT is named `55:<level>:<option>`.
+    pub const GETSOCKOPT: u64 = 55;
+    /// sendmsg. Any refusal is named `46:0:<flags>`.
+    pub const SENDMSG: u64 = 46;
+    /// recvmsg. Any refusal is named `47:0:<flags>`.
+    pub const RECVMSG: u64 = 47;
+    /// fcntl. Any refusal is named `72:<command>:<argument>`.
+    pub const FCNTL: u64 = 72;
+    /// prctl. Unknown options are named `157:0:<option>`.
+    pub const PRCTL: u64 = 157;
+    /// `arch_prctl`. A code the kernel does not implement is named `158:0:<code>`.
+    pub const ARCH_PRCTL: u64 = 158;
+}
+
+/// The option name for a refused call that K8 and K25 log as `kind=option`, or `None` when the
+/// call and errno are not one of those refusals. `args` are the call's arguments and `error` the
+/// positive errno the call returned. The name is `<call>:<level>:<option>` in decimal, so the
+/// call number comes first and a call with no level uses 0 (contract K8).
+#[must_use]
+pub fn option_name(number: u64, args: [u64; 6], error: i64) -> Option<String> {
+    let (level, option) = match (number, error) {
+        (call::PRCTL, errno::ENOSYS | errno::EOPNOTSUPP) | (call::ARCH_PRCTL, errno::EINVAL) => {
+            (0, args[0])
+        }
+        (call::SETSOCKOPT | call::GETSOCKOPT, errno::ENOPROTOOPT) | (call::FCNTL, _) => {
+            (args[1], args[2])
+        }
+        (call::SENDMSG | call::RECVMSG, _) => (0, args[2]),
+        _ => return None,
+    };
+    Some(format!("{number}:{level}:{option}"))
 }
 
 /// Whether a byte may appear unescaped in a gap-line field.
@@ -310,7 +349,7 @@ impl GapLog {
         if let Some(key) = process
             .keys
             .iter_mut()
-            .find(|key| key.kind == kind && key.name == name)
+            .find(|key| key.kind == kind && key.name == name && key.errno == errno)
         {
             key.count = key.count.saturating_add(1);
             return None;
@@ -710,5 +749,109 @@ mod process_refusal_tests {
             assert!(!seen.contains(&class), "{class} is named twice");
             seen.push(class);
         }
+    }
+}
+
+#[cfg(test)]
+mod option_name_tests {
+    use super::*;
+    use crate::abi::errno;
+    use alloc::vec;
+
+    #[test]
+    fn a_refused_sendmsg_is_named_by_its_flags() {
+        // MSG_DONTWAIT | MSG_NOSIGNAL: the flags a non-blocking IPC send passes.
+        assert_eq!(
+            option_name(call::SENDMSG, [5, 0, 0x4040, 0, 0, 0], errno::EOPNOTSUPP).as_deref(),
+            Some("46:0:16448")
+        );
+    }
+
+    #[test]
+    fn a_refused_recvmsg_is_named_by_its_flags() {
+        assert_eq!(
+            option_name(call::RECVMSG, [5, 0, 0x40, 0, 0, 0], errno::EOPNOTSUPP).as_deref(),
+            Some("47:0:64")
+        );
+    }
+
+    #[test]
+    fn a_refused_getsockopt_is_named_by_level_and_option() {
+        // getsockopt(fd, SOL_SOCKET, SO_SNDBUF, ...) is refused with ENOPROTOOPT.
+        assert_eq!(
+            option_name(call::GETSOCKOPT, [5, 1, 7, 0, 0, 0], errno::ENOPROTOOPT).as_deref(),
+            Some("55:1:7")
+        );
+    }
+
+    #[test]
+    fn a_refused_fcntl_is_named_by_its_command_and_argument() {
+        // fcntl(fd, F_SETFL, O_NONBLOCK) refused with EINVAL.
+        assert_eq!(
+            option_name(call::FCNTL, [5, 4, 0x800, 0, 0, 0], errno::EINVAL).as_deref(),
+            Some("72:4:2048")
+        );
+    }
+
+    #[test]
+    fn the_existing_option_names_are_unchanged() {
+        assert_eq!(
+            option_name(call::PRCTL, [9999, 0, 0, 0, 0, 0], errno::ENOSYS).as_deref(),
+            Some("157:0:9999")
+        );
+        assert_eq!(
+            option_name(call::PRCTL, [9999, 0, 0, 0, 0, 0], errno::EOPNOTSUPP).as_deref(),
+            Some("157:0:9999")
+        );
+        assert_eq!(
+            option_name(call::SETSOCKOPT, [5, 1, 32767, 0, 4, 0], errno::ENOPROTOOPT).as_deref(),
+            Some("54:1:32767")
+        );
+        assert_eq!(
+            option_name(call::ARCH_PRCTL, [30583, 0, 0, 0, 0, 0], errno::EINVAL).as_deref(),
+            Some("158:0:30583")
+        );
+    }
+
+    #[test]
+    fn a_getsockopt_refused_with_another_errno_is_not_an_option_line() {
+        assert_eq!(
+            option_name(call::GETSOCKOPT, [5, 1, 7, 0, 0, 0], errno::EFAULT),
+            None
+        );
+    }
+
+    #[test]
+    fn a_send_refused_with_eagain_is_still_named() {
+        // A full non-blocking socket returns EAGAIN, which is a refusal too.
+        assert_eq!(
+            option_name(call::SENDMSG, [5, 0, 0x40, 0, 0, 0], errno::EAGAIN).as_deref(),
+            Some("46:0:64")
+        );
+    }
+
+    #[test]
+    fn other_calls_have_no_option_name() {
+        // read(2) returning EOPNOTSUPP is not an option refusal.
+        assert_eq!(option_name(0, [5, 0, 0, 0, 0, 0], errno::EOPNOTSUPP), None);
+    }
+
+    #[test]
+    fn the_same_option_with_another_errno_is_its_own_key() {
+        let mut log = GapLog::new();
+        log.start(1, "init");
+        assert_eq!(
+            log.record(1, Kind::Option, "46:0:64", "EAGAIN").as_deref(),
+            Some("HATOS gap: kind=option name=46:0:64 result=EAGAIN pid=1 comm=init")
+        );
+        assert!(
+            log.record(1, Kind::Option, "46:0:64", "EOPNOTSUPP")
+                .is_some()
+        );
+        assert_eq!(log.record(1, Kind::Option, "46:0:64", "EAGAIN"), None);
+        assert_eq!(
+            log.exit(1),
+            vec!["HATOS gap: kind=option name=46:0:64 result=EAGAIN pid=1 comm=init count=2"]
+        );
     }
 }
