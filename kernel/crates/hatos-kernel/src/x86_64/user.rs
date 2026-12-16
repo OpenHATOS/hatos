@@ -11,6 +11,7 @@ use core::{
 };
 use kernel_core::abi::{auxv, clock_id};
 use kernel_core::advisory;
+use kernel_core::sigmask;
 use kernel_core::thread_base;
 use kernel_core::vmspace::{Placement, Prot};
 use kernel_core::{
@@ -494,7 +495,9 @@ struct Identity {
     comm: [u8; 16],
 }
 
-const CONTROL_SIGNALS: [u8; 5] = [1, 2, 6, 15, 34];
+/// The signals `kill`, `tkill` and `tgkill` deliver (contract K18): SIGHUP, SIGINT, SIGABRT,
+/// SIGUSR1, SIGUSR2, SIGTERM and SIGRTMIN. Each has its own disposition in `SIGNALS`.
+const CONTROL_SIGNALS: [u8; 7] = [1, 2, 6, 10, 12, 15, 34];
 const SIGINT: u8 = 2;
 const SIGKILL: u8 = 9;
 
@@ -551,6 +554,9 @@ struct UserSignals {
     deadline: Option<i128>,
     handler_depth: u32,
     stack: SignalStack,
+    /// The mask a thread had when it entered `rt_sigsuspend`, while that call waits (contract
+    /// K18). A signal frame records it, and `rt_sigreturn` restores it.
+    suspended_mask: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -568,6 +574,7 @@ static mut SIGNALS: UserSignals = UserSignals {
     deadline: None,
     handler_depth: 0,
     stack: SignalStack::DISABLED,
+    suspended_mask: None,
 };
 
 #[derive(Clone, Copy)]
@@ -1078,6 +1085,7 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         context.id.parent_death_signal = 0;
         context.signals.deadline = None;
         context.signals.child_exit = None;
+        context.signals.suspended_mask = None;
         context.id.pending_control = 0;
         context.id.control_senders = [(0, 0); CONTROL_SIGNALS.len()];
         context.id.tgid = pid;
@@ -1127,6 +1135,7 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
         context.signals.deadline = None;
         context.signals.child_exit = None;
         context.signals.stack = SignalStack::DISABLED;
+        context.signals.suspended_mask = None;
         context.id.pending_control = 0;
         context.id.control_senders = [(0, 0); CONTROL_SIGNALS.len()];
         context.frame.stack = stack;
@@ -2366,7 +2375,7 @@ fn sigaction(args: &[u64; 6]) -> i64 {
         (14, 8) => unsafe { addr_of_mut!(SIGNALS.alarm_action) },
         // SAFETY: Only the syscall dispatcher accesses this task-owned action.
         (17, 8) => unsafe { addr_of_mut!(SIGNALS.child_action) },
-        (1 | 2 | 6 | 15 | 34, 8) => {
+        (1 | 2 | 6 | 10 | 12 | 15 | 34, 8) => {
             let index = control_index(u8::try_from(signal).unwrap()).unwrap();
             // SAFETY: The bounded index identifies an action owned by this dispatcher.
             unsafe {
@@ -2540,7 +2549,20 @@ pub(super) fn signal_mask() -> u64 {
 /// Sets the signal mask of the active thread. `SIGKILL` and `SIGSTOP` are never blocked.
 pub(super) fn set_signal_mask(mask: u64) {
     // SAFETY: The signal mask belongs to the active thread.
-    unsafe { SIGNAL_MASK = mask & !((1 << 8) | (1 << 18)) };
+    unsafe { SIGNAL_MASK = sigmask::sanitize(mask) };
+}
+
+/// The mask a signal frame records for `rt_sigreturn` to restore: the mask that `rt_sigsuspend`
+/// replaced while its wait is in progress, and the current mask otherwise (contract K18).
+pub(super) fn frame_mask() -> u64 {
+    // SAFETY: The signal state belongs to the active thread.
+    unsafe { sigmask::restore_mask(SIGNALS.suspended_mask, SIGNAL_MASK) }
+}
+
+/// Ends the `rt_sigsuspend` wait once a handler frame has recorded the mask to restore.
+pub(super) fn end_suspension() {
+    // SAFETY: The signal state belongs to the active thread.
+    unsafe { SIGNALS.suspended_mask = None };
 }
 
 /// The alternate signal stack of the active thread.
@@ -2666,19 +2688,87 @@ fn sigprocmask(args: &[u64; 6]) -> i64 {
     unsafe {
         let current = SIGNAL_MASK;
         if let Some(next) = next {
-            const UNBLOCKABLE: u64 = (1 << 8) | (1 << 18);
-            SIGNAL_MASK = match pid_arg(how) {
-                0 => current | next,
-                1 => current & !next,
-                2 => next,
-                _ => return -errno::EINVAL,
-            } & !UNBLOCKABLE;
+            SIGNAL_MASK = match sigmask::apply_how(pid_arg(how), current, next) {
+                Ok(mask) => mask,
+                Err(error) => return error,
+            };
         }
         if let Some(output) = previous {
             output.cast::<u64>().write_unaligned(current);
         }
     }
     0
+}
+
+/// `rt_sigsuspend` on x86-64 (contract K18).
+const RT_SIGSUSPEND: i64 = 130;
+
+/// `rt_sigsuspend` (contract K18). The thread runs with the set at `args[0]` as its mask and
+/// waits until `suspend_wake` finds a signal for it. The wait ends in one of two ways. A
+/// handler is entered: its frame records the mask from before the call, so `rt_sigreturn`
+/// restores it, and the call returns `EINTR`. Or the signal's default action ends the process.
+/// A thread that waits gives up the processor like a readiness wait does: it restarts this
+/// call when it is scheduled again, and the mask it installed is kept across the restart.
+fn sigsuspend(frame: &mut SyscallFrame) -> Result<i64, i64> {
+    let [address, size, ..] = frame.args;
+    if size != 8 {
+        return Err(-errno::EINVAL);
+    }
+    // SAFETY: The signal state belongs to the active thread. The `Option` is copied out, so no
+    // reference to the static is made.
+    let waiting = unsafe { SIGNALS.suspended_mask }.is_some();
+    if !waiting {
+        // Read once, on the first entry. A restart keeps the mask that this entry installed.
+        let input = user_buffer(address, 8, false).ok_or(-errno::EFAULT)?;
+        // SAFETY: The checked range holds one complete signal set.
+        let next = unsafe { input.cast::<u64>().read_unaligned() };
+        // SAFETY: The signal state and the mask belong to the active thread.
+        unsafe {
+            SIGNALS.suspended_mask = Some(SIGNAL_MASK);
+            SIGNAL_MASK = sigmask::sanitize(next);
+        }
+    }
+    loop {
+        if suspend_wake() {
+            return Err(-errno::EINTR);
+        }
+        // SAFETY: Only the dispatcher reads and changes the run queue and the vfork state.
+        unsafe {
+            if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
+                READINESS_RESTART = true;
+                frame.instruction -= 2;
+                return Ok(schedule(frame, RT_SIGSUSPEND));
+            }
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Whether a thread that waits in `rt_sigsuspend` has a signal to take. A pending signal that
+/// is ignored and not blocked is dropped first, and so is an alarm that is due and ignored. An
+/// ignored signal never ends the wait, as on Linux, which drops such a signal when it is sent.
+/// The rest are the signals `deliver_pending` takes at the return from the call.
+fn suspend_wake() -> bool {
+    // SAFETY: The dispatcher owns the active thread's pending signals, mask and dispositions.
+    unsafe {
+        let mut ignored = 0;
+        for (index, &signal) in CONTROL_SIGNALS.iter().enumerate() {
+            if SIGNALS.control_actions[index][0] == 1 {
+                ignored |= control_mask(signal);
+            }
+        }
+        let dropped = sigmask::discardable(ACTIVE.pending_control, SIGNAL_MASK, ignored);
+        ACTIVE.pending_control &= !dropped;
+        for (index, &signal) in CONTROL_SIGNALS.iter().enumerate() {
+            if dropped & control_mask(signal) != 0 {
+                ACTIVE.control_senders[index] = (0, 0);
+            }
+        }
+        if SIGNALS.alarm_action[0] == 1 && alarm_due() {
+            SIGNALS.deadline = None;
+        }
+    }
+    pending_control_signal().is_some() || alarm_due() || child_signal_due()
 }
 
 #[repr(C)]
@@ -4953,6 +5043,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         13 => sigaction(&args),
         14 => sigprocmask(&args),
         15 => super::signal::return_from_handler(frame),
+        130 => sigsuspend(frame).unwrap_or_else(|error| error),
         131 => sigaltstack(args[0], args[1], frame.stack).unwrap_or_else(|error| error),
         37 => set_alarm(pid_arg(args[0]).cast_unsigned()).unwrap_or_else(|error| error),
         20 => writev(args[0], args[1], args[2]).unwrap_or_else(|error| error),
