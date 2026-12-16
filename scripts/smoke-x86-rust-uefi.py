@@ -509,6 +509,10 @@ def main():
                                and len(line.split("=")[-1]) == 16 and not line.endswith("0000000000000000")
                                for line in log.splitlines()):
                             raise RuntimeError(f"Guest fixture failed. See {serial}")
+                        if "HATOS x86 kernel: RAM frames=" in log:
+                            rsdp = re.search(r"HATOS x86 kernel: ACPI RSDP=([0-9a-f]{16})\b", log)
+                            if not rsdp or not int(rsdp[1], 16):
+                                raise RuntimeError(f"Missing OVMF ACPI root after boot services exit. See {serial}")
                         if not key_sent and "HATOS PS/2 fixture waiting" in log:
                             send_test_input(qmp, [
                                 {"type": "key", "data": {"down": True, "key": {"type": "qcode", "data": "a"}}},

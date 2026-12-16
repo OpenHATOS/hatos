@@ -147,7 +147,9 @@ bars, and reports three copy times. Use `HATOS_X86_SMOKE_VIRTIO_GPU=1`
 instead for the 640x480 VirtIO GPU path.
 
 `just smoke-x86-rust-uefi` uses a disposable EFI disk and an embedded
-static musl `/init`. A pass requires the guest to verify PID 1, check
+static musl `/init`. After the page-table switch, the serial log must show
+a nonzero `HATOS x86 kernel: ACPI RSDP=` address from OVMF. This verifies
+the handoff only. A pass requires the guest to verify PID 1, check
 that the first byte of an anonymous mapping is zero, verify both ends of a 20 MiB mapping, write to that byte
 and read it back, check heap shrink and regrowth and vectored pipe writes, verify poll timeouts and hangup, check signal masks and SIGPIPE disposition, reset the disposition of every catchable signal, mount procfs, read the default console command line, exercise
 read-only sysfs and writable devtmpfs and tmpfs, exercise the serial console and null device, check fbdev mode information and mapped pixel writes, verify keyboard device discovery, idle reads, and QMP keyboard and pointer delivery, verify a Unix98 PTY

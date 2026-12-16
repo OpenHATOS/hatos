@@ -141,6 +141,14 @@ dosfstools and mtools. Build artifacts and the serial log are in
 `build/x86-rust-kernel/`. The EFI binary is enabled by the
 `x86-uefi` Cargo feature in the kernel workspace.
 
+Before `ExitBootServices`, the x86 kernel copies the physical address of
+the ACPI Root System Description Pointer (RSDP) from the firmware configuration
+table into kernel storage. It prefers ACPI 2.0 or later and falls back to 1.0
+as described in [ACPI 6.5 §5.2.5.2](https://uefi.org/specs/ACPI/6.5/05_ACPI_Software_Programming_Model.html#finding-the-rsdp-on-uefi-enabled-systems).
+After switching page tables it logs the address, or zero if absent. Missing
+ACPI does not stop boot. The OVMF smoke requires a nonzero address. This
+handoff does not read the RSDP contents or enumerate ACPI devices.
+
 Before leaving UEFI, the kernel probes the Graphics Output Protocol and logs
 the physical address, dimensions and pitch for a supported XRGB8888 mode.
 A supported mode appears as `/dev/fb0` with Linux fixed and variable
