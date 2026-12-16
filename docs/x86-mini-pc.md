@@ -872,11 +872,16 @@ provides a `cargo musl-dynamic` alias for a single executable.
   are shared between processes and are not copied whole at each start (the 372 MB
   measurement above predates this). A writable `MAP_SHARED` file mapping is
   refused with `EACCES` ([#409](https://github.com/OpenHATOS/hatos/issues/409)).
-- `link`/`linkat`, `symlink`/`symlinkat`, `utimensat` and `umask` are missing.
-  rustc hard-links object files, rustup installs its proxies with links,
-  and cargo sets timestamps. `kernel-core` ext4 and the AArch64 dispatcher
-  already have these operations
+- The x86-64 Rust kernel supports `link`/`linkat` for rustc object files,
+  `symlink`/`symlinkat` for rustup proxies, `utimensat` (including the
+  descriptor form used by `futimens`) for Cargo fingerprints and `umask`
+  for file creation on MemFs and ext4
   ([#410](https://github.com/OpenHATOS/hatos/issues/410)).
+  Hard links must stay on one mount. `linkat` supports `AT_SYMLINK_FOLLOW`
+  but does not accept `AT_EMPTY_PATH`. `sendfile`, `copy_file_range` and
+  `fallocate` return `ENOSYS`. Callers need a conventional I/O fallback.
+  The stack and descriptor limits can be queried with `prlimit64`.
+  Other resource classes return `EINVAL`.
 - The original single-CPU test ran one build job at a time. The new scheduler
   can run sibling threads concurrently, but still serializes separate processes.
 

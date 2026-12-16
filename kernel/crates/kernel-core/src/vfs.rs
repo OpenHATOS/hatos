@@ -4,7 +4,7 @@
 extern crate alloc;
 
 use crate::{
-    abi::{Stat, StatFs, d_type, errno, file_mode},
+    abi::{Stat, StatFs, Timespec, d_type, errno, file_mode},
     cpio,
     frame::PAGE_SIZE,
     mount::NodeKind,
@@ -70,6 +70,7 @@ pub struct Inode {
     pub gid: u32,
     pub nlink: u32,
     pub open_count: usize,
+    times: [Timespec; 3],
     pub kind: InodeKind,
 }
 
@@ -91,6 +92,12 @@ impl Inode {
         };
         Stat {
             st_dev: dev,
+            st_atime: self.times[0].tv_sec,
+            st_atime_nsec: self.times[0].tv_nsec,
+            st_mtime: self.times[1].tv_sec,
+            st_mtime_nsec: self.times[1].tv_nsec,
+            st_ctime: self.times[2].tv_sec,
+            st_ctime_nsec: self.times[2].tv_nsec,
             st_ino: self.id,
             st_mode: self.mode,
             st_nlink: self.nlink,
@@ -192,6 +199,7 @@ impl MemFs {
                 gid: 0,
                 nlink: 2,
                 open_count: 0,
+                times: [Timespec::default(); 3],
                 kind: InodeKind::Dir(BTreeMap::new()),
             },
         );
@@ -716,6 +724,7 @@ impl MemFs {
                 gid: 0,
                 nlink: 0,
                 open_count: 1,
+                times: [Timespec::default(); 3],
                 kind: InodeKind::File(Cow::Owned(Vec::new())),
             },
         );
@@ -834,10 +843,46 @@ impl MemFs {
         } else {
             self.lookup_nofollow(old_norm)?
         };
-        if matches!(
-            self.inodes.get(&target_id).map(|n| &n.kind),
-            Some(InodeKind::Dir(_))
-        ) {
+        self.link_inode(target_id, new_norm)
+    }
+
+    /// Apply an inode timestamp update, preserving omitted fields.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` for a missing inode or `-EINVAL` for invalid nanoseconds.
+    pub fn set_times(
+        &mut self,
+        id: InodeId,
+        accessed: Option<Timespec>,
+        modified: Option<Timespec>,
+        now: Timespec,
+    ) -> Result<(), i64> {
+        let node = self.inodes.get_mut(&id).ok_or(-errno::ENOENT)?;
+        if accessed.is_none() && modified.is_none() {
+            return Ok(());
+        }
+        let stamps = [
+            accessed.unwrap_or(node.times[0]),
+            modified.unwrap_or(node.times[1]),
+            now,
+        ];
+        if stamps
+            .iter()
+            .any(|t| !(0..1_000_000_000).contains(&t.tv_nsec))
+        {
+            return Err(-errno::EINVAL);
+        }
+        node.times = stamps;
+        Ok(())
+    }
+
+    /// Link an inode already resolved by the mount namespace.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::link`].
+    pub fn link_inode(&mut self, target_id: InodeId, new_norm: &str) -> Result<InodeId, i64> {
+        let target = self.inodes.get(&target_id).ok_or(-errno::ENOENT)?;
+        if matches!(target.kind, InodeKind::Dir(_)) {
             return Err(-errno::EPERM);
         }
         let (parent_path, name) = split_parent(new_norm).ok_or(-errno::EEXIST)?;
@@ -1141,6 +1186,7 @@ impl MemFs {
                 gid: 0,
                 nlink,
                 open_count: 0,
+                times: [Timespec::default(); 3],
                 kind,
             },
         );
@@ -1405,6 +1451,38 @@ mod status_flag_tests {
         ordinary.set_status_flags(nonblock | path);
         assert_eq!(ordinary.get(), nonblock);
         assert_eq!(ordinary.fchmod_open_target(), Ok(()));
+    }
+
+    #[test]
+    fn linked_timestamps_preserve_omitted_fields_and_reject_invalid_pairs() {
+        let mut fs = MemFs::new(1, 0x0102_1994, None);
+        let id = fs.create_file("/a", 0o644, true).unwrap();
+        assert_eq!(fs.link_inode(999, "/b"), Err(-errno::ENOENT));
+        fs.link_inode(id, "/b").unwrap();
+        let alias = fs.lookup("/b").unwrap();
+        let first = Timespec {
+            tv_sec: -5,
+            tv_nsec: 77,
+        };
+        let last = Timespec {
+            tv_sec: 100,
+            tv_nsec: 999_999_999,
+        };
+        fs.set_times(id, Some(first), None, first).unwrap();
+        fs.set_times(alias, None, Some(last), last).unwrap();
+        let invalid = Timespec {
+            tv_sec: 1,
+            tv_nsec: 1_000_000_000,
+        };
+        assert_eq!(
+            fs.set_times(alias, Some(last), Some(invalid), first),
+            Err(-errno::EINVAL)
+        );
+        fs.set_times(id, None, None, first).unwrap();
+        let stat = fs.stat(id).unwrap();
+        assert_eq!((stat.st_atime, stat.st_atime_nsec), (-5, 77));
+        assert_eq!((stat.st_mtime, stat.st_mtime_nsec), (100, 999_999_999));
+        assert_eq!((stat.st_ctime, stat.st_ctime_nsec), (100, 999_999_999));
     }
 
     #[test]

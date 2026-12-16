@@ -311,8 +311,10 @@ fn timestamp_changes_preserve_nanoseconds_and_rollback_invalid_pairs() {
         tv_sec: 2_500_000_000,
         tv_nsec: 999_999_999,
     };
-    fs.set_times(file, Some(accessed), Some(modified), TIME)
-        .unwrap();
+    fs.link(file, ROOT_INO, "alias", TIME).unwrap();
+    let alias = fs.lookup(ROOT_INO, "alias").unwrap();
+    fs.set_times(file, Some(accessed), None, TIME).unwrap();
+    fs.set_times(alias, None, Some(modified), TIME).unwrap();
     let invalid = Timespec {
         tv_sec: 0,
         tv_nsec: 1_000_000_000,

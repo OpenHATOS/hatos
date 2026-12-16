@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 use core::cell::RefCell;
 use kernel_core::{
-    abi::{Stat, StatFs, errno, file_mode},
+    abi::{Stat, StatFs, Timespec, errno, file_mode},
     cred::{Credentials, ID_UNCHANGED},
     ext4::{Error, Ext4Fs, MountOptions, ROOT_INO, WriteTime},
     mount::{FsId, FsQuery, NodeKind, VnodeKey},
@@ -289,6 +289,51 @@ impl Volume {
                     .map(u64::from)
                     .map_err(Error::errno)
             }
+        }
+    }
+
+    pub(super) fn link(&mut self, target: u64, path: &str) -> Result<(), i64> {
+        match self {
+            Self::Memory(fs) => fs.link_inode(target, path).map(|_| ()),
+            Self::Ext4(fs) => {
+                let fs = fs.get_mut();
+                let (dir, name) = parent_entry(fs, path).map_err(Error::errno)?;
+                fs.link(inode(target)?, dir, name, write_time())
+                    .map_err(Error::errno)
+            }
+        }
+    }
+
+    pub(super) fn symlink(&mut self, target: &str, path: &str) -> Result<(), i64> {
+        let cred = user::current_credentials();
+        match self {
+            Self::Memory(fs) => {
+                let id = fs.create_symlink(path, target)?;
+                fs.set_created_owner(id, cred.fsuid, cred.fsgid);
+                Ok(())
+            }
+            Self::Ext4(fs) => {
+                let fs = fs.get_mut();
+                let (dir, name) = parent_entry(fs, path).map_err(Error::errno)?;
+                fs.symlink(dir, name, target, (cred.fsuid, cred.fsgid), write_time())
+                    .map(|_| ())
+                    .map_err(Error::errno)
+            }
+        }
+    }
+
+    pub(super) fn set_times(
+        &mut self,
+        id: u64,
+        [accessed, modified]: [Option<Timespec>; 2],
+        now: Timespec,
+    ) -> Result<(), i64> {
+        match self {
+            Self::Memory(fs) => fs.set_times(id, accessed, modified, now),
+            Self::Ext4(fs) => fs
+                .get_mut()
+                .set_times(inode(id)?, accessed, modified, write_time())
+                .map_err(Error::errno),
         }
     }
 
