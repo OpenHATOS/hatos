@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +48,33 @@ class X86AbiTests(unittest.TestCase):
             abi.native_table("1 common write\n1 64 other")
         log = "syscall unimplemented=000f\nsyscall unimplemented=000f\nsyscall unimplemented=ffff\n"
         self.assertEqual(abi.logged_gaps(log, table), {"15": "rt_sigreturn", "65535": "unknown"})
+
+    def test_library_snapshot_survives_host_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "libc"
+            source.write_bytes(b"guest version")
+            captured = abi.snapshot(source, Path(tmp) / "copy")
+            expected = abi.digest(source)
+            source.write_bytes(b"other version")
+            self.assertEqual(abi.digest(captured), expected)
+
+    def test_release_directories_are_complete_and_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "linux").mkdir()
+            for name in ("linux.log", "rust.log", "results.json", "linux/.config"):
+                (root / name).write_text("first")
+            first = abi.preserve_evidence(root)
+            (root / "linux.log").write_text("second")
+            second = abi.preserve_evidence(root)
+            self.assertEqual((first / "linux.log").read_text(), "first")
+            self.assertEqual((second / "linux.log").read_text(), "second")
+            self.assertEqual((first / "linux.config").read_text(), "first")
+            (root / "results.json").unlink()
+            with self.assertRaises(FileNotFoundError):
+                abi.preserve_evidence(root)
+            self.assertEqual(set(root.glob("evidence-*")), {first, second})
+            self.assertFalse(list(root.glob(".pending-*")))
 
     def test_published_snapshot_matches_reviewed_cases(self):
         matrix = json.loads(abi.MATRIX.read_text())

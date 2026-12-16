@@ -11,9 +11,9 @@
   "resolved_config_sha256": "3c25256fe3f19a7a834c4f634839ccda1d74b7c596f2679689d43db45a4c10e0",
   "qemu": "QEMU emulator version 11.1.3 (qemu-11.1.3-1.fc45)",
   "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-  "archive_sha256": "3da2b6145a3f95409a1ab3e251af9c3e705c4c76b27c1335274f12e29ee282b8",
+  "archive_sha256": "2d2be0221f0b1cd3ce5f33013773a8568da269f94b030eca706fa3114faa3bc0",
   "binary_sha256": {
-    "init": "4661e72acd5c382a5875c08f439c2860e4840f734e82bcf5d08ccacdd6a4d215",
+    "init": "34c28907bb3131f2d12c9eea7a10ad4718751e668a2cd3f1679182d018ed1312",
     "coreutils": "0a1341f00d0ff94bf2510db8685fc85a4c06cec0633f53c01bc253125ad55b00",
     "diffutils": "2387f5fb44a73e4afe8edf881e6ecb864e3ecdeacd97dcbfff3d77283dad5c87",
     "true": "684bc05bc973d1bfec940279475ece99740a78765696fcd3ea2dbd540df16fb5",
@@ -64,7 +64,7 @@
       "gate": "pass"
     },
     "procfs": {
-      "scope": "/proc/self/status includes a Pid field",
+      "scope": "/proc/self/status reports Pid 1",
       "expected": "ok",
       "linux": "ok",
       "rust": "ok",

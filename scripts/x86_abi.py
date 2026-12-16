@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +29,11 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def snapshot(source, target):
+    shutil.copyfile(source, target)
+    return target
+
+
 def payload():
     shared = ROOT / "build/x86-linux"
     shared.mkdir(exist_ok=True)
@@ -44,15 +50,16 @@ def payload():
         "-C", "opt-level=2", "-D", "warnings", "tests/x86-abi-init.rs", "-o", OUT / "init")
     libc = next((Path(p) / "libc.so.6" for p in ("/lib64", "/lib/x86_64-linux-gnu")
                  if (Path(p) / "libc.so.6").is_file()), None)
-    if libc is None or "/lib64/ld-linux-x86-64.so.2" not in output("readelf", "-lW", "/usr/bin/true"):
+    program = snapshot("/usr/bin/true", OUT / "true")
+    if libc is None or "/lib64/ld-linux-x86-64.so.2" not in output("readelf", "-lW", program):
         raise RuntimeError("The dynamic ELF case requires an x86-64 glibc host")
     binaries = {
         "init": OUT / "init",
         "coreutils": OUT / "coreutils",
         "diffutils": OUT / "diffutils",
-        "true": Path("/usr/bin/true"),
-        "lib64/ld-linux-x86-64.so.2": Path("/lib64/ld-linux-x86-64.so.2"),
-        "lib64/libc.so.6": libc,
+        "true": program,
+        "lib64/ld-linux-x86-64.so.2": snapshot("/lib64/ld-linux-x86-64.so.2", OUT / "ld.so"),
+        "lib64/libc.so.6": snapshot(libc, OUT / "libc.so.6"),
     }
     sample = OUT / "sample"
     sample.write_bytes(b"one\ntwo\n")
@@ -180,6 +187,18 @@ def gate_matches(matrix, rows, gaps):
             and all(row["gate"] == "pass" for row in rows.values()))
 
 
+def preserve_evidence(directory):
+    """Publish the complete set under a new name before releasing the build lock."""
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".pending-") as tmp:
+        staging = Path(tmp)
+        for name in ("linux.log", "rust.log", "results.json"):
+            shutil.copyfile(directory / name, staging / name)
+        shutil.copyfile(directory / "linux/.config", staging / "linux.config")
+        final = directory / staging.name.replace(".pending-", "evidence-")
+        staging.rename(final)
+    return final
+
+
 def main():
     matrix = json.loads(MATRIX.read_text())
     cases = matrix["cases"]
@@ -205,12 +224,13 @@ def main():
                "rustc": output("rustc", "--version"), "archive_sha256": archive,
                "binary_sha256": binaries, "cases": rows}
     report.write_text(json.dumps(results, indent=2) + "\n")
-    print(f"Results: {report}")
+    print(f"Comparison: {report}")
     for name, row in rows.items():
         print(f"{name:10} Linux={row['linux']} Rust={row['rust']} gate={row['gate']}")
     print("Unimplemented calls observed:", gaps)
     if not gate_matches(matrix, rows, gaps):
         raise SystemExit("Reference failure or reviewed matrix changed. Inspect both serial logs.")
+    print("Evidence:", preserve_evidence(OUT))
 
 
 if __name__ == "__main__":

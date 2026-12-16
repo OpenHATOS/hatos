@@ -52,7 +52,12 @@ fn virtual_filesystems() {
     }
     record(
         "procfs",
-        fs::read("/proc/self/status").is_ok_and(|data| data.windows(4).any(|s| s == b"Pid:")),
+        fs::read_to_string("/proc/self/status").is_ok_and(|data| {
+            data.lines().any(|line| {
+                line.strip_prefix("Pid:")
+                    .is_some_and(|pid| pid.trim() == "1")
+            })
+        }),
     );
     record(
         "sysfs",

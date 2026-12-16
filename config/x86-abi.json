@@ -9,7 +9,7 @@
     "dynamic": {"rust": "ok", "scope": "host /usr/bin/true exits successfully using the glibc interpreter and libc"},
     "signals": {"rust": "gap", "scope": "musl raise(SIGUSR1) invokes a registered handler in PID 1"},
     "threads": {"rust": "ok", "scope": "spawn and join a thread with a return value"},
-    "procfs":  {"rust": "ok", "scope": "/proc/self/status includes a Pid field"},
+    "procfs":  {"rust": "ok", "scope": "/proc/self/status reports Pid 1"},
     "sysfs":   {"rust": "gap", "scope": "/sys/devices/system/cpu/online lists CPU 0"},
     "devfs":   {"rust": "gap", "scope": "read 32 zero bytes from /dev/zero"},
     "ioctl":   {"rust": "gap", "scope": "TIOCGWINSZ succeeds on /dev/console"},

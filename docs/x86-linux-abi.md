@@ -41,7 +41,10 @@ and no NIC. The reference config disables SMP, so thread creation here
 tests creation and join only. The runner stops each disposable guest after
 its end marker. Inspect `linux.log`, `rust.log` and `results.json` under
 `build/x86-abi/`. A different host glibc, compiler or QEMU can change
-observations. Keep the hashes with the results.
+observations. The runner prints a fresh
+`evidence-*` directory on success. It contains that run’s report, serial logs
+and resolved `linux.config`. Use this directory for release evidence. The
+top-level scratch files are replaced by later runs.
 
 ## First results
 
@@ -55,7 +58,7 @@ covers only the named operation.
 | Dynamic `/usr/bin/true` | Loaded with glibc and exited 0 |
 | Open absent path | Returned ENOENT |
 | Spawn and join a thread | Returned the expected value |
-| Read `/proc/self/status` | Found the PID field |
+| Read `/proc/self/status` | Found a Pid field with value 1 |
 | Handle `raise(SIGUSR1)` in PID 1 | Gap in the handler and delivery check |
 | Read `/sys/devices/system/cpu/online` | Did not obtain the expected CPU list |
 | Read `/dev/zero` | Did not obtain 32 zero bytes |
@@ -80,10 +83,10 @@ For broader kernel regression checks run `just smoke-x86-rust-uefi`.
    means the observations match the declared limits. A `gap` remains a gap.
 2. Investigate changed results, including improvements. Add or narrow a
    probe when needed, update reviewed expectations and documentation in
-   the same PR, rerun both guests, then copy `build/x86-abi/results.json` to
+   the same PR, rerun both guests, then copy `results.json` from the printed evidence directory to
    `docs/baselines/linux-7.3.7-x86-64-abi.json` and rerun `just check-python`.
-   Publish the candidate revision, clean kernel tree, resolved config,
-   results and both serial logs with the release. Keep unresolved differences
+   Publish the candidate revision and its complete evidence directory with
+   the release. Require `kernel_modified: false` and a clean source checkout. Keep unresolved differences
    explicit in the release notes. Track broader package qualification in
    [#322](https://github.com/OpenHATOS/hatos/issues/322).
 3. Qualify the Pi independently using its [AArch64 matrix](linux-abi-reference.md)
