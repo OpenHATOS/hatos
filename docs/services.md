@@ -23,13 +23,14 @@ no systemd, D-Bus, or shell-script service wrapper in the guest.
 
 | Unit | Role / requirements |
 | --- | --- |
+| `clock.service` | Restore offline time after storage settles and periodically save it |
 | `storage.service` | One-shot fstab mounts and swap activation |
 | `network.service` | One-shot static IPv4 configuration; remains active after success |
 | `sshd.service` | Ready-notifying Rust SSH daemon; requires successful network configuration |
 | `compositor.service` | Ready-notifying Wayland session; conflicts with the text console |
 | `console.service` | Text-console session; conflicts with the compositor |
 | `otel-collector.service` | Ready-notifying [guest OTLP collector](telemetry.md#guest-otlp-collector), enabled by an HTTPS receiver URL |
-| `multi-user.target` | Storage, network, SSH and the OTLP collector |
+| `multi-user.target` | Storage, clock, network, SSH and the OTLP collector |
 | `graphical.target` | Multi-user services plus compositor |
 | `console.target` | Multi-user services plus text console |
 
@@ -91,6 +92,37 @@ remaining guest processes. It deactivates swap, removes the data binds and
 other storage mounts, and syncs before asking the kernel to reboot or power
 off. It records the userspace teardown result before the shutdown-complete
 journal entry and keeps the shutdown moving if an individual operation fails.
+
+### Offline wall time
+
+The Pi 3 B has no onboard real-time clock. PID 1 can seed the guest from
+`hatos.clock_unix=SECONDS` before services start. Once storage settles,
+`clock.service` reads `/data/var/lib/hatos/clock-unix` and advances
+`CLOCK_REALTIME` to the later of the seed and the saved second if behind. The
+console, graphical session and SSH server wait for this attempt. PID 1
+times out startup after 15 seconds and releases session ordering once
+the timed-out process exits. Use `hatosctl restart clock.service` to
+retry after a timeout. Earlier
+boot records and journal forwarding can still use the initial clock.
+
+On the first SD boot, supply an accurate boot seed. Without
+a seed or checkpoint the Rust kernel reports time since boot as seconds
+since the Unix epoch. The service adds monotonic elapsed time since
+initialization to the later of the seed and checkpoint. Manual UTC
+changes affect only the running boot. Without either source the service
+leaves the checkpoint absent. It saves newer whole seconds at startup
+and every five minutes using a synced temporary file and rename. It accepts
+dates from 2020 through 2099 UTC. It ignores malformed records, logs I/O
+errors and retries on the next interval. Without persistent storage the
+guest keeps its initial clock. Recovery does not start this service.
+
+A hard stop can lose progress since the last successful save. The Pi
+cannot count time while off. A restored or replaced card can move the
+floor backward, and an incorrect future seed can move it forward. Verify
+UTC independently before relying on certificate dates or update expiry.
+There is no network synchronization. To correct a bad future checkpoint,
+stop `clock.service`, remove the checkpoint, correct the boot seed on
+the boot volume and reboot.
 
 ## Manage services inside HATOS
 

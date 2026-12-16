@@ -2691,6 +2691,15 @@ name = "hatos-apps"
 version = "0.1.0"
 
 [[package]]
+name = "hatos-clock"
+version = "0.1.0"
+dependencies = [
+ "hatos-service",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "hatos-compositor"
 version = "0.1.0"
 dependencies = [

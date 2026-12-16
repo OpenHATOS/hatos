@@ -681,6 +681,19 @@ mod tests {
         ])
     }
     #[test]
+    fn clock_timeout_releases_session_ordering() {
+        let mut manager = manager().unwrap();
+        manager.activate("console.target", true).unwrap();
+        manager.units.get_mut("storage.service").unwrap().state = State::Active;
+        assert!(!manager.ordered("console.service"));
+        let clock = manager.units.get_mut("clock.service").unwrap();
+        clock.timed_out = true;
+        failed(clock, "startup timeout", false);
+        assert_eq!(clock.state, State::Failed);
+        assert!(manager.ordered("console.service"));
+    }
+
+    #[test]
     fn lost_storage_settles_ordering_and_keeps_the_graphical_session() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("hatos/degraded");
@@ -694,6 +707,9 @@ mod tests {
         let storage = manager.units.get_mut("storage.service").unwrap();
         storage.detail = "test storage failure\nnext line".into();
         storage.state = State::Failed;
+        assert!(manager.ordered("clock.service"));
+        assert!(!manager.ordered("compositor.service"));
+        manager.units.get_mut("clock.service").unwrap().state = State::Active;
         manager.update_degraded();
         manager.update_degraded();
         assert!(manager.ordered("compositor.service"));
@@ -813,7 +829,7 @@ mod tests {
             m.activate("graphical.target", true).unwrap();
             let all = request(&mut m, "status", None);
             assert!(all.ok);
-            assert_eq!(all.units.len(), 9);
+            assert_eq!(all.units.len(), 10);
             assert!(
                 all.units
                     .iter()

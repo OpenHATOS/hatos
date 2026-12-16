@@ -1,0 +1,19 @@
+[package]
+name = "hatos-clock"
+description = "Restore and checkpoint a lower bound for wall time on RTC-less HATOS guests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hatos-service = { path = "../hatos-service" }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

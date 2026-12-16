@@ -19,7 +19,7 @@ if [[ ! -x "$guest_tools/bin/brush" || ! -x "$guest_tools/bin/coreutils" || ! -x
     install_guest_tools "$root" "$guest_tools" "$root/target/guest-tools"
 fi
 guest_packages=(
-    -p hatos-init -p hatos-mount -p hatos-console -p hatos-net -p hatos-otel-collector
+    -p hatos-init -p hatos-clock -p hatos-mount -p hatos-console -p hatos-net -p hatos-otel-collector
     -p hatos-sshd -p hatos-shell -p hatos-ff -p hatos-git -p hatos-rg
 )
 if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
@@ -62,6 +62,7 @@ file /bin/brush $guest_tools/bin/brush 755 0 0
 file /bin/coreutils $guest_tools/bin/coreutils 755 0 0
 file /bin/diffutils $guest_tools/bin/diffutils 755 0 0
 file /bin/hatos-console $root/target/aarch64-unknown-linux-musl/release/hatos-console 755 0 0
+file /bin/hatos-clock $root/target/aarch64-unknown-linux-musl/release/hatos-clock 755 0 0
 file /bin/hatos-mount $root/target/aarch64-unknown-linux-musl/release/hatos-mount 755 0 0
 file /bin/hatosctl $root/target/aarch64-unknown-linux-musl/release/hatosctl 755 0 0
 file /bin/hatos-net $root/target/aarch64-unknown-linux-musl/release/hatos-net 755 0 0

@@ -1,0 +1,7 @@
+description = "Restore and save offline wall time"
+after = ["storage.service"]
+[service]
+exec = ["/bin/hatos-clock"]
+kind = "notify"
+restart = "no"
+timeout_start_ms = 15000

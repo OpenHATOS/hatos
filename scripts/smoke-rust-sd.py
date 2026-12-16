@@ -28,9 +28,12 @@ def guest_fixture(out: Path) -> Path:
 
 @contextmanager
 def boot(
-    image: Path | None, log_name: str, *, target: str = "console.target", snapshot: bool = False
+    image: Path | None, log_name: str, *, target: str = "console.target", snapshot: bool = False,
+    seed: int | None = None,
 ):
     cmdline = "hatos.disposable_vm=1"
+    if seed is not None:
+        cmdline += f" hatos.clock_unix={seed}"
     if image is not None:
         cmdline += " hatos.root=LABEL=hatos-root"
     proc, log = spawn_qemu_console(
@@ -137,7 +140,7 @@ def main() -> None:
         binary = guest_fixture(out)
         files = (f"file /bin/ext4-persist-check {binary} 755 0 0",)
         image = make_image(out, True, "rust-sd-initial", extra_root_entries=files)
-        with boot(image, "rust-sd-write.log") as (proc, log):
+        with boot(image, "rust-sd-write.log", seed=1800000000) as (proc, log):
             send(proc, b"/bin/ext4-persist-check write")
             read_until(proc, log, b"RUST EXT4 FOUR PERSISTENT PATHS WRITTEN", timeout=90)
         state = data_state(image)
@@ -146,7 +149,7 @@ def main() -> None:
 
         rebuilt = "rust-sd-rebuilt"
         make_image(out, True, rebuilt, extra_root_entries=files)
-        with boot(image, "rust-sd-rebuilt.log") as (proc, log):
+        with boot(image, "rust-sd-rebuilt.log", seed=1600000000) as (proc, log):
             send(proc, f"/bin/ext4-persist-check verify {rebuilt}".encode())
             read_until(proc, log, b"RUST EXT4 FOUR PERSISTENT PATHS VERIFIED", timeout=60)
             send(proc, b"/bin/hatosctl reboot")
