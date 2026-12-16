@@ -98,13 +98,19 @@ journal entry and keeps the shutdown moving if an individual operation fails.
 The Pi 3 B has no onboard real-time clock. PID 1 can seed the guest from
 `hatos.clock_unix=SECONDS` before services start. Once storage settles,
 `clock.service` reads `/data/var/lib/hatos/clock-unix` and advances
-`CLOCK_REALTIME` to that saved Unix second if the clock is behind. The
-console, graphical session and SSH server wait for this attempt. Earlier
+`CLOCK_REALTIME` to the later of the seed and the saved second if behind. The
+console, graphical session and SSH server wait for this attempt. PID 1
+times out startup after 15 seconds and releases session ordering once
+the timed-out process exits. Use `hatosctl restart clock.service` to
+retry after a timeout. Earlier
 boot records and journal forwarding can still use the initial clock.
 
-On the first SD boot, supply an accurate seed or set UTC manually. Without
+On the first SD boot, supply an accurate boot seed. Without
 a seed or checkpoint the Rust kernel reports time since boot as seconds
-since the Unix epoch. The service saves newer whole seconds at startup
+since the Unix epoch. The service adds monotonic elapsed time since
+initialization to the later of the seed and checkpoint. Manual UTC
+changes affect only the running boot. Without either source the service
+leaves the checkpoint absent. It saves newer whole seconds at startup
 and every five minutes using a synced temporary file and rename. It accepts
 dates from 2020 through 2099 UTC. It ignores malformed records, logs I/O
 errors and retries on the next interval. Without persistent storage the
@@ -115,8 +121,8 @@ cannot count time while off. A restored or replaced card can move the
 floor backward, and an incorrect future seed can move it forward. Verify
 UTC independently before relying on certificate dates or update expiry.
 There is no network synchronization. To correct a bad future checkpoint,
-stop `clock.service`, remove the checkpoint, set accurate UTC and start
-the service again. Correct any stale future seed on the boot volume too.
+stop `clock.service`, remove the checkpoint, correct the boot seed on
+the boot volume and reboot.
 
 ## Manage services inside HATOS
 

@@ -681,6 +681,19 @@ mod tests {
         ])
     }
     #[test]
+    fn clock_timeout_releases_session_ordering() {
+        let mut manager = manager().unwrap();
+        manager.activate("console.target", true).unwrap();
+        manager.units.get_mut("storage.service").unwrap().state = State::Active;
+        assert!(!manager.ordered("console.service"));
+        let clock = manager.units.get_mut("clock.service").unwrap();
+        clock.timed_out = true;
+        failed(clock, "startup timeout", false);
+        assert_eq!(clock.state, State::Failed);
+        assert!(manager.ordered("console.service"));
+    }
+
+    #[test]
     fn lost_storage_settles_ordering_and_keeps_the_graphical_session() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("hatos/degraded");

@@ -4,7 +4,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 // Match PID 1's minimum seed and bound corrupt records to dates before 2100.
@@ -57,20 +57,65 @@ fn checkpoint(dir: &Path, floor: &mut u64, now: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn restore(
-    dir: &Path,
-    now: impl FnOnce() -> u64,
-    set: impl FnOnce(u64) -> io::Result<()>,
-) -> io::Result<u64> {
-    let mut floor = saved(dir)?;
-    let current = now();
-    if current < floor {
-        set(floor)?;
-        println!("Restored offline clock to {floor}");
-    } else {
-        checkpoint(dir, &mut floor, current)?;
+fn seed(cmdline: &str) -> u64 {
+    cmdline
+        .split_whitespace()
+        .find_map(|arg| arg.strip_prefix("hatos.clock_unix="))
+        .and_then(|value| value.parse().ok())
+        .filter(|value| VALID.contains(value))
+        .unwrap_or(0)
+}
+
+// Only the boot seed, stored record and monotonic elapsed time contribute
+// to future boots. Realtime is sampled solely to avoid setting it back.
+struct Clock {
+    seconds: u64,
+    since: Instant,
+    saved: Option<u64>,
+}
+
+impl Clock {
+    fn new(cmdline: &str, since: Instant) -> Self {
+        Self {
+            seconds: seed(cmdline),
+            since,
+            saved: None,
+        }
     }
-    Ok(floor)
+
+    fn tick(
+        &mut self,
+        dir: &Path,
+        instant: Instant,
+        realtime: impl FnOnce() -> u64,
+        set: impl FnOnce(u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !dir.try_exists()? {
+            self.saved = None;
+            return Ok(());
+        }
+        let elapsed = instant.duration_since(self.since).as_secs();
+        let mut estimate = if self.seconds == 0 {
+            0
+        } else {
+            self.seconds.saturating_add(elapsed)
+        };
+        if self.saved.is_none() {
+            let previous = saved(dir)?;
+            estimate = previous.max(estimate);
+            if estimate > realtime() {
+                set(estimate)?;
+                println!("Restored offline clock to {estimate}");
+            }
+            self.seconds = estimate;
+            self.since = instant;
+            self.saved = Some(previous);
+        }
+        if let Some(last) = &mut self.saved {
+            checkpoint(dir, last, estimate)?;
+        }
+        Ok(())
+    }
 }
 
 fn seconds() -> u64 {
@@ -97,28 +142,11 @@ fn set_clock(seconds: u64) -> io::Result<()> {
     }
 }
 
-fn tick(
-    dir: &Path,
-    floor: &mut Option<u64>,
-    now: impl FnOnce() -> u64,
-    set: impl FnOnce(u64) -> io::Result<()>,
-) -> io::Result<()> {
-    if !dir.try_exists()? {
-        *floor = None;
-        return Ok(());
-    }
-    match floor {
-        None => *floor = Some(restore(dir, now, set)?),
-        Some(value) => checkpoint(dir, value, now())?,
-    }
-    Ok(())
-}
-
 fn main() -> io::Result<()> {
     let dir = Path::new("/data/var/lib/hatos");
-    let mut floor = None;
+    let mut clock = Clock::new(&fs::read_to_string("/proc/cmdline")?, Instant::now());
     let mut update = || {
-        if let Err(error) = tick(dir, &mut floor, seconds, set_clock) {
+        if let Err(error) = clock.tick(dir, Instant::now(), seconds, set_clock) {
             eprintln!("Clock checkpoint: {error}");
         }
     };
@@ -142,7 +170,7 @@ mod tests {
     fn checkpoints_only_move_forward_and_recover_from_interrupted_writes() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let mut floor = None;
+        let mut floor = 0;
         fs::write(dir.join("clock-unix.new"), "partial").unwrap();
         for (now, expected) in [
             (0, 0),
@@ -151,9 +179,30 @@ mod tests {
             (VALID.start, VALID.start + 300),
             (VALID.end, VALID.start + 300),
         ] {
-            tick(dir, &mut floor, || now, untouched).unwrap();
-            assert_eq!(floor, Some(expected));
+            checkpoint(dir, &mut floor, now).unwrap();
+            assert_eq!(floor, expected);
             assert_eq!(saved(dir).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn ignores_runtime_wall_time_when_saving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let mut clock = Clock::new(
+            "quiet hatos.clock_unix=1800000000 hatos.clock_unix=1900000000",
+            start,
+        );
+        for seconds in [0, 300, 600] {
+            clock
+                .tick(
+                    tmp.path(),
+                    start + Duration::from_secs(seconds),
+                    || 2_000_000_000,
+                    untouched,
+                )
+                .unwrap();
+            assert_eq!(saved(tmp.path()).unwrap(), 1_800_000_000 + seconds);
         }
     }
 
@@ -161,35 +210,37 @@ mod tests {
     fn restores_only_on_startup_and_retries_failed_set() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let mut floor = None;
+        let start = Instant::now();
+        let mut clock = Clock::new("hatos.clock_unix=1600000000", start);
         fs::write(dir.join(NAME), "1800000000\n").unwrap();
         assert!(
-            tick(
-                dir,
-                &mut floor,
-                || 0,
-                |_| Err(io::Error::other("set failed"))
-            )
-            .is_err()
+            clock
+                .tick(dir, start, || 0, |_| Err(io::Error::other("set failed")))
+                .is_err()
         );
-        assert_eq!(floor, None);
+        assert_eq!(clock.saved, None);
         let mut applied = None;
-        tick(
-            dir,
-            &mut floor,
-            || VALID.start,
-            |v| {
-                applied = Some(v);
-                Ok(())
-            },
-        )
-        .unwrap();
+        clock
+            .tick(
+                dir,
+                start,
+                || VALID.start,
+                |v| {
+                    applied = Some(v);
+                    Ok(())
+                },
+            )
+            .unwrap();
         assert_eq!(applied, Some(1_800_000_000));
-        tick(dir, &mut floor, || VALID.start, untouched).unwrap();
-        assert_eq!(
-            restore(dir, || 1_900_000_000, untouched).unwrap(),
-            1_900_000_000
-        );
+        clock
+            .tick(
+                dir,
+                start + Duration::from_secs(300),
+                || VALID.start,
+                untouched,
+            )
+            .unwrap();
+        assert_eq!(saved(dir).unwrap(), 1_800_000_300);
     }
 
     #[test]
@@ -204,7 +255,10 @@ mod tests {
             "xxxxxxxxxx\n",
         ] {
             fs::write(tmp.path().join(NAME), data).unwrap();
-            assert_eq!(restore(tmp.path(), || 0, untouched).unwrap(), 0);
+            let start = Instant::now();
+            let mut clock = Clock::new("hatos.clock_unix=1", start);
+            clock.tick(tmp.path(), start, || 0, untouched).unwrap();
+            assert_eq!(clock.saved, Some(0));
         }
     }
 
@@ -212,18 +266,15 @@ mod tests {
     fn missing_storage_and_failed_replacement_preserve_previous_record() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let mut floor = Some(VALID.start);
-        tick(
-            &dir.join("absent"),
-            &mut floor,
-            || unreachable!(),
-            untouched,
-        )
-        .unwrap();
-        assert_eq!(floor, None);
+        let start = Instant::now();
+        let mut clock = Clock::new("hatos.clock_unix=1900000000", start);
+        clock
+            .tick(&dir.join("absent"), start, || unreachable!(), untouched)
+            .unwrap();
+        assert_eq!(clock.saved, None);
         fs::write(dir.join(NAME), "1800000000\n").unwrap();
         fs::create_dir(dir.join("clock-unix.new")).unwrap();
-        assert!(tick(dir, &mut floor, || 1_900_000_000, untouched).is_err());
+        assert!(clock.tick(dir, start, || 1_900_000_000, untouched).is_err());
         assert_eq!(saved(dir).unwrap(), 1_800_000_000);
         fs::rename(dir.join(NAME), dir.join("alias")).unwrap();
         std::os::unix::fs::symlink(dir.join("alias"), dir.join(NAME)).unwrap();
