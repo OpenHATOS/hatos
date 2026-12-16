@@ -72,6 +72,10 @@ fn environment(root: &Path, inherited_data_dirs: Option<&OsStr>) -> Vec<(OsStrin
             "FONTCONFIG_FILE".into(),
             root.join("etc/fonts/fonts.conf").into_os_string(),
         ),
+        // ICU reads its data file from /usr/share/icu/<version> unless ICU_DATA says otherwise. The
+        // guest has no /usr/share/icu, so Firefox's date and locale data fails to load. The payload
+        // carries the file under share/icu/78.3 (icu-data-en 78.3-r0 in packages.lock). HATOS: issue #487.
+        ("ICU_DATA".into(), share.join("icu/78.3").into_os_string()),
         // Settings schemas and other data from the payload (R14, item 8: not measured separately).
         ("XDG_DATA_DIRS".into(), data_dirs),
         (
@@ -242,6 +246,7 @@ mod tests {
             get("GSETTINGS_SCHEMA_DIR"),
             OsString::from("/p/share/glib-2.0/schemas")
         );
+        assert_eq!(get("ICU_DATA"), OsString::from("/p/share/icu/78.3"));
         assert_eq!(get("MOZ_CRASHREPORTER_DISABLE"), OsString::from("1"));
     }
 

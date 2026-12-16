@@ -23,7 +23,9 @@ import sys
 
 
 ROOTS = ("firefox-esr/firefox-esr", "firefox-esr/libxul.so", "firefox-esr/ld-musl-x86_64.so.1")
-DATA_FILES = ("etc/fonts/fonts.conf",)
+# share/icu/78.3/icudt78l.dat is ICU's data file. The launcher points ICU_DATA at its directory
+# (issue #487); without it Firefox aborts during JavaScript start-up.
+DATA_FILES = ("etc/fonts/fonts.conf", "share/icu/78.3/icudt78l.dat")
 PT_LOAD, PT_DYNAMIC, PT_INTERP = 1, 2, 3
 DT_NULL, DT_NEEDED, DT_STRTAB, DT_SONAME = 0, 1, 5, 14
 

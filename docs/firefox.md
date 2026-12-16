@@ -40,7 +40,9 @@ Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-
 - The guest smoke harness (T061): `just smoke-x86-firefox`, and the smoke image that it boots,
   `just build-firefox-smoke-image`. In the COSMIC VM on the Rust kernel, rack imports, installs and
   verifies the package on the data volume, and the launcher starts Firefox. The smoke does not pass
-  yet: Firefox dies of SIGSEGV at address 0 before any request reaches the test page. See
+  yet. Its SIGSEGV at address 0 ([#487](https://github.com/OpenHATOS/hatos/issues/487)) is fixed:
+  the launcher sets `ICU_DATA`, and Firefox stays alive for 60 seconds. Firefox still loads no page,
+  because its content processes cannot start from the package's loader. See
   [Guest smoke (T061)](#guest-smoke-t061).
 
 Not done: a passing guest smoke, on the COSMIC session or headless. The `just` recipes
@@ -237,6 +239,14 @@ The measured run is `firefox-esr-153.8.0-r0-linux-relocated-20261215T233242Z`:
 - The guest's shell gave an empty pid for the background job, so the 60-second stop did nothing,
   and the headless runs ended at guest poweroff. That is a limit of the harness.
 
+A later run, `firefox-esr-153.8.0-r0-linux-relocated-20261216T100728Z`, used the current payload.
+Its headless variants ran 60 seconds, were stopped with `SIGTERM` and exited `status=0`. They
+reached the GPU helper step and did not crash. Its environment is the three settings above, with no
+`ICU_DATA`. So the Linux fallback does not abort on the missing ICU data file, which is why the
+HATOS abort is not explained by the file alone (see [Guest smoke (T061)](#guest-smoke-t061)). On
+HATOS the same `SIGTERM` gives `status=143`, so Firefox's shutdown handler is not running there. That
+is not investigated.
+
 The full list of requirements is in [research R14](../specs/001-firefox-on-hatos/research.md).
 
 ## Guest smoke (T061)
@@ -292,14 +302,61 @@ What the logs show, in order:
 - The GPU helper `glxtest` cannot load `libXrandr.so.2`, and its `XRR*` and `gdk` symbols do not
   resolve. The libraries are in the package but outside its loader search. See
   [#488](https://github.com/OpenHATOS/hatos/issues/488).
-- The main process takes `SIGSEGV` at address 0. The PC is in libxul's text, at about VA `0x429d1c7`.
-  It is the same PC with `about:blank`, so the fault does not depend on the page load or the network.
-  The throwaway probe ran `about:blank` for 60 seconds with the base loader and `/usr/bin/firefox-esr`,
-  so the cause is probably in the rack launch path (the package's loader and libraries) or in a kernel
-  gap. That is not yet known. See [#487](https://github.com/OpenHATOS/hatos/issues/487), which is
-  distinct from the child-thread fault in [#482](https://github.com/OpenHATOS/hatos/issues/482).
+- The main process takes `SIGSEGV` at address 0 (the failure record's PC is `0x1001719e1c7`). The module
+  base is `0x10012f00000`, so the PC is libxul VA `0x429e1c7`. The earlier figure `0x429d1c7` is one page
+  off: it falls inside an instruction. The fault map region starts at base + `0x263f000`, the first page
+  of libxul's read-execute segment. The instruction at `0x429e1c7` stores `0x7a` (122) to address 0.
+  That is how `MOZ_CRASH` ends, so this is a deliberate abort. The function at VA `0x429e2a0` is
+  SpiderMonkey's start-up. It returns the message of the step that failed, and its caller passes that
+  message to `MOZ_CRASH`. The message itself is not printed (the crash reporter is disabled), so which
+  step failed is not captured directly.
+- The last two refused lookups before the fault are `/usr/share/icu/78.3/icudt78l/cnvalias.icu` and
+  `/usr/share/icu/78.3/icudt78l.dat` (serial lines 1900 and 1901; the failure record is line 1902). The
+  package ships the ICU data file at `share/icu/78.3/icudt78l.dat`, but ICU looks in its compiled-in
+  directory, and the launcher did not set `ICU_DATA`. The throwaway probe lays the payload out under `/usr`,
+  so its `icudt78l.dat` lookup succeeds (the probe's gap log has no refusal for that file). The fault also
+  happens with `about:blank`, so it does not depend on the page load or the network.
+- The fix (this change): the launcher sets `ICU_DATA=<payload>/share/icu/78.3`, and the payload gate
+  requires `share/icu/78.3/icudt78l.dat`. See [#487](https://github.com/OpenHATOS/hatos/issues/487).
+  It is distinct from the child-thread fault in [#482](https://github.com/OpenHATOS/hatos/issues/482).
 - The store is on the data volume: after the diagnostic run, the volume holds `/var/lib/hatos/rack`
   with `catalogs`, `archives`, `objects`, `generations` and `active.json`.
+
+### After the `ICU_DATA` fix (2026-12-16)
+
+Two fixed-build runs with the launcher's `ICU_DATA` set reached the 60-second check:
+`firefox-esr-153.8.0-r0-cosmic-smoke-20261216T095749Z` (`build/firefox/smoke/vm-2718635/`) and
+`…102757Z` (`vm-3002848/`). A third run, `…101551Z` (`vm-2914737/`), timed out in `rack install`
+while the host load average was about 30 (another project's QEMU and builds were running). It never
+reached the Firefox start, so it says nothing about Firefox. Only the launcher changed from the
+runs above; the package was rebuilt from the same payload lock.
+
+| Check | Runs `…095749Z` and `…102757Z` |
+|---|---|
+| Base image and base guest (FR-028), `rack import`, `rack install`, `rack verify` | pass |
+| Firefox starts from `rack run` | pass (pid 69) |
+| Firefox alive after 60 s | pass. No `SIGSEGV` and no kernel exception line |
+| Probe end status | pass (`status=0`) |
+| Page requests / script requests | **fail: 0 / 0** |
+| Overall | **fail** (T061 stays open) |
+
+What still blocks the page load:
+
+- The content processes do not start. Firefox logs `Failed to launch tab subprocess` for each tab,
+  and the loader prints `ld-musl-x86_64.so.1: cannot load -contentproc`. Firefox starts a child by
+  running `/proc/self/exe`. Under the package's musl loader that is the loader itself, so the loader
+  tries to open `-contentproc` as a program path. The parent starts because the loader is given the
+  program path directly; the child start uses `/proc/self/exe` instead. No content process means no
+  page. Not fixed. No GitHub issue has been filed yet.
+- The GPU helper still cannot load its libraries ([#488](https://github.com/OpenHATOS/hatos/issues/488)).
+  The compositor also reports `RenderCompositorSWGL failed mapping default framebuffer` (a crash
+  annotation at 33 s). Not investigated.
+
+What is not established: why a missing ICU data file is fatal here. The Linux fallback relocation
+runs (`…20261215T233242Z` and `…20261216T100728Z`) ran headless for 60 s without `ICU_DATA`, with the
+same payload and without a crash. So the missing file alone does not abort Firefox on the Linux
+fallback, and the HATOS-specific step that turns it into the abort has not been measured. The
+`ICU_DATA` setting is still needed on its own: the package ships the file and must say where it is.
 
 Not checked yet: a window in the COSMIC session (the smoke is headless and has no screendump),
 Firefox running as the COSMIC user (uid 1001; the probe runs it as root), and the desktop launcher
@@ -346,6 +403,9 @@ replaces a pinned archive; an update then means regenerating the lock.
 - No content sandbox. This is a maintainer decision recorded in the feature plan.
 - Software rendering only. The defaults turn off the GPU buffer path and hardware video decoding
   (see [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)).
+- Firefox does not load pages from the package yet. Its content processes cannot start: they are
+  launched through `/proc/self/exe`, which is the package's loader (see
+  [Guest smoke (T061)](#guest-smoke-t061)). No GitHub issue is filed for this yet.
 - Firefox follows Alpine 3.25's ESR build, which can lag upstream ESR.
 - The measured gap list is not proven complete. The kernel keeps up to 1024 keys per process
   and does not count drops (K8; see [Measured gap list](#measured-gap-list-t015-rust-kernel)).
@@ -397,6 +457,9 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Smoke harness: markers, request counts, archive names, checks, page server, arguments, volume commands, 37 cases | `python3 -m unittest tests/test_smoke_x86_firefox.py` | Pass (2026-12-16) |
 | Python suite, including the smoke tests | `just check-python` | 278 tests pass (2026-12-16) |
 | Smoke image, without a Firefox file in the base | `just build-firefox-smoke-image` | Built (2026-12-16); 0 Firefox files in its base archive |
-| Guest smoke, page load | `just smoke-x86-firefox` | Fail (2026-12-16): Firefox dies of SIGSEGV at address 0 before any request ([#487](https://github.com/OpenHATOS/hatos/issues/487)) |
-| Guest smoke, `about:blank` diagnostic | `python3 scripts/smoke-x86-firefox.py --url about:blank` | Fail (2026-12-16): the same fault at the same PC |
+| Guest smoke, page load, before the `ICU_DATA` fix | `just smoke-x86-firefox` | Fail (2026-12-16): Firefox dies of SIGSEGV at address 0 before any request ([#487](https://github.com/OpenHATOS/hatos/issues/487)) |
+| Guest smoke, `about:blank` diagnostic, before the fix | `python3 scripts/smoke-x86-firefox.py --url about:blank` | Fail (2026-12-16): the same fault at the same PC |
+| Guest smoke, page load, after the `ICU_DATA` fix | `just smoke-x86-firefox` (run `…095749Z`) | Fail (2026-12-16): no SIGSEGV, Firefox alive 60 s, 0 page requests; content processes cannot start (see [Guest smoke (T061)](#guest-smoke-t061)) |
+| Payload gate with the ICU data file | `python3 -m unittest tests.test_firefox_package` | Pass (7 tests, fixture now includes `share/icu/78.3/icudt78l.dat`) |
+| Linux fallback relocation, current payload | `just firefox-relocate-linux` (`…100728Z`) | Ran; headless 60 s, status 0, no crash, without `ICU_DATA` |
 | UEFI regression, after the smoke changes to `boot()` and the build script | `just smoke-x86-rust-uefi` | Pass (2026-12-16): exit 0, 55 PASS lines |

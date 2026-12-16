@@ -100,6 +100,7 @@ def make_payload(root, *, provide_missing_library):
         "lib/libc.musl-x86_64.so.1": elf(soname="libc.musl-x86_64.so.1"),
         "lib/ld-musl-x86_64.so.1": elf(soname="ld-musl-x86_64.so.1"),
         "etc/fonts/fonts.conf": b"<fontconfig/>\n",
+        "share/icu/78.3/icudt78l.dat": b"icu data\n",
     }
     if provide_missing_library:
         files["lib/libmissing.so.1"] = elf(soname="libmissing.so.1")
@@ -127,6 +128,7 @@ class PayloadCheckTests(unittest.TestCase):
         self.assertIn("firefox-esr/firefox-esr", required)
         self.assertIn("lib/libmissing.so.1", required)
         self.assertIn("etc/fonts/fonts.conf", required)
+        self.assertIn("share/icu/78.3/icudt78l.dat", required)
 
     def test_names_the_binary_and_the_library_that_is_missing(self):
         payload = make_payload(self.root / "payload", provide_missing_library=False)

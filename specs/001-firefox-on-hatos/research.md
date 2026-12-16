@@ -661,6 +661,61 @@ and syscall 252 are open; and the Firefox launcher still does not run Firefox on
 
 Issues #469 (K16, paths) and #470 (K17, syscalls and prctl) are commented, not closed.
 
+### Guest smoke T061: the SIGSEGV at address 0 (#487, 2026-12-16)
+
+Diagnosis by measurement. Three guest runs of the rack launch crashed at the same PC before the fix
+(`…091553Z`, `…092403Z` with `about:blank`, `…093219Z`). The kept data volume of the last one holds the
+installed package, so the evidence below comes from those files.
+
+1. **Argv and environment, probe against rack.** The throwaway probe runs `/usr/bin/firefox-esr`
+   directly with the base loader, `--headless --no-remote --profile /tmp/hatos-firefox-probe about:blank`,
+   `MOZ_HEADLESS=1 MOZ_CRASHREPORTER_DISABLE=1`, and no `HOME`. The rack launch runs the launcher, which
+   execs `ld-musl-x86_64.so.1 --library-path <payload>/firefox-esr:<payload>/lib <payload>/firefox-esr/firefox-esr`
+   with `FONTCONFIG_FILE`, `XDG_DATA_DIRS`, `GSETTINGS_SCHEMA_DIR` and `MOZ_CRASHREPORTER_DISABLE`, and
+   the smoke also sets `HOME=/root`. `rack run` adds `HATOS_APP_DATA_DIR` and execs the launcher with its
+   cwd and uid unchanged (root in both). The profile is on `/data` in the rack run and in `/tmp` in the
+   probe. The `about:blank` diagnostic also crashes under rack, so the URL and the page load are not the
+   trigger. The two launches differ in the loader, `/proc/self/exe`, the library set, the profile
+   location and those environment settings.
+2. **Symbolisation.** The fault record's PC is `0x1001719e1c7` and the address is 0. The fault map
+   region starts at `0x1001553f000`, the first page of libxul's read-execute segment (VA
+   `0x263f000`), so the module base is `0x10012f00000`. The PC is libxul VA `0x429e1c7`. The earlier
+   note said `0x429d1c7`: that address is inside an instruction, and `0x429e1c7` is an instruction
+   boundary. The instruction stores `0x7a` (122) to address 0 with `%rax` zero. That is a
+   `MOZ_CRASH`: a deliberate abort. The helper at VA `0x429e2a0` is SpiderMonkey's start-up. Its
+   strings are the failure messages of its steps (`js::InitDateTimeState() failed.`,
+   `ICU4CLibrary::Initialize() failed`, `js::jit::InitializeJit() failed.`, `js::wasm::Init() failed.`,
+   and others). It returns the failing step's message, and the caller passes it to `MOZ_CRASH`. The
+   message is not printed (the crash reporter is disabled), so the failing step is not captured
+   directly. libxul has no `.symtab` and no debug sections, so these names come from the strings only.
+3. **Last events before the fault.** The gap log shows the ICU data lookups
+   `/usr/share/icu/78.3/icudt78l/cnvalias.icu` and `/usr/share/icu/78.3/icudt78l.dat` as refused
+   (serial lines 1900 and 1901; the failure record is line 1902). The package ships the file as
+   `share/icu/78.3/icudt78l.dat` (icu-data-en 78.3-r0, runtime=yes in the lock), but nothing set
+   `ICU_DATA`, and ICU's compiled-in data directory is `/usr/share/icu/78.3`. The probe's image has
+   the payload under `/usr`, so its `icudt78l.dat` lookup succeeds (no refusal for that file in its
+   log). The ICU libraries (`lib/libicuuc.so.78.3` and the rest) are in the payload and contain the
+   `ICU_DATA` lookup, and `libicudata.so.78.3` is the 9040-byte stub, so the data is what is missing.
+4. **Fix and three runs.** The launcher now sets `ICU_DATA=<payload>/share/icu/78.3`, the payload gate
+   requires `share/icu/78.3/icudt78l.dat`, and the package was rebuilt from the same lock. In the fixed
+   build, Firefox stays alive for 60 seconds with no fault line and no refusal of `icudt78l.dat`, and
+   the ICU lookups go to the payload directory. Smoke runs `…095749Z` and `…102757Z` both reach
+   `probe_end` status 0. A third run (`…101551Z`) timed out in `rack install` while the host load
+   average was about 30 (another project's QEMU and builds were running). It was not a Firefox failure,
+   and it did not reach the Firefox start. A retry after the load fell (`vm-3002848`) matched the
+   runs that passed. The page is still not loaded (0 requests), for the reason in item 5.
+5. **Next blocker.** Content processes do not start. Each tab fails with `Failed to launch tab
+   subprocess`, and the loader prints `cannot load -contentproc`. Firefox starts children with
+   `/proc/self/exe`, which under the package's loader is the loader, so the loader treats `-contentproc`
+   as a program path. This is not fixed. The launcher's loader design (ADR 0004) does not yet cover
+   child processes. No issue is filed yet.
+
+**Not established.** The Linux fallback relocation runs (`…20261215T233242Z`, and `…20261216T100728Z`
+on the current payload) ran Firefox headless for 60 seconds with the same missing ICU data and no
+`ICU_DATA`, and did not crash. So the missing file alone does not abort Firefox on the Linux fallback.
+What makes it fatal on HATOS is not measured. Also not measured: `SIGTERM` gives status 0 on Linux and
+143 on HATOS, which suggests Firefox's shutdown handler is not installed or not run on HATOS.
+
 ## R15. Acceptance is on the physical mini PC
 
 - **Decision** (maintainer, 2026-12-15): every success criterion of Increment 1 is
@@ -741,6 +796,6 @@ None of these blocks planning; each has an owner step.
 | Whether the Rust kernel delivers a browser fault as a signal | Measured 2026-12-15 (T015): a write fault at address 0 in `firefox-esr` halted the machine (K9). Tracked by #139 and #445. |
 | Whether the Firefox gap list is complete | Not proven. The kernel keeps up to 1024 distinct keys per process (raised from 128, #455) and drops more without a count (K8). The last run held 736 `firefox-esr` keys with no drop reported, but the kernel does not count drops, so a drop cannot be ruled out. |
 | Whether the Alpine launcher and its loader layout work on HATOS | Measured (R14, T016): the `/bin/sh` launcher fails on the guest; the loader must sit beside `libxul.so`; `/lib/ld-musl-x86_64.so.1` is needed by two ELFs. Decide, before T055, whether the base provides that loader or the package carries it. |
-| Which environment settings Firefox needs | Measured: `FONTCONFIG_FILE` (needed). Not tested separately: `XDG_DATA_DIRS`, `GSETTINGS_SCHEMA_DIR` (R14). |
+| Which environment settings Firefox needs | Measured: `FONTCONFIG_FILE` (needed). `ICU_DATA` (one rack run: the SIGSEGV at address 0 is gone with it set; the Linux control does not need it to avoid a crash, so why it is fatal on HATOS is open, R14 "Guest smoke T061"). Not tested separately: `XDG_DATA_DIRS`, `GSETTINGS_SCHEMA_DIR` (R14). |
 
 **Phase 4 and later, after T020.** The gap list adds two small syscall items, #457 (`readahead`) and #458 (`membarrier`), to Phase 4's kernel work. The fault is already in Phase 4 (#139). Two findings change the Rack work, not the phase order. The Rack format (T055) must accept `+` in paths, raise the size limits, and carry a static launcher and the loader layout from R14. The base-or-package choice for `/lib/ld-musl-x86_64.so.1` is a decision for the maintainer before T055 starts.
