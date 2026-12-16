@@ -145,7 +145,11 @@ carries audio without a native GPU driver.
 **ADRs this feature must create** (none exists yet; each lands in the pull request that
 implements the decision, and this plan is updated with the link):
 
-1. x86-64 fault delivery and the Linux signal-frame ABI (research R2).
+1. x86-64 fault delivery and the Linux signal-frame ABI (research R2). Written as
+   [ADR 0003](../../docs/adr/0003-x86-64-fault-delivery-and-the-linux-signal-frame-abi.md)
+   (accepted). "ADR 1" in this list and in `tasks.md` is the working name for that record;
+   `adrs` numbers it 0003. The pure mapping and frame code is in `kernel-core`; the kernel
+   glue is not written yet.
 2. Sparse per-process address space replacing the fixed window (R3).
 3. Linux compatibility before C and C++ reduction for third-party payload, with naming
    and provenance (R8, R9).
