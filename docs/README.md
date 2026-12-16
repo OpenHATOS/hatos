@@ -29,6 +29,7 @@ current limits.
 | Change the GUI or Wayland protocol path | [GUI and Wayland development](gui-wayland.md) |
 | Add or interpret a system reading | [Telemetry](telemetry.md) |
 | Change the kernel or guest image | [Kernel and image build](kernel-build.md) |
+| Compare stock x86-64 binaries across kernels | [x86-64 Linux compatibility](x86-linux-abi.md) |
 | Check the pinned Linux 7.3.7 arm64 ABI matrix | [Linux ABI reference](linux-abi-reference.md) |
 | Audit packaged POSIX Issue 8 (XCU) utilities | [POSIX utilities inventory](posix-utilities.md) |
 | Review planned dynamic musl & file `mmap` support (D4) | [Dynamic userspace compatibility plan](superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md) |

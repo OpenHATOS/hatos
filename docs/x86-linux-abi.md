@@ -1,0 +1,101 @@
+# x86-64 Linux binary compatibility
+
+HATOS aims to run unmodified Linux software on x86-64 desktops, workstations
+and servers. This page defines the minimum evidence for a release claiming
+the tested subset. The [reviewed matrix](../config/x86-abi.json) describes
+the behavior of each case. The [first measured results](baselines/linux-7.3.7-x86-64-abi.json)
+include the kernel source tree, QEMU and Rust versions, config hashes and
+SHA-256 digests of the shared archive and each executable and library.
+
+## Run the comparison
+
+Use a clean checkout of the pinned Linux submodule. Install the normal
+[Linux and x86 dependencies](testing.md#x86-64-linux-vm) on an x86-64 glibc
+Linux host, plus a C toolchain for the Linux build, flex, bison, bc, libelf
+headers and the two Rust targets below. The host must provide a dynamically
+linked `/usr/bin/true` using `/lib64/ld-linux-x86-64.so.2` and libc. The guest
+includes libc from `/lib64` or `/lib/x86_64-linux-gnu`. Other host libraries
+are outside this fixture. The first build needs the pinned Cargo packages
+and can take several minutes.
+
+```sh
+git submodule update --init linux
+rustup target add x86_64-unknown-linux-musl x86_64-unknown-uefi
+just smoke-x86-abi
+```
+
+The [runner](../scripts/x86_abi.py) builds upstream Linux 7.3.7 at
+`c75c928bb4af01748aa107d9fb254e7ac79c49a9` with `ARCH=x86`, `allnoconfig`
+and the [pinned x86 QEMU fragment](../config/qemu-x86-64.config). It checks
+the gitlink, clean source checkout, fragment digest and required options.
+The resolved config is in `build/x86-abi/linux/.config`. Set `JOBS` to change
+the Linux build parallelism (default 6).
+
+The [static musl test init](../tests/x86-abi-init.rs), unmodified upstream
+uutils coreutils 0.13.0 and diffutils 0.6.0 built by the
+[guest tool installer](../scripts/guest-tools.sh), and the host's glibc
+program and libraries are packed once. QEMU loads that archive as an
+external initrd for Linux. The Rust UEFI kernel embeds the same archive.
+Both guests use Q35, TCG, `-cpu max`, four configured vCPUs, 1536 MiB RAM
+and no NIC. The reference config disables SMP, so thread creation here
+tests creation and join only. The runner stops each disposable guest after
+its end marker. Inspect `linux.log`, `rust.log` and `results.json` under
+`build/x86-abi/`. A different host glibc, compiler or QEMU can change
+observations. The runner prints a fresh
+`evidence-*` directory on success. It contains that run’s report, serial logs
+and resolved `linux.config`. Use this directory for release evidence. The
+top-level scratch files are replaced by later runs.
+
+## First results
+
+Linux passed all 12 cases. The Rust kernel matched six. Each row below
+covers only the named operation.
+
+| Operation | Rust result |
+| --- | --- |
+| Static PIE coreutils `uname -m` | Printed `x86_64` |
+| Static PIE diffutils `cmp` | Accepted two distinct files with equal bytes |
+| Dynamic `/usr/bin/true` | Loaded with glibc and exited 0 |
+| Open absent path | Returned ENOENT |
+| Spawn and join a thread | Returned the expected value |
+| Read `/proc/self/status` | Found a Pid field with value 1 |
+| Handle `raise(SIGUSR1)` in PID 1 | Gap in the handler and delivery check |
+| Read `/sys/devices/system/cpu/online` | Did not obtain the expected CPU list |
+| Read `/dev/zero` | Did not obtain 32 zero bytes |
+| `TIOCGWINSZ` on `/dev/console` | Did not succeed |
+| Open a route netlink socket | Address family unsupported (errno 97) |
+| Compare CPUID SSE2 with `/proc/cpuinfo` | Both sources did not report the expected flag together |
+
+The upstream syscall table has 386 native `common` and `64` entries,
+including reserved numbers. The guest logged unimplemented calls
+273 (`set_robust_list`) and 334 (`rseq`). Stock program success can coexist
+with these gaps. No coverage percentage follows from the table size.
+Anything outside a named case remains unmeasured in this comparison.
+For broader kernel regression checks run `just smoke-x86-rust-uefi`.
+
+## Release decision
+
+1. Run `just check` and `just smoke-x86-abi` on the release candidate.
+   The host tests validate the checked-in evidence without a VM.
+   The QEMU comparison is a separate release step. Missing, malformed or
+   repeated results, a failed reference probe, or a changed Rust outcome or
+   logged syscall set blocks acceptance of the baseline. A passing gate
+   means the observations match the declared limits. A `gap` remains a gap.
+2. Investigate changed results, including improvements. Add or narrow a
+   probe when needed, update reviewed expectations and documentation in
+   the same PR, rerun both guests, then copy `results.json` from the printed evidence directory to
+   `docs/baselines/linux-7.3.7-x86-64-abi.json` and rerun `just check-python`.
+   Publish the candidate revision and its complete evidence directory with
+   the release. Require `kernel_modified: false` and a clean source checkout. Keep unresolved differences
+   explicit in the release notes. Track broader package qualification in
+   [#322](https://github.com/OpenHATOS/hatos/issues/322).
+3. Qualify the Pi independently using its [AArch64 matrix](linux-abi-reference.md)
+   and [regression recipes](testing.md). Neither architecture substitutes
+   for the other. Hardware-specific claims require separate board, firmware,
+   device and driver results. This run makes no physical-device claims.
+
+The target is native x86-64 ELF64. IA32 and x32 execution are out of scope.
+Each kernel or configuration pin gets a reviewed baseline. Treat versioned
+symbols, structure sizes and flags as distinct contracts. A passing loader
+case applies to the recorded binary and glibc pair only. Extend the matrix
+before claiming another version or hardware interface.

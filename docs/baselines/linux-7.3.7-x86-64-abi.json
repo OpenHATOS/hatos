@@ -1,0 +1,109 @@
+{
+  "kernel_tree": "029bcd0efc3a6925ac347d72c75ec375cedea8de",
+  "kernel_modified": false,
+  "native_table_entries": 386,
+  "logged_unimplemented": {
+    "273": "set_robust_list",
+    "334": "rseq"
+  },
+  "linux": "c75c928bb4af01748aa107d9fb254e7ac79c49a9",
+  "config_sha256": "082337169e68ec9acccb31928aa6634475d2ce0c1540f5f484baba1e6020a6a4",
+  "resolved_config_sha256": "3c25256fe3f19a7a834c4f634839ccda1d74b7c596f2679689d43db45a4c10e0",
+  "qemu": "QEMU emulator version 11.1.3 (qemu-11.1.3-1.fc45)",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "archive_sha256": "2d2be0221f0b1cd3ce5f33013773a8568da269f94b030eca706fa3114faa3bc0",
+  "binary_sha256": {
+    "init": "34c28907bb3131f2d12c9eea7a10ad4718751e668a2cd3f1679182d018ed1312",
+    "coreutils": "0a1341f00d0ff94bf2510db8685fc85a4c06cec0633f53c01bc253125ad55b00",
+    "diffutils": "2387f5fb44a73e4afe8edf881e6ecb864e3ecdeacd97dcbfff3d77283dad5c87",
+    "true": "684bc05bc973d1bfec940279475ece99740a78765696fcd3ea2dbd540df16fb5",
+    "lib64/ld-linux-x86-64.so.2": "b7e1a25492d68a62ced6ce8de70af79b02090e5e05431f706a18547514f845a7",
+    "lib64/libc.so.6": "1a5ca50598f2e49888a4ec486a7675888a02072753487ad310734021b6b4f512"
+  },
+  "cases": {
+    "errno": {
+      "scope": "open an absent path returns ENOENT",
+      "expected": "ok",
+      "linux": "ok",
+      "rust": "ok",
+      "gate": "pass"
+    },
+    "static": {
+      "scope": "static PIE coreutils uname -m prints x86_64",
+      "expected": "ok",
+      "linux": "ok",
+      "rust": "ok",
+      "gate": "pass"
+    },
+    "compare": {
+      "scope": "static PIE diffutils cmp accepts two equal files",
+      "expected": "ok",
+      "linux": "ok",
+      "rust": "ok",
+      "gate": "pass"
+    },
+    "dynamic": {
+      "scope": "host /usr/bin/true exits successfully using the glibc interpreter and libc",
+      "expected": "ok",
+      "linux": "ok",
+      "rust": "ok",
+      "gate": "pass"
+    },
+    "signals": {
+      "scope": "musl raise(SIGUSR1) invokes a registered handler in PID 1",
+      "expected": "gap",
+      "linux": "ok",
+      "rust": "gap",
+      "gate": "pass"
+    },
+    "threads": {
+      "scope": "spawn and join a thread with a return value",
+      "expected": "ok",
+      "linux": "ok",
+      "rust": "ok",
+      "gate": "pass"
+    },
+    "procfs": {
+      "scope": "/proc/self/status reports Pid 1",
+      "expected": "ok",
+      "linux": "ok",
+      "rust": "ok",
+      "gate": "pass"
+    },
+    "sysfs": {
+      "scope": "/sys/devices/system/cpu/online lists CPU 0",
+      "expected": "gap",
+      "linux": "ok",
+      "rust": "gap",
+      "gate": "pass"
+    },
+    "devfs": {
+      "scope": "read 32 zero bytes from /dev/zero",
+      "expected": "gap",
+      "linux": "ok",
+      "rust": "gap",
+      "gate": "pass"
+    },
+    "ioctl": {
+      "scope": "TIOCGWINSZ succeeds on /dev/console",
+      "expected": "gap",
+      "linux": "ok",
+      "rust": "gap",
+      "gate": "pass"
+    },
+    "netlink": {
+      "scope": "open and close a NETLINK_ROUTE socket",
+      "expected": "gap",
+      "linux": "ok",
+      "rust": "gap",
+      "gate": "pass"
+    },
+    "cpu": {
+      "scope": "both CPUID leaf 1 and /proc/cpuinfo report SSE2",
+      "expected": "gap",
+      "linux": "ok",
+      "rust": "gap",
+      "gate": "pass"
+    }
+  }
+}

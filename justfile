@@ -260,6 +260,10 @@ abi-reference:
 abi-reference-check:
     python3 scripts/generate-linux-abi-reference.py --check
 
+# Compare the same x86-64 userspace on Linux and the native Rust kernel.
+smoke-x86-abi:
+    python3 scripts/x86_abi.py
+
 # Generate LCOV coverage for SonarCloud (needs cargo-nextest, cargo-llvm-cov, and llvm-tools-preview).
 coverage:
     mkdir -p build/sonar

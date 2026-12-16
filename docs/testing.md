@@ -37,6 +37,13 @@ payload. The Linux relocation (`just firefox-relocate-linux`) is also manual. Th
 the stage planner, the gap runner and the relocation driver are `tests/test_firefox_*.py`, run by
 `just check-python`. The results are in [firefox](firefox.md#what-was-tested-and-where).
 
+## x86-64 ABI comparison
+
+Run `just smoke-x86-abi` for the [Linux and Rust release comparison](x86-linux-abi.md).
+It builds an isolated Linux reference under `build/x86-abi/` and records both
+serial logs and machine-readable results. Use `just check-python` to check the
+reviewed baseline and result parser without booting the VMs.
+
 ## x86-64 Linux VM
 
 Install the normal build dependencies, the Rust target

@@ -9,6 +9,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 
 | Command | Builds first? | Result |
 | --- | --- | --- |
+| `just smoke-x86-abi` | Yes | Compare the same x86-64 archive on Linux and Rust against the [release matrix](x86-linux-abi.md) |
 | `just build` | Yes | Builds the selected kernel and updates the persistent SD image. The default is Rust |
 | `just gui` | Yes | Builds and replaces the graphical QEMU session for the active kernel |
 | `just boot-gui` | No | Replaces the graphical QEMU session using the existing SD image for the active kernel |
