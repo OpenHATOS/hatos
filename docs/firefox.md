@@ -41,8 +41,10 @@ Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-
   `just build-firefox-smoke-image`. In the COSMIC VM on the Rust kernel, rack imports, installs and
   verifies the package on the data volume, and the launcher starts Firefox. The smoke does not pass
   yet. Its SIGSEGV at address 0 ([#487](https://github.com/OpenHATOS/hatos/issues/487)) is fixed:
-  the launcher sets `ICU_DATA`, and Firefox stays alive for 60 seconds. Firefox still loads no page,
-  because its content processes cannot start from the package's loader. See
+  the launcher sets `ICU_DATA`, and Firefox stays alive for 60 seconds. Its content processes now
+  start ([#491](https://github.com/OpenHATOS/hatos/issues/491)): the kernel finds the package's
+  loader beside the binary (ADR 0008, contract K24), and the launcher runs the binary directly. Firefox
+  still loads no page, because the IPC channels between its processes fail. See
   [Guest smoke (T061)](#guest-smoke-t061).
 
 Not done: a passing guest smoke, on the COSMIC session or headless. The `just` recipes
@@ -66,7 +68,8 @@ Requires `podman`, `jq`, `wget`, `openssl`, `rustc` and `cargo` with the
    which fetches each archive named in [packages.lock](../config/firefox/packages.lock) from its
    Alpine repository URL, checks its SHA-256, and copies the files it lists. The tree is written
    to `build/firefox/payload/`.
-2. It adds the musl loader beside `libxul.so`, the defaults file
+2. It adds the musl loader beside `firefox-esr/firefox-esr` (the kernel uses that copy as the binary's
+   interpreter when `/lib/ld-musl-x86_64.so.1` is missing, ADR 0008 and K24), beside `libxul.so`, the defaults file
    (`browser/defaults/preferences/hatos.js`) and the licence records
    (`share/licenses/packages.spdx`).
 3. **The payload gate** (`scripts/firefox_payload_check.py`) refuses the build when a binary
@@ -342,12 +345,9 @@ runs above; the package was rebuilt from the same payload lock.
 
 What still blocks the page load:
 
-- The content processes do not start. Firefox logs `Failed to launch tab subprocess` for each tab,
-  and the loader prints `ld-musl-x86_64.so.1: cannot load -contentproc`. Firefox starts a child by
-  running `/proc/self/exe`. Under the package's musl loader that is the loader itself, so the loader
-  tries to open `-contentproc` as a program path. The parent starts because the loader is given the
-  program path directly; the child start uses `/proc/self/exe` instead. No content process means no
-  page. Not fixed. No GitHub issue has been filed yet.
+- Resolved by [#491](https://github.com/OpenHATOS/hatos/issues/491) (see the next section): the
+  content processes started through `/proc/self/exe`, which was the musl loader. The kernel now finds
+  the loader beside the binary, and the launcher runs the binary directly.
 - The GPU helper still cannot load its libraries ([#488](https://github.com/OpenHATOS/hatos/issues/488)).
   The compositor also reports `RenderCompositorSWGL failed mapping default framebuffer` (a crash
   annotation at 33 s). Not investigated.
@@ -361,6 +361,50 @@ fallback, and the HATOS-specific step that turns it into the abort has not been 
 Not checked yet: a window in the COSMIC session (the smoke is headless and has no screendump),
 Firefox running as the COSMIC user (uid 1001; the probe runs it as root), and the desktop launcher
 entry.
+
+### After the interpreter fallback and the direct launch (#491, 2026-12-16)
+
+One run, `firefox-esr-153.8.0-r0-cosmic-smoke-20261216T105729Z` (serial and summary in
+`build/firefox/smoke/firefox-esr-153.8.0-r0-cosmic-smoke-20261216T105729Z/`, data volume kept in
+`build/firefox/smoke/vm-3198983/`). `just smoke-x86-firefox` rebuilt the package with the new launcher
+and built the smoke image on the kernel that passes K24. The payload binary `firefox-esr` and its loader
+are byte-identical to the previous package, and the launcher is the only change.
+
+| Check | Result |
+|---|---|
+| Base image and base guest (FR-028), `rack import`, `rack install`, `rack verify` | pass |
+| Firefox starts from `rack run` | pass (pid 69) |
+| Firefox alive after 60 s | pass (was `status=139` before) |
+| Probe end status, no kernel exception line | pass |
+| Page requests / script requests | **fail: 0 / 0** (`server.log` is empty) |
+| Overall | **fail** (T061 stays open) |
+
+Measured against the runs above:
+
+- Content processes: before, the loader printed `ld-musl-x86_64.so.1: cannot load -contentproc` (17 times
+  in one run) and Firefox printed `Failed to launch tab subprocess` for each tab. Now neither appears. The serial log has 24 `firefox-esr` processes: the
+  main process (pid 69) and 23 others, which are content and IPC children.
+- No SIGSEGV, no `HATOS failure` record and no `MOZ_CRASH` line.
+- The only `59:load` refusals (`execve` `ENOENT`) in the run are from `cosmic-greeter` and `dbus`, not from Firefox.
+
+What still blocks the page load: the IPC channel fails, and no page is requested.
+
+- Content processes exit with `Exiting due to channel error` (11 lines). The parent logs
+  `pipe error: Not supported` (`ipc/chromium/src/chrome/common/ipc_channel_posix.cc:644`), and the parent and
+  the children log `Unable to determine pipe buffer size: Protocol not available` (`…ipc_channel_posix.cc:123`).
+  The GPU process then reports `VideoBridgeParent receives IPC close with reason=AbnormalShutdown` (10 lines).
+- The failing call is not identified. The gap log records `ENOSYS` for syscalls and `ENOPROTOOPT` for
+  options, but not the errno of an `fcntl` or a `sendmsg` that succeeds or fails with another errno. So
+  the two `ipc_channel_posix.cc` messages cannot yet be tied to a kernel call. This is the next thing to
+  measure, and it is not a hypothesis to act on yet.
+- The `firefox-esr` processes also see these refusals, all `ENOSYS` unless stated: `link` (86),
+  `symlink` (88), `fadvise64` (221), `utimes` (235), `futimesat` (261), `utimensat` (280) and `fallocate`
+  (285), `setsockopt` level 6 option 4 (`ENOPROTOOPT`), and `prctl` `PR_SET_PTRACER` (`1499557217`).
+- `glxtest` and the GPU helper's libraries ([#488](https://github.com/OpenHATOS/hatos/issues/488)) were not
+  re-checked in this run.
+
+What this run does not show: a page load, a window, a crash of the content process (none happened), or
+which of the refusals above matters for the IPC channel.
 
 ## Install
 
@@ -384,8 +428,10 @@ A release key is needed before a catalog is published. The build uses a developm
 
 The launcher `bin/firefox` finds the payload from its own path. It checks the files in
 `share/hatos/required-files.txt`, and if one is missing it prints the missing names and says to
-reinstall. The profile is kept. Then it sets the environment and runs the payload's loader on
-Firefox (see [config/firefox/launcher.rs](../config/firefox/launcher.rs)).
+reinstall. The profile is kept. Then it sets the environment, including `LD_LIBRARY_PATH` for the
+payload's `firefox-esr` and `lib` directories, and `exec`s `firefox-esr/firefox-esr` directly (see
+[config/firefox/launcher.rs](../config/firefox/launcher.rs)). The kernel runs the binary through the copy
+of the loader beside it, so `/proc/self/exe` is the binary (#491).
 
 ## Update
 
@@ -403,17 +449,17 @@ replaces a pinned archive; an update then means regenerating the lock.
 - No content sandbox. This is a maintainer decision recorded in the feature plan.
 - Software rendering only. The defaults turn off the GPU buffer path and hardware video decoding
   (see [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)).
-- Firefox does not load pages from the package yet. Its content processes cannot start: they are
-  launched through `/proc/self/exe`, which is the package's loader (see
-  [Guest smoke (T061)](#guest-smoke-t061)). No GitHub issue is filed for this yet.
+- Firefox does not load pages from the package yet. Its content processes start (#491), but their IPC
+  channels fail, and no page is requested (see [Guest smoke (T061)](#guest-smoke-t061)). The cause is not
+  identified, and no GitHub issue is filed for it yet.
 - Firefox follows Alpine 3.25's ESR build, which can lag upstream ESR.
 - The measured gap list is not proven complete. The kernel keeps up to 1024 keys per process
   and does not count drops (K8; see [Measured gap list](#measured-gap-list-t015-rust-kernel)).
-- Firefox starts its GPU probe (`glxtest`) with an interpreter at `/lib/ld-musl-x86_64.so.1`,
-  which the guest does not have. The probe's spawn fails with `ENOENT` (research R14, item 3).
-  The launcher cannot change that path. The probe is not expected to affect software rendering,
-  but this is not yet confirmed on a guest. Whether the base should provide that loader is open
-  (research R14, unknowns table).
+- Firefox starts its GPU probe (`glxtest`) with an interpreter at `/lib/ld-musl-x86_64.so.1`, which the
+  guest does not have. The kernel finds the package's loader beside the probe (K24), so the probe starts
+  (research R14, item 3). In the run of 2026-12-16 the probe logged no load error, and its libraries are
+  found through `LD_LIBRARY_PATH`. The probe's own result is not logged, so this is not a proof that it
+  works. Whether the base should provide that loader is open (research R14, unknowns table).
 - The licence records name each package's SPDX expression. They do not yet ship the licence
   texts (T097).
 - The package is built with a development signing key by default. A release catalog needs a

@@ -2394,10 +2394,26 @@ pub(super) struct Executable {
     pub set_group: Option<u32>,
 }
 
+/// The executable at `path`, a symbolic link followed. This is the absolute `PT_INTERP` path and
+/// every program's own path.
 pub(super) fn executable(path: &str, limit: usize) -> Result<Executable, i64> {
+    executable_at(path, limit, true)
+}
+
+/// An interpreter found beside a program (ADR 0008, contract K24). The final component is not
+/// followed. A symbolic link, or anything that is not a regular file, is `ENOENT`, so the search
+/// goes on to the next candidate, and the link is never read.
+pub(super) fn interpreter_candidate(path: &str, limit: usize) -> Result<Executable, i64> {
+    executable_at(path, limit, false)
+}
+
+fn executable_at(path: &str, limit: usize, follow: bool) -> Result<Executable, i64> {
     with_root(|ns| {
-        let location = ns.lookup(path)?;
+        let location = ns.lookup_path(path, follow)?;
         let stat = ns.stat_location(&location)?;
+        if !follow && stat.st_mode & file_mode::S_IFMT != file_mode::S_IFREG {
+            return Err(-errno::ENOENT);
+        }
         if stat.st_mode & file_mode::S_IFMT != file_mode::S_IFREG || stat.st_mode & 0o111 == 0 {
             return Err(-errno::EACCES);
         }

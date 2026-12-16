@@ -14,6 +14,7 @@ use core::{
 use kernel_core::abi::{RUsage, SigInfo, auxv, clock_id, prio};
 use kernel_core::advisory;
 use kernel_core::gap_log::reason;
+use kernel_core::interp_search;
 use kernel_core::sigmask;
 use kernel_core::thread_base;
 use kernel_core::vmspace::{Placement, Prot};
@@ -1325,9 +1326,13 @@ fn exec_vector(address: u64) -> Result<Vec<String>, i64> {
     Err(-errno::E2BIG)
 }
 
+/// The interpreter for a program at `program` (its resolved path). The absolute `PT_INTERP` path
+/// is used when it exists. Only `ENOENT` from it starts the fallback search beside the program
+/// (ADR 0008, contract K24).
 fn load_interpreter(
     image: &ElfImage,
     elf: &[u8],
+    program: &str,
 ) -> Result<Option<(super::fs::Executable, ElfImage)>, i64> {
     let Some(path) = image.interpreter(elf) else {
         return Ok(None);
@@ -1339,12 +1344,32 @@ fn load_interpreter(
     let end = USER_BASE + BRK_BASE;
     let room = end.checked_sub(base).ok_or(-errno::ENOEXEC)?;
     let path = core::str::from_utf8(&path[..path.len() - 1]).map_err(|_| -errno::ENOEXEC)?;
-    let interpreter = super::fs::executable(path, room)?;
+    let interpreter = match super::fs::executable(path, room) {
+        Ok(found) => found,
+        Err(error) if error == -errno::ENOENT => beside_program(path, program, room)?,
+        Err(error) => return Err(error),
+    };
     let loader = validate_image(&interpreter.bytes, base, end)?;
     if loader.interpreter(&interpreter.bytes).is_some() {
         return Err(-errno::ENOEXEC);
     }
     Ok(Some((interpreter, loader)))
+}
+
+/// The first candidate beside `program` (ADR 0008) that exists as a regular file. Other errors
+/// from a candidate stop the search, so a broken loader is reported rather than skipped.
+fn beside_program(
+    interpreter: &str,
+    program: &str,
+    room: usize,
+) -> Result<super::fs::Executable, i64> {
+    for candidate in interp_search::fallback_candidates(program, interpreter) {
+        match super::fs::interpreter_candidate(&candidate, room) {
+            Err(error) if error == -errno::ENOENT => {}
+            result => return result,
+        }
+    }
+    Err(-errno::ENOENT)
 }
 
 fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
@@ -1381,7 +1406,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     let elf = program.bytes;
     let image = validate_image(&elf, USER_BASE, USER_BASE + BRK_BASE)
         .map_err(|error| refuse(59, reason::LOAD, error, runnable))?;
-    let interpreter = load_interpreter(&image, &elf)
+    let interpreter = load_interpreter(&image, &elf, &executable)
         .map_err(|error| refuse(59, reason::LOAD, error, runnable))?;
     let set_group = program.set_group.filter(|_| {
         // SAFETY: Exec is the sole dispatcher operating on this identity.

@@ -1124,6 +1124,31 @@ These contracts cover the calls and paths that Firefox reaches after K20. Clause
   of one process. `getrusage` is zero-filled. `WSTOPPED` and `WCONTINUED` never report. `fchownat`
   (260) is not routed. Futex operations are reported in the Firefox measurement (research R14).
 
+### Interpreter lookup beside the program (contract K24)
+
+A program whose `PT_INTERP` file is missing in the guest runs with the interpreter beside it.
+This is for relocated packages such as Firefox, whose binary is unmodified and names
+`/lib/ld-musl-x86_64.so.1` (ADR 0008). Clause:
+[K24](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k24-a-missing-pt_interp-is-looked-up-beside-the-program).
+
+- The absolute `PT_INTERP` path is tried first and wins when it exists. Only `ENOENT` starts the
+  search. The search tries `<program dir>/<basename>`, then `<program dir>/../lib/<basename>`, and
+  accepts a regular file only (a final symbolic link is not followed).
+- This is the one deliberate difference from Linux for `execve` (K24). Linux refuses the same
+  program with `ENOENT`.
+- Pure candidate logic is in `kernel/crates/kernel-core/src/interp_search.rs` (host unit tests, run
+  by `just check-kernel`). The kernel uses it in `load_interpreter` and `beside_program` in
+  `kernel/crates/hatos-kernel/src/x86_64/user.rs`, and `interpreter_candidate` in
+  `kernel/crates/hatos-kernel/src/x86_64/fs.rs`.
+- Fixture: `tests/x86-k24-interp-fallback.rs`, registered as `k24` in
+  `scripts/smoke-x86-rust-uefi.py`. The harness compiles the helper programs in
+  `tests/x86-k24-interp-helpers.rs` once per role (`--cfg k24_program`, `k24_loader`,
+  `k24_poison`), links them with `ld` (no C runtime, exact `PT_INTERP`) and adds them to the
+  initramfs. The helpers need `ld` (GNU binutils) as well as `rustc`.
+  `HATOS_X86_SMOKE_CONTRACT=k24 python3 scripts/smoke-x86-rust-uefi.py` boots it alone.
+  The plain `just smoke-x86-rust-uefi` boots it with the other fixtures.
+- The Linux fallback kernel does not run this fixture.
+
 ### Process, task and descriptor limits (T053)
 
 The limits are compile-time constants. The `x86-cosmic-memory` feature (the COSMIC throwaway and

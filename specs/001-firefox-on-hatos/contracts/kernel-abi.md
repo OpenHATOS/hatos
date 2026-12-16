@@ -418,6 +418,38 @@ the measured gap list are appended as K9 onwards during implementation.
   `tests/x86-k23-device-paths.rs` (contract `k23`). The fixture mounts devtmpfs on `/dev` and procfs
   on `/proc` itself, because a contract fixture runs as its own `/init` and the kernel mounts neither.
 
+## K24. A missing `PT_INTERP` is looked up beside the program
+
+- When an ELF program's `PT_INTERP` path does not exist (`ENOENT`), the kernel runs the program with
+  an interpreter found beside it. The candidates are tried in this order, and the first regular file
+  that exists is used: `<program dir>/<basename>`, then `<program dir>/../lib/<basename>`, where
+  `<basename>` is the last component of `PT_INTERP` and `<program dir>` is the directory of the
+  program's resolved path. A program directly under `/` gets only `/<basename>`. A program in a
+  top-level directory gets no sibling candidate, so `/lib` is never searched.
+- The absolute `PT_INTERP` path wins when it exists, and it is the only path tried when it exists.
+  Only `ENOENT` for it starts the search.
+- A candidate is looked up without following a symbolic link at its final component. A link, or
+  anything that is not a regular file, counts as absent. Any other error from a candidate ends the
+  `execve` with that error.
+- If no candidate exists, `execve` fails with `ENOENT`, as it does today.
+- The process's `/proc/self/exe` is the program, not the interpreter.
+- The search stops at one directory above the program, and a candidate longer than 4095 bytes is
+  skipped. The rules are in [ADR 0008](../../../../docs/adr/0008-interpreter-lookup-beside-the-program-for-relocated-packages.md).
+- **Deliberate difference from Linux.** Linux refuses a missing interpreter with `ENOENT` and has no
+  fallback. This clause differs from Linux only for a program whose absolute interpreter is missing
+  and present beside it or in the sibling `lib`. Programs with an existing interpreter, and programs
+  whose interpreter is missing everywhere, behave as on Linux. ADR 0008 is "proposed" until the
+  maintainer reviews this difference.
+- Status (x86-64 Rust kernel): implemented in `kernel-core/src/interp_search.rs` (host unit tests,
+  run by `just check-kernel`) and in `x86_64/user.rs` (`load_interpreter`, `beside_program`) with
+  `x86_64/fs.rs` (`interpreter_candidate`). Checked by `tests/x86-k24-interp-fallback.rs` (contract
+  `k24`), with helper programs from `tests/x86-k24-interp-helpers.rs`. The fixture's cases are A
+  (beside the program), B (sibling `lib`), C (the absolute path wins over a loader beside the
+  program), D (missing everywhere), E (a symbolic link beside the program is not followed) and F
+  (the directory two levels up is not searched).
+- The Linux fallback control does not run this fixture. On Linux cases A, B, E and F fail with
+  `ENOENT`, by design (see the deliberate difference above).
+
 ## Gap-list scope for K9 to K12
 
 - Only `firefox-esr` entries were triaged for these clauses. Other processes in the same

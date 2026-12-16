@@ -3,9 +3,11 @@
 //! Hat Rack starts `bin/firefox` from the package payload. This program links no library and
 //! uses only the standard library, so it runs as a static x86-64 musl executable. It finds the
 //! payload root from its own path, checks the run-time files that `scripts/firefox_payload_check.py`
-//! listed, sets the library, schema, font and data paths, and `exec`s the payload's own loader on
-//! the Firefox binary. The loader is needed because the guest has no `/lib/ld-musl-x86_64.so.1`
-//! for Firefox's interpreter (research R14). Arguments pass through unchanged.
+//! listed, sets the library, schema, font and data paths, and `exec`s the Firefox binary itself.
+//! The binary's `PT_INTERP` is `/lib/ld-musl-x86_64.so.1`, which the guest does not have. The kernel
+//! finds the package's copy beside the binary (ADR 0008), so `/proc/self/exe` is the binary, and
+//! Firefox's content processes, which start by executing `/proc/self/exe`, run the same way.
+//! Arguments pass through unchanged.
 //!
 //! Built and unit-tested by `scripts/build-firefox-package.sh`. Run the tests with
 //! `rustc --edition 2024 --test config/firefox/launcher.rs -o /tmp/t && /tmp/t`.
@@ -21,9 +23,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-/// The payload's loader. It is copied beside `libxul.so`, which Firefox finds through
-/// `/proc/self/exe` (research R14, item 4).
-const LOADER: &str = "firefox-esr/ld-musl-x86_64.so.1";
+/// The Firefox binary, unmodified from the pinned Alpine archive (FR-025).
 const BINARY: &str = "firefox-esr/firefox-esr";
 /// Written by the payload gate: one payload-relative path per line.
 const REQUIRED_FILES: &str = "share/hatos/required-files.txt";
@@ -84,23 +84,24 @@ fn environment(root: &Path, inherited_data_dirs: Option<&OsStr>) -> Vec<(OsStrin
         ),
         // No crash report is sent from the package (research R7).
         ("MOZ_CRASHREPORTER_DISABLE".into(), "1".into()),
+        // The loader's library search path: the binary's directory, then the payload's lib. It is
+        // set, not inherited, so no library from the base image or the caller's environment is
+        // searched (FR-024a). The loader reads this variable in place of `--library-path` (ADR 0008).
+        (
+            "LD_LIBRARY_PATH".into(),
+            format!(
+                "{}:{}",
+                root.join("firefox-esr").display(),
+                root.join("lib").display()
+            )
+            .into(),
+        ),
     ]
 }
 
-/// The loader, its library path and the Firefox binary, then the caller's arguments.
+/// The Firefox binary and the caller's arguments, unchanged.
 fn command_line(root: &Path, arguments: Vec<OsString>) -> (PathBuf, Vec<OsString>) {
-    let library_path = format!(
-        "{}:{}",
-        root.join("firefox-esr").display(),
-        root.join("lib").display()
-    );
-    let mut line: Vec<OsString> = vec![
-        "--library-path".into(),
-        library_path.into(),
-        root.join(BINARY).into_os_string(),
-    ];
-    line.extend(arguments);
-    (root.join(LOADER), line)
+    (root.join(BINARY), arguments)
 }
 
 /// The message for a start that cannot proceed. It names the missing files and says the
@@ -158,7 +159,7 @@ fn run() -> Result<(), String> {
     // `exec` replaces this process, so signals and the exit status reach Firefox directly.
     let error: io::Error = command.exec();
     Err(format!(
-        "Firefox cannot start: the loader {} did not run ({error})",
+        "Firefox cannot start: {} did not run ({error})",
         program.display()
     ))
 }
@@ -248,6 +249,12 @@ mod tests {
         );
         assert_eq!(get("ICU_DATA"), OsString::from("/p/share/icu/78.3"));
         assert_eq!(get("MOZ_CRASHREPORTER_DISABLE"), OsString::from("1"));
+        // The loader reads its library path from the environment when the kernel runs it as the
+        // binary's interpreter (ADR 0008). Children inherit it.
+        assert_eq!(
+            get("LD_LIBRARY_PATH"),
+            OsString::from("/p/firefox-esr:/p/lib")
+        );
     }
 
     #[test]
@@ -262,19 +269,14 @@ mod tests {
     }
 
     #[test]
-    fn command_runs_the_payload_loader_with_its_library_path_and_passes_arguments() {
+    fn command_runs_the_binary_directly_and_passes_arguments() {
         let root = Path::new("/p");
         let (program, arguments) = command_line(root, vec!["--headless".into(), "x".into()]);
-        assert_eq!(program, PathBuf::from("/p/firefox-esr/ld-musl-x86_64.so.1"));
+        // The kernel finds the loader beside the binary (ADR 0008), so /proc/self/exe is the binary.
+        assert_eq!(program, PathBuf::from("/p/firefox-esr/firefox-esr"));
         assert_eq!(
             arguments,
-            vec![
-                OsString::from("--library-path"),
-                OsString::from("/p/firefox-esr:/p/lib"),
-                OsString::from("/p/firefox-esr/firefox-esr"),
-                OsString::from("--headless"),
-                OsString::from("x"),
-            ]
+            vec![OsString::from("--headless"), OsString::from("x")]
         );
     }
 

@@ -1,8 +1,9 @@
 # Firefox package recipe
 
 Status: **the signed Hat Rack package and offline catalog are built. The guest smoke test
-(`just smoke-x86-firefox`, T061) runs the package in the COSMIC VM; it does not pass yet, because
-Firefox dies of SIGSEGV at address 0 at startup (see [docs/firefox.md](../../docs/firefox.md#guest-smoke-t061)).** This directory holds the recipe for the Firefox Hat Rack package described in
+(`just smoke-x86-firefox`, T061) runs the package in the COSMIC VM; it does not pass yet. Firefox
+starts and stays alive, and its content processes start (#491), but the IPC channels between its
+processes fail, so no page is loaded (see [docs/firefox.md](../../docs/firefox.md#guest-smoke-t061)).** This directory holds the recipe for the Firefox Hat Rack package described in
 [specs/001-firefox-on-hatos](../../specs/001-firefox-on-hatos/plan.md) (Increment 1). No file here
 is built into a shipped system image. `just build-firefox-package` builds the payload, the package
 and the catalog under `build/firefox/`. `just build-firefox-throwaway` and `just firefox-gaps` use
@@ -33,7 +34,7 @@ smoke recipes are still stubs that fail with "not implemented" (see the justfile
 | `packages.lock` | Every package (123) with version, repository URL, SHA-256 and licence; every file and link with its payload path, mode and owner; `runtime=yes` for entries not reached by link dependencies | Written (T013) |
 | `Containerfile` | Pinned Alpine stage that builds the payload from the lock | Written (T013) |
 | `payload-tree.sh` | Fetches, checks and unpacks each archive, then copies the locked files; links become copies | Written (T014) |
-| `launcher.rs` | Static launcher `bin/firefox`: sets the library, schema, font and data paths; reports a clear message when Firefox cannot start | Written (T057); unit tests run by the build |
+| `launcher.rs` | Static launcher `bin/firefox`: checks the run-time files, sets `LD_LIBRARY_PATH`, the schema, font, ICU and data paths, then `exec`s `firefox-esr/firefox-esr` directly. The kernel finds the package's loader beside the binary ([ADR 0008](../../docs/adr/0008-interpreter-lookup-beside-the-program-for-relocated-packages.md), K24), so `/proc/self/exe` is the binary for content processes (#491). Reports a clear message when Firefox cannot start | Written (T057); direct exec (#491); unit tests run by the build |
 | `alsa-hatos-pcm.c` | alsa-lib I/O plug-in that writes to `/dev/hatos-pcm` | Planned (T078) |
 | `hatos-prefs.js` | HATOS defaults, each with a reason; installed as `browser/defaults/preferences/hatos.js` | Written (T058) |
 | `manifest.json.in` | Hat Rack manifest template, filled in by the build | Written (T059) |

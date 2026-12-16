@@ -20,6 +20,7 @@ pub mod frame;
 pub mod gap_log;
 pub mod gop;
 pub mod hid;
+pub mod interp_search;
 pub mod jbd2;
 pub mod jobctl;
 pub mod limits;
