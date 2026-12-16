@@ -130,8 +130,8 @@ This story does not need Firefox and starts in parallel with Phase 2.
 
 ### Tests for User Story 1
 
-- [ ] T039 [P] [US1] Unit tests and a fuzz target for the address-space region map in `kernel/crates/kernel-core/src/vmspace.rs` and `fuzz/fuzz_targets/vmspace_regions.rs` (reserve, commit, split, merge, `MAP_FIXED_NOREPLACE`, accounting)
-- [ ] T040 [P] [US1] UEFI fixture `tests/x86-k3-address-space.rs`: several 8 GiB `PROT_NONE` reservations, commit by `mprotect`, `ENOMEM` at the limit with the system still responsive
+- [X] T039 [P] [US1] Unit tests and a fuzz target for the address-space region map in `kernel/crates/kernel-core/src/vmspace.rs` and `fuzz/fuzz_targets/vmspace_regions.rs` (reserve, commit, split, merge, `MAP_FIXED_NOREPLACE`, accounting)
+- [ ] T040 [P] [US1] UEFI fixture `tests/x86-k3-address-space.rs`: several 8 GiB `PROT_NONE` reservations, commit by `mprotect`, `ENOMEM` at the limit with the system still responsive. Written; not passing until T047 lands (`HATOS_X86_SMOKE_CONTRACT=k3`)
 - [ ] T041 [P] [US1] UEFI fixture `tests/x86-k4-shared-memory.rs`: memfd read-only reopen through `/proc/self/fd/N`, `MAP_SHARED` at an offset, `SCM_RIGHTS` passing, cross-process visibility
 - [ ] T042 [P] [US1] UEFI fixture `tests/x86-k6-procfs.rs`: every file named in contract K6
 - [ ] T043 [P] [US1] UEFI fixture `tests/x86-shared-file-map.rs`: two processes map one large file from ext4 read-only and share its pages; private writes are copied (#409)
@@ -140,7 +140,7 @@ This story does not need Firefox and starts in parallel with Phase 2.
 
 ### Implementation for User Story 1
 
-- [ ] T046 [US1] Implement `kernel/crates/kernel-core/src/vmspace.rs`, satisfying T039
+- [X] T046 [US1] Implement `kernel/crates/kernel-core/src/vmspace.rs`, satisfying T039
 - [ ] T047 [US1] Implement per-process page tables for a sparse address space in new module `kernel/crates/hatos-kernel/src/x86_64/vm.rs`, replacing the fixed 768 MiB window; move `mmap`, `munmap`, `mprotect` and `brk` in `user.rs` onto it (K3, #408)
 - [ ] T048 [US1] Add `mremap` and `madvise` on the new address space in `kernel/crates/hatos-kernel/src/x86_64/vm.rs`
 - [ ] T049 [US1] Implement shared, demand-paged, read-only file pages with copy on private write for files outside the boot archive in `kernel/crates/hatos-kernel/src/x86_64/lazy.rs` (#409, research R4)

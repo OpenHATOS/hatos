@@ -208,6 +208,12 @@ CONTRACT_FIXTURES = {
     "k2": ("tests/x86-k2-signal-handler.rs", "HATOS K2 signal handler: PASS", [11, 11]),
     "k5": ("tests/x86-k5-stack.rs", "HATOS K5 stack: PASS", [11]),
     "k7": ("tests/x86-k7-probes.rs", "HATOS K7 probes: PASS", []),
+    "k3": ("tests/x86-k3-address-space.rs", "HATOS K3 address space: PASS", [11]),
+}
+# Fixtures that are run only when selected by name, because they need kernel work that has not
+# landed. A plain run prints a SKIP line for each. Remove an entry when its task is done.
+PENDING_CONTRACT_FIXTURES = {
+    "k3": "needs the sparse per-process address space (T047); the current window is 768 MiB or 64 MiB",
 }
 SIGNAL_NAMES = {4: "SIGILL", 5: "SIGTRAP", 7: "SIGBUS", 8: "SIGFPE", 11: "SIGSEGV"}
 # One failure record per process-ending fault (data-model.md, Failure record). Hex fields
@@ -558,5 +564,8 @@ if __name__ == "__main__":
     main()
     if plain:
         for name in CONTRACT_FIXTURES:
+            if name in PENDING_CONTRACT_FIXTURES:
+                print(f"SKIP: contract {name}: {PENDING_CONTRACT_FIXTURES[name]}")
+                continue
             subprocess.run([sys.executable, __file__], cwd=ROOT, check=True,
                            env=os.environ | {"HATOS_X86_SMOKE_CONTRACT": name})

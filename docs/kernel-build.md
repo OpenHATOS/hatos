@@ -436,6 +436,32 @@ Not covered yet: no fixture rejects a bad `rt_sigreturn` frame, the XSAVE and AV
 saved in signal frames ([#140](https://github.com/OpenHATOS/hatos/issues/140)), and the
 Linux fallback kernel does not run these fixtures (the UEFI harness boots only the Rust kernel).
 
+### Address-space region map (contract K3)
+
+`kernel-core/src/vmspace.rs` holds the pure region map that the sparse address space needs
+(research R3; tasks T039 and T046). A `VmSpace` covers one page-aligned window and keeps its
+regions sorted, disjoint and merged. A `PROT_NONE` region is a reservation and costs no commit
+charge. Any other protection is committed, and its bytes count against the space's limit. The
+map provides:
+
+- reservations of any size up to the window, where an address hint is advisory;
+- `MAP_FIXED`, which replaces overlapping pages, and `MAP_FIXED_NOREPLACE`, which fails with `EEXIST`;
+- unmap and protect, which split and merge regions and charge or release the committed bytes;
+- `ENOMEM` when no free gap fits, when a protected range is not fully mapped, or when a commit
+  would exceed the limit.
+
+A refused call leaves the map unchanged. The host tests in `kernel-core` run in `just check-kernel`.
+The `vmspace_regions` fuzz target (`fuzz/fuzz_targets/vmspace_regions.rs`) runs in `just fuzz` and
+checks the invariants after every random call.
+
+The x86-64 kernel does not use the map yet. Each process still has the fixed 768 MiB (desktop
+profile) or 64 MiB window, so it cannot reserve 8 GiB. Wiring the map into `x86_64/vm.rs` and the
+page tables is task T047 ([#408](https://github.com/OpenHATOS/hatos/issues/408)). The fixture
+`tests/x86-k3-address-space.rs` runs with `HATOS_X86_SMOKE_CONTRACT=k3`, and it fails on the current
+kernel at its first check, "three 8 GiB reservations". The plain `just smoke-x86-rust-uefi` prints
+`SKIP` for k3 (`PENDING_CONTRACT_FIXTURES` in `scripts/smoke-x86-rust-uefi.py`) and still runs the
+base boot and the K1, K2, K5 and K7 fixtures. Remove the pending entry when T047 lands.
+
 ### Stack limit and refused probes (contracts K5, K7)
 
 - The initial thread's stack is 8 MiB at the top of the process window (`STACK_SIZE` in

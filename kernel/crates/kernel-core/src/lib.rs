@@ -41,3 +41,4 @@ pub mod usb_class;
 pub mod v3d;
 pub mod vchiq_mmal;
 pub mod vfs;
+pub mod vmspace;

@@ -50,3 +50,8 @@ doc = false
 name = "firefox_gap_line"
 path = "fuzz_targets/firefox_gap_line.rs"
 doc = false
+
+[[bin]]
+name = "vmspace_regions"
+path = "fuzz_targets/vmspace_regions.rs"
+doc = false
