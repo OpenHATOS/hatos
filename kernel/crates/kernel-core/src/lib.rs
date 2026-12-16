@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod abi;
+pub mod advisory;
 pub mod block;
 pub mod bt_hci;
 pub mod cpio;

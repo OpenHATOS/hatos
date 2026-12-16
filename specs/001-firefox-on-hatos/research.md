@@ -404,6 +404,55 @@ in `docs/adr/` in the pull request that implements it. No ADR for this feature e
     consume unversioned ones; a base update could then break Firefox (FR-024a).
   - *A separate system-extension image.* Rejected: a new mechanism for one application.
 
+### Re-measurement after the K8 to K15 work (T015, T052, T053)
+
+Headless `just firefox-gaps` on the x86-64 Rust kernel, at HEAD `f1ec262` plus the
+uncommitted changes of branch `phase4-gaps2`. Each run rebuilt the throwaway image.
+Counts come from `build/firefox/gaps/<run>.json`, taking entries whose `process` is
+`firefox-esr`. An entry is one distinct key, so the count is the number of keys.
+
+| Run | Kernel state | `firefox-esr` keys | Where Firefox stops |
+|---|---|---|---|
+| `...f1ec262c002b-20261216T031604Z` | HEAD, cap 128 | 128 (cap reached) | SIGSEGV at address 0, `pc=0x100175a36da` in libxul (`MOZ_CRASH` after the socketpair check) |
+| `...f1ec262c002b-20261216T032152Z` | cap 1024, fault map | 243 | same `pc` and region |
+| `...f1ec262c002b-20261216T034722Z` | final (K10, K13, K14, K15 refusal logged) | 736 | SIGSEGV at address 0, `pc=0x10000036909` in `firefox-esr` (`mozalloc_abort`) |
+
+The run IDs are the image's commit (`f1ec262`), not the working tree. The image was built
+from the working tree each time, so the run includes the changes.
+
+What changed for Firefox between the first and last run:
+
+- The socketpair crash is gone. The first run's `pc` was `MOZ_CRASH("can't create crash
+  reporter socketpair()")`. The cause was `setsockopt(SO_PASSCRED)` on AF_UNIX returning
+  `ENOTSOCK` (K13). The last run does not reach it.
+- `readahead` (187) and `membarrier` (324) are no longer refused (K10). Neither appears in
+  the last run.
+- The last run stops in a WebAssembly runtime abort. The runtime calls
+  `arch_prctl(ARCH_SET_GS)`, which the kernel refuses with `EINVAL` (`kind=option
+  name=158:0:4097`). The runtime then prints `wasm_rt_syscall_set_segue_base error: Invalid
+  argument` and `Redirecting call to abort() to mozalloc_abort`, which writes to address 0.
+  This is K15, not implemented: a per-thread GS base needs saving and restoring on every
+  switch, on the application processors too.
+- A child process, `firefox-esr` pid 142, also took SIGSEGV earlier in that run, at address
+  0x18 in libxul (`pc=0x10015e99932`). It was not triaged. The main process (pid 11) was
+  the one that aborted.
+
+Refusals measured in the last run (not implemented, see K16 and K17): `prctl` option 15
+(`PR_SET_NAME`) 178 times and `PR_SET_VMA` 61 times; `/proc/<pid>/statm`, `smaps`,
+`oom_score_adj`, `/proc/self/cgroup`, `/dev/urandom`, several `/sys` paths and some `/etc`
+files as `ENOENT`; `ENOSYS` for syscalls 7, 24, 60, 86, 88, 93, 95, 99, 140, 202, 229 and 328.
+`/proc/self/stat` and `prctl` option 22 are no longer refused (K6, K7, K11).
+
+Limits of this measurement:
+
+- The gap log records only `ENOSYS`, `ENOENT`, prctl and setsockopt and arch_prctl refusals
+  (K8). It does not record `EMFILE`, `EAGAIN`, `ENOMEM` or `ENFILE`, so the process, task
+  and descriptor limits (T053) cannot be checked from this run. Their values are in
+  `docs/kernel-build.md`.
+- The run stops at the first abort, so Firefox's later behaviour is not measured.
+- Only the headless path was run. The Linux fallback kernel has no gap log, so T015 is not
+  complete (it needs both kernels).
+
 ## R15. Acceptance is on the physical mini PC
 
 - **Decision** (maintainer, 2026-12-15): every success criterion of Increment 1 is
@@ -470,7 +519,7 @@ None of these blocks planning; each has an owner step.
 
 | Unknown | Resolved by |
 |---|---|
-| Which missing system calls Firefox, GTK and Mesa actually make | Measured 2026-12-15 (T015, Rust kernel, headless): `firefox-esr` was refused `readahead` (#457), `membarrier` (#458) and `prctl(PR_SET_SECCOMP)` (#326, K11). Its list stops at 128 distinct keys (K8), so it is a lower bound. GTK and Mesa were not measured separately. |
+| Which missing system calls Firefox, GTK and Mesa actually make | Measured 2026-12-15 and re-measured 2026-12-16 (T015, Rust kernel, headless). First run: `firefox-esr` was refused `readahead` (#457), `membarrier` (#458) and `prctl(PR_SET_SECCOMP)` (#326, K11). Its list stopped at the 128-key cap (K8). Re-measured: the list is now 736 keys for `firefox-esr` (cap 1024). `readahead` and `membarrier` are implemented (K10). The remaining refusals are in R14, "Re-measurement". GTK and Mesa were not measured separately. |
 | How much of today's per-process window is populated lazily | Reading the allocator before R3 design |
 | Whether the 24-hour build target is reachable | First measured partial build (R11) |
 | How #433 pins the desktop payload | #433 |
@@ -482,7 +531,7 @@ None of these blocks planning; each has an owner step.
 | How the developer bundle is delivered | Measure it, then decide in M5 (R11) |
 | Scrolling rate with three CPU passes per frame | First run on the mini PC |
 | Whether the Rust kernel delivers a browser fault as a signal | Measured 2026-12-15 (T015): a write fault at address 0 in `firefox-esr` halted the machine (K9). Tracked by #139 and #445. |
-| Whether the Firefox gap list is complete | No. The kernel keeps 128 distinct keys per process and drops the rest without a count (K8). A later run needs a larger cap or a drop counter. |
+| Whether the Firefox gap list is complete | Not proven. The kernel keeps up to 1024 distinct keys per process (raised from 128, #455) and drops more without a count (K8). The last run held 736 `firefox-esr` keys with no drop reported, but the kernel does not count drops, so a drop cannot be ruled out. |
 | Whether the Alpine launcher and its loader layout work on HATOS | Measured (R14, T016): the `/bin/sh` launcher fails on the guest; the loader must sit beside `libxul.so`; `/lib/ld-musl-x86_64.so.1` is needed by two ELFs. Decide, before T055, whether the base provides that loader or the package carries it. |
 | Which environment settings Firefox needs | Measured: `FONTCONFIG_FILE` (needed). Not tested separately: `XDG_DATA_DIRS`, `GSETTINGS_SCHEMA_DIR` (R14). |
 

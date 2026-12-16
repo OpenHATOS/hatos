@@ -25,8 +25,9 @@ use alloc::{format, string::String, vec::Vec};
 
 /// Prefix that marks a gap line on the serial console.
 pub const PREFIX: &str = "HATOS gap: ";
-/// Most distinct keys tracked for one process before further keys are dropped.
-pub const KEYS_PER_PROCESS: usize = 128;
+/// Most distinct keys tracked for one process before further keys are dropped. HATOS: raised
+/// from 128 after the Firefox gap run reached 128 and hid the rest (issue #455).
+pub const KEYS_PER_PROCESS: usize = 1024;
 /// Longest `comm` the grammar accepts.
 const COMM_MAX: usize = 15;
 /// Longest encoded `name` the grammar accepts.
@@ -83,6 +84,7 @@ pub fn errno_name(value: i64) -> &'static str {
         errno::ENOTEMPTY => "ENOTEMPTY",
         errno::ELOOP => "ELOOP",
         errno::EOPNOTSUPP => "EOPNOTSUPP",
+        errno::ENOPROTOOPT => "ENOPROTOOPT",
         errno::EAFNOSUPPORT => "EAFNOSUPPORT",
         errno::ETIMEDOUT => "ETIMEDOUT",
         _ => "EUNKNOWN",
@@ -405,6 +407,7 @@ mod tests {
         assert_eq!(errno_name(2), "ENOENT");
         assert_eq!(errno_name(95), "EOPNOTSUPP");
         assert_eq!(errno_name(22), "EINVAL");
+        assert_eq!(errno_name(92), "ENOPROTOOPT");
         assert_eq!(errno_name(999), "EUNKNOWN");
     }
 
@@ -546,6 +549,22 @@ mod tests {
             lines,
             vec!["HATOS gap: kind=syscall name=0 result=ENOSYS pid=1 comm=init count=2"]
         );
+    }
+
+    #[test]
+    fn a_process_prints_every_distinct_key_it_is_given_up_to_the_limit() {
+        // The Firefox gap run refused 128 distinct requests from one process and stopped
+        // there, so the old limit hid the rest (issue #455). A process with 200 distinct
+        // keys must keep all of them.
+        let mut log = GapLog::new();
+        log.start(1, "init");
+        for number in 0..200 {
+            assert!(
+                log.record(1, Kind::Syscall, &format!("{number}"), "ENOSYS")
+                    .is_some(),
+                "key {number} was not printed"
+            );
+        }
     }
 
     #[test]
