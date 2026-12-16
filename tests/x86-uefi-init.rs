@@ -458,6 +458,9 @@ extern "C" fn main(
     if !test_private_file_mapping() {
         return 47;
     }
+    if !test_mremap_madvise() {
+        return 60;
+    }
     if !test_memfd() {
         return 48;
     }
@@ -2759,6 +2762,77 @@ fn test_spawn_with_threads() -> bool {
             joined &= pthread_join(*thread, ptr::null_mut()) == 0;
         }
         passed && joined
+    }
+}
+
+/// `mremap` shrinks in place, moves (with its data), and moves onto a fixed address. `madvise`
+/// `MADV_DONTNEED` zeroes the range, and refused arguments fail with EINVAL.
+fn test_mremap_madvise() -> bool {
+    const PAGE: usize = 4096;
+    const READ_WRITE: i32 = 3;
+    const PRIVATE_ANONYMOUS: i32 = 0x22;
+    const MREMAP_MAYMOVE: i64 = 1;
+    const MREMAP_FIXED: i64 = 2;
+    const MREMAP_DONTUNMAP: i64 = 4;
+    const MADV_DONTNEED: i64 = 4;
+    const MADV_BOGUS: i64 = 99;
+    const EINVAL: i32 = 22;
+    // SAFETY: Every address is a mapping this test made and still owns. The syscalls read
+    // and write only those mappings, and the pointers are used only where a call returned them.
+    unsafe {
+        let first = mmap(ptr::null_mut(), 4 * PAGE, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0);
+        if first as isize == -1 {
+            return false;
+        }
+        *first = 0x5a;
+        // Shrinking keeps the start of the mapping and its data.
+        let shrunk = syscall(25, first as i64, 4 * PAGE as i64, 2 * PAGE as i64, 0_i64, 0_i64, 0_i64);
+        if shrunk != first as i64 || *first != 0x5a {
+            return false;
+        }
+        // Growing with MAYMOVE keeps the data whether the mapping stays or moves.
+        let grown = syscall(25, first as i64, 2 * PAGE as i64, 6 * PAGE as i64, MREMAP_MAYMOVE, 0_i64, 0_i64);
+        if grown <= 0 || *(grown as *const u8) != 0x5a {
+            return false;
+        }
+        // MREMAP_FIXED moves the mapping onto another one, which it replaces.
+        let other = mmap(ptr::null_mut(), 6 * PAGE, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0);
+        if other as isize == -1 {
+            return false;
+        }
+        let moved = syscall(
+            25,
+            grown,
+            6 * PAGE as i64,
+            6 * PAGE as i64,
+            MREMAP_MAYMOVE | MREMAP_FIXED,
+            other as i64,
+            0_i64,
+        );
+        if moved != other as i64 || *other != 0x5a {
+            return false;
+        }
+        // MADV_DONTNEED returns the frames, so the range reads as zeros afterwards.
+        if syscall(28, other as i64, 6 * PAGE as i64, MADV_DONTNEED, 0_i64, 0_i64, 0_i64) != 0
+            || *other != 0
+        {
+            return false;
+        }
+        // Refused arguments: unknown advice and MREMAP_DONTUNMAP. The libc syscall wrapper
+        // reports the kernel's -EINVAL as -1 with errno set.
+        let advice = syscall(28, other as i64, PAGE as i64, MADV_BOGUS, 0_i64, 0_i64, 0_i64);
+        let advice_errno = *__errno_location();
+        let remap = syscall(
+            25,
+            other as i64,
+            6 * PAGE as i64,
+            6 * PAGE as i64,
+            MREMAP_MAYMOVE | MREMAP_DONTUNMAP,
+            0_i64,
+            0_i64,
+        );
+        let remap_errno = *__errno_location();
+        advice == -1 && advice_errno == EINVAL && remap == -1 && remap_errno == EINVAL
     }
 }
 

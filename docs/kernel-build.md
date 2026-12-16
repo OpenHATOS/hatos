@@ -147,12 +147,15 @@ A supported mode appears as `/dev/fb0` with Linux fixed and variable
 screen information and a shared, uncached pixel mapping. The VM framebuffer
 fixture verifies mode ioctls and pixel writeback.
 
-The VM path runs one task at a time. Each process has a 64 MiB private
-window for the executable, anonymous memory, heap, and stack. The first
-48 MiB cover the executable and anonymous maps. The kernel reserves a
-512 MiB heap in the low 4 GiB for process images and other kernel allocations.
-The x86 private process window starts at 4 GiB, above the kernel identity map.
-Use position-independent x86 guest executables for this layout.
+The VM path runs one task at a time. Each process has a sparse address space
+(ADR 0005). Its user window is 128 GiB at 1 TiB, in PML4 slot 2. A reservation
+(`PROT_NONE`) costs no memory. Committed pages are charged against a 4 GiB limit
+per process, and a commit beyond it returns `ENOMEM`. Pages are committed by
+`mprotect` or `MAP_FIXED`, or on first touch. The program image loads at the start
+of the window, and the 8 MiB stack sits at its top. `brk` moves within a 1 GiB span
+that starts at 48 MiB (744 MiB in the desktop profile). Position-independent
+x86 guest executables load at the start of the window. The kernel's own lazy heap
+lies at 512 GiB, above the window.
 The x86 VM provides one virtual terminal. Login services can query VT 1
 and request automatic activation through `/dev/tty0` or `/dev/tty1`.
 A session leader can claim the console with `TIOCSCTTY`. The kernel
@@ -325,9 +328,10 @@ require networking, SSH, a persistent disk, or physical hardware.
 
 ### x86 desktop memory profile
 
-The optional `x86-desktop-memory` kernel feature provides a 768 MiB private
-window per process. The ordinary x86 build uses its existing 64 MiB private
-window.
+The optional `x86-desktop-memory` kernel feature manages up to 256 GiB of
+identity-mapped RAM (the default is 4 GiB). It also starts the program break at
+744 MiB and accepts program images up to 768 MiB. Both profiles use the same
+sparse 128 GiB user window and the same 4 GiB per-process commit limit.
 
 The x86 kernel sizes its memory from the UEFI memory map at boot. It does not
 reserve RAM per process. After `ExitBootServices` it builds a pool of free
@@ -454,13 +458,35 @@ A refused call leaves the map unchanged. The host tests in `kernel-core` run in 
 The `vmspace_regions` fuzz target (`fuzz/fuzz_targets/vmspace_regions.rs`) runs in `just fuzz` and
 checks the invariants after every random call.
 
-The x86-64 kernel does not use the map yet. Each process still has the fixed 768 MiB (desktop
-profile) or 64 MiB window, so it cannot reserve 8 GiB. Wiring the map into `x86_64/vm.rs` and the
-page tables is task T047 ([#408](https://github.com/OpenHATOS/hatos/issues/408)). The fixture
-`tests/x86-k3-address-space.rs` runs with `HATOS_X86_SMOKE_CONTRACT=k3`, and it fails on the current
-kernel at its first check, "three 8 GiB reservations". The plain `just smoke-x86-rust-uefi` prints
-`SKIP` for k3 (`PENDING_CONTRACT_FIXTURES` in `scripts/smoke-x86-rust-uefi.py`) and still runs the
-base boot and the K1, K2, K5 and K7 fixtures. Remove the pending entry when T047 lands.
+The x86-64 kernel uses the map in `kernel/crates/hatos-kernel/src/x86_64/vm.rs` (ADR 0005,
+tasks T047 and T048, [#408](https://github.com/OpenHATOS/hatos/issues/408)). Each process keeps
+its regions in a `VmSpace` and owns a PDPT. The PDPT is linked into PML4 slot 2 while the process
+runs. `mmap`, `munmap`, `mprotect`, `brk`, `mremap` and `madvise` act on that map:
+
+- `mremap` supports `MREMAP_MAYMOVE` and `MREMAP_FIXED`. It grows in place when the space after
+  the mapping is free. Otherwise it moves the mapping, and the frames move with their pages, so
+  no bytes are copied. `MREMAP_DONTUNMAP` fails with `EINVAL`.
+- `madvise` accepts `NORMAL`, `RANDOM`, `SEQUENTIAL` and `WILLNEED`, which change nothing.
+  `DONTNEED` and `FREE` return the range's frames, and the range reads as zeros afterwards.
+  Other advice values fail with `EINVAL`.
+- `mmap` with `MAP_FIXED_NOREPLACE` fails with `EEXIST` over a mapping. A file mapping checks
+  its descriptor before the range changes, so a failed call keeps the old mapping.
+
+The fixture `tests/x86-k3-address-space.rs` passes in the plain `just smoke-x86-rust-uefi` run,
+and k3 is no longer in `PENDING_CONTRACT_FIXTURES`. Its last step re-commits the released chunk with
+`MAP_FIXED`, because `mprotect` of an unmapped range fails with `ENOMEM` on Linux too. The base
+fixture `tests/x86-uefi-init.rs` checks `mremap` and `madvise` as well (exit status 60 on failure).
+
+Limits of this implementation:
+
+- `mremap` of a range that holds more than one protection fails with `EFAULT`.
+- A `MAP_FIXED` file mapping whose read fails part-way through the file drops the old contents of
+  its range. Descriptor errors are caught before the range changes.
+- Only whole pages of boot-archive files map in place and share their frames. Other file mappings
+  are read into private pages.
+- `MAP_SHARED` is refused except for the framebuffer aperture.
+- The commit limit is fixed at 4 GiB per process. No per-user or system-wide limit exists yet.
+- A kernel-mode allocation failure still halts the machine.
 
 ### Stack limit and refused probes (contracts K5, K7)
 

@@ -1,5 +1,5 @@
 //! One active address space, serialized kernel dispatch and parallel user threads.
-use super::{DescriptorTable, FOUR_GIB, IDT, fail, serial, serial_hex};
+use super::{DescriptorTable, IDT, fail, serial, serial_hex, vm};
 use alloc::{
     collections::{BTreeMap, VecDeque},
     string::String,
@@ -7,54 +7,38 @@ use alloc::{
 };
 use core::{
     arch::{asm, naked_asm},
-    mem::MaybeUninit,
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
 use kernel_core::abi::{auxv, clock_id};
+use kernel_core::vmspace::{Placement, Prot};
 use kernel_core::{
     abi::{CMsgHdr, IoVec, MsgHdr, StatFs, UCred, errno, sock},
     elf::ElfImage,
 };
 
-/// Start of the user window and end of the identity map, so also the highest
-/// physical address the kernel can use: 256 GiB for the desktop profiles.
-pub(super) const USER_BASE: usize = if cfg!(feature = "x86-desktop-memory") {
-    64 * FOUR_GIB
-} else {
-    FOUR_GIB
-};
-pub(super) const USER_SIZE: usize = if cfg!(feature = "x86-desktop-memory") {
-    768 * 1024 * 1024
-} else {
-    64 * 1024 * 1024
-};
+use super::vm::{Space, USER_BASE, USER_END, USER_SIZE};
+
+/// Start of the program break's span, as an offset from `USER_BASE`. The span is reserved
+/// up front and costs nothing until the break grows into it (contract K3).
 const BRK_BASE: usize = if cfg!(feature = "x86-desktop-memory") {
     744 * 1024 * 1024
 } else {
     48 * 1024 * 1024
 };
+/// Most bytes the program break may span above `BRK_BASE`.
+const BRK_SPAN: usize = 1 << 30;
 /// Stack reserved for the initial thread: the 8 MiB that `RLIMIT_STACK` reports (contract K5).
 const STACK_SIZE: usize = 8 * 1024 * 1024;
 const PAGE_SIZE: usize = 4096;
-const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
-const NX: u64 = 1 << 63;
-const PRESENT: u64 = 1;
-const WRITE: u64 = 2;
-const USER_ACCESS: u64 = 4;
-const PAGE_COUNT: usize = USER_SIZE / PAGE_SIZE;
-pub(super) const USER_LEAF_TABLES: usize = USER_SIZE / HUGE_PAGE_SIZE;
-
-#[cfg(not(feature = "x86-desktop-memory"))]
-#[repr(C, align(4096))]
-struct Backing([u8; USER_SIZE]);
+/// Largest executable that `exec` reads and the loader accepts.
+const IMAGE_BYTES: usize = if cfg!(feature = "x86-desktop-memory") {
+    768 * 1024 * 1024
+} else {
+    64 * 1024 * 1024
+};
 
 #[repr(C, align(16))]
 struct KernelStack([u8; 32768]);
-
-#[cfg(not(feature = "x86-desktop-memory"))]
-static mut USER: Backing = Backing([0; USER_SIZE]);
-#[cfg(feature = "x86-desktop-memory")]
-static mut INITIAL_BACKING: *mut u8 = core::ptr::null_mut();
 // SYSCALL lacks the hardware frame an interrupt from ring 3 creates.
 // Synthesize it on the CPU-local TSS stack. Both paths return with IRETQ.
 macro_rules! syscall_stack {
@@ -120,65 +104,22 @@ pub(super) struct Entry {
     stack: u64,
 }
 
-static mut RIGHTS: [u64; PAGE_COUNT] = [0; PAGE_COUNT];
-static mut USER_PAGES: *mut u64 = core::ptr::null_mut();
-static mut MAPPING_FLOOR: usize = 0;
-static mut NEXT_MAPPING: usize = 0;
-static mut PROGRAM_BREAK: usize = BRK_BASE;
 static mut CLEAR_CHILD_TID: u64 = 0;
 
-/// Allocates PID 1's image from the heap.
-#[cfg(feature = "x86-desktop-memory")]
-pub(super) fn allocate_initial_backing() {
-    let layout = core::alloc::Layout::from_size_align(USER_SIZE, PAGE_SIZE)
-        .unwrap_or_else(|_| fail("invalid user image layout"));
-    // SAFETY: The layout is not empty. ELF loading initializes the image pages
-    // and stack before installing user mappings.
-    unsafe {
-        let address = alloc::alloc::alloc(layout);
-        if address.is_null() {
-            fail("could not reserve initial userspace");
-        }
-        INITIAL_BACKING = address;
-    }
+/// The space of the process on this CPU. It is linked into the kernel's PML4 while it is the
+/// active one, which is what lets the dispatcher use user addresses directly.
+static mut ACTIVE_SPACE: Space = Space::EMPTY;
+
+/// The active process's space.
+fn active() -> &'static mut Space {
+    // SAFETY: The dispatcher is the only user of the active space, on the one CPU that
+    // runs it, and it never holds two references at once.
+    unsafe { &mut *addr_of_mut!(ACTIVE_SPACE) }
 }
 
-/// The user page-table entry for a backing page: empty until the page has a
-/// frame, so the first access faults and `page_fault_handler` fills it in.
-fn user_entry(walker: &mut super::lazy::Walker, pointer: *const u8, flags: u64) -> u64 {
-    if flags == 0 {
-        return 0;
-    }
-    // A shared file page stays read-only until a write fault copies it.
-    walker.lookup(pointer).map_or(0, |(physical, shared)| {
-        physical | if shared { flags & !WRITE } else { flags }
-    })
-}
-
-/// Makes `length` bytes of kernel memory read as zero, releasing whole
-/// demand-paged pages. Pages of the active user image that lose their frame
-/// leave the user page tables too.
-///
-/// # Safety
-/// The range must be writable memory that no reference covers.
-unsafe fn zero_backing(pointer: *mut u8, length: usize) {
-    let backing = active_backing() as usize;
-    // SAFETY: Per the function contract. The user tables and backing belong to
-    // the active task on this CPU.
-    unsafe {
-        super::lazy::zero(pointer, length, |page| {
-            if !USER_PAGES.is_null() && (backing..backing + USER_SIZE).contains(&page) {
-                let offset = page - backing;
-                USER_PAGES.add(offset / PAGE_SIZE).write(0);
-                asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
-            }
-        });
-    }
-}
-
-/// Installs the active image's pages in the user window.
+/// Makes the active process's space the one the CPU walks for user addresses.
 pub(super) fn refresh() {
-    refresh_user_pages();
+    vm::install(active());
 }
 
 pub(super) fn load(elf: &[u8]) -> Entry {
@@ -187,14 +128,33 @@ pub(super) fn load(elf: &[u8]) -> Entry {
     if image.interpreter(elf).is_some() {
         fail("expected a static /init");
     }
-    install_image(elf, &image, None);
-    initial_stack(&image, None, "/init", &["/init"], &[])
+    let mut space = Space::new().unwrap_or_else(|_| fail("no frame for the initial address space"));
+    install_image(&mut space, elf, &image, None).unwrap_or_else(|_| fail("no memory for /init"));
+    let credentials = current_credentials();
+    let entry = initial_stack(
+        &mut space,
+        &image,
+        None,
+        "/init",
+        &["/init"],
+        &[],
+        &credentials,
+    )
+    .unwrap_or_else(|_| fail("no memory for the initial stack"));
+    // SAFETY: Boot is single-threaded, and the placeholder owns no tables to release.
+    unsafe { *addr_of_mut!(ACTIVE_SPACE) = space };
+    entry
 }
 
 fn validate_image(elf: &[u8], base: usize, end: usize) -> Result<ElfImage, i64> {
-    let image =
-        kernel_core::elf::parse_with_bias(elf, kernel_core::elf::Machine::X86_64, base as u64)
-            .map_err(|_| -errno::ENOEXEC)?;
+    // HATOS: The window lies above the shared kernel-core bound, so the x86-64 loader names it.
+    let image = kernel_core::elf::parse_with_bias_below(
+        elf,
+        kernel_core::elf::Machine::X86_64,
+        base as u64,
+        USER_END as u64,
+    )
+    .map_err(|_| -errno::ENOEXEC)?;
     if image.phdr_vaddr < base as u64
         || image.highest_vaddr > end as u64
         || image
@@ -211,97 +171,120 @@ fn validate_image(elf: &[u8], base: usize, end: usize) -> Result<ElfImage, i64> 
     Ok(image)
 }
 
-fn install_image(elf: &[u8], image: &ElfImage, interpreter: Option<(&[u8], &ElfImage)>) {
-    let backing = active_backing();
-    let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-    // SAFETY: The dispatcher exclusively owns the active page rights table.
-    unsafe {
-        rights.write_bytes(0, PAGE_COUNT);
+/// Maps the segments of an executable and its interpreter into `space`, then the stack and the
+/// span of the program break. A page is given its frame when it is first written, so a segment
+/// costs only the pages its file bytes fill.
+fn install_image(
+    space: &mut Space,
+    elf: &[u8],
+    image: &ElfImage,
+    interpreter: Option<(&[u8], &ElfImage)>,
+) -> Result<(), i64> {
+    map_segments(space, elf, image)?;
+    if let Some((elf, image)) = interpreter {
+        map_segments(space, elf, image)?;
     }
-    populate_segments(elf, image, backing, rights);
-    let end = interpreter.map_or(image.highest_vaddr, |(elf, image)| {
-        populate_segments(elf, image, backing, rights);
-        image.highest_vaddr
-    });
-    // SAFETY: Image ranges are below the stack. Only this CPU modifies the
-    // active rights table and allocation cursor.
-    unsafe {
-        zero_backing(backing.add(USER_SIZE - STACK_SIZE), STACK_SIZE);
-        for index in (USER_SIZE - STACK_SIZE) / PAGE_SIZE..PAGE_COUNT {
-            rights.add(index).write(PRESENT | USER_ACCESS | WRITE | NX);
-        }
-        let end = usize::try_from(end)
-            .unwrap_or_else(|_| fail("ELF address exceeds native pointer width"));
-        MAPPING_FLOOR = (end - USER_BASE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        NEXT_MAPPING = MAPPING_FLOOR;
-        PROGRAM_BREAK = BRK_BASE;
-    }
+    space.map(
+        Placement::Fixed((USER_END - STACK_SIZE) as u64),
+        STACK_SIZE as u64,
+        Prot::READ_WRITE,
+    )?;
+    space.map(
+        Placement::Fixed((USER_BASE + BRK_BASE) as u64),
+        BRK_SPAN as u64,
+        Prot::NONE,
+    )?;
+    space.program_break = USER_BASE + BRK_BASE;
+    Ok(())
 }
 
-fn populate_segments(elf: &[u8], image: &ElfImage, backing: *mut u8, rights: *mut u64) {
+/// Maps the pages of `image`'s loadable segments, then writes their file bytes. A page that
+/// several segments touch takes the union of their protections.
+fn map_segments(space: &mut Space, elf: &[u8], image: &ElfImage) -> Result<(), i64> {
+    let loaded = image.segments().iter().filter(|segment| segment.memsz != 0);
+    let Some(first) = loaded
+        .clone()
+        .map(|segment| segment.vaddr as usize / PAGE_SIZE)
+        .min()
+    else {
+        return Ok(());
+    };
+    let last = loaded
+        .clone()
+        .map(|segment| (segment.vaddr as usize + segment.memsz).div_ceil(PAGE_SIZE))
+        .max()
+        .unwrap_or(first);
+    let mut protections = alloc::vec![0_u8; last - first];
+    for segment in loaded {
+        let bits = 1 | if segment.write { 2 } else { 0 } | if segment.exec { 4 } else { 0 };
+        let from = segment.vaddr as usize / PAGE_SIZE - first;
+        let to = (segment.vaddr as usize + segment.memsz).div_ceil(PAGE_SIZE) - first;
+        for page in &mut protections[from..to] {
+            *page |= bits;
+        }
+    }
+    let mut page = 0;
+    while page < protections.len() {
+        let bits = protections[page];
+        let run = protections[page..]
+            .iter()
+            .take_while(|&&other| other == bits)
+            .count();
+        if bits != 0 {
+            let prot = Prot::from_bits(u64::from(bits)).ok_or(-errno::EINVAL)?;
+            space.map(
+                Placement::Fixed(((first + page) * PAGE_SIZE) as u64),
+                (run * PAGE_SIZE) as u64,
+                prot,
+            )?;
+        }
+        page += run;
+    }
     for segment in image.segments() {
-        let offset = usize::try_from(segment.vaddr)
-            .ok()
-            .and_then(|address| address.checked_sub(USER_BASE))
-            .unwrap_or_else(|| fail("ELF segment precedes bring-up address space"));
-        if segment.memsz == 0 {
+        if segment.filesz == 0 || segment.memsz == 0 {
             continue;
         }
-        // SAFETY: The common parser bounds segment file ranges and sizes, and
-        // this function bounds virtual addresses within the user backing.
-        unsafe {
-            let end = offset + segment.memsz;
-            for index in offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
-                let page = rights.add(index);
-                let previous = page.read();
-                if previous == 0 {
-                    zero_backing(backing.add(index * PAGE_SIZE), PAGE_SIZE);
-                }
-                let mut flags = PRESENT | USER_ACCESS;
-                if segment.write || previous & WRITE != 0 {
-                    flags |= WRITE;
-                }
-                if !segment.exec && (previous == 0 || previous & NX != 0) {
-                    flags |= NX;
-                }
-                page.write(flags);
-            }
-            copy_nonoverlapping(
-                elf.as_ptr().add(segment.offset),
-                backing.add(offset),
-                segment.filesz,
-            );
-        }
+        let start = usize::try_from(segment.vaddr).map_err(|_| -errno::ENOEXEC)?;
+        let bytes = elf
+            .get(segment.offset..segment.offset + segment.filesz)
+            .ok_or(-errno::ENOEXEC)?;
+        space.write(start, bytes)?;
     }
+    Ok(())
 }
 
+/// Writes the initial stack of a new program: its strings, `argv`, `envp` and auxiliary vector.
+/// The credentials are the ones the program starts with, so `AT_UID` and friends are right.
 fn initial_stack(
+    space: &mut Space,
     image: &ElfImage,
     interpreter: Option<&ElfImage>,
     path: &str,
     argv: &[&str],
     env: &[&str],
-) -> Entry {
-    let backing = active_backing();
+    credentials: &kernel_core::cred::Credentials,
+) -> Result<Entry, i64> {
     let random = USER_SIZE - 16;
     let mut entropy = [0_u8; 16];
     let has_entropy = super::random::fill(&mut entropy) == Ok(entropy.len());
+    // Offsets from `USER_BASE`. The strings grow down from the top of the stack.
     let mut cursor = random;
-    let mut push = |value: &str| {
+    let mut push = |value: &str| -> Result<u64, i64> {
         cursor -= value.len() + 1;
-        // SAFETY: The caller bounded the combined stack strings. The cleared
-        // backing supplies the trailing NUL.
-        unsafe { copy_nonoverlapping(value.as_ptr(), backing.add(cursor), value.len()) };
-        (USER_BASE + cursor) as u64
+        space.write(USER_BASE + cursor, value.as_bytes())?;
+        Ok((USER_BASE + cursor) as u64)
     };
-    let filename = push(path);
+    let filename = push(path)?;
     let mut words = Vec::with_capacity(3 + argv.len() + env.len() + 26);
     words.push(argv.len() as u64);
-    words.extend(argv.iter().map(|arg| push(arg)));
+    for arg in argv {
+        words.push(push(arg)?);
+    }
     words.push(0);
-    words.extend(env.iter().map(|arg| push(arg)));
+    for arg in env {
+        words.push(push(arg)?);
+    }
     words.push(0);
-    let credentials = current_credentials();
     words.extend([
         3,
         image.phdr_vaddr,
@@ -330,36 +313,16 @@ fn initial_stack(
     ]);
     if has_entropy {
         words.extend([25, (USER_BASE + random) as u64]);
-        // SAFETY: The top sixteen bytes are reserved for AT_RANDOM.
-        unsafe { copy_nonoverlapping(entropy.as_ptr(), backing.add(random), entropy.len()) };
+        space.write(USER_BASE + random, &entropy)?;
     }
     words.extend([0, 0]);
-    let bytes = size_of_val(words.as_slice());
-    let rsp = (cursor - bytes) & !15;
-    // SAFETY: Stack strings and words fit in the reserved stack.
-    unsafe {
-        copy_nonoverlapping(words.as_ptr().cast::<u8>(), backing.add(rsp), bytes);
-    }
-    Entry {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let rsp = (cursor - bytes.len()) & !15;
+    space.write(USER_BASE + rsp, &bytes)?;
+    Ok(Entry {
         instruction: interpreter.unwrap_or(image).entry,
         stack: (USER_BASE + rsp) as u64,
-    }
-}
-
-fn refresh_user_pages() {
-    let backing = active_backing();
-    let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-    // SAFETY: This runs after paging initialization. The only active userspace
-    // mappings correspond to these backing pages and per-page permissions.
-    unsafe {
-        let mut walker = super::lazy::Walker::new();
-        for page in 0..PAGE_COUNT {
-            let flags = rights.add(page).read();
-            let entry = user_entry(&mut walker, backing.add(page * PAGE_SIZE), flags);
-            USER_PAGES.add(page).write(entry);
-        }
-    }
-    flush_user_translations();
+    })
 }
 
 fn flush_user_translations() {
@@ -367,38 +330,6 @@ fn flush_user_translations() {
     unsafe {
         asm!("mov {root}, cr3", "mov cr3, {root}",
             root = out(reg) _, options(nostack, preserves_flags));
-    }
-}
-
-/// Map the probe's fixed ring-3 region, with supervisor-only kernel leaves.
-pub(super) unsafe fn map(root: *mut u64) {
-    let backing = active_backing();
-    // SAFETY: The caller allocated the identity map, one user directory and
-    // USER_LEAF_TABLES pages for the private user window.
-    unsafe {
-        let directory = root.add(super::USER_DIRECTORY * 512);
-        root.add(512 + super::IDENTITY_DIRECTORIES)
-            .write(directory as u64 | 7);
-        let pages = root.add(super::USER_TABLE_START * 512);
-        USER_PAGES = pages;
-        super::gop::init_pages(directory);
-        let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-        for index in 0..USER_LEAF_TABLES {
-            directory
-                .add(index)
-                .write(pages.add(index * 512) as u64 | 7);
-        }
-        let mut walker = super::lazy::Walker::new();
-        for page in 0..PAGE_COUNT {
-            let flags = rights.add(page).read();
-            if flags != 0 {
-                pages.add(page).write(user_entry(
-                    &mut walker,
-                    backing.add(page * PAGE_SIZE),
-                    flags,
-                ));
-            }
-        }
     }
 }
 
@@ -652,11 +583,7 @@ struct Context {
 type SharedMappings = BTreeMap<usize, super::gop::Mapping>;
 
 struct Image {
-    memory: Option<Vec<MaybeUninit<u8>>>,
-    rights: Vec<u64>,
-    mapping_floor: usize,
-    next_mapping: usize,
-    program_break: usize,
+    space: Space,
     shared: SharedMappings,
     handlers: [[u64; 4]; 65],
 }
@@ -680,7 +607,6 @@ static mut ACTIVE: Identity = Identity {
     nofile: [super::fs::FD_LIMIT; 2],
     comm: *b"init\0\0\0\0\0\0\0\0\0\0\0\0",
 };
-static mut ACTIVE_MEMORY: Option<Vec<MaybeUninit<u8>>> = None;
 static mut SHARED_MAPPINGS: SharedMappings = BTreeMap::new();
 static mut VFORK_PARENT: Option<Context> = None;
 static mut RUNNABLE: VecDeque<Task> = VecDeque::new();
@@ -725,71 +651,29 @@ const RUNNABLE_LIMIT: usize = if cfg!(feature = "x86-cosmic-memory") {
 };
 static mut EXITED_CHILDREN: [Option<ChildExit>; PROCESS_SLOTS] = [None; PROCESS_SLOTS];
 
-fn active_backing() -> *mut u8 {
-    // SAFETY: Image ownership changes only at a syscall boundary on this CPU.
-    unsafe {
-        (*addr_of_mut!(ACTIVE_MEMORY)).as_mut().map_or_else(
-            || {
-                #[cfg(feature = "x86-desktop-memory")]
-                {
-                    INITIAL_BACKING
-                }
-                #[cfg(not(feature = "x86-desktop-memory"))]
-                {
-                    addr_of_mut!(USER).cast::<u8>()
-                }
-            },
-            |memory| {
-                let p = memory.as_mut_ptr().cast::<u8>();
-                p.add(p.align_offset(PAGE_SIZE))
-            },
-        )
-    }
-}
-
+/// A new image with an empty address space, for a fork.
 fn new_image() -> Result<Image, i64> {
-    let mut memory = Vec::new();
-    memory
-        .try_reserve_exact(USER_SIZE + PAGE_SIZE)
-        .map_err(|_| -errno::ENOMEM)?;
-    // ELF loading, mmap and brk initialize pages before exposing them.
-    memory.resize(USER_SIZE + PAGE_SIZE, MaybeUninit::uninit());
-    let mut rights = Vec::new();
-    rights
-        .try_reserve_exact(PAGE_COUNT)
-        .map_err(|_| -errno::ENOMEM)?;
-    rights.resize(PAGE_COUNT, 0);
     Ok(Image {
-        memory: Some(memory),
-        rights,
-        mapping_floor: 0,
-        next_mapping: 0,
-        program_break: BRK_BASE,
+        space: Space::new()?,
         shared: BTreeMap::new(),
         handlers: [[0; 4]; 65],
     })
 }
 
+/// Swaps the active process's address space, framebuffer mappings and signal dispositions with
+/// `image`'s, and links the new space into the kernel's PML4.
 fn exchange_image(image: &mut Image) {
-    // SAFETY: The dispatcher owns both images. The rights vector has one
-    // entry per page and the two allocations cannot overlap.
+    // SAFETY: The dispatcher owns both images and the active state, and each swap moves whole
+    // values, so no value is duplicated or lost.
     unsafe {
-        core::ptr::swap(addr_of_mut!(ACTIVE_MEMORY), &raw mut image.memory);
-        core::ptr::swap_nonoverlapping(
-            addr_of_mut!(RIGHTS).cast::<u64>(),
-            image.rights.as_mut_ptr(),
-            PAGE_COUNT,
-        );
-        core::ptr::swap(addr_of_mut!(MAPPING_FLOOR), &raw mut image.mapping_floor);
-        core::ptr::swap(addr_of_mut!(NEXT_MAPPING), &raw mut image.next_mapping);
-        core::ptr::swap(addr_of_mut!(PROGRAM_BREAK), &raw mut image.program_break);
+        core::mem::swap(active(), &mut image.space);
         let shared = &mut *addr_of_mut!(SHARED_MAPPINGS);
         update_shared_pages(shared, false);
         core::mem::swap(shared, &mut image.shared);
         core::ptr::swap(addr_of_mut!(HANDLERS), &raw mut image.handlers);
         update_shared_pages(shared, true);
     }
-    refresh_user_pages();
+    vm::install(active());
 }
 
 pub(super) fn refresh_shared_pages() {
@@ -1090,35 +974,7 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         let next = NEXT_PID.checked_add(1).ok_or(-errno::EAGAIN)?;
         runnable.try_reserve(1).map_err(|_| -errno::ENOMEM)?;
         let mut image = new_image()?;
-        let memory = image
-            .memory
-            .as_mut()
-            .ok_or(-errno::ENOMEM)?
-            .as_mut_ptr()
-            .cast::<u8>();
-        let target = memory.add(memory.align_offset(PAGE_SIZE));
-        let source = active_backing();
-        let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-        copy_nonoverlapping(rights, image.rights.as_mut_ptr(), PAGE_COUNT);
-        let mut walker = super::lazy::Walker::new();
-        for (page, &flags) in image.rights.iter().enumerate() {
-            if flags != 0 {
-                let offset = page * PAGE_SIZE;
-                // A parent page without a frame reads as zero, and so does the
-                // child's once any stale frame is released.
-                match walker.lookup(source.add(offset)) {
-                    // A shared file page stays shared with the child.
-                    Some((physical, true)) if super::lazy::alias(target.add(offset), physical) => {}
-                    Some(_) => {
-                        copy_nonoverlapping(source.add(offset), target.add(offset), PAGE_SIZE);
-                    }
-                    None => super::lazy::zero(target.add(offset), PAGE_SIZE, |_| {}),
-                }
-            }
-        }
-        image.mapping_floor = MAPPING_FLOOR;
-        image.next_mapping = NEXT_MAPPING;
-        image.program_break = PROGRAM_BREAK;
+        image.space.copy_from(active())?;
         image.shared.clone_from(&*addr_of_mut!(SHARED_MAPPINGS));
         image.handlers = HANDLERS;
 
@@ -1261,13 +1117,6 @@ fn exec_vector(address: u64) -> Result<Vec<String>, i64> {
     Err(-errno::E2BIG)
 }
 
-fn new_vfork_image() -> Result<Image, i64> {
-    let mut image = new_image()?;
-    // SAFETY: This CPU owns the inherited disposition for the active child.
-    image.handlers = unsafe { HANDLERS };
-    Ok(image)
-}
-
 fn load_interpreter(
     image: &ElfImage,
     elf: &[u8],
@@ -1311,7 +1160,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     let env: Vec<&str> = env.iter().map(String::as_str).collect();
-    let (program, executable) = super::fs::read_program(&path, USER_SIZE)?;
+    let (program, executable) = super::fs::read_program(&path, IMAGE_BYTES)?;
     let elf = program.bytes;
     let image = validate_image(&elf, USER_BASE, USER_BASE + BRK_BASE)?;
     let interpreter = load_interpreter(&image, &elf)?;
@@ -1326,23 +1175,10 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         .as_ref()
         .map(|(loader, image)| (loader.bytes.as_slice(), image));
 
-    // Allocate a private image before changing the vfork shared mapping.
-    // SAFETY: Only syscall dispatch on this CPU can change the parent context.
-    let mut previous_image = if unsafe { (*addr_of_mut!(VFORK_PARENT)).is_some() } {
-        Some(new_vfork_image()?)
-    } else {
-        None
-    };
-    if let Some(image) = &mut previous_image {
-        exchange_image(image);
-    }
-    // SAFETY: The dispatcher now owns the active task's private image.
-    unsafe {
-        reset_exec_address_space();
-        install_image(&elf, &image, interpreter);
-        refresh_user_pages();
-        // As on Linux, every exec copies the effective IDs to the saved IDs,
-        // so a program cannot regain an identity its caller dropped before exec.
+    // The credentials the new program starts with. As on Linux, every exec copies the effective
+    // IDs to the saved IDs, so a program cannot regain an identity its caller dropped before exec.
+    // SAFETY: Exec is the sole dispatcher operating on this identity.
+    let credentials = unsafe {
         let mut credentials = ACTIVE.credentials;
         if let Some(group) = set_group {
             credentials.egid = group;
@@ -1350,14 +1186,48 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         }
         credentials.suid = credentials.euid;
         credentials.sgid = credentials.egid;
+        credentials
+    };
+    // Build the whole new address space before anything changes, so a failure leaves the caller
+    // as it was.
+    let mut space = Space::new()?;
+    install_image(&mut space, &elf, &image, interpreter)?;
+    let entry = initial_stack(
+        &mut space,
+        &image,
+        interpreter.map(|(_, image)| image),
+        &path,
+        &argv,
+        &env,
+        &credentials,
+    )?;
+
+    // A vfork child runs on its parent's space, which the parent keeps until the child execs.
+    // SAFETY: Only syscall dispatch on this CPU can change the parent context.
+    let mut parent = if unsafe { (*addr_of_mut!(VFORK_PARENT)).is_some() } {
+        Some(Image {
+            space: Space::EMPTY,
+            shared: BTreeMap::new(),
+            // SAFETY: This CPU owns the inherited disposition for the active child.
+            handlers: unsafe { HANDLERS },
+        })
+    } else {
+        None
+    };
+    if let Some(parent) = &mut parent {
+        exchange_image(parent);
+    }
+    reset_exec_address_space();
+    let mut next = Image {
+        space,
+        shared: BTreeMap::new(),
+        // SAFETY: The dispatcher owns the handler table after the reset above.
+        handlers: unsafe { HANDLERS },
+    };
+    exchange_image(&mut next);
+    // SAFETY: The dispatcher now owns the active task's state, and the exec has succeeded.
+    unsafe {
         install_credentials(&credentials);
-        let entry = initial_stack(
-            &image,
-            interpreter.map(|(_, image)| image),
-            &path,
-            &argv,
-            &env,
-        );
         *frame = SyscallFrame {
             args: [0; 6],
             instruction: entry.instruction,
@@ -1384,26 +1254,29 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         WAIT_DEADLINE = None;
         write_msr(0xc000_0100, 0);
     }
+    // The previous space of a process that exec replaced is released here. A vfork child's
+    // previous space is the empty placeholder.
+    drop(next);
     super::fs::finish_exec(executable);
     super::gap_log::exec_image(path.as_bytes());
     // SAFETY: The dispatcher owns the active identity, and the exec has succeeded.
     unsafe { ACTIVE.comm = comm_of(path.as_bytes()) };
-    if let Some(mut image) = previous_image {
+    if let Some(mut parent) = parent {
         let child = save_context(frame, 0);
         // SAFETY: This is the vfork parent observed before the address-space swap.
-        let parent = unsafe { (*addr_of_mut!(VFORK_PARENT)).take() }
+        let parent_context = unsafe { (*addr_of_mut!(VFORK_PARENT)).take() }
             .unwrap_or_else(|| fail("missing vfork parent"));
-        super::fs::switch_task(child.id.tgid, parent.id.tgid, false);
-        exchange_image(&mut image);
+        super::fs::switch_task(child.id.tgid, parent_context.id.tgid, false);
+        exchange_image(&mut parent);
         // SAFETY: Only this dispatcher restores the vfork parent and queues the child.
         unsafe {
-            HANDLERS = parent.saved_handlers;
+            HANDLERS = parent_context.saved_handlers;
             (*addr_of_mut!(RUNNABLE)).push_back(Task {
                 context: child,
-                image: Some(image),
+                image: Some(parent),
             });
         };
-        Ok(restore_context(frame, &parent))
+        Ok(restore_context(frame, &parent_context))
     } else {
         Ok(0)
     }
@@ -1613,23 +1486,17 @@ pub(super) fn user_buffer(address: u64, len: usize, write: bool) -> Option<*mut 
         }
         return Some((mapping.base() + relative as u64) as *mut u8);
     }
-    let start = usize::try_from(address).ok()?.checked_sub(USER_BASE)?;
+    let start = usize::try_from(address).ok()?;
     let end = start.checked_add(len)?;
-    if end > USER_SIZE || start >= USER_SIZE {
+    if !vm::in_window(start) || end > USER_END {
         return None;
     }
-    let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-    if len != 0 {
-        for page in start / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
-            // SAFETY: The range limits every page index and this is the only CPU.
-            let flags = unsafe { rights.add(page).read() };
-            if flags & PRESENT == 0 || (write && flags & WRITE == 0) {
-                return None;
-            }
-        }
+    // The active space is installed, so the user address is valid for the kernel too. Every page
+    // of the range gets its frame, and a shared page its private copy, before the caller uses it.
+    if len != 0 && !active().prepare(start, len, write) {
+        return None;
     }
-    // SAFETY: The validated range is within the static backing allocation.
-    Some(unsafe { active_backing().add(start) })
+    Some(start as *mut u8)
 }
 
 fn map_framebuffer(fd: u64, length: u64, writable: bool, offset: u64) -> Result<i64, i64> {
@@ -1772,6 +1639,7 @@ fn framebuffer_ioctl(fd: u64, request: u32, address: u64) -> Result<(), i64> {
 const MAP_SHARED: u64 = 1;
 const MAP_PRIVATE: u64 = 2;
 const MAP_FIXED: u64 = 0x10;
+const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const MAP_ANONYMOUS: u64 = 0x20;
 const MAP_NORESERVE: u64 = 0x4000;
 // Linux ignores these legacy mapping hints. The glibc loader still uses them.
@@ -1779,86 +1647,62 @@ const MAP_DENYWRITE: u64 = 0x0800;
 const MAP_EXECUTABLE: u64 = 0x1000;
 const MAP_STACK: u64 = 0x0002_0000;
 
-fn page_flags(protection: u64) -> Result<u64, i64> {
-    if protection & !7 != 0 {
-        return Err(-errno::EINVAL);
-    }
-    let mut flags = if protection == 0 {
-        NX
-    } else {
-        PRESENT | USER_ACCESS
-    };
-    if protection & 2 != 0 {
-        flags |= WRITE;
-    }
-    if protection & 4 == 0 {
-        flags |= NX;
-    }
-    Ok(flags)
-}
-
-fn aligned_page_range(address: u64, length: usize) -> Option<core::ops::Range<usize>> {
-    let start = usize::try_from(address).ok()?.checked_sub(USER_BASE)?;
-    let end = start.checked_add(length)?;
-    (start.is_multiple_of(PAGE_SIZE) && end <= USER_SIZE).then_some(start..end)
-}
-
-// SAFETY: The caller owns the current address space, and the aligned range
-// must be contained in its private backing and page tables.
-unsafe fn set_user_pages(range: core::ops::Range<usize>, flags: u64) {
-    let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-    let backing = active_backing();
-    let mut walker = super::lazy::Walker::new();
-    for offset in range.step_by(PAGE_SIZE) {
-        let page = offset / PAGE_SIZE;
-        // SAFETY: The caller bounded the range and only this CPU changes these tables.
-        unsafe {
-            rights.add(page).write(flags);
-            USER_PAGES
-                .add(page)
-                .write(user_entry(&mut walker, backing.add(offset), flags));
-            asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
-        }
-    }
-}
-
-fn free_mapping_start(size: usize) -> usize {
-    let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-    // SAFETY: These limits describe the active process, and every page in
-    // the scan is within its rights table. Only the dispatcher modifies it.
-    unsafe {
-        let mut start = MAPPING_FLOOR;
-        for offset in (MAPPING_FLOOR..NEXT_MAPPING).step_by(PAGE_SIZE) {
-            if rights.add(offset / PAGE_SIZE).read() != 0 {
-                start = offset + PAGE_SIZE;
-            } else if offset + PAGE_SIZE - start >= size {
-                return start;
-            }
-        }
-        start
-    }
+/// The protection of a `PROT_*` argument. Unknown bits are `EINVAL`.
+fn protection_of(protection: u64) -> Result<Prot, i64> {
+    Prot::from_bits(protection).ok_or(-errno::EINVAL)
 }
 
 fn munmap(address: u64, length: u64) -> Result<i64, i64> {
     if address >= super::gop::USER_FB_BASE as u64 {
         return unmap_framebuffer(address, length);
     }
-    let size = usize::try_from(length)
-        .ok()
-        .filter(|len| *len != 0)
-        .and_then(|len| len.checked_next_multiple_of(PAGE_SIZE))
-        .ok_or(-errno::EINVAL)?;
-    let range = aligned_page_range(address, size).ok_or(-errno::EINVAL)?;
-    // SAFETY: The single dispatcher owns the active mapping range and page table.
-    unsafe {
-        if range.start < MAPPING_FLOOR || range.end > BRK_BASE {
-            return Err(-errno::EINVAL);
-        }
-        // Return the frames to the pool; a later mapping starts from zero.
-        zero_backing(active_backing().add(range.start), range.len());
-        set_user_pages(range, 0);
+    if !address.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(-errno::EINVAL);
     }
+    active().unmap(address, length)?;
     Ok(0)
+}
+
+/// Fills the pages of a file mapping from the file at `offset`, zero past its end. Whole pages of
+/// a file in the boot archive are mapped in place and shared, and a write gives the page a
+/// private copy.
+fn populate_file(
+    space: &mut Space,
+    fd: u64,
+    offset: usize,
+    address: u64,
+    length: usize,
+) -> Result<(), i64> {
+    let start = address as usize;
+    let mut done = 0;
+    if let Some(bytes) = super::fs::archive_file(fd)
+        && offset.is_multiple_of(PAGE_SIZE)
+        && bytes.as_ptr().addr().is_multiple_of(PAGE_SIZE)
+    {
+        let whole = bytes.len().saturating_sub(offset).min(length) / PAGE_SIZE * PAGE_SIZE;
+        while done < whole
+            && space.alias(
+                start + done,
+                bytes.as_ptr().addr() as u64 + (offset + done) as u64,
+                Prot::READ_WRITE,
+            )
+        {
+            done += PAGE_SIZE;
+        }
+    }
+    let mut chunk = alloc::vec![0_u8; length.min(64 * 1024)];
+    while done < length {
+        let count = (length - done).min(chunk.len());
+        let read = super::fs::pread(fd, &mut chunk[..count], offset + done);
+        if read < 0 {
+            return Err(read);
+        }
+        let populated = usize::try_from(read).map_err(|_| -errno::EIO)?;
+        chunk[populated..count].fill(0);
+        space.write(start + done, &chunk[..count])?;
+        done += count;
+    }
+    Ok(())
 }
 
 fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
@@ -1868,6 +1712,7 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
         || flags
             & !(MAP_PRIVATE
                 | MAP_FIXED
+                | MAP_FIXED_NOREPLACE
                 | MAP_ANONYMOUS
                 | MAP_DENYWRITE
                 | MAP_EXECUTABLE
@@ -1876,87 +1721,56 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
     {
         return Err(-errno::EINVAL);
     }
-    let rights = page_flags(protection)?;
-    let length = usize::try_from(length).map_err(|_| -errno::ENOMEM)?;
-    let size = length
-        .checked_next_multiple_of(PAGE_SIZE)
+    let prot = protection_of(protection)?;
+    let length = length
+        .checked_next_multiple_of(PAGE_SIZE as u64)
         .ok_or(-errno::ENOMEM)?;
     let file_offset = usize::try_from(offset).map_err(|_| -errno::EOVERFLOW)?;
     if !file_offset.is_multiple_of(PAGE_SIZE) {
         return Err(-errno::EINVAL);
     }
-    let fixed = flags & MAP_FIXED != 0;
-    // SAFETY: The current task owns these cursors on the sole active CPU.
-    let range = unsafe {
-        if fixed {
-            let range = aligned_page_range(hint, size).ok_or(-errno::EINVAL)?;
-            if range.start < MAPPING_FLOOR || range.end > NEXT_MAPPING {
-                return Err(-errno::EINVAL);
-            }
-            range
-        } else {
-            let start = free_mapping_start(size);
-            let end = start
-                .checked_add(size)
-                .filter(|end| *end <= BRK_BASE)
-                .ok_or(-errno::ENOMEM)?;
-            start..end
+    // MAP_FIXED replaces whatever is there. MAP_FIXED_NOREPLACE fails with EEXIST instead, and
+    // any other hint is advisory (contract K3).
+    // NOREPLACE is tested first: Linux callers may set MAP_FIXED with it, and it still means
+    // "refuse an overlap".
+    let placement = if flags & MAP_FIXED_NOREPLACE != 0 {
+        Placement::FixedNoReplace(hint)
+    } else if flags & MAP_FIXED != 0 {
+        Placement::Fixed(hint)
+    } else {
+        Placement::Any {
+            hint: (hint != 0).then_some(hint),
         }
     };
-    let address = USER_BASE + range.start;
-    // SAFETY: The task owns the full destination range. pread returns before
-    // touching it if the regular file or descriptor cannot be read.
-    unsafe {
-        let backing = active_backing();
-        let start = backing.add(range.start);
-        if flags & MAP_ANONYMOUS != 0 {
-            zero_backing(start, size);
-        } else {
-            // Initialize holes before creating the slice passed to pread.
-            // Leave existing pages intact if a fixed file mapping fails.
-            let page_rights = addr_of_mut!(RIGHTS).cast::<u64>();
-            for offset in range.clone().step_by(PAGE_SIZE) {
-                if page_rights.add(offset / PAGE_SIZE).read() == 0 {
-                    zero_backing(backing.add(offset), PAGE_SIZE);
-                }
-            }
-            // Whole pages of a file in the boot archive are mapped in place and
-            // shared; a write gives the page a private copy.
-            let mut shared = 0;
-            if let Some(bytes) = super::fs::archive_file(fd)
-                && file_offset.is_multiple_of(PAGE_SIZE)
-                && bytes.as_ptr().addr().is_multiple_of(PAGE_SIZE)
-            {
-                let whole =
-                    bytes.len().saturating_sub(file_offset).min(size) / PAGE_SIZE * PAGE_SIZE;
-                while shared < whole
-                    && super::lazy::alias(
-                        start.add(shared),
-                        bytes.as_ptr().add(file_offset + shared) as u64,
-                    )
-                {
-                    shared += PAGE_SIZE;
-                }
-            }
-            let output = core::slice::from_raw_parts_mut(start.add(shared), size - shared);
-            let count = super::fs::pread(fd, output, file_offset + shared);
-            if count < 0 {
-                return Err(count);
-            }
-            let populated = usize::try_from(count).map_err(|_| -errno::EIO)?;
-            output[populated..].fill(0);
+    let anonymous = flags & MAP_ANONYMOUS != 0;
+    if !anonymous {
+        // HATOS: Check the descriptor before the range is replaced, so a failed call (EBADF,
+        // for one) leaves the previous mapping at the fixed address intact, as on Linux.
+        let probe = super::fs::pread(fd, &mut [], 0);
+        if probe < 0 {
+            return Err(probe);
         }
-        if !fixed {
-            NEXT_MAPPING = NEXT_MAPPING.max(range.end);
+    }
+    // A file is written into the new pages before the mapping takes its protection, so a read-only
+    // file mapping is mapped writable first.
+    let initial = if anonymous { prot } else { Prot::READ_WRITE };
+    let space = active();
+    let address = space.map(placement, length, initial)?;
+    if !anonymous {
+        if let Err(error) = populate_file(space, fd, file_offset, address, length as usize) {
+            let _ = space.unmap(address, length);
+            return Err(error);
         }
-        set_user_pages(range, rights);
+        if prot != Prot::READ_WRITE {
+            space.protect(address, length, prot)?;
+        }
     }
     i64::try_from(address).map_err(|_| -errno::EOVERFLOW)
 }
 
 fn mmap(arguments: &[u64; 6]) -> i64 {
-    // The backing is already accounted for in the fixed per-process window.
     let mut arguments = *arguments;
+    // Commit is charged when a region is committed, so NORESERVE has no further effect.
     arguments[3] &= !MAP_NORESERVE;
     let [hint, length, protection, flags, fd, offset] = arguments;
     if hint == 0 && matches!(protection, 1 | 3) && flags == MAP_SHARED {
@@ -1974,61 +1788,97 @@ fn mmap(arguments: &[u64; 6]) -> i64 {
 }
 
 fn mprotect(address: u64, length: u64, protection: u64) -> Result<i64, i64> {
-    let flags = page_flags(protection)?;
-    let length = usize::try_from(length).map_err(|_| -errno::ENOMEM)?;
-    let size = length
-        .checked_next_multiple_of(PAGE_SIZE)
-        .ok_or(-errno::ENOMEM)?;
-    let range = aligned_page_range(address, size).ok_or(-errno::EINVAL)?;
-    let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-    // SAFETY: Every index is within the current task's page rights table.
-    unsafe {
-        if range
-            .clone()
-            .step_by(PAGE_SIZE)
-            .any(|offset| rights.add(offset / PAGE_SIZE).read() == 0)
-        {
-            return Err(-errno::ENOMEM);
-        }
-        set_user_pages(range, flags);
+    let prot = protection_of(protection)?;
+    if length == 0 {
+        return Ok(0);
     }
+    if !address.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(-errno::EINVAL);
+    }
+    let size = length
+        .checked_next_multiple_of(PAGE_SIZE as u64)
+        .ok_or(-errno::ENOMEM)?;
+    active().protect(address, size, prot)?;
     Ok(0)
 }
 
-fn brk(address: u64) -> i64 {
-    // SAFETY: Only the current task's memory and page tables are active.
-    unsafe {
-        let current = PROGRAM_BREAK;
-        let Some(next) = usize::try_from(address)
-            .ok()
-            .and_then(|address| address.checked_sub(USER_BASE))
-            .filter(|next| (BRK_BASE..=USER_SIZE - STACK_SIZE).contains(next))
-        else {
-            return i64::try_from(USER_BASE + current).unwrap_or(-errno::EOVERFLOW);
-        };
-        let old_page = current.div_ceil(PAGE_SIZE);
-        let new_page = next.div_ceil(PAGE_SIZE);
-        let backing = active_backing();
-        let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-        for page in old_page.min(new_page)..old_page.max(new_page) {
-            let offset = page * PAGE_SIZE;
-            let flags = if next > current {
-                PRESENT | USER_ACCESS | WRITE | NX
-            } else {
-                0
-            };
-            // Growing: the new page reads as zero. Shrinking: the page's
-            // frame goes back to the pool. Either way the page has no frame
-            // afterwards, and the first access gives it one.
-            zero_backing(backing.add(offset), PAGE_SIZE);
-            let entry = user_entry(&mut super::lazy::Walker::new(), backing.add(offset), flags);
-            rights.add(page).write(flags);
-            USER_PAGES.add(page).write(entry);
-            asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
-        }
-        PROGRAM_BREAK = next;
-        i64::try_from(address).unwrap_or(-errno::EOVERFLOW)
+/// `mremap`: resizes or moves a mapping. Only the flags `MREMAP_MAYMOVE` and `MREMAP_FIXED` are
+/// supported. `MREMAP_DONTUNMAP` is refused with `EINVAL`.
+fn mremap(arguments: &[u64; 6]) -> Result<i64, i64> {
+    let [old, old_length, new_length, flags, new_address, _] = *arguments;
+    let may_move = flags & kernel_core::abi::mremap::MAYMOVE != 0;
+    let fixed = flags & kernel_core::abi::mremap::FIXED != 0;
+    if flags & !(kernel_core::abi::mremap::MAYMOVE | kernel_core::abi::mremap::FIXED) != 0
+        || (fixed && !may_move)
+        || !old.is_multiple_of(PAGE_SIZE as u64)
+        || old_length == 0
+        || new_length == 0
+    {
+        return Err(-errno::EINVAL);
     }
+    if fixed && !new_address.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(-errno::EINVAL);
+    }
+    let address = active().remap(
+        old,
+        old_length,
+        new_length,
+        may_move,
+        fixed.then_some(new_address),
+    )?;
+    i64::try_from(address).map_err(|_| -errno::EOVERFLOW)
+}
+
+/// `madvise`: `MADV_DONTNEED` and `MADV_FREE` return the range's frames, and the range reads as
+/// zeros on its next access. The other advice values are accepted and change nothing, because
+/// the kernel does not page anything out.
+fn madvise(address: u64, length: u64, advice: u64) -> Result<i64, i64> {
+    use kernel_core::abi::madv;
+    if !address.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(-errno::EINVAL);
+    }
+    match advice {
+        madv::NORMAL | madv::RANDOM | madv::SEQUENTIAL | madv::WILLNEED => Ok(0),
+        madv::DONTNEED | madv::FREE => {
+            if length == 0 {
+                return Ok(0);
+            }
+            let size = length
+                .checked_next_multiple_of(PAGE_SIZE as u64)
+                .ok_or(-errno::ENOMEM)?;
+            active().discard(address, size)?;
+            Ok(0)
+        }
+        _ => Err(-errno::EINVAL),
+    }
+}
+
+/// Moves the program break within its reserved span. Growing commits the pages, and shrinking
+/// returns their frames. A failed commit leaves the break where it was.
+fn brk(address: u64) -> i64 {
+    let space = active();
+    let current = space.program_break;
+    let span = USER_BASE + BRK_BASE..=USER_BASE + BRK_BASE + BRK_SPAN;
+    let Some(next) = usize::try_from(address)
+        .ok()
+        .filter(|next| span.contains(next))
+    else {
+        return i64::try_from(current).unwrap_or(-errno::EOVERFLOW);
+    };
+    let old_end = current.next_multiple_of(PAGE_SIZE);
+    let new_end = next.next_multiple_of(PAGE_SIZE);
+    let changed = if new_end > old_end {
+        space.protect(old_end as u64, (new_end - old_end) as u64, Prot::READ_WRITE)
+    } else if new_end < old_end {
+        space.protect(new_end as u64, (old_end - new_end) as u64, Prot::NONE)
+    } else {
+        Ok(())
+    };
+    if changed.is_err() {
+        return i64::try_from(current).unwrap_or(-errno::EOVERFLOW);
+    }
+    space.program_break = next;
+    i64::try_from(next).unwrap_or(-errno::EOVERFLOW)
 }
 
 fn getcwd(address: u64, size: u64) -> i64 {
@@ -4898,6 +4748,8 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         232 | 281 | 441 => epoll_wait_task(number, frame).unwrap_or_else(|error| error),
         8 => super::fs::seek(args[0], args[1], args[2]),
         9 => mmap(&args),
+        25 => mremap(&args).unwrap_or_else(|error| error),
+        28 => madvise(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         10 => mprotect(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         11 => munmap(args[0], args[1]).unwrap_or_else(|error| error),
         12 => brk(args[0]),
@@ -5070,53 +4922,16 @@ pub(super) fn resolve_page_fault(address: u64, code: u64) -> bool {
     let address = address as usize;
     let (present, write) = (code & 1 != 0, code & 2 != 0);
     if super::lazy::contains(address) {
-        // SAFETY: The active task's user tables belong to this CPU.
-        unsafe {
-            if !present {
-                super::lazy::resolve(address as *const u8);
-                return true;
-            }
-            if write && super::lazy::copy_on_write(address) {
-                // The user window still maps the shared frame; drop that entry
-                // so the next access takes the private copy.
-                let backing = active_backing() as usize;
-                if !USER_PAGES.is_null() && (backing..backing + USER_SIZE).contains(&address) {
-                    let offset = (address - backing) & !(PAGE_SIZE - 1);
-                    USER_PAGES.add(offset / PAGE_SIZE).write(0);
-                    asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
-                }
-                return true;
-            }
+        // The lazy region is the kernel's own memory, and this CPU owns its tables.
+        if !present {
+            super::lazy::resolve(address as *const u8);
+            return true;
         }
-    } else if let Some(offset) = address
-        .checked_sub(USER_BASE)
-        .filter(|offset| *offset < USER_SIZE)
-    {
-        // SAFETY: The active task's rights table and user tables belong to
-        // this CPU; the page index is inside both.
-        unsafe {
-            let page = offset / PAGE_SIZE;
-            let flags = addr_of_mut!(RIGHTS).cast::<u64>().add(page).read();
-            let backing = active_backing().add(page * PAGE_SIZE);
-            let allowed = flags & PRESENT != 0 && !USER_PAGES.is_null();
-            if allowed && !present {
-                let (physical, shared) = super::lazy::resolve_shared(backing);
-                let flags = if shared { flags & !WRITE } else { flags };
-                USER_PAGES.add(page).write(physical | flags);
-                return true;
-            }
-            if allowed
-                && write
-                && flags & WRITE != 0
-                && super::lazy::copy_on_write(backing as usize)
-            {
-                USER_PAGES
-                    .add(page)
-                    .write(super::lazy::resolve(backing) | flags);
-                asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
-                return true;
-            }
-        }
+        return write && super::lazy::copy_on_write(address);
+    }
+    if vm::in_window(address) {
+        // The active space is the one the faulting thread runs in, and only this CPU changes it.
+        return active().fault(address, write, present);
     }
     false
 }

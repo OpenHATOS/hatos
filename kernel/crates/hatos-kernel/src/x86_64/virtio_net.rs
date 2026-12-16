@@ -63,7 +63,7 @@ pub(super) unsafe fn map(root: *mut u64, transport: &VirtioTransport) -> Option<
 }
 
 fn addresses(q: *mut Queue) -> Option<(u16, QueueAddresses)> {
-    if q.addr() + size_of::<Queue>() > super::user::USER_BASE {
+    if q.addr() + size_of::<Queue>() > super::vm::IDENTITY_END {
         return None;
     }
     // SAFETY: Both static queues reside in the identity-mapped kernel image.

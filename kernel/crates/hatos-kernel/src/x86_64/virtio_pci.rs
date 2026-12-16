@@ -41,7 +41,7 @@ impl Aperture {
         transport: &VirtioTransport,
     ) -> Option<Registers> {
         let tables = aperture.cast::<u64>();
-        if tables.addr().checked_add(size_of::<Self>())? > super::user::USER_BASE || slot >= 512 {
+        if tables.addr().checked_add(size_of::<Self>())? > super::vm::IDENTITY_END || slot >= 512 {
             return None;
         }
         // SAFETY: The aligned aperture holds a directory and a page table.

@@ -150,7 +150,9 @@ implements the decision, and this plan is updated with the link):
    (accepted). "ADR 1" in this list and in `tasks.md` is the working name for that record;
    `adrs` numbers it 0003. The pure mapping and frame code is in `kernel-core`; the kernel
    glue is not written yet.
-2. Sparse per-process address space replacing the fixed window (R3).
+2. Sparse per-process address space replacing the fixed window (R3). Written as
+   [ADR 0005](../../docs/adr/0005-sparse-per-process-address-space.md) (accepted). "ADR 2" in
+   `tasks.md` is the working name for that record.
 3. Linux compatibility before C and C++ reduction for third-party payload, with naming
    and provenance (R8, R9).
 4. Developer bundle for on-device builds, outside the base (R11).
@@ -269,7 +271,7 @@ From M2 on, a milestone is complete only when its mini PC run is recorded.
 |---|---|---|---|
 | M0. Measured gaps | Diagnostic logging (K8); throwaway Firefox image (never shipped); gap list on both kernels; a first self-contained package built and measured; the relocated package run on the Linux kernel; front-jack USB descriptors read and HDMI audio tested on an audio-capable sink (R16) | FR-014 | none |
 | M1. Faults are survivable | K1, K2, K5, K7; failure records; ADR 1 | Story 2; FR-011, FR-012 | none |
-| M2. Firefox starts from a package | K3 (ADR 2), K4, K6, shared file mappings (#409); gap-driven calls; Hat Rack limits and third-party scope (ADR 5); Firefox installed with `rack` and started; `smoke-x86-firefox` and `-crash` | Story 1; FR-001 to FR-004, FR-013, FR-024, FR-024a, FR-028 | M0, M1 |
+| M2. Firefox starts from a package | K3 ([ADR 0005](../../docs/adr/0005-sparse-per-process-address-space.md)), K4, K6, shared file mappings (#409); gap-driven calls; Hat Rack limits and third-party scope (ADR 5); Firefox installed with `rack` and started; `smoke-x86-firefox` and `-crash` | Story 1; FR-001 to FR-004, FR-013, FR-024, FR-024a, FR-028 | M0, M1 |
 | M3. Everyday use | Fonts, file chooser, profile durability, audio bridge, limits raised | Story 3; FR-005 to FR-008, FR-010 | M2; #410, #411 |
 | M3a. Mini PC sound | Isochronous transfers in the xHCI driver; USB Audio Class playback for the front jack; HDMI audio audible on hardware; output selection; ADR if the PCM interface changes | FR-026b | M0 findings; independent of Firefox, can start with M1 |
 | M4. Installable and published | COSMIC launcher entry; signed reproducible package with checksum check of the binary; update, rollback, remove, base-update survival; lifecycle smoke; licences; update runbook; `docs/firefox.md`; limitation issues; ADR 3 | Story 5; FR-009, FR-009a, FR-015 to FR-018, FR-024b, FR-024c, FR-025, FR-026, FR-027 | M2 |

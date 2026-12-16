@@ -163,8 +163,8 @@ pub(super) unsafe fn inspect(
 unsafe fn report_pcm(transport: &VirtioTransport, common: u64, notify: u64, play_test: bool) {
     let queue = addr_of_mut!(QUEUE);
     let tx = addr_of_mut!(TX);
-    if queue.addr() + size_of::<ControlQueue>() > super::user::USER_BASE
-        || tx.addr() + size_of::<TxQueue>() > super::user::USER_BASE
+    if queue.addr() + size_of::<ControlQueue>() > super::vm::IDENTITY_END
+        || tx.addr() + size_of::<TxQueue>() > super::vm::IDENTITY_END
     {
         return;
     }

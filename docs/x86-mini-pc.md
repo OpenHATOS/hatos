@@ -860,13 +860,14 @@ musl cannot `dlopen` the Wayland libraries. It needs musl's `libc.so`,
 
 **Blockers in the x86 kernel:**
 
-- Each process has a fixed 768 MiB address space (`USER_SIZE` in
-  `x86_64/user.rs`). The rustc shared libraries alone are about 372 MB
+- Each process has a sparse 128 GiB address space with a 4 GiB commit limit (`USER_SIZE` and
+  `COMMIT_LIMIT` in `x86_64/vm.rs`; ADR 0005). The rustc shared libraries alone are about 372 MB
   (`librustc_driver` 164 MB, `libLLVM` 208 MB). On a Linux host, a
   `--release -j1` build of `hatos-git` for musl ran rustc 234 times. Six runs
   peaked above 400 MB resident. `gix` peaked at 766 MB and the `hgit` binary
-  at 808 MB. Most real crates would fail with `ENOMEM`
-  ([#408](https://github.com/OpenHATOS/hatos/issues/408)).
+  at 808 MB. Under the old 768 MiB window most real crates failed with `ENOMEM`
+  ([#408](https://github.com/OpenHATOS/hatos/issues/408)). The 4 GiB commit limit has not
+  yet been measured against a real crate build.
 - Only files in the boot archive are mapped in place. A mapping of any other
   file reads the whole file into private memory, so each rustc start copies
   the 372 MB of libraries from disk. A writable `MAP_SHARED` file mapping is

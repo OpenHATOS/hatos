@@ -87,7 +87,7 @@ static mut QUEUE: ControlQueue = ControlQueue {
 
 fn configure(registers: &Registers) -> Option<u64> {
     let queue = addr_of_mut!(QUEUE);
-    if queue.addr() + size_of::<ControlQueue>() > super::user::USER_BASE {
+    if queue.addr() + size_of::<ControlQueue>() > super::vm::IDENTITY_END {
         return None;
     }
     // SAFETY: The static control queue is identity-mapped memory reserved for the GPU.
@@ -220,7 +220,7 @@ fn scanout(registers: &Registers) -> Option<Session> {
 
     let pixels = addr_of_mut!(PIXELS);
     let length = size_of::<[u32; WIDTH * HEIGHT]>();
-    if pixels.addr() + length > super::user::USER_BASE {
+    if pixels.addr() + length > super::vm::IDENTITY_END {
         return None;
     }
     // SAFETY: The device has not received this static backing buffer yet.
