@@ -2,15 +2,18 @@
 use super::{DescriptorTable, IDT, fail, serial, serial_hex, vm};
 use alloc::{
     collections::{BTreeMap, VecDeque},
+    format,
     string::String,
     vec::Vec,
 };
 use core::{
     arch::{asm, naked_asm},
+    fmt::Write as _,
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
 use kernel_core::abi::{auxv, clock_id};
 use kernel_core::advisory;
+use kernel_core::gap_log::reason;
 use kernel_core::sigmask;
 use kernel_core::thread_base;
 use kernel_core::vmspace::{Placement, Prot};
@@ -665,7 +668,12 @@ const RUNNABLE_LIMIT: usize = if cfg!(feature = "x86-cosmic-memory") {
 } else {
     64
 };
-static mut EXITED_CHILDREN: [Option<ChildExit>; PROCESS_SLOTS] = [None; PROCESS_SLOTS];
+/// Exited children that no parent has reaped yet, in exit order. HATOS: K20. They are not live
+/// processes, so they do not count against `PROCESS_SLOTS` (as zombies do not count against the
+/// task limit on Linux). Each costs one `ChildExit` of kernel heap until its parent waits for it.
+/// Most exited children kept for their parents to reap: 4,096 entries of 440 bytes is about 1.8 MiB.
+const EXITED_LIMIT: usize = 4096;
+static mut EXITED_CHILDREN: Vec<ChildExit> = Vec::new();
 
 /// A new image with an empty address space, for a fork.
 fn new_image() -> Result<Image, i64> {
@@ -945,7 +953,6 @@ fn process_group_or_session(number: u64, argument: u64) -> i64 {
             .chain(
                 (*addr_of_mut!(EXITED_CHILDREN))
                     .iter()
-                    .flatten()
                     .map(|child| child.id),
             )
             .find(|id| id.pid == pid)
@@ -977,7 +984,6 @@ fn setpgid(pid: i32, group: i32) -> i64 {
             && group != 1
             && !(*addr_of_mut!(EXITED_CHILDREN))
                 .iter()
-                .flatten()
                 .any(|child| child.id.group == group)
             && !(*addr_of_mut!(RUNNABLE))
                 .iter()
@@ -1044,13 +1050,21 @@ fn setsid() -> i64 {
     }
 }
 
-fn process_slots_full(runnable: &VecDeque<Task>) -> bool {
+/// Why a new process cannot be made now, if it cannot (contract K20). The runnable queue (threads
+/// and processes) is at `RUNNABLE_LIMIT`, or the live process groups in it reach `PROCESS_SLOTS`.
+/// Exited children that are not reaped yet do not count: they are not live (K20).
+fn slot_refusal(runnable: &VecDeque<Task>) -> Option<&'static str> {
     if runnable.len() >= RUNNABLE_LIMIT {
-        return true;
+        return Some(reason::RUNNABLE_LIMIT);
     }
-    // SAFETY: The only dispatcher reads the active identity and exit records.
-    let (active, exited) = unsafe { (ACTIVE.tgid, &*addr_of_mut!(EXITED_CHILDREN)) };
-    let limit = PROCESS_SLOTS - exited.iter().flatten().count();
+    // HATOS: Exited children hold their status until a parent reaps them, so a parent that forks and
+    // never waits must not grow the kernel heap without bound. Linux bounds this with the pid limit.
+    // SAFETY: The only dispatcher reads the exited-children list.
+    if unsafe { (*addr_of_mut!(EXITED_CHILDREN)).len() } >= EXITED_LIMIT {
+        return Some(reason::EXITED_LIMIT);
+    }
+    // SAFETY: The only dispatcher reads the active identity.
+    let active = unsafe { ACTIVE.tgid };
     let mut groups = [0; PROCESS_SLOTS];
     let mut count = 0;
     for group in core::iter::once(active).chain(runnable.iter().map(|task| task.context.id.tgid)) {
@@ -1058,24 +1072,86 @@ fn process_slots_full(runnable: &VecDeque<Task>) -> bool {
             groups[count] = group;
             count += 1;
         }
-        if count >= limit {
-            return true;
+        if count >= PROCESS_SLOTS {
+            return Some(reason::PROCESS_SLOTS);
         }
     }
-    false
+    None
+}
+
+/// Logs a refused fork, clone or execve with its reason class and the counts it was measured
+/// against (contract K20). `error` is the negative errno the call returns, which is returned.
+fn refuse(number: u64, class: &str, error: i64, runnable: &VecDeque<Task>) -> i64 {
+    super::gap_log::refused(number, class, error, || census(runnable));
+    error
+}
+
+/// The counts behind a refusal: the runnable queue and the process groups it holds, the exited
+/// children not reaped, whether a vfork child is pending, and the frame pool.
+fn census(runnable: &VecDeque<Task>) -> String {
+    // SAFETY: The dispatcher owns these statics on this CPU, and the census only reads them.
+    let (active, exited, vfork) = unsafe {
+        (
+            ACTIVE.tgid,
+            &*addr_of_mut!(EXITED_CHILDREN),
+            (*addr_of_mut!(VFORK_PARENT)).is_some(),
+        )
+    };
+    let mut groups: Vec<i32> = Vec::new();
+    for group in core::iter::once(active).chain(runnable.iter().map(|task| task.context.id.tgid)) {
+        if group != 1 && !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    // The unreaped exits, counted by the parent that has not waited for them.
+    let mut holders: Vec<(i32, usize)> = Vec::new();
+    for child in exited {
+        match holders
+            .iter_mut()
+            .find(|(parent, _)| *parent == child.id.parent)
+        {
+            Some((_, count)) => *count += 1,
+            None => holders.push((child.id.parent, 1)),
+        }
+    }
+    let mut by_parent = String::new();
+    for (parent, count) in &holders {
+        if !by_parent.is_empty() {
+            by_parent.push(',');
+        }
+        // Writing to a String cannot fail.
+        let _ = write!(by_parent, "{parent}:{count}");
+    }
+    let (frames, used) = super::lazy::usage();
+    format!(
+        "runnable={} runnable_limit={RUNNABLE_LIMIT} groups={} process_slots={PROCESS_SLOTS} exited={} exited_by_parent={by_parent} vfork_pending={vfork} frames_used={used} frames_total={frames}",
+        runnable.len(),
+        groups.len(),
+        exited.len(),
+    )
 }
 
 fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
     // SAFETY: The dispatcher owns the task records and address space on this CPU.
     unsafe {
         let runnable = &mut *addr_of_mut!(RUNNABLE);
-        if (*addr_of_mut!(VFORK_PARENT)).is_some() || process_slots_full(runnable) {
-            return Err(-errno::EAGAIN);
+        if (*addr_of_mut!(VFORK_PARENT)).is_some() {
+            return Err(refuse(57, reason::VFORK_PENDING, -errno::EAGAIN, runnable));
         }
-        let next = NEXT_PID.checked_add(1).ok_or(-errno::EAGAIN)?;
-        runnable.try_reserve(1).map_err(|_| -errno::ENOMEM)?;
-        let mut image = new_image()?;
-        image.space.copy_from(active())?;
+        if let Some(class) = slot_refusal(runnable) {
+            return Err(refuse(57, class, -errno::EAGAIN, runnable));
+        }
+        let Some(next) = NEXT_PID.checked_add(1) else {
+            return Err(refuse(57, reason::PID_SPACE, -errno::EAGAIN, runnable));
+        };
+        runnable
+            .try_reserve(1)
+            .map_err(|_| refuse(57, reason::RESERVE, -errno::ENOMEM, runnable))?;
+        let mut image = new_image().map_err(|error| refuse(57, reason::SPACE, error, runnable))?;
+        image
+            .space
+            .copy_from(active())
+            .map_err(|error| refuse(57, reason::COPY, error, runnable))?;
         image.shared.clone_from(&*addr_of_mut!(SHARED_MAPPINGS));
         image.handlers = HANDLERS;
 
@@ -1093,7 +1169,7 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         context.clear_child_tid = 0;
         context.futex = None;
         context.wait_deadline = None;
-        super::fs::queue_child(pid)?;
+        super::fs::queue_child(pid).map_err(|error| refuse(57, reason::FILES, error, runnable))?;
         runnable.push_back(Task {
             context,
             image: Some(image),
@@ -1109,6 +1185,15 @@ const CLONE_DETACHED: u64 = 0x0040_0000;
 
 fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
     let [_, stack, parent_tid, child_tid, tls, ..] = frame.args;
+    // SAFETY: The dispatcher owns the run queue on this CPU, and this refusal only reads it.
+    let bad_address = || unsafe {
+        refuse(
+            56,
+            reason::ADDRESS,
+            -errno::EFAULT,
+            &*addr_of_mut!(RUNNABLE),
+        )
+    };
     if stack
         .checked_sub(8)
         .and_then(|bottom| user_buffer(bottom, 8, true))
@@ -1116,19 +1201,26 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
         || user_buffer(tls, 8, false).is_none()
         || user_buffer(child_tid, 4, true).is_none()
     {
-        return Err(-errno::EFAULT);
+        return Err(bad_address());
     }
-    let parent_tid = user_buffer(parent_tid, 4, true).ok_or(-errno::EFAULT)?;
+    let parent_tid = user_buffer(parent_tid, 4, true).ok_or_else(bad_address)?;
     // SAFETY: Thread creation runs on the sole dispatcher. All pointers used
     // here were checked in the parent address space that the thread shares.
     unsafe {
         let runnable = &mut *addr_of_mut!(RUNNABLE);
-        if (*addr_of_mut!(VFORK_PARENT)).is_some() || runnable.len() >= RUNNABLE_LIMIT {
-            return Err(-errno::EAGAIN);
+        if (*addr_of_mut!(VFORK_PARENT)).is_some() {
+            return Err(refuse(56, reason::VFORK_PENDING, -errno::EAGAIN, runnable));
+        }
+        if runnable.len() >= RUNNABLE_LIMIT {
+            return Err(refuse(56, reason::RUNNABLE_LIMIT, -errno::EAGAIN, runnable));
         }
         let tid = NEXT_PID;
-        let next = tid.checked_add(1).ok_or(-errno::EAGAIN)?;
-        runnable.try_reserve(1).map_err(|_| -errno::ENOMEM)?;
+        let Some(next) = tid.checked_add(1) else {
+            return Err(refuse(56, reason::PID_SPACE, -errno::EAGAIN, runnable));
+        };
+        runnable
+            .try_reserve(1)
+            .map_err(|_| refuse(56, reason::RESERVE, -errno::ENOMEM, runnable))?;
         let mut context = save_context(frame, 0);
         context.id.pid = tid;
         context.id.parent_death_signal = 0;
@@ -1159,27 +1251,32 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
     if flags & !CLONE_DETACHED == PTHREAD_FLAGS {
         return clone_thread(frame).unwrap_or_else(|error| error);
     }
-    if flags != proc::CLONE_VM | proc::CLONE_VFORK | u64::from(proc::SIGCHLD) {
-        return -errno::ENOSYS;
-    }
-    if stack
-        .checked_sub(8)
-        .and_then(|bottom| user_buffer(bottom, 8, true))
-        .is_none()
-    {
-        return -errno::EFAULT;
-    }
-    // SAFETY: These globals are private to the synchronous dispatcher on one CPU.
+    // SAFETY: These globals are private to the synchronous dispatcher on one CPU. The refusals
+    // read the run queue only, and no mutable reference to it is live here.
     unsafe {
-        if (*addr_of_mut!(VFORK_PARENT)).is_some() || process_slots_full(&*addr_of_mut!(RUNNABLE)) {
-            return -errno::EAGAIN;
+        let runnable = &*addr_of_mut!(RUNNABLE);
+        if flags != proc::CLONE_VM | proc::CLONE_VFORK | u64::from(proc::SIGCHLD) {
+            return refuse(56, reason::FLAGS, -errno::ENOSYS, runnable);
+        }
+        if stack
+            .checked_sub(8)
+            .and_then(|bottom| user_buffer(bottom, 8, true))
+            .is_none()
+        {
+            return refuse(56, reason::ADDRESS, -errno::EFAULT, runnable);
+        }
+        if (*addr_of_mut!(VFORK_PARENT)).is_some() {
+            return refuse(56, reason::VFORK_PENDING, -errno::EAGAIN, runnable);
+        }
+        if let Some(class) = slot_refusal(runnable) {
+            return refuse(56, class, -errno::EAGAIN, runnable);
         }
         let Some(next) = NEXT_PID.checked_add(1) else {
-            return -errno::EAGAIN;
+            return refuse(56, reason::PID_SPACE, -errno::EAGAIN, runnable);
         };
         let previous = ACTIVE;
         if let Err(error) = super::fs::begin_child(previous.tgid) {
-            return error;
+            return refuse(56, reason::FILES, error, runnable);
         }
         VFORK_PARENT = Some(save_context(frame, i64::from(NEXT_PID)));
         ACTIVE = Identity {
@@ -1243,30 +1340,41 @@ fn load_interpreter(
 }
 
 fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
-    // SAFETY: Only this dispatcher changes the runnable queue and identities.
-    let threaded = unsafe {
-        (*addr_of_mut!(RUNNABLE))
-            .iter()
-            .any(|task| task.context.id.tgid == ACTIVE.tgid)
+    // SAFETY: Only this dispatcher changes the runnable queue and identities. This shared view is
+    // used only for the refusals below, before the queue is changed.
+    let (threaded, runnable) = unsafe {
+        let runnable = &*addr_of_mut!(RUNNABLE);
+        (
+            runnable
+                .iter()
+                .any(|task| task.context.id.tgid == ACTIVE.tgid),
+            runnable,
+        )
     };
-    if current_pid() == 1 || threaded {
-        return Err(-errno::ENOSYS);
+    if current_pid() == 1 {
+        return Err(refuse(59, reason::PID_ONE, -errno::ENOSYS, runnable));
+    }
+    if threaded {
+        return Err(refuse(59, reason::THREADED, -errno::ENOSYS, runnable));
     }
     let [path, argv, env, ..] = frame.args;
-    let path = read_path(path)?;
-    let argv = exec_vector(argv)?;
-    let env = exec_vector(env)?;
+    let path = read_path(path).map_err(|error| refuse(59, reason::ARGUMENTS, error, runnable))?;
+    let argv = exec_vector(argv).map_err(|error| refuse(59, reason::ARGUMENTS, error, runnable))?;
+    let env = exec_vector(env).map_err(|error| refuse(59, reason::ARGUMENTS, error, runnable))?;
     let stack_bytes =
         argv.iter().chain(&env).map(|s| s.len() + 9).sum::<usize>() + path.len() + 512;
     if stack_bytes > STACK_SIZE {
-        return Err(-errno::E2BIG);
+        return Err(refuse(59, reason::ARGUMENTS, -errno::E2BIG, runnable));
     }
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     let env: Vec<&str> = env.iter().map(String::as_str).collect();
-    let (program, executable) = super::fs::read_program(&path, IMAGE_BYTES)?;
+    let (program, executable) = super::fs::read_program(&path, IMAGE_BYTES)
+        .map_err(|error| refuse(59, reason::LOAD, error, runnable))?;
     let elf = program.bytes;
-    let image = validate_image(&elf, USER_BASE, USER_BASE + BRK_BASE)?;
-    let interpreter = load_interpreter(&image, &elf)?;
+    let image = validate_image(&elf, USER_BASE, USER_BASE + BRK_BASE)
+        .map_err(|error| refuse(59, reason::LOAD, error, runnable))?;
+    let interpreter = load_interpreter(&image, &elf)
+        .map_err(|error| refuse(59, reason::LOAD, error, runnable))?;
     let set_group = program.set_group.filter(|_| {
         // SAFETY: Exec is the sole dispatcher operating on this identity.
         !unsafe { ACTIVE.no_new_privileges }
@@ -1293,8 +1401,9 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     };
     // Build the whole new address space before anything changes, so a failure leaves the caller
     // as it was.
-    let mut space = Space::new()?;
-    install_image(&mut space, &elf, &image, interpreter)?;
+    let mut space = Space::new().map_err(|error| refuse(59, reason::SPACE, error, runnable))?;
+    install_image(&mut space, &elf, &image, interpreter)
+        .map_err(|error| refuse(59, reason::LOAD, error, runnable))?;
     let entry = initial_stack(
         &mut space,
         &image,
@@ -1303,7 +1412,8 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         &argv,
         &env,
         &credentials,
-    )?;
+    )
+    .map_err(|error| refuse(59, reason::LOAD, error, runnable))?;
 
     // A vfork child runs on its parent's space, which the parent keeps until the child execs.
     // SAFETY: Only syscall dispatch on this CPU can change the parent context.
@@ -1431,16 +1541,15 @@ fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
             }
         }
         let exited = &mut *addr_of_mut!(EXITED_CHILDREN);
-        for child in exited.iter_mut().flatten() {
+        for child in exited.iter_mut() {
             if child.id.parent == exiting {
                 child.id.parent = 1;
             }
         }
-        let slot = exited
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .unwrap_or_else(|| fail("child exit slot was not reserved"));
-        *slot = Some(ChildExit {
+        if exited.try_reserve(1).is_err() {
+            fail("child exit record was not allocated");
+        }
+        exited.push(ChildExit {
             id: Identity {
                 pid: ACTIVE.tgid,
                 ..ACTIVE
@@ -1490,9 +1599,9 @@ fn wait_child(frame: &mut SyscallFrame) -> i64 {
     }
     // SAFETY: Only the synchronous dispatcher accesses this child table.
     let (caller, exited) = unsafe { (ACTIVE, &mut *addr_of_mut!(EXITED_CHILDREN)) };
-    let Some(slot) = exited
-        .iter_mut()
-        .find(|slot| slot.is_some_and(|child| matches_child(&caller, pid, &child.id)))
+    let Some(index) = exited
+        .iter()
+        .position(|child| matches_child(&caller, pid, &child.id))
     else {
         // SAFETY: The run queue belongs to this synchronous dispatcher.
         if !unsafe {
@@ -1509,9 +1618,7 @@ fn wait_child(frame: &mut SyscallFrame) -> i64 {
         frame.instruction -= 2;
         return schedule(frame, 61);
     };
-    let Some(child) = *slot else {
-        return -errno::ECHILD;
-    };
+    let child = exited[index];
     let status_out = if status == 0 {
         None
     } else {
@@ -1532,7 +1639,7 @@ fn wait_child(frame: &mut SyscallFrame) -> i64 {
         // SAFETY: The optional status output was checked above.
         unsafe { output.cast::<i32>().write_unaligned(child.status) };
     }
-    *slot = None;
+    exited.remove(index);
     i64::from(child.id.pid)
 }
 

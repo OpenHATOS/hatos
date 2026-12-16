@@ -100,6 +100,9 @@ the measured gap list are appended as K9 onwards during implementation.
   `EINVAL`, named `158:0:<code>` (the prctl convention; added for K15); `kind=path` for
   `ENOENT` from `open`, `openat`, `stat`, `lstat`, `newfstatat`, `access`, `faccessat`
   and `faccessat2`, with the path encoded as in commands.md.
+- Implemented for K20: `kind=process` for each `fork` (57), `clone` (56) or `execve` (59) that the
+  kernel refuses, named `<call>:<reason>` and written with the errno the call returned (see K20).
+  A refused `clone` that is `ENOSYS` is also logged as `kind=syscall`, as before.
 - Not implemented yet: `kind=option` lines for `ioctl` and `fcntl`, and `kind=fault`.
   An `ENOSYS` from one of those calls is logged as `kind=syscall` under the call's
   number, not as an option; any other errno from them is not logged. A `kind=path`
@@ -303,8 +306,32 @@ the measured gap list are appended as K9 onwards during implementation.
   - `pwritev` (296), `preadv` (295) and `preadv2` (327) are still not routed on the x86-64 path.
     The generic syscall module has a `pwritev` that this path does not call.
   - `RWF_*` flags are refused, not applied. `RWF_DSYNC` and `RWF_SYNC` are not durable here.
-  - A fork that is refused in a Firefox child is not part of this clause. See
-    [research.md R14](../research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr).
+  - A fork that is refused in a Firefox child is not part of this clause. It is K20.
+
+## K20. A fork is refused only when the live process or task limit is reached
+
+- `fork` (57) and `clone` (56) that create a process or a thread are refused with `EAGAIN` when
+  the runnable queue holds `RUNNABLE_LIMIT` tasks, or when the live process groups reach
+  `PROCESS_SLOTS`. Exited children that no parent has waited for are not live, so they do not
+  count against the live limit. As on Linux, a zombie does not count against the task limit.
+- While a vfork child is pending, `fork` and `clone` are still refused with `EAGAIN`. That gate is
+  unchanged.
+- An exited child is kept until its parent waits for it, so `wait4` and `getpgid` still find it.
+  Unreaped exits are held in the kernel heap, one record each, and an exit does not fail for lack of
+  a slot.
+- Status (x86-64 Rust kernel): implemented. Checked by `tests/x86-k20-fork-zombies.rs` (contract
+  `k20`), on the plain x86-uefi build with 32 process slots: twenty children exit unreaped, then
+  sixteen live children are forked without a pause, and every fork must succeed.
+- The refusal is logged (K8): `kind=process name=57:process-slots result=EAGAIN`, with a
+  `HATOS process refusal:` line that gives the counts the refusal was measured against, the first
+  time each (call, reason) is refused in a process.
+- The cause, measured (issue #481; run `firefox-esr-153.8.0-r0-rust-headless-k20-before-20261216T075619Z`):
+  `firefox-esr` pid 151 and pid 467 were refused `fork` with `57:process-slots` `EAGAIN`. At the
+  first refusal there were 19 live process groups, 45 unreaped exited children and `PROCESS_SLOTS`
+  64, so the old limit was 64 − 45 = 19 and the nineteenth live group was refused. The runnable queue
+  held 118 of 512 tasks, no vfork child was pending, and the frame pool was 6 % used. The
+  refusal left the child with `MOZ_CRASH(failed to fork)`. The before-fix record is in
+  [research.md R14](../research.md#re-measurement-after-the-k20-fix-481).
 
 ## Gap-list scope for K9 to K12
 

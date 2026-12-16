@@ -219,6 +219,7 @@ CONTRACT_FIXTURES = {
     "k15": ("tests/x86-k15-gs-base.rs", "HATOS K15 GS base: PASS", []),
     "k18": ("tests/x86-k18-sigsuspend.rs", "HATOS K18 sigsuspend: PASS", []),
     "k19": ("tests/x86-k19-pwritev2.rs", "HATOS K19 pwritev2: PASS", []),
+    "k20": ("tests/x86-k20-fork-zombies.rs", "HATOS K20 fork zombies: PASS", []),
 }
 # Contracts that map a file from the ext4 data volume. Such a run attaches the volume (as
 # HATOS_X86_SMOKE_NVME=1 does) and holds the file the fixture maps: `/data/shared/large.bin`.
@@ -273,6 +274,9 @@ GAP_LOG_EXPECTED = {
     ("option", "157:0:9999", "ENOSYS", "init"): 1,
     ("option", "54:1:32767", "ENOPROTOOPT", "init"): 1,
     ("option", "158:0:30583", "EINVAL", "init"): 1,
+    # Contract K20: a forked child's execve of a missing path, and a clone with no stack.
+    ("process", "59:load", "ENOENT", "init"): 1,
+    ("process", "56:address", "EFAULT", "init"): 1,
 }
 
 

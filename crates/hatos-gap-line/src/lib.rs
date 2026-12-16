@@ -3,7 +3,7 @@
 //! The grammar is specified in `specs/001-firefox-on-hatos/contracts/commands.md`:
 //!
 //! ```text
-//! HATOS gap: kind=<syscall|option|path|fault> name=<name> result=<errno> pid=<n> comm=<name> [count=<n>]
+//! HATOS gap: kind=<syscall|option|path|fault|process> name=<name> result=<errno> pid=<n> comm=<name> [count=<n>]
 //! ```
 //!
 //! `scripts/firefox_gaps.py` implements the same grammar for the host tool, and both
@@ -29,6 +29,8 @@ pub enum Kind {
     Path,
     /// A CPU fault that was reported as a refused request.
     Fault,
+    /// A fork, clone or execve the kernel refused, named `<call>:<reason class>` (contract K20).
+    Process,
 }
 
 impl Kind {
@@ -38,6 +40,7 @@ impl Kind {
             "option" => Some(Self::Option),
             "path" => Some(Self::Path),
             "fault" => Some(Self::Fault),
+            "process" => Some(Self::Process),
             _ => None,
         }
     }

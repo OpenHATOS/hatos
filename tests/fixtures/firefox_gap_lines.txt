@@ -12,8 +12,11 @@ OK HATOS gap: kind=option name=38:1:15 result=EINVAL pid=77 comm=WebContent
 OK HATOS gap: kind=path name=/proc/self/fd/3 result=ENOENT pid=40 comm=WebContent
 OK HATOS gap: kind=fault name=11 result=EFAULT pid=9 comm=firefox-bin
 OK HATOS gap: kind=syscall name=1234 result=ENOSYS pid=5 comm=x count=7
+OK HATOS gap: kind=process name=57:vfork-pending result=EAGAIN pid=151 comm=firefox-esr
+OK HATOS gap: kind=process name=59:load result=ENOENT pid=2 comm=init count=2
 OK HATOS gap: kind=path name=/dev/shm/a=b result=ENOENT pid=4294967295 comm=fifteen-chars!!
 ERR HATOS gap: kind=bogus name=1 result=ENOSYS pid=1 comm=x
+ERR HATOS gap: kind=process name= result=EAGAIN pid=1 comm=x
 ERR HATOS gap: kind=syscall name=1 result=enosys pid=1 comm=x
 ERR HATOS gap: kind=syscall name=1 result=ENOSYS pid=x comm=x
 ERR HATOS gap: kind=syscall name=1 result=ENOSYS pid=1 comm=sixteen-chars!!!

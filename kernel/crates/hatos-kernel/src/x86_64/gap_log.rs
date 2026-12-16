@@ -106,6 +106,28 @@ pub(super) fn observe(
     }
 }
 
+/// Called when a fork, clone or execve is refused (contract K20). `number` is the call, `reason` a
+/// class from `kernel_core::gap_log::reason`, and `error` the negative errno the call returns. The
+/// line names the call and its class, so the count per cause is in the gap list. `detail` is
+/// evaluated only when the key is new for this process, and its text follows on a
+/// `HATOS process refusal:` line, which the gap grammar does not read.
+pub(super) fn refused(number: u64, reason: &str, error: i64, detail: impl FnOnce() -> String) {
+    if !enabled() {
+        return;
+    }
+    let pid = current_pid();
+    let errno = gap_log::errno_name(-error);
+    let name = gap_log::refusal_name(number, reason);
+    let line = with_log(|log| log.record(pid, Kind::Process, &name, errno));
+    if let Some(Some(line)) = line {
+        emit(&line);
+        emit(&format!(
+            "HATOS process refusal: call={number} reason={reason} errno={errno} pid={pid} {}",
+            detail()
+        ));
+    }
+}
+
 /// Called when a process gains a new program image through exec.
 pub(super) fn exec_image(path: &[u8]) {
     let comm = gap_log::comm_from_path(path);

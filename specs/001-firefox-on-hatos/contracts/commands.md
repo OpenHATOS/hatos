@@ -86,10 +86,14 @@ from the COSMIC application store is #356 and is outside this feature.
 One line per refused request, on the serial console, when the diagnostic option is set:
 
 ```text
-HATOS gap: kind=<syscall|option|path|fault> name=<name-or-number> result=<errno-name> pid=<n> comm=<name>
+HATOS gap: kind=<syscall|option|path|fault|process> name=<name-or-number> result=<errno-name> pid=<n> comm=<name>
 ```
 
 - `name` for `kind=option` is `<call>:<level>:<option>` in decimal.
+- `name` for `kind=process` is `<call>:<reason>`: the call number (56 clone, 57 fork, 59 execve)
+  and a reason class from `kernel_core::gap_log::reason` (for example `57:vfork-pending`).
+  The `result` is the errno the call returned. Such a line is written for each refusal of
+  those calls, whatever the errno.
 - Lines are rate-limited per (pid, kind, name); the final count is printed when the
   process exits.
 - The final count is the same line with ` count=<n>` appended, one per rate-limited
