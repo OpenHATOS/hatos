@@ -11,7 +11,7 @@ use core::{
     fmt::Write as _,
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
-use kernel_core::abi::{auxv, clock_id};
+use kernel_core::abi::{RUsage, SigInfo, auxv, clock_id, prio};
 use kernel_core::advisory;
 use kernel_core::gap_log::reason;
 use kernel_core::sigmask;
@@ -21,6 +21,7 @@ use kernel_core::{
     abi::{CMsgHdr, IoVec, MsgHdr, StatFs, UCred, errno, sock},
     elf::ElfImage,
 };
+use kernel_core::{jobctl, resource, task_name};
 
 use super::vm::{Space, USER_BASE, USER_END, USER_SIZE};
 
@@ -496,6 +497,11 @@ struct Identity {
     control_senders: [(i32, u32); CONTROL_SIGNALS.len()],
     nofile: [u64; 2],
     comm: [u8; 16],
+    /// The file creation mask (`umask`), its low nine bits (contract K21). Fork copies it.
+    umask: u32,
+    /// The nice value (`-20..=19`) that `setpriority` stored (contract K21). It is not yet used
+    /// by the scheduler.
+    nice: i32,
 }
 
 /// The signals `kill`, `tkill` and `tgkill` deliver (contract K18): SIGHUP, SIGINT, SIGABRT,
@@ -625,6 +631,8 @@ static mut ACTIVE: Identity = Identity {
     control_senders: [(0, 0); CONTROL_SIGNALS.len()],
     nofile: [super::fs::FD_LIMIT; 2],
     comm: *b"init\0\0\0\0\0\0\0\0\0\0\0\0",
+    umask: 0o022,
+    nice: 0,
 };
 static mut SHARED_MAPPINGS: SharedMappings = BTreeMap::new();
 static mut VFORK_PARENT: Option<Context> = None;
@@ -2272,7 +2280,13 @@ fn rename_call(number: u64, args: [u64; 6]) -> i64 {
 fn mkdir(fd: Option<u64>, address: u64, mode: u64) -> i64 {
     read_path(address).map_or_else(
         |error| error,
-        |path| super::fs::mkdir(fd, &path, u32::try_from(mode & 0o7777).unwrap_or(0)),
+        |path| {
+            super::fs::mkdir(
+                fd,
+                &path,
+                u32::try_from(masked_creation_mode(mode & 0o7777)).unwrap_or(0),
+            )
+        },
     )
 }
 
@@ -3092,10 +3106,7 @@ fn readiness_timeout(number: u64, value: u64) -> Result<Option<i128>, i64> {
 }
 
 fn epoll_wait_task(number: u64, frame: &mut SyscallFrame) -> Result<i64, i64> {
-    let [fd, address, count, timeout, signal_mask, ..] = frame.args;
-    if number != 232 && signal_mask != 0 {
-        return Err(-errno::EOPNOTSUPP);
-    }
+    let [fd, address, count, timeout, signal_mask, signal_size] = frame.args;
     let count = usize::try_from(pid_arg(count)).map_err(|_| -errno::EINVAL)?;
     if count == 0 {
         return Err(-errno::EINVAL);
@@ -3103,6 +3114,23 @@ fn epoll_wait_task(number: u64, frame: &mut SyscallFrame) -> Result<i64, i64> {
     let length = count.min(128) * 12;
     let buffer = user_buffer(address, length, true).ok_or(-errno::EFAULT)?;
     let duration = readiness_timeout(number, timeout)?;
+    // epoll_pwait (281) waits with the set at `signal_mask` (contract K21). The first entry
+    // installs it and keeps the caller's mask in `suspended_mask`, as rt_sigsuspend does, so a
+    // restarted call keeps that mask. epoll_wait (232) has no mask argument.
+    // SAFETY: The signal state belongs to the active thread.
+    if number == 281 && signal_mask != 0 && unsafe { SIGNALS.suspended_mask }.is_none() {
+        if signal_size != 8 {
+            return Err(-errno::EINVAL);
+        }
+        let input = user_buffer(signal_mask, 8, false).ok_or(-errno::EFAULT)?;
+        // SAFETY: The checked range holds one complete signal set.
+        let next = unsafe { input.cast::<u64>().read_unaligned() };
+        // SAFETY: The signal state and the mask belong to the active thread.
+        unsafe {
+            SIGNALS.suspended_mask = Some(SIGNAL_MASK);
+            SIGNAL_MASK = sigmask::sanitize(next);
+        }
+    }
     loop {
         // SAFETY: The event output stays valid in the active image until the
         // readiness check yields or completes, and is not retained across a switch.
@@ -3912,6 +3940,31 @@ fn process_prctl([option, value, third, fourth, fifth, _]: [u64; 6]) -> Result<i
                     return Ok(i64::from(ACTIVE.no_new_privileges));
                 }
             }
+        }
+        // PR_SET_NAME and PR_GET_NAME name the calling thread (contract K21).
+        task_name::PR_SET_NAME => {
+            let name = read_user_string(value, task_name::TASK_COMM_LEN)?;
+            // SAFETY: The dispatcher owns the active identity.
+            unsafe { ACTIVE.comm = task_name::comm_from_name(&name) };
+        }
+        task_name::PR_GET_NAME => {
+            let output =
+                user_buffer(value, task_name::TASK_COMM_LEN, true).ok_or(-errno::EFAULT)?;
+            // SAFETY: The active identity is read only by this dispatcher, and the copy of the
+            // name is written to the checked buffer, which holds its 16 bytes.
+            let comm = unsafe { ACTIVE.comm };
+            unsafe { output.copy_from(comm.as_ptr(), task_name::TASK_COMM_LEN) };
+        }
+        // PR_SET_VMA names anonymous memory. HATOS keeps no mapping names, so the call checks
+        // its arguments and the mapping, and then succeeds (contract K21).
+        task_name::PR_SET_VMA => {
+            task_name::vma_name_arguments(value, third)?;
+            if fifth != 0 {
+                let name = read_user_string(fifth, task_name::VMA_NAME_MAX + 1)?;
+                task_name::vma_name_length(name.len())?;
+            }
+            let length = usize::try_from(fourth).map_err(|_| -errno::ENOMEM)?;
+            user_buffer(third, length, false).ok_or(-errno::ENOMEM)?;
         }
         // PR_SET_SECCOMP: no filter mode exists, so the call is refused (contract K7).
         22 => return Err(-errno::EINVAL),
@@ -5087,7 +5140,12 @@ fn fcntl(fd: u64, command: u64, argument: u64) -> i64 {
 
 fn openat([directory, address, flags, mode, ..]: [u64; 6]) -> Result<i64, i64> {
     let path = read_path(address)?;
-    Ok(super::fs::open(dirfd(directory), &path, flags, mode))
+    Ok(super::fs::open(
+        dirfd(directory),
+        &path,
+        flags,
+        masked_creation_mode(mode),
+    ))
 }
 
 extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i64 {
@@ -5106,7 +5164,9 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     if let Some((args, pid)) = logged {
         super::gap_log::observe(number, args, result, pid, read_path);
     }
-    deliver_pending(frame, result)
+    let result = deliver_pending(frame, result);
+    end_temporary_mask();
+    result
 }
 
 fn deliver_pending(frame: &mut SyscallFrame, mut result: i64) -> i64 {
@@ -5183,7 +5243,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         1 | 17 | 18 | 77 => file_io(number, &args),
         2 => read_path(args[0]).map_or_else(
             |error| error,
-            |path| super::fs::open(None, &path, args[1], args[2]),
+            |path| super::fs::open(None, &path, args[1], masked_creation_mode(args[2])),
         ),
         3 => super::fs::close(args[0]),
         4 => stat_path(args[0], args[1], true),
@@ -5223,6 +5283,11 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
             |path| super::fs::chmod(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
         ),
         91 => super::fs::fchmod(args[0], u32::try_from(args[1] & 0o7777).unwrap_or(0)),
+        93 => super::fs::fchown(
+            args[0],
+            pid_arg(args[1]).cast_unsigned(),
+            pid_arg(args[2]).cast_unsigned(),
+        ),
         165 => mount(&args),
         258 => mkdir(dirfd(args[0]), args[1], args[2]),
         217 => getdents64(args[0], args[1], args[2]),
@@ -5290,7 +5355,254 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         }
         187 => readahead(args[0]),
         324 => membarrier(&args),
+        95 => umask(args[0]),
+        98 => getrusage(args[0], args[1]).unwrap_or_else(|error| error),
+        140 => getpriority(args[0], args[1]).unwrap_or_else(|error| error),
+        141 => setpriority(args[0], args[1], args[2]).unwrap_or_else(|error| error),
+        229 => clock_getres(args[0], args[1]).unwrap_or_else(|error| error),
+        247 => waitid_task(frame).unwrap_or_else(|error| error),
         _ => remaining_syscall(number, args),
+    }
+}
+
+/// `umask` (95, contract K21): stores the low nine bits of the request and returns the old mask.
+fn umask(requested: u64) -> i64 {
+    // SAFETY: The dispatcher owns the active identity.
+    unsafe {
+        let previous = ACTIVE.umask;
+        ACTIVE.umask = resource::umask_from_request(requested);
+        i64::from(previous)
+    }
+}
+
+/// The mode a new file or directory is created with, after the active process's `umask`.
+fn masked_creation_mode(mode: u64) -> u64 {
+    // SAFETY: The dispatcher owns the active identity.
+    resource::creation_mode(mode, unsafe { ACTIVE.umask })
+}
+
+/// `getrusage` (98, contract K21). HATOS keeps no CPU or fault accounting yet, so every field
+/// is zero. The `who` values are checked as Linux checks them.
+fn getrusage(who: u64, output: u64) -> Result<i64, i64> {
+    let include_children = resource::rusage_who(pid_arg(who)).ok_or(-errno::EINVAL)?;
+    let output = user_buffer(output, size_of::<RUsage>(), true).ok_or(-errno::EFAULT)?;
+    let usage = resource::CpuAccounting::default().to_rusage(include_children);
+    // SAFETY: The checked buffer holds one `struct rusage`.
+    unsafe { output.cast::<RUsage>().write_unaligned(usage) };
+    Ok(0)
+}
+
+/// The identities of the live tasks: the caller first, then a parent that waits for a `vfork`
+/// child, then the queued tasks. The nice values come from these.
+fn live_identities() -> Vec<Identity> {
+    // SAFETY: Only the synchronous dispatcher reads and changes the active and queued tasks.
+    unsafe {
+        let mut ids = alloc::vec![ACTIVE];
+        if let Some(parent) = &*addr_of_mut!(VFORK_PARENT) {
+            ids.push(parent.id);
+        }
+        ids.extend((*addr_of_mut!(RUNNABLE)).iter().map(|task| task.context.id));
+        ids
+    }
+}
+
+/// Whether task `id` is one that `which` and `who` name. Zero names the caller's own process,
+/// process group or user.
+fn priority_target(which: u64, who: i32, caller: &Identity, id: &Identity) -> bool {
+    match which {
+        prio::PRIO_PROCESS => id.pid == if who == 0 { caller.pid } else { who },
+        prio::PRIO_PGRP => id.group == if who == 0 { caller.group } else { who },
+        _ => {
+            id.credentials.uid
+                == if who == 0 {
+                    caller.credentials.uid
+                } else {
+                    who.cast_unsigned()
+                }
+        }
+    }
+}
+
+/// `getpriority` (140, contract K21). The raw system call returns `20 - nice` for the task with
+/// the highest priority that `which` and `who` name, and ESRCH when none exists.
+fn getpriority(which: u64, who: u64) -> Result<i64, i64> {
+    if !resource::priority_which_valid(which) {
+        return Err(-errno::EINVAL);
+    }
+    let who = pid_arg(who);
+    let ids = live_identities();
+    let caller = ids[0];
+    ids.iter()
+        .filter(|id| priority_target(which, who, &caller, id))
+        .map(|id| resource::nice_to_linux_getpriority(id.nice))
+        .max()
+        .ok_or(-errno::ESRCH)
+}
+
+/// `setpriority` (141, contract K21). The nice value is checked for every task that `which` and
+/// `who` name, with the rules of `validate_setpriority`, before any of them changes. The value
+/// is stored, and the scheduler does not use it yet.
+fn setpriority(which: u64, who: u64, nice: u64) -> Result<i64, i64> {
+    if !resource::priority_which_valid(which) {
+        return Err(-errno::EINVAL);
+    }
+    let who = pid_arg(who);
+    let requested = pid_arg(nice);
+    let ids = live_identities();
+    let caller = ids[0];
+    let privileged = current_credentials().is_privileged(kernel_core::cred::CAP_SYS_NICE);
+    let mut updates = Vec::new();
+    for id in ids
+        .iter()
+        .filter(|id| priority_target(which, who, &caller, id))
+    {
+        let next = resource::validate_setpriority(
+            id.nice,
+            requested,
+            caller.credentials.euid,
+            id.credentials.uid,
+            id.credentials.euid,
+            privileged,
+        )?;
+        updates.push((id.pid, next));
+    }
+    if updates.is_empty() {
+        return Err(-errno::ESRCH);
+    }
+    // SAFETY: Only the synchronous dispatcher changes the active and queued tasks.
+    unsafe {
+        for (pid, value) in updates {
+            if ACTIVE.pid == pid {
+                ACTIVE.nice = value;
+            }
+            if let Some(parent) = (*addr_of_mut!(VFORK_PARENT)).as_mut()
+                && parent.id.pid == pid
+            {
+                parent.id.nice = value;
+            }
+            for task in (*addr_of_mut!(RUNNABLE)).iter_mut() {
+                if task.context.id.pid == pid {
+                    task.context.id.nice = value;
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// `clock_getres` (229, contract K21): one nanosecond for each clock that `clock_gettime` reads.
+fn clock_getres(clock: u64, output: u64) -> Result<i64, i64> {
+    let resolution = super::clock::resolution(clock)?;
+    if output == 0 {
+        return Ok(0);
+    }
+    let output = user_buffer(output, size_of::<[i64; 2]>(), true).ok_or(-errno::EFAULT)?;
+    // SAFETY: The checked buffer holds one `struct timespec`.
+    unsafe { output.cast::<[i64; 2]>().write_unaligned(resolution) };
+    Ok(0)
+}
+
+/// `waitid` (247, contract K21). It selects children as `wait4` does, and reports one that has
+/// exited. A child that stopped or continued is not reported: HATOS does not track stops, which
+/// is also how `wait4` treats `WUNTRACED`.
+fn waitid_task(frame: &mut SyscallFrame) -> Result<i64, i64> {
+    const WAITID: i64 = 247;
+    let [idtype, id, info, options, usage, _] = frame.args;
+    if !jobctl::waitid_options_valid(options) {
+        return Err(-errno::EINVAL);
+    }
+    let flags = jobctl::WaitEventFlags::from_waitid_options(options)?;
+    let pid = jobctl::waitid_selector(idtype, id)?;
+    // SAFETY: Only the synchronous dispatcher accesses this child table and the run queue.
+    let caller = unsafe { ACTIVE };
+    let exited = unsafe { &mut *addr_of_mut!(EXITED_CHILDREN) };
+    let found = exited
+        .iter()
+        .position(|child| matches_child(&caller, pid, &child.id))
+        .filter(|_| flags.exited);
+    let Some(index) = found else {
+        // SAFETY: As above.
+        let live = unsafe {
+            (*addr_of_mut!(RUNNABLE))
+                .iter()
+                .any(|task| matches_child(&caller, pid, &task.context.id))
+        };
+        if !live {
+            return Err(-errno::ECHILD);
+        }
+        if flags.wnohang {
+            if info != 0 {
+                let output =
+                    user_buffer(info, size_of::<[u8; 128]>(), true).ok_or(-errno::EFAULT)?;
+                // SAFETY: The checked buffer holds one `siginfo_t`.
+                unsafe { output.write_bytes(0, size_of::<[u8; 128]>()) };
+            }
+            return Ok(0);
+        }
+        // Reenter waitid once this task is rescheduled, using the saved syscall arguments.
+        frame.instruction -= 2;
+        return Ok(schedule(frame, WAITID));
+    };
+    let child = exited[index];
+    let (code, status) = jobctl::wait_status_to_siginfo(child.status);
+    let info_output = if info == 0 {
+        None
+    } else {
+        Some(user_buffer(info, size_of::<[u8; 128]>(), true).ok_or(-errno::EFAULT)?)
+    };
+    let usage_output = if usage == 0 {
+        None
+    } else {
+        Some(user_buffer(usage, size_of::<RUsage>(), true).ok_or(-errno::EFAULT)?)
+    };
+    if let Some(output) = info_output {
+        let bytes = SigInfo::child(code, child.id.pid, child.id.credentials.uid, status).to_bytes();
+        // SAFETY: The checked buffer holds the 128 bytes of the record.
+        unsafe { output.copy_from(bytes.as_ptr(), bytes.len()) };
+    }
+    if let Some(output) = usage_output {
+        // SAFETY: The checked buffer holds one `struct rusage`.
+        unsafe { output.cast::<RUsage>().write_unaligned(RUsage::default()) };
+    }
+    if !flags.nowait {
+        exited.remove(index);
+    }
+    Ok(0)
+}
+
+/// Reads the NUL-terminated string at `address`, up to `limit` bytes before the NUL. The bytes
+/// are read one at a time, so no byte past the NUL is touched. An unreadable byte returns EFAULT.
+fn read_user_string(address: u64, limit: usize) -> Result<Vec<u8>, i64> {
+    let mut bytes = Vec::new();
+    while bytes.len() < limit {
+        let at = address
+            .checked_add(bytes.len() as u64)
+            .ok_or(-errno::EFAULT)?;
+        let byte = user_buffer(at, 1, false).ok_or(-errno::EFAULT)?;
+        // SAFETY: user_buffer validated this byte of the user window.
+        let byte = unsafe { byte.read() };
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte);
+    }
+    Ok(bytes)
+}
+
+/// Ends a temporary mask that `epoll_pwait` or `rt_sigsuspend` installed, once the call has
+/// returned. A restarting call keeps it. A signal frame that ran a handler has already recorded
+/// the caller's mask and cleared the wait, so nothing is left to end then.
+fn end_temporary_mask() {
+    // SAFETY: The signal state belongs to the active thread, and this dispatcher reads it.
+    unsafe {
+        if READINESS_RESTART {
+            return;
+        }
+        let pending = SIGNALS.suspended_mask;
+        if let Some(mask) = pending {
+            SIGNAL_MASK = mask;
+            SIGNALS.suspended_mask = None;
+        }
     }
 }
 

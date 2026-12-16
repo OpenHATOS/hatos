@@ -1099,6 +1099,31 @@ slots, so a few unreaped exits refused a fork that the live processes did not. T
 `tests/x86-k20-fork-zombies.rs`, registered as contract `k20` in `scripts/smoke-x86-rust-uefi.py`.
 Clause, measurement and limits: [K20](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k20-a-fork-is-refused-only-when-the-live-process-or-task-limit-is-reached).
 
+### Process state, waiting, device and procfs paths (contracts K21 to K23)
+
+These contracts cover the calls and paths that Firefox reaches after K20. Clauses:
+[K21](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k21-thread-names-umask-priority-resource-usage-and-clock-resolution),
+[K22](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k22-waitid-reports-exited-children-in-siginfo_t-epoll_pwait-takes-a-sigmask),
+[K23](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k23-devrandom-devurandom-procfs-entries-firefox-reads-and-fchown).
+
+- Fixtures: `tests/x86-k21-process-state.rs`, `tests/x86-k22-wait-epoll.rs` and
+  `tests/x86-k23-device-paths.rs`, registered as `k21`, `k22` and `k23` in
+  `scripts/smoke-x86-rust-uefi.py`. `HATOS_X86_SMOKE_CONTRACT=k21` (or `k22`, `k23`) boots one.
+  The plain `just smoke-x86-rust-uefi` boots each of them.
+- Pure logic is in `kernel-core` with unit tests, run by `just check-kernel`: `task_name.rs` (names
+  and `PR_SET_VMA` argument checks), `resource.rs` (umask, `RUSAGE_*`, priority `which`), `jobctl.rs`
+  (waitid selectors and options) and `procfs.rs` (`/proc/self/comm` text).
+- Glue is in `x86_64/user.rs` (per-task `Identity` fields `umask` and `nice`, the `prctl`, `umask`,
+  `getrusage`, `getpriority`, `setpriority`, `clock_getres`, `waitid` and `epoll_pwait` arms),
+  `x86_64/clock.rs` (`clock_getres`), `x86_64/fs.rs` (procfs entries, `/dev/random` and
+  `/dev/urandom` as `File::Random` on devtmpfs, `fchown`) and `x86_64/procself.rs` (text of
+  `/proc/self/comm` and `/sys/crypto/fips_enabled`).
+- The `epoll_pwait` and signal checks of K22 run in a forked child. `kill` refuses every signal to
+  pid 1, and a contract fixture is pid 1.
+- Limits: `umask` and `nice` are per task, copied on fork and clone, and are not shared by threads
+  of one process. `getrusage` is zero-filled. `WSTOPPED` and `WCONTINUED` never report. `fchownat`
+  (260) is not routed. Futex operations are reported in the Firefox measurement (research R14).
+
 ### Process, task and descriptor limits (T053)
 
 The limits are compile-time constants. The `x86-cosmic-memory` feature (the COSMIC throwaway and

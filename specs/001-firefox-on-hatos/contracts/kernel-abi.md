@@ -227,7 +227,7 @@ the measured gap list are appended as K9 onwards during implementation.
   [docs/kernel-build.md](../../../docs/kernel-build.md#per-thread-gs-base-contract-k15).
 - The effect on Firefox is measured in [research.md R14](../research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr).
 
-## K16. Procfs, sysfs and device paths Firefox reads (measured, not implemented)
+## K16. Procfs, sysfs and device paths Firefox reads (measured; decided per path in K21 to K23)
 
 - Measured `ENOENT` in run `...034722Z` for `firefox-esr` and its children:
   `/proc/11/oom_score_adj`, `/proc/142/statm`, `/proc/142/smaps`, `/proc/self/cgroup`,
@@ -237,7 +237,21 @@ the measured gap list are appended as K9 onwards during implementation.
   `/etc/resolv.conf`, `/etc/localtime`, `/etc/os-release` and `/etc/fonts/local.conf`.
 - Some of these are expected to be absent on HATOS. `getrandom` is not refused, so Firefox
   has a source of entropy. Whether `/dev/urandom` must exist is not measured.
-- Not implemented. No issue has been filed yet for this list.
+- Decided per path (x86-64 Rust kernel; implementation and checks in K21 to K23):
+  - `/proc/self/cgroup`: implemented as an empty file, because HATOS has no cgroups (`k23`).
+  - `/proc/sys/crypto/fips_enabled`: implemented, reads `0\n`, because there is no FIPS mode (`k23`).
+  - `/dev/random` and `/dev/urandom` (1:8 and 1:9): implemented as character devices on devtmpfs.
+    Reads return bytes from the RDRAND source that `getrandom` uses, so they never block. Writes
+    are accepted and discarded. A write on a read-only descriptor is `EBADF` (`k23`).
+  - `/proc/self/comm`: implemented (K21). It is not in the measured list but PR_SET_NAME is.
+  - `/proc/<pid>/oom_score_adj`, `/proc/<pid>/statm` and `/proc/<pid>/smaps` for a pid other than
+    the caller: still `ENOENT`. procfs serves the calling process only (K6). Limit, not done.
+  - `/sys/devices/...` and `/sys/devices/virtual/dmi/id/...`: still `ENOENT`. HATOS has no sysfs
+    device tree, and `/sys/crypto/fips_enabled` is its only sysfs file. `ENOENT` is the errno for an
+    absent path. Limit, not done.
+  - `/etc/resolv.conf`, `/etc/localtime`, `/etc/os-release` and `/etc/fonts/local.conf` are image
+    content, not kernel behaviour, so they are outside this contract.
+- Issues #469 and #470 track this work; the decisions above are the record of the outcome.
 
 ## K17. Other requests refused with `ENOSYS` (measured, not triaged)
 
@@ -248,7 +262,17 @@ the measured gap list are appended as K9 onwards during implementation.
     `syscall unimplemented=` line for 93, 140, 229 and 328 in the same run. For the others
     the cause of the `ENOSYS` is not triaged.
 - `PR_SET_NAME` returning `ENOSYS` is a gap for a Linux-compatible kernel: Linux returns `0`.
-  No issue has been filed yet for this list.
+- Status (x86-64 Rust kernel):
+  - Implemented in K21: prctl `PR_SET_NAME` (15), `PR_GET_NAME` (16) and `PR_SET_VMA` (`0x53564d41`,
+    anonymous names only); syscalls `umask` (95), `getrusage` (98), `getpriority` (140),
+    `setpriority` (141) and `clock_getres` (229).
+  - Implemented in K22: `waitid` (247) and `epoll_pwait` (281, with its sigmask).
+  - Implemented in K23: `fchown` (93).
+  - Not implemented here: `fchownat` (260), which is not routed, and the `futex` operations (202).
+    The futex decision waits for the measured run (see research R14). `chown` (92) and `lchown`
+    (94) were already routed.
+  - The remaining list after this change is the R14 re-measurement. Issues #469 and #470 are
+    commented, not closed.
 
 ## K18. `rt_sigsuspend` waits for a signal; `kill`, `tkill` and `tgkill` deliver to a process or thread
 
@@ -332,6 +356,67 @@ the measured gap list are appended as K9 onwards during implementation.
   held 118 of 512 tasks, no vfork child was pending, and the frame pool was 6 % used. The
   refusal left the child with `MOZ_CRASH(failed to fork)`. The before-fix record is in
   [research.md R14](../research.md#re-measurement-after-the-k20-fix-481).
+
+## K21. Thread names, umask, priority, resource usage and clock resolution
+
+- prctl `PR_SET_NAME` (15) stores the name in the calling task. At most 15 bytes are kept, plus a
+  NUL. A longer name is truncated, not refused. A NULL name is `EFAULT`. `PR_GET_NAME` (16) copies
+  the 16-byte name, NUL-terminated and zero-padded. `/proc/self/comm` shows the stored name with a
+  newline.
+- prctl `PR_SET_VMA` (`0x53564d41`) with `PR_SET_VMA_ANON_NAME` (0) checks its arguments. The
+  address must be page-aligned (else `EINVAL`). The optional name is read up to 80 bytes (longer is
+  `EINVAL`). The range must be mapped (else `ENOMEM`). Other operations are `EINVAL`. Names are
+  validated but not stored, so `/proc/<pid>/maps` does not show them.
+- `umask` (95) returns the old mask and sets the new one, masked to `0o777`. Creation modes of
+  `open`, `openat` (with `O_CREAT`), `mkdir` and `mkdirat` are `mode & ~umask`. The mask is kept per
+  task and copied on fork and clone. Processes and threads do not share one `fs_struct` yet, so
+  this is a documented limit.
+- `getpriority` (140) returns `20 - nice`, the raw kernel encoding. `which` is `PRIO_PROCESS`,
+  `PRIO_PGRP` or `PRIO_USER`; any other value is `EINVAL`, and no matching target is `ESRCH`.
+  `setpriority` (141) checks the change with `resource::validate_setpriority`, so lowering the
+  value needs `CAP_SYS_NICE`. The nice value is stored per task but is not used by the scheduler.
+- `getrusage` (98) accepts `RUSAGE_SELF`, `RUSAGE_CHILDREN` and `RUSAGE_THREAD`. Another `who` is
+  `EINVAL`, and a NULL buffer is `EFAULT`. The 144-byte result is zero-filled: HATOS does not yet
+  account CPU time or memory.
+- `clock_getres` (229) reports a resolution of 1 ns for `CLOCK_MONOTONIC`, `CLOCK_MONOTONIC_RAW`,
+  `CLOCK_BOOTTIME` and `CLOCK_REALTIME`. Other clocks are `EINVAL`. A NULL `res` is accepted.
+- Status (x86-64 Rust kernel): implemented. Checked by `tests/x86-k21-process-state.rs` (contract
+  `k21`). The pure logic is in `kernel-core` (`task_name`, `resource`, `procfs`) with unit tests.
+
+## K22. `waitid` reports exited children in `siginfo_t`; `epoll_pwait` takes a sigmask
+
+- `waitid` (247) takes `P_ALL`, `P_PID` or `P_PGID` (id 0 is the caller's group). Any other
+  `idtype` is `EINVAL`. Options outside `WNOHANG`, `WSTOPPED`, `WEXITED`, `WCONTINUED` and `WNOWAIT`
+  are `EINVAL`, and so is a call with none of `WEXITED`, `WSTOPPED` or `WCONTINUED`.
+- An exited child is reported with `SIGCHLD` in `si_signo`, `CLD_EXITED` or `CLD_KILLED` in
+  `si_code`, the pid at offset 16, the uid at offset 20 and the status at offset 24. The child is
+  then reaped, unless `WNOWAIT` leaves it waitable.
+- `WNOHANG` returns 0 and a zeroed record when no child has exited. Without it, the call blocks
+  until a child exits. No matching child is `ECHILD`. A NULL `infop` is accepted.
+- Limit: `WSTOPPED` and `WCONTINUED` never report. HATOS keeps no stop or continue state.
+- `epoll_pwait` (281) with a non-NULL sigmask requires a set size of 8 (else `EINVAL`). The mask is
+  installed for the wait and restored on every return, including `EINTR`. A signal that the temporary
+  mask unblocks runs its handler and interrupts the wait with `EINTR`. The handler's frame saves the
+  caller's mask.
+- Status (x86-64 Rust kernel): implemented. Checked by `tests/x86-k22-wait-epoll.rs` (contract
+  `k22`). The `epoll_pwait` checks run in a forked child, because `kill` refuses every signal to pid 1
+  (EPERM) and the fixture is `/init`. The check was run against two mutants (waitid and the sigmask
+  install disabled); each one made the fixture fail.
+
+## K23. `/dev/random`, `/dev/urandom`, procfs entries Firefox reads, and `fchown`
+
+- `/dev/random` (1:8) and `/dev/urandom` (1:9) exist on devtmpfs. Reads return bytes from the RDRAND
+  source that `getrandom` uses, and they do not block. Writes are accepted and discarded. A write
+  on a read-only descriptor is `EBADF`. `/dev/random` and `/dev/urandom` are both `0666`.
+- `/proc/sys/crypto/fips_enabled` reads `0\n`. `/proc/self/cgroup` exists and is empty. HATOS has
+  no cgroups.
+- `fchown` (93) changes the owner of a regular file or directory descriptor. `-1` leaves an id as it
+  is. A read-only mount is `EROFS`, and the volume checks privilege (`EPERM`). `chown` (92) and
+  `lchown` (94) were already routed. `fchownat` (260) is not routed and still returns `ENOSYS`,
+  which is logged. It needs `dirfd` resolution, which is not built yet.
+- Status (x86-64 Rust kernel): implemented, except `fchownat`. Checked by
+  `tests/x86-k23-device-paths.rs` (contract `k23`). The fixture mounts devtmpfs on `/dev` and procfs
+  on `/proc` itself, because a contract fixture runs as its own `/init` and the kernel mounts neither.
 
 ## Gap-list scope for K9 to K12
 

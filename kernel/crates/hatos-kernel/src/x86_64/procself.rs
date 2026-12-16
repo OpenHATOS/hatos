@@ -50,7 +50,12 @@ fn process_text(node: &str, open_files: u32) -> Option<String> {
         .strip_prefix("/self/task/")
         .and_then(|rest| rest.strip_suffix("/stat"))
         .and_then(|tid| tid.parse::<i32>().ok());
-    if thread.is_none() && !matches!(node, "/self/stat" | "/self/status" | "/self/maps") {
+    if thread.is_none()
+        && !matches!(
+            node,
+            "/self/stat" | "/self/status" | "/self/maps" | "/self/comm"
+        )
+    {
         return None;
     }
     let info: ProcessInfo = super::user::process_info();
@@ -86,6 +91,7 @@ fn process_text(node: &str, open_files: u32) -> Option<String> {
         "/self/stat" => Some(procfs::stat_text(&facts(info.tgid), 'R')),
         "/self/status" => Some(procfs::status_text(&facts(info.tgid))),
         "/self/maps" => Some(procfs::maps_text(&mappings(&ranges))),
+        "/self/comm" => Some(procfs::comm_text(comm)),
         // Only the calling thread has a stat file: an exited thread's directory is removed.
         _ => (thread? == info.tid).then(|| procfs::stat_text(&facts(info.tid), 'R')),
     }
@@ -96,6 +102,8 @@ fn process_text(node: &str, open_files: u32) -> Option<String> {
 pub(super) fn file_text(node: &str, open_files: u32) -> Option<Vec<u8>> {
     let text = match node {
         "/cpuinfo" => procfs::cpuinfo_text(super::processors::count()),
+        // Fixed text: the kernel has no FIPS mode (contract K16).
+        "/sys/crypto/fips_enabled" => String::from("0\n"),
         "/meminfo" => {
             // The frame pool counts 4 KiB frames.
             let (total, used) = super::lazy::usage();

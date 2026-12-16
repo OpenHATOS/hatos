@@ -229,6 +229,11 @@ enum File {
     Null {
         access: u32,
     },
+    /// `/dev/random` (1:8) and `/dev/urandom` (1:9). HATOS has one RDRAND-backed source for both.
+    Random {
+        access: u32,
+        rdev: u64,
+    },
     Stream {
         shutdown: u8,
         peer: Option<u64>,
@@ -742,6 +747,21 @@ impl Namespace {
         self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)
     }
 
+    fn chown_inode(&mut self, filesystem: FsId, inode: u64, uid: u32, gid: u32) -> Result<(), i64> {
+        // Same read-only rule as `chmod_inode`: no writable alias of a read-only mount.
+        if self.tree.mounts_of(filesystem).into_iter().any(|mount| {
+            self.tree
+                .spec(mount)
+                .is_some_and(|spec| spec.flags.bits() & mount_flags::MS_RDONLY != 0)
+        }) {
+            return Err(-errno::EROFS);
+        }
+        self.volumes
+            .get_mut(filesystem)
+            .ok_or(-errno::ENOENT)?
+            .chown(inode, uid, gid, &super::user::current_credentials())
+    }
+
     fn stat_inode(&self, filesystem: FsId, inode: u64) -> Result<Stat, i64> {
         let volume = self.volumes.get(filesystem).ok_or(-errno::ENOENT)?;
         // Bind mounts share the same filesystem, even under another mount ID.
@@ -796,6 +816,12 @@ impl Namespace {
                 st_mode: file_mode::S_IFCHR | 0o666,
                 st_nlink: 1,
                 st_rdev: (1 << 8) | 3,
+                ..Stat::default()
+            }),
+            File::Random { rdev, .. } => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o666,
+                st_nlink: 1,
+                st_rdev: *rdev,
                 ..Stat::default()
             }),
             File::Input(input, _) => Ok(Stat {
@@ -893,6 +919,12 @@ impl Namespace {
                 volume.create_file("/self/stat", 0o444, false)?;
                 volume.create_file("/self/status", 0o444, false)?;
                 volume.create_file("/self/maps", 0o444, false)?;
+                volume.create_file("/self/comm", 0o444, false)?;
+                // HATOS has no cgroups, so the membership file is empty (contract K16).
+                volume.create_file("/self/cgroup", 0o444, false)?;
+                // `/proc/sys/crypto/fips_enabled`: the kernel has no FIPS mode (contract K16).
+                volume.mkdir_all("/sys/crypto", 0o555)?;
+                volume.create_file("/sys/crypto/fips_enabled", 0o444, false)?;
                 volume.create_file("/cpuinfo", 0o444, false)?;
                 volume.create_file("/meminfo", 0o444, false)?;
                 volume.mkdir_all("/net", 0o555)?;
@@ -918,6 +950,8 @@ impl Namespace {
                 volume.create_char_dev("/tty1", 0o600, 4, 1)?;
                 volume.create_char_dev("/ttyS0", 0o600, 4, 64)?;
                 volume.create_char_dev("/null", 0o666, 1, 3)?;
+                volume.create_char_dev("/random", 0o666, 1, 8)?;
+                volume.create_char_dev("/urandom", 0o666, 1, 9)?;
                 #[cfg(feature = "x86-installed")]
                 if let Some(updates) = &self.updates {
                     volume.create_char_dev("/hatos-bootenv", 0o600, 240, 0)?;
@@ -1609,6 +1643,7 @@ impl Namespace {
                 let rdev = volume.stat(inode)?.st_rdev;
                 match rdev {
                     0x0500 => self.open_controlling_terminal(flags)?,
+                    0x0108 | 0x0109 => File::Random { access, rdev },
                     #[cfg(feature = "x86-installed")]
                     0xf000 | 0xf001 => {
                         const { assert!(!matches!(super::pcm::RDEV, 0xf000 | 0xf001)) };
@@ -1759,6 +1794,12 @@ impl Namespace {
                 if *access == open_flags::O_WRONLY =>
             {
                 Err(-errno::EBADF)
+            }
+            File::Random { access, .. } => {
+                if *access == open_flags::O_WRONLY {
+                    return Err(-errno::EBADF);
+                }
+                super::random::fill(output)
             }
             #[cfg(feature = "x86-installed")]
             File::Update(file) => {
@@ -1911,6 +1952,7 @@ impl Namespace {
                 Some(
                     File::Regular { .. }
                         | File::Null { .. }
+                        | File::Random { .. }
                         | File::DrmCard(_)
                         | File::Input(..)
                         | File::DmaBuf { .. }
@@ -2088,6 +2130,13 @@ impl Namespace {
             // write, including when the counter was already readable.
             self.retain_delivered_edges(id, !epoll::EPOLLIN);
             return Ok(written);
+        }
+        if let Some(File::Random { access, .. }) = self.files.get(&id) {
+            return if *access == open_flags::O_RDONLY {
+                Err(-errno::EBADF)
+            } else {
+                Ok(input.len())
+            };
         }
         if let Some(File::Null { access }) = self.files.get(&id) {
             return if *access == open_flags::O_RDONLY {
@@ -2705,6 +2754,28 @@ pub(super) fn set_times(
     })
 }
 
+/// `fchown(2)` on a regular file or directory descriptor (contract K23). `ID_UNCHANGED` (-1)
+/// leaves that id as it is; the volume checks the caller's privilege.
+pub(super) fn fchown(fd: u64, uid: u32, gid: u32) -> i64 {
+    with_root(|ns| {
+        let (fs, inode) = match ns.file(fd)? {
+            File::Regular {
+                filesystem, inode, ..
+            } => (*filesystem, *inode),
+            File::Directory { location, .. } => {
+                let fs = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+                let VnodeKey::Ino(inode) = location.vnode else {
+                    return Err(-errno::EINVAL);
+                };
+                (fs, inode)
+            }
+            _ => return Err(-errno::EINVAL),
+        };
+        ns.chown_inode(fs, inode, uid, gid)
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
 pub(super) fn unlink(fd: Option<u64>, path: &str, directory: bool) -> i64 {
     with_root(|ns| ns.unlink(fd, path, directory)).map_or_else(|error| error, |()| 0)
 }
@@ -2894,6 +2965,7 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
         | File::Regular { .. }
         | File::Memfd(_)
         | File::Null { .. }
+        | File::Random { .. }
         | File::Framebuffer { .. } => POLLIN | POLLOUT,
     };
     Ok(ready & (events | POLLERR | POLLHUP))
@@ -4412,7 +4484,9 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
             File::Terminal { access, status, .. } | File::Console { access, status, .. } => {
                 (status, *access)
             }
-            File::DmaBuf { access, .. } | File::Null { access } if command == fd_cmd::F_GETFL => {
+            File::DmaBuf { access, .. } | File::Null { access } | File::Random { access, .. }
+                if command == fd_cmd::F_GETFL =>
+            {
                 return Ok(i64::from(*access));
             }
             #[cfg(feature = "x86-installed")]

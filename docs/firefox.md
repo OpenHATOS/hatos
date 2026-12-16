@@ -163,8 +163,8 @@ The full analysis, with the before and after runs, is in
 [research.md R14](../specs/001-firefox-on-hatos/research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr),
 under "Re-measurement".
 
-**Current result (run `firefox-esr-153.8.0-r0-rust-headless-k20-after-20261216T080306Z`, after K20;
-the before run is `...k20-before-20261216T075619Z`, see [research.md R14](../specs/001-firefox-on-hatos/research.md#re-measurement-after-the-k20-fix-481)).**
+**Current result (run `firefox-esr-153.8.0-r0-rust-headless-k21-after-20261216T085637Z`, after K21 to K23;
+the before run is `...k20-after-20261216T080306Z`, see [research.md R14](../specs/001-firefox-on-hatos/research.md#re-measurement-after-k21-to-k23-469-470)).**
 The probe ends normally after 60 seconds (status 143 is its own SIGTERM). Firefox prints
 `*** You are running in headless mode.`, uses its profile directory and loads `about:blank`.
 This run does not show a window or a page load. No process fails: there are no `HATOS failure`
@@ -181,15 +181,25 @@ was refused by the process-slot limit: unreaped exited children counted against 
 | option | `setsockopt(SO_PASSCRED)` on AF_UNIX, `54:1:16` | was `ENOTSOCK`, aborting the crash reporter | implemented (K13) |
 | option | `prctl` option 22, `PR_SET_SECCOMP` | was `ENOSYS` | `EINVAL` (K11, K7) |
 | path | `/proc/self/stat` | was `ENOENT` | resolved (K12) |
-| syscall | `ENOSYS` for 7, 24, 60, 86, 88, 93, 95, 99, 140, 202, 229, 328 | `ENOSYS` | measured, not triaged (K17) |
-| option | `prctl` option 15 (`PR_SET_NAME`), `PR_SET_VMA`, `PR_SET_PTRACER`, option 23 | `ENOSYS` | measured (K17) |
-| path | `/proc/<pid>/statm`, `smaps`, `oom_score_adj`, `/proc/self/cgroup`, `/dev/urandom`, `/sys` paths | `ENOENT` | measured (K16) |
+| syscall | `umask` (95), `getrusage` (98), `getpriority` and `setpriority` (140, 141), `clock_getres` (229), `fchown` (93) | `ENOSYS`, 597, 66, 381, 209 and 61 times before | implemented (K21, K23) |
+| syscall | `waitid` (247), `epoll_pwait` (281) | `ENOSYS`, 299 and 230 times before | implemented (K22) |
+| syscall | `link` (86), `symlink` (88), `gettimeofday` (96), syscall 252 | `ENOSYS`, 6, 2, 1 and 1 times after K21 to K23 | open (K17, outside K21 to K23) |
+| syscall | 7, 24, 60, 99, 202, 228 | `ENOSYS` in earlier runs (K17) | not in the K21 run; 202, 24, 60 and 228 were in the K20 run. Not claimed as fixed (R14) |
+| option | `prctl` option 15 (`PR_SET_NAME`) and `PR_SET_VMA` | `ENOSYS`, 4,605 and 194 times | implemented (K21) |
+| option | `prctl` `PR_SET_PTRACER` (`1499557217`) | `ENOSYS`, 1 time after K21 to K23 | open (K17) |
+| path | `/proc/self/cgroup`, `/proc/sys/crypto/fips_enabled`, `/dev/random`, `/dev/urandom` | `ENOENT` | implemented (K23): empty cgroup file, `0` for FIPS, character devices 1:8 and 1:9 on devtmpfs |
+| path | `/proc/<pid>/statm`, `smaps`, `maps`, `oom_score_adj`, `stat` for another pid; `/sys/devices` paths | `ENOENT` | kept as `ENOENT`: procfs serves the calling process only, and there is no sysfs device tree (K16 limits) |
 | path | library search misses under `/lib`, `/usr/local/lib` and `/usr/lib/firefox-esr` | `ENOENT` | loader search order, not gaps |
 
 Before and after, for `firefox-esr` keys: the first run had 128 keys (the cap, which hid the
 rest); the uncapped run had 243 keys; the run at `b77c933` (K10 to K15) had 1025 keys and timed out;
 the run at `b30713e` (K18) had 1021 keys, and the run after K19 had 1023. The limits of the measurement
-are in research R14. The after-K20 run has 1022 `firefox-esr` keys and 480 `firefox-esr` processes
+are in research R14. After K21 to K23 (run `...k21-after-20261216T085637Z`), `firefox-esr` has 1020 keys (907 with pids
+normalised, the same as before) and 576 processes (480 before), with no failure or `MOZ_CRASH` lines.
+The `option` refusals fell from 4,800 to 1, and the `syscall` refusals from 1,893 to 10. The table
+above shows what remains. Before and after numbers and the limits are in research R14.
+
+The after-K20 run had 1022 `firefox-esr` keys and 480 `firefox-esr` processes
 (pids up to 2999), against 92 processes before the fix, when the run stopped at the refused fork.
 The fork, clone and execve refusals are now logged (`kind=process`, K8), so the process limits are
 measured. The descriptor limit (`EMFILE` from `open`) is not logged, so this run cannot show whether

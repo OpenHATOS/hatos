@@ -147,6 +147,37 @@ pub fn is_orphaned_pgrp(pgid: u32, sid: u32, live_procs: &[(u32, u32, u32, u32)]
     has_member
 }
 
+/// `waitid` `idtype`: any child (`P_ALL`), one child by pid (`P_PID`), or a child in a process
+/// group (`P_PGID`).
+pub const P_ALL: u64 = 0;
+pub const P_PID: u64 = 1;
+pub const P_PGID: u64 = 2;
+
+/// The `wait4` pid selector for a `waitid` `idtype` and `id`. `P_ALL` selects any child, `P_PID`
+/// one child, and `P_PGID` a group: group 0 is the caller's own group, and a positive `id` is the
+/// group `-id` in the `wait4` convention.
+///
+/// # Errors
+/// Returns `-EINVAL` for an unknown `idtype`, and `-ECHILD` for an id that no child can have.
+pub fn waitid_selector(idtype: u64, id: u64) -> Result<i32, i64> {
+    let number = i32::try_from(id).ok().filter(|&number| number > 0);
+    match idtype {
+        P_ALL => Ok(-1),
+        P_PID => number.ok_or(-errno::ECHILD),
+        P_PGID if id == 0 => Ok(0),
+        P_PGID => number.map(|group| -group).ok_or(-errno::ECHILD),
+        _ => Err(-errno::EINVAL),
+    }
+}
+
+/// Whether `options` holds only the flags that `waitid` takes. Any other bit returns `-EINVAL`.
+#[must_use]
+pub const fn waitid_options_valid(options: u64) -> bool {
+    const WAITID_FLAGS: u64 =
+        proc::WNOHANG | proc::WSTOPPED | proc::WEXITED | proc::WCONTINUED | proc::WNOWAIT;
+    options & !WAITID_FLAGS == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +241,45 @@ mod tests {
         // Shell (10) exits; child (20) now has ppid 1 (sid 1 != 10), so pgid 20 is orphaned.
         let shell_exited = [(1, 0, 1, 1), (20, 1, 20, 10), (21, 20, 20, 10)];
         assert!(is_orphaned_pgrp(20, 10, &shell_exited));
+    }
+}
+
+#[cfg(test)]
+mod k21_tests {
+    use super::*;
+    use crate::abi::{errno, proc};
+
+    #[test]
+    fn waitid_selector_maps_each_idtype_to_a_wait4_pid() {
+        assert_eq!(waitid_selector(P_ALL, 0), Ok(-1));
+        assert_eq!(waitid_selector(P_ALL, 99), Ok(-1));
+        assert_eq!(waitid_selector(P_PID, 42), Ok(42));
+        assert_eq!(waitid_selector(P_PGID, 0), Ok(0));
+        assert_eq!(waitid_selector(P_PGID, 7), Ok(-7));
+    }
+
+    #[test]
+    fn waitid_selector_rejects_a_pid_no_child_can_have() {
+        assert_eq!(waitid_selector(P_PID, 0), Err(-errno::ECHILD));
+        assert_eq!(
+            waitid_selector(P_PGID, u64::from(u32::MAX)),
+            Err(-errno::ECHILD)
+        );
+    }
+
+    #[test]
+    fn waitid_selector_rejects_an_unknown_idtype() {
+        assert_eq!(waitid_selector(3, 1), Err(-errno::EINVAL));
+    }
+
+    #[test]
+    fn waitid_options_accept_only_the_waitid_flags() {
+        assert!(waitid_options_valid(proc::WEXITED));
+        assert!(waitid_options_valid(
+            proc::WEXITED | proc::WNOHANG | proc::WNOWAIT
+        ));
+        assert!(waitid_options_valid(proc::WSTOPPED | proc::WCONTINUED));
+        assert!(!waitid_options_valid(0x10));
+        assert!(!waitid_options_valid(proc::WEXITED | 0x8000_0000));
     }
 }

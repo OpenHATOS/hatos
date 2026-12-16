@@ -599,6 +599,68 @@ The K20 fixture reproduces the cause without Firefox: `tests/x86-k20-fork-zombie
 thirteenth live fork was refused (`HATOS K20 fork zombies: live fork refused, index 13`) before the
 fix. After it, all sixteen forks succeed.
 
+### Re-measurement after K21 to K23 (#469, #470)
+
+Run `firefox-esr-153.8.0-r0-rust-headless-k21-after-20261216T085637Z` (`just firefox-gaps`, probe
+`--timeout 900`, Rust kernel, throwaway image sha256 `86d31eda…`). The before run is
+`firefox-esr-153.8.0-r0-rust-headless-k20-after-20261216T080306Z`, the last measurement before
+this change. Both are on the same image family; the throwaway image was rebuilt for this run, so the
+image hash differs from the K20 run (`978359d1…`).
+
+| Measure | Before (K20 after) | After (K21 to K23) |
+|---|---|---|
+| Entries in the gap list, all processes | 1925 | 1856 |
+| `firefox-esr` keys (pid in the name) | 1022 | 1020 |
+| `firefox-esr` keys, pids normalised | 907 | 907 |
+| `firefox-esr` refusals, `option` / `syscall` / `path` | 4800 / 1893 / 8225 | 1 / 10 / 9826 |
+| `firefox-esr` processes (distinct pids in the serial log) | 480 | 576 |
+| `HATOS failure` / `MOZ_CRASH` lines | 0 / 0 | 0 / 0 |
+| Probe outcome and wall time | ended, status 143, 76.9 s | ended, status 143, 87.5 s |
+
+The kernel's own `syscall unimplemented=` lines (serial log, all processes) show the calls that
+K21 to K23 implement:
+
+| Syscall or prctl | Before | After |
+|---|---|---|
+| `prctl` (157) | 4845 | 8 |
+| `umask` (95) | 597 | 0 |
+| `getpriority` (140) | 381 | 0 |
+| `waitid` (247) | 299 | 0 |
+| `clock_getres` (229) | 209 | 0 |
+| `getrusage` (98) | 66 | 0 |
+| `fchown` (93) | 61 | 0 |
+
+In the `firefox-esr` gap list, the removed keys are `prctl` option 15 (`PR_SET_NAME`, 4605 times)
+and option 1398164801 (`PR_SET_VMA`, 194), syscalls 93, 95, 98, 140, 229, 247 and 281 (`epoll_pwait`,
+230), and the `/dev/random` and `/dev/urandom` (`ENOENT`, 182 for urandom), `/proc/self/cgroup`,
+`/proc/sys/crypto/fips_enabled` paths.
+
+Also absent in this run, with no change made to those calls: `futex` (202, 33 times before), syscalls
+24, 60 and 228 (6, 1 and 10 before). The kernel logged none of them, and no `firefox-esr` entry
+remains. They are not claimed as fixed: one run can differ, and the futex refusal cause is not
+triaged. A second run is needed before any claim.
+
+Still refused for `firefox-esr` in this run (gap list):
+
+- `prctl` option 1499557217 (`PR_SET_PTRACER`): `ENOSYS`, 1 time.
+- `link` (86): `ENOSYS`, 6 times. `symlink` (88): `ENOSYS`, 2 times. `gettimeofday` (96): 1 time.
+  Syscall 252: 1 time. These are not in the K21 to K23 scope and were not triaged here.
+- Paths: `/.drirc` and `/dev/nvidia-caps` (230 each), font and home-directory files under `/.cache`,
+  `/.config`, `/.local` and `/.fonts`, and per-pid `/proc/<pid>/statm`, `smaps`, `maps`,
+  `oom_score_adj` and `stat` for pids other than the caller. These are `ENOENT`, the Linux errno for
+  absent paths, and HATOS serves procfs for the calling process only (K6). Recorded as limits in K16.
+
+The `path` count rose from 8225 to 9826. The new list has NSS database probes (`cert9.db`,
+`key4.db`, `logins-backup.json`) and `/tmp/hatos-firefox-probe` profile files that the K20 list does
+not, so Firefox got further into profile setup in this run. The path counts are not comparable.
+
+Not done in this change: `fchownat` (260) is still not routed (it needs `dirfd` resolution); the
+`futex` operations are not triaged (see above); `PR_SET_PTRACER`, `link`, `symlink`, `gettimeofday`
+and syscall 252 are open; and the Firefox launcher still does not run Firefox on the guest (see
+[docs/firefox.md](../../docs/firefox.md)).
+
+Issues #469 (K16, paths) and #470 (K17, syscalls and prctl) are commented, not closed.
+
 ## R15. Acceptance is on the physical mini PC
 
 - **Decision** (maintainer, 2026-12-15): every success criterion of Increment 1 is

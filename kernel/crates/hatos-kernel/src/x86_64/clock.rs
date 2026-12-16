@@ -127,6 +127,18 @@ pub(super) fn init(system_table: *const usize) {
     TICKS_PER_SAMPLE.store(sample, Ordering::Relaxed);
 }
 
+/// The resolution that `clock_getres` reports: one nanosecond for each clock that `gettime` reads
+/// (contract K21). Any other clock returns EINVAL.
+pub(super) fn resolution(clock: u64) -> Result<[i64; 2], i64> {
+    match clock {
+        clock_id::CLOCK_MONOTONIC
+        | clock_id::CLOCK_MONOTONIC_RAW
+        | clock_id::CLOCK_BOOTTIME
+        | clock_id::CLOCK_REALTIME => Ok([0, 1]),
+        _ => Err(-errno::EINVAL),
+    }
+}
+
 pub(super) fn gettime(clock: u64) -> Result<[i64; 2], i64> {
     let sample = TICKS_PER_SAMPLE.load(Ordering::Relaxed);
     if sample == 0 {

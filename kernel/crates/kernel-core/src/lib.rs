@@ -39,6 +39,7 @@ pub mod sigmask;
 pub mod sigqueue;
 pub mod swap;
 pub mod text_console;
+pub mod task_name;
 pub mod thermal;
 pub mod thread_base;
 pub mod timer;
