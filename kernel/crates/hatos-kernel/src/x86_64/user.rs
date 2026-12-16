@@ -10,6 +10,7 @@ use core::{
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
 use kernel_core::abi::{auxv, clock_id};
+use kernel_core::advisory;
 use kernel_core::vmspace::{Placement, Prot};
 use kernel_core::{
     abi::{CMsgHdr, IoVec, MsgHdr, StatFs, UCred, errno, sock},
@@ -481,6 +482,9 @@ struct Identity {
     session: i32,
     parent_death_signal: u8,
     no_new_privileges: bool,
+    /// The expedited `membarrier` commands this process registered for (contract K10). A
+    /// fork copies it, and an exec clears it.
+    membarrier: advisory::Registration,
     pending_control: u64,
     control_senders: [(i32, u32); CONTROL_SIGNALS.len()],
     nofile: [u64; 2],
@@ -602,6 +606,7 @@ static mut ACTIVE: Identity = Identity {
     session: 1,
     parent_death_signal: 0,
     no_new_privileges: false,
+    membarrier: advisory::Registration::NONE,
     pending_control: 0,
     control_senders: [(0, 0); CONTROL_SIGNALS.len()],
     nofile: [super::fs::FD_LIMIT; 2],
@@ -1311,6 +1316,8 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     // SAFETY: The dispatcher now owns the active task's state, and the exec has succeeded.
     unsafe {
         install_credentials(&credentials);
+        // Exec clears the expedited membarrier registrations, as on Linux (contract K10).
+        ACTIVE.membarrier = advisory::Registration::NONE;
         *frame = SyscallFrame {
             args: [0; 6],
             instruction: entry.instruction,
@@ -3880,6 +3887,10 @@ fn getsockopt(args: &[u64; 6]) -> Result<i64, i64> {
             bytes[..4].copy_from_slice(&super::fs::socket_error(fd)?.to_le_bytes());
             4
         }
+        (sock::SOL_SOCKET, sock::SO_PASSCRED) => {
+            bytes[..4].copy_from_slice(&i32::from(super::fs::pass_credentials(fd)?).to_le_bytes());
+            4
+        }
         (sock::SOL_SOCKET, sock::SO_PEERCRED) => {
             let peer = super::fs::peer_credentials(fd)?;
             bytes[..4].copy_from_slice(&peer.pid.to_le_bytes());
@@ -3943,13 +3954,14 @@ fn socket_name(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
     Ok(0)
 }
 
-fn uevent_option(&[fd, level, option, address, length, _]: &[u64; 6]) -> Result<i64, i64> {
+/// `setsockopt` for the sockets that [`super::fs::socket_option`] handles.
+fn setsockopt_call(&[fd, level, option, address, length, _]: &[u64; 6]) -> Result<i64, i64> {
     if length != 4 {
         return Err(-errno::EINVAL);
     }
     let value = user_buffer(address, 4, false).ok_or(-errno::EFAULT)?;
     // SAFETY: The option value is four readable bytes.
-    super::fs::uevent_option(fd, level, option, unsafe {
+    super::fs::socket_option(fd, level, option, unsafe {
         value.cast::<u32>().read_unaligned()
     })
 }
@@ -3967,7 +3979,7 @@ fn unix_socket_call(number: u64, args: &[u64; 6]) -> i64 {
             uevent_bind(fd, address, length).unwrap_or_else(|error| error)
         }
         51 => socket_name(fd, address, length).unwrap_or_else(|error| error),
-        54 => uevent_option(args).unwrap_or_else(|error| error),
+        54 => setsockopt_call(args).unwrap_or_else(|error| error),
         49 => {
             unix_name(address, length).map_or_else(|error| error, |path| super::fs::bind(fd, &path))
         }
@@ -4023,19 +4035,51 @@ fn recvfrom_task(frame: &mut SyscallFrame) -> i64 {
         let result = recvfrom(&frame.args);
         if result != -errno::EAGAIN
             || flags & kernel_core::abi::sock::MSG_DONTWAIT != 0
-            || !super::fs::blocking_datagram_pair(fd)
+            || !blocks_until_peer_sends(fd)
         {
             return result;
         }
-        // SAFETY: Only the current CPU can schedule x86 tasks.
-        if unsafe {
-            (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty()
-        } {
-            frame.instruction -= 2;
-            return schedule(frame, 45);
+        if let Some(result) = wait_for_peer(frame, 45) {
+            return result;
         }
-        core::hint::spin_loop();
     }
+}
+
+/// `recvmsg`: a receive on a blocking AF_UNIX socket with no data waits for the peer, as
+/// `recvfrom` does (contract K14). Other sockets, and `MSG_DONTWAIT`, return EAGAIN at once.
+fn recvmsg_task(frame: &mut SyscallFrame) -> i64 {
+    let [fd, _, flags, ..] = frame.args;
+    loop {
+        let result = receive_message(frame.args[0], frame.args[1], frame.args[2])
+            .unwrap_or_else(|error| error);
+        if result != -errno::EAGAIN
+            || flags & kernel_core::abi::sock::MSG_DONTWAIT != 0
+            || !blocks_until_peer_sends(fd)
+        {
+            return result;
+        }
+        if let Some(result) = wait_for_peer(frame, 47) {
+            return result;
+        }
+    }
+}
+
+/// True when a receive that finds no data on `fd` should wait for the peer.
+fn blocks_until_peer_sends(fd: u64) -> bool {
+    super::fs::blocking_datagram_pair(fd) || super::fs::blocking_stream_pair(fd)
+}
+
+/// Gives the CPU to another runnable task so the peer can send, and returns `Some` with the
+/// syscall's result when the call must stop here. With nothing else to run, it returns `None`
+/// after a spin so the caller retries the receive. `number` is the system call being retried.
+fn wait_for_peer(frame: &mut SyscallFrame, number: u64) -> Option<i64> {
+    // SAFETY: Only the current CPU can schedule x86 tasks.
+    if unsafe { (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() } {
+        frame.instruction -= 2;
+        return Some(schedule(frame, number as i64));
+    }
+    core::hint::spin_loop();
+    None
 }
 
 fn recvfrom(args: &[u64; 6]) -> i64 {
@@ -4854,7 +4898,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         45 => recvfrom_task(frame),
         48 => super::fs::shutdown(args[0], pid_arg(args[1])),
         46 => send_message(args[0], args[1], args[2]).unwrap_or_else(|error| error),
-        47 => receive_message(args[0], args[1], args[2]).unwrap_or_else(|error| error),
+        47 => recvmsg_task(frame),
         22 => descriptor_pair(args[0], || super::fs::pipe(0)),
         293 => descriptor_pair(args[0], || super::fs::pipe(args[1])),
         53 => descriptor_pair(args[3], || {
@@ -4934,7 +4978,41 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
             unsafe { CLEAR_CHILD_TID = args[0] };
             i64::from(current_tid())
         }
+        187 => readahead(args[0]),
+        324 => membarrier(&args),
         _ => remaining_syscall(number, args),
+    }
+}
+
+/// `readahead(2)` (contract K10). Only the file's type is checked: nothing is prefetched, so
+/// a regular file returns 0 and the errors are those of `kernel_core::advisory`.
+fn readahead(fd: u64) -> i64 {
+    match advisory::readahead_result(super::fs::fstat(fd).map(|stat| stat.st_mode)) {
+        Ok(value) => value,
+        Err(error) => error,
+    }
+}
+
+/// `membarrier(2)` (contract K10). `dispatch_syscall` has already parked every sibling thread
+/// that runs on another CPU (`parallel::rendezvous`), so the fence below orders this process's
+/// memory against all of its threads before the call returns.
+fn membarrier(args: &[u64; 6]) -> i64 {
+    // SAFETY: The dispatcher is the only reader and writer of the active identity.
+    let registration = unsafe { ACTIVE.membarrier };
+    // `int cmd` and `unsigned int flags` are 32-bit arguments; the upper halves are ignored.
+    let command = u64::from(args[0] as u32);
+    let flags = u64::from(args[1] as u32);
+    match advisory::membarrier(command, flags, registration) {
+        Ok(outcome) => {
+            // SAFETY: As above.
+            unsafe { ACTIVE.membarrier = outcome.registration };
+            if outcome.fence {
+                // SAFETY: A full fence has no operands and touches no memory.
+                unsafe { asm!("mfence", options(nostack, preserves_flags)) };
+            }
+            outcome.value
+        }
+        Err(error) => error,
     }
 }
 

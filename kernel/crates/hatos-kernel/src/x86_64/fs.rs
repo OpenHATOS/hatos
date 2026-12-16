@@ -81,6 +81,8 @@ struct DatagramSocket {
     bound: Option<(FsId, u64, String)>,
     queue: VecDeque<Datagram>,
     flags: u32,
+    // HATOS: SO_PASSCRED (contract K13). Kept and read back; no credential record is delivered.
+    pass_credentials: bool,
 }
 
 impl DatagramSocket {
@@ -234,6 +236,9 @@ enum File {
         rights: VecDeque<RightsMessage>,
         incoming: VecDeque<u8>,
         flags: u32,
+        // HATOS: SO_PASSCRED (contract K13). The flag is kept and read back; credential
+        // records are not delivered (see kernel-build.md, socket options).
+        pass_credentials: bool,
     },
     Inet(RefCell<Socket>, u32),
     Datagram(DatagramSocket),
@@ -1280,6 +1285,7 @@ impl Namespace {
                 rights: VecDeque::new(),
                 incoming: VecDeque::new(),
                 flags: open_flags::O_RDWR,
+                pass_credentials: false,
             },
         );
         self.files.insert(
@@ -1292,6 +1298,7 @@ impl Namespace {
                 rights: VecDeque::new(),
                 incoming: VecDeque::new(),
                 flags: flags | open_flags::O_RDWR,
+                pass_credentials: false,
             },
         );
         Ok(())
@@ -2690,6 +2697,13 @@ pub(super) fn blocking_reader(fd: u64) -> bool {
                 flags,
                 ..
             } => flags & (open_flags::O_ACCMODE | open_flags::O_NONBLOCK) == open_flags::O_RDONLY,
+            // HATOS: a read on a connected AF_UNIX socket waits for the peer, as `recv` does
+            // (contract K14).
+            File::Stream {
+                peer_cred: Some(_),
+                flags,
+                ..
+            } => flags & (open_flags::O_ACCMODE | open_flags::O_NONBLOCK) == open_flags::O_RDWR,
             File::Console { access, status, .. } => {
                 *access != open_flags::O_WRONLY && status & open_flags::O_NONBLOCK == 0
             }
@@ -3789,6 +3803,7 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
             bound: None,
             queue: VecDeque::new(),
             flags,
+            pass_credentials: false,
         }),
         sock::SOCK_STREAM => File::Listener {
             bound: None,
@@ -3839,22 +3854,54 @@ pub(super) fn uevent_bind(fd: u64, [pid, groups]: [u32; 2], process: u32) -> Res
     })
 }
 
-pub(super) fn uevent_option(fd: u64, level: u64, option: u64, value: u32) -> Result<i64, i64> {
+/// `setsockopt` on a socket of HATOS's own kinds: the uevent monitor, and the AF_UNIX stream and
+/// datagram sockets. `SO_PASSCRED` (contract K13) is kept on AF_UNIX sockets and read back by
+/// [`pass_credentials`]. Any other option is `ENOPROTOOPT`. A descriptor that is not a socket
+/// is `ENOTSOCK`.
+pub(super) fn socket_option(fd: u64, level: u64, option: u64, value: u32) -> Result<i64, i64> {
     with_root(|ns| {
-        let File::UeventMonitor {
-            pass_credentials,
-            buffer_size,
-            ..
-        } = ns.file_mut(fd)?
-        else {
-            return Err(-errno::ENOTSOCK);
-        };
-        match (level, option) {
-            (1, 16) => *pass_credentials = value != 0,
-            (1, 8 | 33) => *buffer_size = value.saturating_mul(2).max(256),
-            _ => return Err(-errno::ENOPROTOOPT),
+        match ns.file_mut(fd)? {
+            File::UeventMonitor {
+                pass_credentials,
+                buffer_size,
+                ..
+            } => match (level, option) {
+                (1, 16) => *pass_credentials = value != 0,
+                (1, 8 | 33) => *buffer_size = value.saturating_mul(2).max(256),
+                _ => return Err(-errno::ENOPROTOOPT),
+            },
+            File::Stream {
+                pass_credentials, ..
+            } => set_pass_credentials(pass_credentials, level, option, value)?,
+            File::Datagram(socket) => {
+                set_pass_credentials(&mut socket.pass_credentials, level, option, value)?;
+            }
+            _ => return Err(-errno::ENOTSOCK),
         }
         Ok(0)
+    })
+}
+
+fn set_pass_credentials(flag: &mut bool, level: u64, option: u64, value: u32) -> Result<(), i64> {
+    if (level, option) != (sock::SOL_SOCKET, sock::SO_PASSCRED) {
+        return Err(-errno::ENOPROTOOPT);
+    }
+    *flag = value != 0;
+    Ok(())
+}
+
+/// The `SO_PASSCRED` flag of a socket, for `getsockopt`. Only the socket kinds that
+/// [`socket_option`] accepts have one.
+pub(super) fn pass_credentials(fd: u64) -> Result<bool, i64> {
+    with_root(|ns| match ns.file(fd)? {
+        File::UeventMonitor {
+            pass_credentials, ..
+        }
+        | File::Stream {
+            pass_credentials, ..
+        } => Ok(*pass_credentials),
+        File::Datagram(socket) => Ok(socket.pass_credentials),
+        _ => Err(-errno::ENOTSOCK),
     })
 }
 
@@ -4048,6 +4095,17 @@ pub(super) fn blocking_datagram_pair(fd: u64) -> bool {
     .unwrap_or(false)
 }
 
+/// True for a connected AF_UNIX stream socket that has not set `O_NONBLOCK`. A receive on it
+/// with no data waits for the peer (contract K14).
+pub(super) fn blocking_stream_pair(fd: u64) -> bool {
+    with_root(|ns| {
+        Ok(matches!(ns.file(fd)?, File::Stream { flags, .. }
+            if flags & open_flags::O_ACCMODE == open_flags::O_RDWR
+                && flags & open_flags::O_NONBLOCK == 0))
+    })
+    .unwrap_or(false)
+}
+
 pub(super) fn shutdown(fd: u64, how: i32) -> i64 {
     let mask = match how {
         0 => 1,
@@ -4143,6 +4201,7 @@ fn datagram_pair(kind: u64, peer_cred: Option<UCred>) -> Result<[i32; 2], i64> {
                     bound: None,
                     queue: VecDeque::new(),
                     flags: socket_status(kind),
+                    pass_credentials: false,
                 }),
                 kind & sock::SOCK_CLOEXEC != 0,
             );
@@ -4192,6 +4251,7 @@ fn stream_pair(
                     rights: VecDeque::new(),
                     incoming: VecDeque::new(),
                     flags: flags | access,
+                    pass_credentials: false,
                 },
                 close_on_exec,
             );

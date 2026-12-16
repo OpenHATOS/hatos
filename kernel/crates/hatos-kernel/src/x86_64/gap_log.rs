@@ -23,6 +23,12 @@ static mut LOG: GapLog = GapLog::new();
 
 /// prctl. Unknown options are reported as `kind=option`, named `157:0:<option>`.
 const PRCTL: u64 = 157;
+/// setsockopt. An option refused with ENOPROTOOPT is reported as `kind=option`, named
+/// `54:<level>:<option>` (contract K8, K7).
+const SETSOCKOPT: u64 = 54;
+/// arch_prctl. A code the kernel does not implement is refused with EINVAL, reported as
+/// `kind=option`, named `158:0:<code>` like prctl (contract K8).
+const ARCH_PRCTL: u64 = 158;
 
 /// Index of the path argument for each call whose missing path is reported.
 fn path_argument(number: u64) -> Option<usize> {
@@ -73,6 +79,13 @@ pub(super) fn observe(
     let (kind, name) = if number == PRCTL && (error == errno::ENOSYS || error == errno::EOPNOTSUPP)
     {
         (Kind::Option, format!("{PRCTL}:0:{}", args[0]))
+    } else if number == SETSOCKOPT && error == errno::ENOPROTOOPT {
+        (
+            Kind::Option,
+            format!("{SETSOCKOPT}:{}:{}", args[1], args[2]),
+        )
+    } else if number == ARCH_PRCTL && error == errno::EINVAL {
+        (Kind::Option, format!("{ARCH_PRCTL}:0:{}", args[0]))
     } else if error == errno::ENOSYS {
         (Kind::Syscall, format!("{number}"))
     } else if error == errno::ENOENT {

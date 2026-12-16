@@ -334,6 +334,32 @@ pub fn write_failure_record(
     write!(out, " pc={:016x}", record.pc)
 }
 
+/// Writes the diagnostic line that follows a fatal fault: the mapping that holds the
+/// faulting instruction, as `region=<start>-<end> prot=<r><w><x>`, or `region=none`. It is
+/// not a contract line. A reader with the library's ELF headers turns the region start into
+/// the load base, which locates the instruction in the library. The line has no newline.
+///
+/// # Errors
+/// Returns the writer's error. It never fails on its own.
+pub fn write_fault_map(
+    out: &mut impl core::fmt::Write,
+    pid: u32,
+    pc: u64,
+    region: Option<(u64, u64, u64)>,
+) -> core::fmt::Result {
+    write!(out, "HATOS fault map: pid={pid} pc={pc:016x} ")?;
+    match region {
+        Some((start, end, prot)) => write!(
+            out,
+            "region={start:016x}-{end:016x} prot={}{}{}",
+            if prot & 1 != 0 { 'r' } else { '-' },
+            if prot & 2 != 0 { 'w' } else { '-' },
+            if prot & 4 != 0 { 'x' } else { '-' },
+        ),
+        None => out.write_str("region=none"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +585,34 @@ mod failure_record_tests {
             line,
             "HATOS failure: time=1234 pid=12 tid=13 command=firefox-esr signal=11 SIGSEGV \
              cause=\"bad address\" address=0000000000000000 pc=0000004017000000"
+        );
+    }
+
+    #[test]
+    fn fault_map_line_names_the_region_that_holds_the_instruction() {
+        // Diagnostic line after a fatal fault: the mapping that holds the faulting
+        // instruction, with its PROT_* bits as r, w and x.
+        let mut line = String::new();
+        write_fault_map(
+            &mut line,
+            11,
+            0x0000_0100_1751_36da,
+            Some((0x0000_0100_1000_0000, 0x0000_0100_1200_0000, 0b101)),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            "HATOS fault map: pid=11 pc=00000100175136da region=0000010010000000-0000010012000000 prot=r-x"
+        );
+    }
+
+    #[test]
+    fn fault_map_line_says_when_no_region_holds_the_instruction() {
+        let mut line = String::new();
+        write_fault_map(&mut line, 2, USER_PC, None).unwrap();
+        assert_eq!(
+            line,
+            format!("HATOS fault map: pid=2 pc={USER_PC:016x} region=none")
         );
     }
 

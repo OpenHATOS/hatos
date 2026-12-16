@@ -95,14 +95,17 @@ the measured gap list are appended as K9 onwards during implementation.
   (`/etc/hatos/x86-cmdline`).
 - Implemented: `kind=syscall` for each `ENOSYS`; `kind=option` for `prctl` refused
   with `ENOSYS` or `EOPNOTSUPP`, named `157:0:<option>` (prctl has no level, so the
-  level is 0); `kind=path` for `ENOENT` from `open`, `openat`, `stat`, `lstat`,
-  `newfstatat`, `access`, `faccessat` and `faccessat2`, with the path encoded as in
-  commands.md.
-- Not implemented yet: `kind=option` lines for `setsockopt`, `ioctl` and `fcntl`, and
-  `kind=fault`. An `ENOSYS` from one of those calls is logged as `kind=syscall` under
-  the call's number, not as an option; any other errno from them is not logged. A
-  `kind=path` line is not written when the path is not valid UTF-8.
-- Each process records at most 128 distinct keys. Refusals of further keys are not
+  level is 0); `kind=option` for `setsockopt` refused with `ENOPROTOOPT`, named
+  `54:<level>:<option>` (added for K13); `kind=option` for `arch_prctl` refused with
+  `EINVAL`, named `158:0:<code>` (the prctl convention; added for K15); `kind=path` for
+  `ENOENT` from `open`, `openat`, `stat`, `lstat`, `newfstatat`, `access`, `faccessat`
+  and `faccessat2`, with the path encoded as in commands.md.
+- Not implemented yet: `kind=option` lines for `ioctl` and `fcntl`, and `kind=fault`.
+  An `ENOSYS` from one of those calls is logged as `kind=syscall` under the call's
+  number, not as an option; any other errno from them is not logged. A `kind=path`
+  line is not written when the path is not valid UTF-8.
+- Each process records at most 1024 distinct keys (raised from 128 by #455, because
+  the Firefox run reached 128 and hid the rest). Refusals of further keys are not
   printed or counted. An `exec` replaces the comm used for new keys; keys already
   reported keep their comm, so each key's lines agree. The count lines are written when
   the process ends, and before `/init exit=` for PID 1.
@@ -113,15 +116,26 @@ the measured gap list are appended as K9 onwards during implementation.
   `firefox-esr` reached the per-process limit, so its list is incomplete. The later
   refusals were not logged. The run also ended at a fault before the process exited, so
   the count lines were never written.
+- Re-measured (run `firefox-esr-153.8.0-r0-rust-headless-f1ec262c002b-20261216T034722Z`,
+  see [research.md R14](../research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr)):
+  the log holds 1525 keys, 736 of them from `firefox-esr`, with no key dropped by the cap.
+- The `HATOS fault map:` line written after a user fault is a diagnostic, not a contract
+  line. It names the mapped range that holds the faulting instruction, so a binary or
+  library offset can be found.
 
 ## K9. A browser fault is delivered to the process
 
 - A user-mode fault in one process is delivered to that process as its Linux signal
   (K2), and the system keeps running (K1).
-- Measured (T015): after its headless banner, `firefox-esr` (pid 12) took a write page
-  fault at address 0 (`pc=0x40175a36da`). The kernel printed
+- Measured (T015, first run, before K1 and K2): after its headless banner, `firefox-esr`
+  (pid 12) took a write page fault at address 0 (`pc=0x40175a36da`). The kernel printed
   `HATOS x86 kernel: exception vector=000000000000000e code=0000000000000007 pc=00000040175a36da address=0000000000000000 pid=000000000000000c`
   and stopped the machine. The gap runner stops at that line.
+- Re-measured (run `...f1ec262c002b-20261216T034722Z`): the fault is delivered. The
+  kernel writes `HATOS failure: ... signal=11 SIGSEGV cause="bad address" address=0000000000000000`
+  and keeps running. The probe script ends with status 139. The store is the one
+  `mozalloc_abort` makes after the WebAssembly runtime's abort (K15). The kernel's
+  `HATOS fault map:` line gives the binary offset.
 - Tracked by #139 (signal delivery) and #445 (Firefox user story 2).
 
 ## K10. Advisory and memory-ordering syscalls do not report `ENOSYS`
@@ -133,6 +147,13 @@ the measured gap list are appended as K9 onwards during implementation.
   `EINVAL`.
 - Measured: `firefox-esr` was refused both calls with `ENOSYS` (`kind=syscall name=187`
   and `name=324`). The Firefox headless run went on past them. Tracked by #457 and #458.
+- Status (x86-64 Rust kernel): implemented. `membarrier` `MEMBARRIER_CMD_QUERY` returns
+  the mask `0x1f`. `MEMBARRIER_CMD_GLOBAL` succeeds. The expedited commands return `EPERM`
+  until the process registers for them, and succeed after registration. Registration is
+  per process: a fork inherits it, and an exec clears it. `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE`
+  and flags return `EINVAL`. `readahead` returns `0` for a regular file, `EBADF` for a
+  descriptor that is not open, and `EINVAL` for a pipe. It prefetches nothing. Checked by
+  `tests/x86-k10-advisory.rs`. In run `...034722Z` neither call is refused with `ENOSYS`.
 
 ## K11. `prctl(PR_SET_SECCOMP)` returns the errno K7 specifies
 
@@ -140,6 +161,8 @@ the measured gap list are appended as K9 onwards during implementation.
 - Measured: `firefox-esr` was refused option 22 with `ENOSYS` (`kind=option name=157:0:22`).
   The gap line does not record the arguments, so it is not known whether Firefox made the
   K7 call. Until that is known, the measurement and K7 disagree.
+- Status: the kernel returns `EINVAL` for option 22 (K7, `tests/x86-k7-probes.rs`). In run
+  `...034722Z` option 22 is not logged at all, so Firefox no longer gets `ENOSYS` for it.
 - This clause concerns the errno only. The sandbox itself is out of scope (R13). Tracked
   by #326.
 
@@ -149,7 +172,75 @@ the measured gap list are appended as K9 onwards during implementation.
 - Measured: `firefox-esr` got `ENOENT` for `/proc/self/stat` and `/proc/self/task/17/stat`.
   This contradicts K6.
 - `/proc/self/ns/user` returns `ENOENT`, which K6 states is correct.
-- Tracked by #101.
+- Status: in run `...034722Z` `/proc/self/stat` is not refused. Other procfs and sysfs
+  misses are listed in K16. Tracked by #101.
+
+## K13. AF_UNIX sockets accept `SO_PASSCRED`
+
+- `setsockopt(SOL_SOCKET, SO_PASSCRED, &int, 4)` on an AF_UNIX stream or seqpacket
+  socket returns `0`. `getsockopt(SOL_SOCKET, SO_PASSCRED)` reads the value back as
+  `0` or `1`.
+- An unknown option on an AF_UNIX socket returns `ENOPROTOOPT`, and a descriptor that is
+  not a socket returns `ENOTSOCK`.
+- `fcntl(F_SETFL, O_NONBLOCK)` is read back by `F_GETFL`.
+- Measured: Firefox's crash-reporter channel is `socketpair(AF_UNIX, SOCK_SEQPACKET, 0)`,
+  then `setsockopt(SO_PASSCRED)` and `fcntl(F_SETFL, O_NONBLOCK)`. Before this clause the
+  `setsockopt` returned `ENOTSOCK`, and Firefox aborted with `can't create crash reporter socketpair()`
+  (first run, `pc=0x40175a36da` in libxul). The run `...034722Z` no longer reaches that abort.
+- Limit: credential records (`SCM_CREDENTIALS`) are not delivered on receive. The flag is
+  kept and read back only.
+- Checked by `tests/x86-k13-socket-options.rs` (contract `k13`).
+
+## K14. A receive on a connected AF_UNIX stream waits for the peer
+
+- A `read`, `recv` or `recvmsg` on a connected AF_UNIX stream socket that has no
+  `O_NONBLOCK` and no data waits until the peer sends. It returns the data, or `0` when
+  the peer has closed, as on Linux. `MSG_DONTWAIT` and `O_NONBLOCK` return `EAGAIN` at once.
+- Before this clause these calls returned `EAGAIN` at once, so a child that read before
+  its parent wrote failed. `tests/x86-k4-shared-memory.rs` (SCM_RIGHTS between a parent and
+  a child) failed for that reason. After the `recv` and `recvmsg` change alone it failed in
+  4 of 5 runs. After the `read` change it passed 5 of 5.
+- Pipes and datagram sockets are unchanged. Datagram pairs already waited in `recvfrom`.
+- Checked by `tests/x86-k14-blocking-receive.rs` (contract `k14`).
+
+## K15. `arch_prctl(ARCH_SET_GS)` succeeds (not implemented)
+
+- K15 is a measured gap. `arch_prctl(ARCH_SET_FS)` (0x1002) is implemented. Every other
+  code returns `EINVAL`, including `ARCH_SET_GS` (0x1001), `ARCH_GET_FS` (0x1003) and
+  `ARCH_GET_GS` (0x1004).
+- Measured (run `...034722Z`): `kind=option name=158:0:4097 result=EINVAL pid=11 comm=firefox-esr`.
+  The Firefox process then printed `wasm_rt_syscall_set_segue_base error: Invalid argument`
+  and `Redirecting call to abort() to mozalloc_abort`, and took SIGSEGV at address 0 at
+  `pc=0x10000036909` (`mozalloc_abort` in the `firefox-esr` binary). Firefox's WebAssembly
+  runtime needs the GS base for its memory access, so this is the next blocker.
+- Not implemented. The kernel's interrupt entry and exit use `swapgs`, and the
+  application processors run threads from the rendezvous, so a per-thread GS base needs
+  saving and restoring on every switch and on the application processors too. No issue
+  has been filed yet.
+- Checked by the K8 fixture, which logs the refusal as `158:0:30583` (an unknown code).
+
+## K16. Procfs, sysfs and device paths Firefox reads (measured, not implemented)
+
+- Measured `ENOENT` in run `...034722Z` for `firefox-esr` and its children:
+  `/proc/11/oom_score_adj`, `/proc/142/statm`, `/proc/142/smaps`, `/proc/self/cgroup`,
+  `/proc/sys/crypto/fips_enabled`, `/sys/devices/cpu`, `/sys/devices/system/cpu`,
+  `/sys/devices/system/cpu/present`, `/sys/devices/virtual/dmi/id/product_name`,
+  `/sys/devices/virtual/dmi/id/product_sku`, `/dev/random`, `/dev/urandom`,
+  `/etc/resolv.conf`, `/etc/localtime`, `/etc/os-release` and `/etc/fonts/local.conf`.
+- Some of these are expected to be absent on HATOS. `getrandom` is not refused, so Firefox
+  has a source of entropy. Whether `/dev/urandom` must exist is not measured.
+- Not implemented. No issue has been filed yet for this list.
+
+## K17. Other requests refused with `ENOSYS` (measured, not triaged)
+
+- In run `...034722Z` the `firefox-esr` process was refused with `ENOSYS`:
+  - prctl option 15 (`PR_SET_NAME`, 178 times) and option `1398164801` (`PR_SET_VMA`,
+    61 times), option `1499557217` (`PR_SET_PTRACER`) and option 23 (`PR_CAPBSET_READ`).
+  - syscalls 7, 24, 60, 86, 88, 93, 95, 99, 140, 202, 229 and 328. The kernel printed its
+    `syscall unimplemented=` line for 93, 140, 229 and 328 in the same run. For the others
+    the cause of the `ENOSYS` is not triaged.
+- `PR_SET_NAME` returning `ENOSYS` is a gap for a Linux-compatible kernel: Linux returns `0`.
+  No issue has been filed yet for this list.
 
 ## Gap-list scope for K9 to K12
 
@@ -158,6 +249,8 @@ the measured gap list are appended as K9 onwards during implementation.
   `/proc/bus/input/devices`), PID 1 (`/root`, `/run/user/0`), dbus-daemon and seatd
   sockets, and the greeter (`/proc/self/cgroup`). Those entries are in the gap JSON and
   are not clauses here. They are not Firefox's gaps.
+- Clauses K13 to K17 are scoped the same way: Firefox's own entries, from run
+  `...034722Z` (see [research.md R14](../research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr)).
 - Not kernel gaps: 121 library search misses across 41 library names. The musl loader
   searches `/lib`, `/usr/local/lib` and `/usr/lib/firefox-esr` before it finds the library
   in the payload's `/usr/lib`. One optional read of `/etc/ld-musl-x86_64.path` also

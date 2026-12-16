@@ -300,6 +300,16 @@ fn log_failure(frame: &SyscallFrame, fault: &Fault) {
     let _ = fault::write_failure_record(&mut line, &record);
     serial(&line);
     serial("\r\n");
+    // HATOS: diagnostic only. Names the mapping that holds the faulting instruction, so a
+    // library offset can be read from the failure (docs/firefox.md, fault map).
+    let region = user::mapped_ranges()
+        .into_iter()
+        .find(|range| (range.start..range.end).contains(&frame.instruction))
+        .map(|range| (range.start, range.end, range.prot));
+    let mut map = String::new();
+    let _ = fault::write_fault_map(&mut map, record.pid, frame.instruction, region);
+    serial(&map);
+    serial("\r\n");
 }
 
 /// Converts the signal words that `user.rs` builds for control, alarm and child signals to the

@@ -628,6 +628,9 @@ HATOS gap: kind=syscall name=9999 result=ENOSYS pid=1 comm=init
 - `kind=syscall`: a system call that returned `ENOSYS`, named by its number.
 - `kind=option`: `prctl` refused with `ENOSYS` or `EOPNOTSUPP`, named `157:0:<option>`
   (prctl has no level, so the level is 0).
+- `kind=option` for `setsockopt` refused with `ENOPROTOOPT`, named `54:<level>:<option>`.
+- `kind=option` for `arch_prctl` refused with `EINVAL`, named `158:0:<code>` (the same
+  level-0 convention as prctl). Firefox's WebAssembly runtime logs `158:0:4097` (ARCH_SET_GS).
 - `kind=path`: `ENOENT` from `open`, `openat`, `stat`, `lstat`, `newfstatat`, `access`,
   `faccessat` or `faccessat2`, named by the encoded path.
 
@@ -636,9 +639,15 @@ and when the process ends each repeated key prints the same line with ` count=<n
 PID 1's count lines appear before `HATOS x86 kernel: /init exit=`. Without the option
 the kernel writes no gap lines, and the existing `syscall unimplemented=` line is unchanged.
 
-Limits: `setsockopt`, `ioctl` and `fcntl` option refusals and `kind=fault` are not logged
-yet; a process tracks at most 128 distinct keys; paths that are not valid UTF-8 are not
-logged. The rules are in `kernel/crates/kernel-core/src/gap_log.rs`, with unit tests run
+Limits: `ioctl` and `fcntl` option refusals and `kind=fault` are not logged yet; a process
+tracks at most 1024 distinct keys (raised from 128 by #455, after the Firefox run reached
+128 and hid the rest) and does not count the keys beyond that; paths that are not valid UTF-8
+are not logged.
+
+A user fault also writes a diagnostic line after its `HATOS failure:` record:
+`HATOS fault map: pid=<n> pc=<16 hex> region=<start>-<end> prot=<rwx>`, or `region=none`. It
+names the mapped range that holds the faulting instruction, so a binary or library offset can be
+found (the Firefox run used it to find `mozalloc_abort`). It is not a contract line. The rules are in `kernel/crates/kernel-core/src/gap_log.rs`, with unit tests run
 by `just check-kernel`.
 
 `HATOS_X86_SMOKE_SYSCALL_LOG=1 just smoke-x86-rust-uefi` (or `just smoke-x86-rust-syscall-log`)
@@ -894,6 +903,39 @@ the QEMU process used 10,915,392 KiB RSS and 10,905,089 KiB PSS.
 The qualification record includes the EFI hash and the remaining app checks.
 See [the combined VM test in #357](https://github.com/OpenHATOS/hatos/issues/357#issuecomment-7593988772).
 
+
+### Socket options, advisory calls and blocking receive (contracts K10, K13, K14)
+
+- `readahead(2)` returns `0` for a regular file, `EBADF` for a descriptor that is not open,
+  and `EINVAL` for a pipe. It prefetches nothing.
+- `membarrier(2)`: `QUERY` returns the mask `0x1f`. `GLOBAL` succeeds. The expedited commands
+  return `EPERM` until the process registers for them. Registration is kept per process, a fork
+  inherits it, and an exec clears it. Expedited commands execute a full fence after
+  `parallel::rendezvous()` has parked the sibling threads, so the fence orders them.
+- AF_UNIX sockets accept `SO_PASSCRED` (K13). Credential records are not delivered on receive.
+- A receive on a connected AF_UNIX stream socket with no data waits for the peer (K14), through
+  `read`, `recv` and `recvmsg`. `O_NONBLOCK` and `MSG_DONTWAIT` return `EAGAIN` at once. Pipes
+  keep their behaviour.
+- Checked by `tests/x86-k10-advisory.rs`, `tests/x86-k13-socket-options.rs` and
+  `tests/x86-k14-blocking-receive.rs` (contracts `k10`, `k13`, `k14`). The `k4` fixture
+  (SCM_RIGHTS between processes) depends on K14. The pure rules are in
+  `kernel/crates/kernel-core/src/advisory.rs` and `abi.rs`, with unit tests run by `just check-kernel`.
+
+### Process, task and descriptor limits (T053)
+
+The limits are compile-time constants. The `x86-cosmic-memory` feature (the COSMIC throwaway and
+installed images) implies `x86-desktop-memory`, so the cosmic column applies there.
+
+| Limit | Where | no memory feature | `x86-desktop-memory` | `x86-cosmic-memory` |
+|---|---|---|---|---|
+| `PROCESS_SLOTS`: exited-child slots and process groups | `user.rs` | 32 | 64 | 64 |
+| `RUNNABLE_LIMIT`: runnable tasks | `user.rs` | 64 | 256 | 512 |
+| `FD_LIMIT`: open descriptors per process | `fs.rs` | 128 | 128 | 512 |
+
+Status: **not changed**. The Firefox gap run does not show whether Firefox reaches any of them.
+The kernel logs `ENOSYS`, `ENOENT`, prctl and setsockopt and arch_prctl refusals, but not
+`EMFILE`, `EAGAIN`, `ENOMEM` or `ENFILE`. T053 stays open until a run or a logging change shows
+a limit being hit.
 
 ## Linux fallback inputs and generated outputs
 

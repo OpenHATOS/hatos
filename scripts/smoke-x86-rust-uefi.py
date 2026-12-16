@@ -213,6 +213,9 @@ CONTRACT_FIXTURES = {
     "k4": ("tests/x86-k4-shared-memory.rs", "HATOS K4 shared memory: PASS", []),
     "k6": ("tests/x86-k6-procfs.rs", "HATOS K6 procfs: PASS", []),
     "shared-file-map": ("tests/x86-shared-file-map.rs", "HATOS shared file map: PASS", []),
+    "k10": ("tests/x86-k10-advisory.rs", "HATOS K10 advisory and barrier: PASS", []),
+    "k13": ("tests/x86-k13-socket-options.rs", "HATOS K13 socket options: PASS", []),
+    "k14": ("tests/x86-k14-blocking-receive.rs", "HATOS K14 blocking receive: PASS", []),
 }
 # Contracts that map a file from the ext4 data volume. Such a run attaches the volume (as
 # HATOS_X86_SMOKE_NVME=1 does) and holds the file the fixture maps: `/data/shared/large.bin`.
@@ -265,6 +268,8 @@ GAP_LOG_EXPECTED = {
     ("syscall", "9999", "ENOSYS", "init"): 3,
     ("path", "/hatos-k8-missing", "ENOENT", "init"): 1,
     ("option", "157:0:9999", "ENOSYS", "init"): 1,
+    ("option", "54:1:32767", "ENOPROTOOPT", "init"): 1,
+    ("option", "158:0:30583", "EINVAL", "init"): 1,
 }
 
 

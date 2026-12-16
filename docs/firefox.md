@@ -156,47 +156,40 @@ starts with `"disposition": null`; a person sets it to `implement`, `tolerated` 
 
 ### Measured gap list (T015, Rust kernel)
 
-Run `firefox-esr-153.8.0-r0-rust-headless-1dcee797c265-20261215T232720Z`, image
-`build/x86-cosmic/boot-firefox-throwaway.efi` (sha256 `5d180a49…`). Its outputs are
-`build/firefox/gaps/<run>.partial.json`, `<run>.summary.json` and `<run>.serial.log`.
+The gap list for Firefox is measured by `just firefox-gaps`, which boots the throwaway image
+(`build/x86-cosmic/boot-firefox-throwaway.efi`) and runs `firefox-esr --headless` for 60 seconds.
+Outputs are `build/firefox/gaps/<run>.json`, `<run>.summary.json` and `<run>.serial.log`.
+The full analysis, with the before and after runs, is in
+[research.md R14](../specs/001-firefox-on-hatos/research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr),
+under "Re-measurement".
 
-1. The image booted, and the probe service started `firefox-esr --headless`.
-2. Firefox loaded its libraries and printed `*** You are running in headless mode.`
-3. Firefox (pid 12) took a write page fault at address 0. The kernel halted, and the runner
-   stopped at that line (`probe_outcome: kernel-fault`). See K9.
+**Current result (run `firefox-esr-153.8.0-r0-rust-headless-f1ec262c002b-20261216T034722Z`).**
+Firefox starts, prints `*** You are running in headless mode.`, and then stops. Its
+main process (pid 11) aborts in its WebAssembly runtime, which needs `arch_prctl(ARCH_SET_GS)`.
+The kernel refuses that call with `EINVAL` (K15, not implemented), and the abort then writes
+to address 0. The kernel delivers that as SIGSEGV (K1, K2) and keeps running. This run
+does not show Firefox loading a page.
 
-The gap list has 173 entries. For `firefox-esr` alone there are 128. That is the per-process
-limit, so the list is a **lower bound**:
-
-| Kind | Name | Result | Tracked |
+| Kind | Name | Result | Status |
 |---|---|---|---|
-| syscall | `readahead` (187) | `ENOSYS` | [#457](https://github.com/OpenHATOS/hatos/issues/457), K10 |
-| syscall | `membarrier` (324) | `ENOSYS` | [#458](https://github.com/OpenHATOS/hatos/issues/458), K10 |
-| option | `prctl` option 22, `PR_SET_SECCOMP` | `ENOSYS` (K7 says `EINVAL`) | #326, K11 |
-| path | `/proc/self/stat`, `/proc/self/task/17/stat` | `ENOENT` (K6 says they exist) | #101, K12 |
-| path | `/proc/self/ns/user` | `ENOENT` (as K6 states) | none needed |
-| path | 121 library search misses across 41 names | `ENOENT` (loader search order, not gaps) | none |
-| path | `/etc/ld-musl-x86_64.path` | `ENOENT` (optional musl file) | none |
-| fault | write to address 0, `pc=0x40175a36da` | halts the system | #139, #445, K9 |
+| option | `arch_prctl(ARCH_SET_GS)`, `158:0:4097` | `EINVAL` | **blocker**, not implemented (K15) |
+| syscall | `readahead` (187), `membarrier` (324) | was `ENOSYS` | implemented (K10, #457, #458) |
+| option | `setsockopt(SO_PASSCRED)` on AF_UNIX, `54:1:16` | was `ENOTSOCK`, aborting the crash reporter | implemented (K13) |
+| option | `prctl` option 22, `PR_SET_SECCOMP` | was `ENOSYS` | `EINVAL` (K11, K7) |
+| path | `/proc/self/stat` | was `ENOENT` | resolved (K12) |
+| syscall | `ENOSYS` for 7, 24, 60, 86, 88, 93, 95, 99, 140, 202, 229, 328 | `ENOSYS` | measured, not triaged (K17) |
+| option | `prctl` option 15 (`PR_SET_NAME`), `PR_SET_VMA`, `PR_SET_PTRACER`, option 23 | `ENOSYS` | measured (K17) |
+| path | `/proc/<pid>/statm`, `smaps`, `oom_score_adj`, `/proc/self/cgroup`, `/dev/urandom`, `/sys` paths | `ENOENT` | measured (K16) |
+| path | library search misses under `/lib`, `/usr/local/lib` and `/usr/lib/firefox-esr` | `ENOENT` | loader search order, not gaps |
 
-The other processes in the same run were refused other requests (the COSMIC probe, init, dbus,
-seatd and the greeter). Their entries are in the JSON and are not triaged here.
+Before and after, for `firefox-esr` keys: the first run had 128 keys (the cap, which hid the
+rest); the uncapped run had 243 keys; the last run had 736 keys. The limits of the measurement
+are in research R14. The kernel does not log `EMFILE`, `EAGAIN`, `ENOMEM` or `ENFILE`, so this
+run cannot show whether Firefox needs the process, task or descriptor limits (T053).
 
-**Limits of this measurement**
-
-- The kernel keeps at most 128 distinct keys per process and drops more without a count (K8).
-  Firefox reached the cap. The kernel printed `syscall unimplemented=0000000000000019` (`mremap`),
-  but the gap list has no entry for it. That is the dropped case, and other drops may be missing
-  too.
-- Count lines are written when a process exits. Firefox never exited, so none exist.
-- The gap line does not record call arguments, so the `membarrier` command and whether Firefox
-  made K7's `PR_SET_SECCOMP` call are not known.
-- The Linux fallback kernel has no gap log. Its control is the relocation below.
-- Earlier attempts are kept under `build/firefox/gaps/`, not used. `attempt-1-busybox-timeout`
-  used busybox `timeout`, which needs `vfork`, so Firefox never started. `attempt-2-timeout-old-runner`
-  used a runner that did not write the gap list at a kernel fault. `attempt-3-no-boot` did not
-  boot: firmware found no bootable device. The same image booted on the next run; the cause is
-  not known.
+The first run (`firefox-esr-153.8.0-r0-rust-headless-1dcee797c265-20261215T232720Z`) stopped at
+a write to address 0 (K9, before K1 and K2 were implemented). It is kept in the history of this
+page and in K9.
 
 ## Relocation on the Linux fallback kernel (T016)
 
@@ -264,8 +257,8 @@ replaces a pinned archive; an update then means regenerating the lock.
 - Software rendering only. The defaults turn off the GPU buffer path and hardware video decoding
   (see [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)).
 - Firefox follows Alpine 3.25's ESR build, which can lag upstream ESR.
-- The measured gap list is a lower bound (128 keys per process; see
-  [Measured gap list](#measured-gap-list-t015-rust-kernel)).
+- The measured gap list is not proven complete. The kernel keeps up to 1024 keys per process
+  and does not count drops (K8; see [Measured gap list](#measured-gap-list-t015-rust-kernel)).
 - Firefox starts its GPU probe (`glxtest`) with an interpreter at `/lib/ld-musl-x86_64.so.1`,
   which the guest does not have. The probe's spawn fails with `ENOENT` (research R14, item 3).
   The launcher cannot change that path. The probe is not expected to affect software rendering,
