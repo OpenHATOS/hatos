@@ -868,10 +868,11 @@ musl cannot `dlopen` the Wayland libraries. It needs musl's `libc.so`,
   at 808 MB. Under the old 768 MiB window most real crates failed with `ENOMEM`
   ([#408](https://github.com/OpenHATOS/hatos/issues/408)). The 4 GiB commit limit has not
   yet been measured against a real crate build.
-- Only files in the boot archive are mapped in place. A mapping of any other
-  file reads the whole file into private memory, so each rustc start copies
-  the 372 MB of libraries from disk. A writable `MAP_SHARED` file mapping is
-  rejected ([#409](https://github.com/OpenHATOS/hatos/issues/409)).
+- Files in the boot archive are mapped in place. A mapping of any other file is
+  read on first touch through a page cache, so the libraries that rustc maps
+  are shared between processes and are not copied whole at each start (the 372 MB
+  measurement above predates this). A writable `MAP_SHARED` file mapping is
+  refused with `EACCES` ([#409](https://github.com/OpenHATOS/hatos/issues/409)).
 - `link`/`linkat`, `symlink`/`symlinkat`, `utimensat` and `umask` are missing.
   rustc hard-links object files, rustup installs its proxies with links,
   and cargo sets timestamps. `kernel-core` ext4 and the AArch64 dispatcher

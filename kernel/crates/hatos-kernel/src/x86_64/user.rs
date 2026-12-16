@@ -1788,6 +1788,35 @@ fn populate_file(
     Ok(())
 }
 
+/// `mmap(MAP_SHARED)` of a regular file outside the boot archive: read-only file pages, shared with
+/// every other mapping of the file and read on first touch (research R4). A writable shared mapping
+/// is refused, because the file is not written through the mapping.
+fn map_shared_file(
+    file: kernel_core::filemap::FileId,
+    length: u64,
+    writable: bool,
+    offset: u64,
+) -> Result<i64, i64> {
+    if writable {
+        return Err(-errno::EACCES);
+    }
+    if length == 0 || !offset.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(-errno::EINVAL);
+    }
+    let length = length
+        .checked_next_multiple_of(PAGE_SIZE as u64)
+        .ok_or(-errno::ENOMEM)?;
+    let address = active().map_file(
+        Placement::Any { hint: None },
+        length,
+        Prot::READ,
+        file,
+        offset,
+        true,
+    )?;
+    i64::try_from(address).map_err(|_| -errno::EOVERFLOW)
+}
+
 fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
     let [hint, length, protection, flags, fd, offset] = *arguments;
     if length == 0
@@ -1834,6 +1863,12 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
             return Err(probe);
         }
     }
+    if !anonymous && let Some(file) = super::fs::mapped_file(fd)? {
+        // A file outside the boot archive is mapped as file pages, read on first touch (research R4).
+        let address =
+            active().map_file(placement, length, prot, file, file_offset as u64, false)?;
+        return i64::try_from(address).map_err(|_| -errno::EOVERFLOW);
+    }
     // A file is written into the new pages before the mapping takes its protection, so a read-only
     // file mapping is mapped writable first.
     let initial = if anonymous { prot } else { Prot::READ_WRITE };
@@ -1855,9 +1890,19 @@ fn mmap(arguments: &[u64; 6]) -> i64 {
     let mut arguments = *arguments;
     // Commit is charged when a region is committed, so NORESERVE has no further effect.
     arguments[3] &= !MAP_NORESERVE;
-    // HATOS: A hint is advisory for a shared mapping (contract K3), so it is not checked here.
-    let [_, length, protection, flags, fd, offset] = arguments;
+    // HATOS: A hint is advisory for a shared mapping (contract K3), so a memfd or the framebuffer ignores it.
+    let [hint, length, protection, flags, fd, offset] = arguments;
     if matches!(protection, 1 | 3) && flags == MAP_SHARED {
+        if hint == 0 {
+            match super::fs::mapped_file(fd) {
+                Ok(Some(file)) => {
+                    return map_shared_file(file, length, protection == 3, offset)
+                        .unwrap_or_else(|error| error);
+                }
+                Err(error) => return error,
+                Ok(None) => {}
+            }
+        }
         match map_framebuffer(fd, length, protection == 3, offset) {
             Err(error) if error == -errno::ENODEV && protection == 1 => {
                 // Read-only file consumers can use a snapshot of the RAM file.
@@ -4756,6 +4801,22 @@ fn uname(address: u64) -> i64 {
     0
 }
 
+/// `sysinfo` (Linux x86-64 layout, 112 bytes): the frame pool's total and free bytes in `totalram`
+/// and `freeram`, with `mem_unit` of 1. Every other field is zero.
+fn sysinfo(address: u64) -> i64 {
+    let (total, free) = super::lazy::memory_bytes();
+    let mut info = [0_u8; 112];
+    info[32..40].copy_from_slice(&total.to_le_bytes());
+    info[40..48].copy_from_slice(&free.to_le_bytes());
+    info[104..108].copy_from_slice(&1_u32.to_le_bytes());
+    let Some(output) = user_buffer(address, info.len(), true) else {
+        return -errno::EFAULT;
+    };
+    // SAFETY: The checked user range is writable for the complete structure.
+    unsafe { core::ptr::copy_nonoverlapping(info.as_ptr(), output, info.len()) };
+    0
+}
+
 fn notification_call(number: u64, args: [u64; 6]) -> Result<i64, i64> {
     match number {
         282 | 289 => signalfd_call(number, args),
@@ -4848,6 +4909,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         33 => super::fs::dup2(args[0], args[1]),
         39 => i64::from(current_pid()),
         63 => uname(args[0]),
+        99 => sysinfo(args[0]),
         186 => i64::from(current_tid()),
         // SAFETY: Parent identity changes only at a syscall boundary.
         110 => i64::from(unsafe { ACTIVE.parent }),

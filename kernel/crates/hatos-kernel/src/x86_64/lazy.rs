@@ -12,6 +12,9 @@
 
 use core::arch::asm;
 
+use alloc::collections::BTreeMap;
+use kernel_core::filemap::FileId;
+
 const PAGE: usize = 4096;
 /// Start of the lazy region: PML4 slot 1, above the first table's identity map
 /// and user window.
@@ -24,6 +27,9 @@ const NX: u64 = 1 << 63;
 /// Software bit: the frame belongs to the kernel image (a file in the root
 /// archive). It is mapped read-only and copied on the first write.
 const SHARED: u64 = 1 << 9;
+/// Software bit 10: the frame is a page of the file cache (research R4). The cache counts the
+/// entries that map it, and the frame returns to the pool with the last of them.
+pub(super) const CACHED: u64 = 1 << 10;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 const MAX_REGIONS: usize = 128;
 
@@ -132,6 +138,15 @@ pub(super) fn free_frame(frame: u64) {
     unsafe { (frame as *mut u64).write(pool.free) };
     pool.free = frame;
     pool.used -= 1;
+}
+
+/// Total and free bytes of the frame pool, for `sysinfo`.
+pub(super) fn memory_bytes() -> (u64, u64) {
+    let (total, used) = usage();
+    (
+        total * PAGE as u64,
+        total.saturating_sub(used) * PAGE as u64,
+    )
 }
 
 pub(super) fn contains(address: usize) -> bool {
@@ -297,6 +312,89 @@ pub(super) unsafe fn zero(pointer: *mut u8, length: usize, mut released: impl Fn
             }
         }
         page += PAGE;
+    }
+}
+
+/// A page of a file, held in the cache while at least one entry maps it.
+struct CachedPage {
+    file: FileId,
+    index: u64,
+    references: u64,
+}
+
+/// The file cache: the frame of each file page by file and page index, and each cached frame's
+/// page and reference count.
+struct FileCache {
+    by_page: BTreeMap<(FileId, u64), u64>,
+    by_frame: BTreeMap<u64, CachedPage>,
+}
+
+static mut FILE_CACHE: FileCache = FileCache {
+    by_page: BTreeMap::new(),
+    by_frame: BTreeMap::new(),
+};
+
+fn file_cache() -> &'static mut FileCache {
+    // SAFETY: One CPU runs the kernel with interrupts masked, and the page-fault handler does not
+    // nest, so the cache is never borrowed twice.
+    unsafe { &mut *(&raw mut FILE_CACHE) }
+}
+
+/// The frame that holds page `index` of `file`. The first request reads the page with `read`,
+/// and later requests share the frame. The caller receives one reference, which it drops with
+/// [`unref`] when the entry that maps the frame goes away.
+pub(super) fn file_frame(
+    file: FileId,
+    index: u64,
+    read: impl FnOnce(&mut [u8]) -> Result<usize, i64>,
+) -> Result<u64, i64> {
+    let cache = file_cache();
+    if let Some(&frame) = cache.by_page.get(&(file, index)) {
+        if let Some(page) = cache.by_frame.get_mut(&frame) {
+            page.references += 1;
+        }
+        return Ok(frame);
+    }
+    let frame = allocate_frame().ok_or(-kernel_core::abi::errno::ENOMEM)?;
+    // SAFETY: `frame` is a zeroed frame of the pool, in the identity map, and no entry refers to it
+    // yet, so the kernel owns the page while it is read.
+    let buffer = unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE) };
+    if let Err(error) = read(buffer) {
+        free_frame(frame);
+        return Err(error);
+    }
+    cache.by_page.insert((file, index), frame);
+    cache.by_frame.insert(
+        frame,
+        CachedPage {
+            file,
+            index,
+            references: 1,
+        },
+    );
+    Ok(frame)
+}
+
+/// Adds a reference to a cached frame, for a fork that maps it in the child too.
+pub(super) fn ref_cached(frame: u64) {
+    if let Some(page) = file_cache().by_frame.get_mut(&frame) {
+        page.references += 1;
+    }
+}
+
+/// Drops one reference to a cached frame. The last reference removes the page from the cache and
+/// returns its frame to the pool. The caller has cleared or replaced the entry that held it.
+pub(super) fn unref(frame: u64) {
+    let cache = file_cache();
+    let Some(page) = cache.by_frame.get_mut(&frame) else {
+        super::fail("cached file page without a cache entry")
+    };
+    page.references -= 1;
+    if page.references == 0 {
+        let key = (page.file, page.index);
+        cache.by_frame.remove(&frame);
+        cache.by_page.remove(&key);
+        free_frame(frame);
     }
 }
 

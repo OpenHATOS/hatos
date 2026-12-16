@@ -245,8 +245,10 @@ otherwise). A user-mode fault runs its handler; see
 Rust programs such as uutils `cat` reset these dispositions at startup. The smoke checks that a vfork child can change its own
 disposition without changing the parent’s registration.
 The RAM root reads unchanged file bytes directly from the embedded archive
-and allocates separate storage on the first write. Private file mappings
-read directly into their reserved process backing pages. The x86 VM reuses
+and allocates separate storage on the first write. Private file mappings of
+archive files read directly into their reserved process backing pages. Other
+regular files are mapped as file pages that are read on first touch and shared
+through a page cache (see the address-space section below). The x86 VM reuses
 released mmap ranges for later mappings. The x86 smoke also checks creating
 and accessing anonymous RAM-backed files with memfd. It verifies writable
 shared mappings, visibility through positioned reads, and file seals. A
@@ -465,9 +467,10 @@ runs. `mmap`, `munmap`, `mprotect`, `brk`, `mremap` and `madvise` act on that ma
 
 - `mremap` supports `MREMAP_MAYMOVE` and `MREMAP_FIXED`. It grows in place when the space after
   the mapping is free. Otherwise it moves the mapping, and the frames move with their pages, so
-  no bytes are copied. `MREMAP_DONTUNMAP` fails with `EINVAL`.
+  no bytes are copied. A file mapping always moves, and a grown part reads the file's next bytes. `MREMAP_DONTUNMAP` fails with `EINVAL`.
 - `madvise` accepts `NORMAL`, `RANDOM`, `SEQUENTIAL` and `WILLNEED`, which change nothing.
-  `DONTNEED` and `FREE` return the range's frames, and the range reads as zeros afterwards.
+  `DONTNEED` and `FREE` return the range's frames. The range then reads as zeros, or in a file
+  mapping as the file's bytes.
   Other advice values fail with `EINVAL`.
 - `mmap` with `MAP_FIXED_NOREPLACE` fails with `EEXIST` over a mapping. A file mapping checks
   its descriptor before the range changes, so a failed call keeps the old mapping.
@@ -477,14 +480,50 @@ and k3 is no longer in `PENDING_CONTRACT_FIXTURES`. Its last step re-commits the
 `MAP_FIXED`, because `mprotect` of an unmapped range fails with `ENOMEM` on Linux too. The base
 fixture `tests/x86-uefi-init.rs` checks `mremap` and `madvise` as well (exit status 60 on failure).
 
+File pages (research R4, tasks T043 and T049, [#409](https://github.com/OpenHATOS/hatos/issues/409))
+are the file mappings of regular files outside the boot archive. `kernel-core/src/filemap.rs` holds
+the pure record of which address ranges are file pages, and the file byte each starts at (host
+tests in `just check-kernel`). `x86_64/lazy.rs` holds the page cache, keyed by filesystem, inode and
+page index. The first touch of a page reads it into a frame. Later mappings of the same page share
+that frame, and each entry that maps it holds a reference. The last reference returns the frame to
+the pool, so the cache keeps nothing once a file has no mapping. `x86_64/vm.rs` maps a cached frame
+read-only with the software bit `CACHED`. A write to a private mapping copies the page first, and a
+fork adds a reference for each shared page. The mapping costs no frame until a page is touched.
+
+- `mmap(MAP_SHARED)` of a read-only descriptor maps the file read-only, and the mappings of one file
+  share its frames.
+- `mmap(MAP_PRIVATE)` maps the file with the requested protection. A write copies its page.
+- `sysinfo` (syscall 99) reports the frame pool's total and free bytes in `totalram` and `freeram`,
+  so a process can see the frames a mapping takes. Every other field is zero.
+
+The fixture `tests/x86-shared-file-map.rs` runs under `HATOS_X86_SMOKE_CONTRACT=shared-file-map`.
+That run attaches a disposable ext4 data volume that holds `/data/shared/large.bin`, a 32 MiB file
+written by `scripts/smoke-x86-rust-uefi.py`. The fixture checks that mapping costs no frames before a
+touch, that every word matches the file, that a forked child and the parent share one copy of the
+file, that a window at a file offset shows the file's bytes, that a writable shared mapping is
+refused, that a private write stays private and leaves the file unchanged, and that `mprotect`,
+`madvise(MADV_DONTNEED)` and `mremap` keep the rules above. It passes in the plain
+`just smoke-x86-rust-uefi` run.
+
 Limits of this implementation:
 
 - `mremap` of a range that holds more than one protection fails with `EFAULT`.
-- A `MAP_FIXED` file mapping whose read fails part-way through the file drops the old contents of
-  its range. Descriptor errors are caught before the range changes.
-- Only whole pages of boot-archive files map in place and share their frames. Other file mappings
-  are read into private pages.
-- `MAP_SHARED` is refused except for the framebuffer aperture.
+- File pages are not coherent with `write(2)`. A page that is cached keeps its bytes until its last
+  mapping goes away, so a writer through another descriptor is not seen by a live mapping. The data
+  volume is writable, so a reader that needs the new bytes must unmap and map again.
+- The cache is keyed by filesystem and inode number. A file unlinked while it is mapped, whose inode
+  number is then reused, can show the old file's cached pages to a new mapping while the old mapping
+  lives. Fixing this needs an inode generation in the filesystem layer.
+- A read error on first touch ends the process with SIGSEGV, or fails the system call with `EFAULT`.
+  Linux raises SIGBUS. Bytes past the end of a file read as zeros, where Linux raises SIGBUS.
+- A file mapping counts against the 4 GiB commit limit for its whole length. Linux does not charge
+  file mappings, so a file larger than the limit cannot be mapped.
+- `MAP_SHARED` of a file with an address hint or with `MAP_FIXED` fails with `EINVAL`.
+- Whole pages of boot-archive files map in place and share their frames, as before. Other regular
+  files are file pages (below). Descriptor errors are still caught before the range changes.
+- `MAP_SHARED` of a file outside the boot archive is read-only. A writable shared mapping, and an
+  `mprotect` that makes one writable, fail with `EACCES`. `MAP_SHARED` of an archive file keeps its
+  earlier behaviour: a read-only request is a private snapshot, and a writable one is refused.
 - The commit limit is fixed at 4 GiB per process. No per-user or system-wide limit exists yet.
 - A kernel-mode allocation failure still halts the machine.
 

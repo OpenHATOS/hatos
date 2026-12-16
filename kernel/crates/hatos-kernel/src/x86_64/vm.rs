@@ -21,12 +21,13 @@ use core::{
     ptr::{addr_of, addr_of_mut, copy_nonoverlapping},
 };
 
+use kernel_core::filemap::{FileId, FileRuns, Run};
 use kernel_core::vmspace::{
     Placement, Prot, Region, VmError, VmSpace, X86_PTE_PRESENT, X86_PTE_SHARED, X86_PTE_USER,
     X86_PTE_WRITE, x86_indices, x86_leaf_flags,
 };
 
-use super::{fail, gop, lazy};
+use super::{fail, fs, gop, lazy};
 
 const PAGE: usize = 4096;
 /// Bits of a table entry that hold the address of the next table or the frame.
@@ -95,6 +96,8 @@ pub(super) struct Space {
     /// Physical address of the PDPT. Zero for a placeholder that owns nothing.
     pdpt: u64,
     regions: VmSpace,
+    /// The file pages among the regions. Their frames come from the file cache on first touch.
+    files: FileRuns,
     /// Program break as an absolute user address, kept with the space it belongs to.
     pub(super) program_break: usize,
 }
@@ -104,6 +107,7 @@ impl Space {
     pub(super) const EMPTY: Self = Self {
         pdpt: 0,
         regions: VmSpace::empty(),
+        files: FileRuns::new(),
         program_break: 0,
     };
 
@@ -114,6 +118,7 @@ impl Space {
             pdpt,
             regions: VmSpace::new(USER_BASE as u64, USER_END as u64, COMMIT_LIMIT)
                 .map_err(vm_error)?,
+            files: FileRuns::new(),
             program_break: 0,
         };
         write(
@@ -136,6 +141,7 @@ impl Space {
             .map(placement, length, prot)
             .map_err(vm_error)?;
         let end = start + round_up(length)?;
+        self.files.clear(start, end);
         self.release(start as usize, end as usize);
         Ok(start)
     }
@@ -144,12 +150,21 @@ impl Space {
     pub(super) fn unmap(&mut self, address: u64, length: u64) -> Result<(), i64> {
         self.regions.unmap(address, length).map_err(vm_error)?;
         let end = address + round_up(length)?;
+        self.files.clear(address, end);
         self.release(address as usize, end as usize);
         Ok(())
     }
 
-    /// Sets the protection of a mapped range. Decommitting (`PROT_NONE`) returns the frames.
+    /// Sets the protection of a mapped range. Decommitting (`PROT_NONE`) returns the frames. A
+    /// shared file mapping cannot become writable (`EACCES`, as on Linux).
     pub(super) fn protect(&mut self, address: u64, length: u64, prot: Prot) -> Result<(), i64> {
+        if prot.bits() & 2 != 0
+            && self
+                .files
+                .any_shared(address, address.saturating_add(round_up(length)?))
+        {
+            return Err(-kernel_core::abi::errno::EACCES);
+        }
         self.regions
             .protect(address, length, prot)
             .map_err(vm_error)?;
@@ -159,7 +174,10 @@ impl Space {
             let _ = visit(self.pdpt, start, end, |address, value, entry| {
                 if value & X86_PTE_PRESENT != 0 {
                     let shared = value & X86_PTE_SHARED != 0;
-                    write(entry, (value & ADDRESS) | x86_leaf_flags(prot, shared));
+                    write(
+                        entry,
+                        (value & ADDRESS) | x86_leaf_flags(prot, shared) | (value & lazy::CACHED),
+                    );
                     invalidate(address);
                 }
                 Some(())
@@ -207,7 +225,9 @@ impl Space {
             return Ok(old);
         }
         let tail = old + old_length;
+        // A file mapping moves rather than grows in place, so the new tail is never file pages.
         if fixed.is_none()
+            && !self.files.overlaps(old, tail)
             && self
                 .regions
                 .map(
@@ -250,6 +270,24 @@ impl Space {
                 return Err(-kernel_core::abi::errno::ENOMEM);
             }
         }
+        // The file runs of the surviving pages move with them. Their cache references move too.
+        // A mapping that grows past a run which reaches its end continues the file there, as on
+        // Linux. The runs past a shrink stay until the unmap below clears them.
+        let survives = old + old_length.min(new_length);
+        let mut moved_runs = self.files.take(old, survives);
+        if new_length > old_length
+            && let Some(&(start, last)) = moved_runs.last()
+            && start + last.length == survives
+        {
+            moved_runs.push((
+                survives,
+                Run {
+                    length: new_length - old_length,
+                    offset: last.offset + last.length,
+                    ..last
+                },
+            ));
+        }
         for page in 0..pages {
             let Some(source) = leaf(self.pdpt, old as usize + page * PAGE, false) else {
                 continue;
@@ -263,6 +301,9 @@ impl Space {
                 .unwrap_or_else(|| fail("mremap lost a page table"));
             write(target, value);
             write(source, 0);
+        }
+        for (start, run) in moved_runs {
+            self.files.insert(dest + (start - old), run);
         }
         flush_all();
         self.unmap(old, old_length)?;
@@ -302,6 +343,52 @@ impl Space {
         true
     }
 
+    /// Maps `length` bytes of `file` from file byte `offset` as file pages. A page takes its
+    /// frame from the file cache when it is first touched, so the mapping costs no frame (research
+    /// R4). A shared mapping stays read-only, and a write to a private one copies its page.
+    pub(super) fn map_file(
+        &mut self,
+        placement: Placement,
+        length: u64,
+        prot: Prot,
+        file: FileId,
+        offset: u64,
+        shared: bool,
+    ) -> Result<u64, i64> {
+        let length = round_up(length)?;
+        let start = self
+            .regions
+            .map(placement, length, prot)
+            .map_err(vm_error)?;
+        self.release(start as usize, (start + length) as usize);
+        self.files.insert(
+            start,
+            Run {
+                length,
+                file,
+                offset,
+                shared,
+            },
+        );
+        Ok(start)
+    }
+
+    /// The entry, with its frame, for a page that has no translation yet. A page of a file run
+    /// is the file cache's frame: read-only, shared and cached. Any other page is a zeroed frame.
+    /// `None` when the frame pool is empty or the file cannot be read.
+    fn fill(&mut self, address: usize, prot: Prot) -> Option<u64> {
+        let page = (address & !(PAGE - 1)) as u64;
+        if let Some((file, offset, _)) = self.files.at(page) {
+            let frame = lazy::file_frame(file, offset / PAGE as u64, |buffer| {
+                fs::read_file(file, offset as usize, buffer)
+            })
+            .ok()?;
+            return Some(frame | x86_leaf_flags(prot, true) | lazy::CACHED);
+        }
+        let frame = lazy::allocate_frame()?;
+        Some(frame | x86_leaf_flags(prot, false))
+    }
+
     /// Maps the page at `address` to the kernel-image page at `physical`, read-only and shared.
     /// A write to it copies the page (research R4). Returns false if `address` is not committed.
     pub(super) fn alias(&mut self, address: usize, physical: u64, prot: Prot) -> bool {
@@ -316,8 +403,8 @@ impl Space {
             return false;
         };
         let old = read(entry);
-        if old & X86_PTE_PRESENT != 0 && old & X86_PTE_SHARED == 0 {
-            lazy::free_frame(old & ADDRESS);
+        if old & X86_PTE_PRESENT != 0 {
+            drop_frame(old);
         }
         write(entry, (physical & ADDRESS) | x86_leaf_flags(prot, true));
         invalidate(address);
@@ -346,6 +433,7 @@ impl Space {
     /// of every resident frame. A shared page stays shared. A reservation has no frame to copy.
     pub(super) fn copy_from(&mut self, parent: &Space) -> Result<(), i64> {
         self.regions = parent.regions.clone();
+        self.files = parent.files.clone();
         self.program_break = parent.program_break;
         let child = self.pdpt;
         let copied = visit(parent.pdpt, USER_BASE, USER_END, |address, value, _| {
@@ -355,6 +443,9 @@ impl Space {
             let entry = leaf(child, address, true)?;
             let flags = (value & 0xfff & !ACCESSED_DIRTY) | (value & NX);
             if value & X86_PTE_SHARED != 0 {
+                if value & lazy::CACHED != 0 {
+                    lazy::ref_cached(value & ADDRESS);
+                }
                 write(entry, (value & ADDRESS) | flags);
                 return Some(());
             }
@@ -378,15 +469,15 @@ impl Space {
         let Some(entry) = leaf(self.pdpt, address, true) else {
             return false;
         };
-        let value = read(entry);
-        if value & X86_PTE_PRESENT == 0 {
-            // A missing translation is not cached, so no flush is needed.
-            let Some(frame) = lazy::allocate_frame() else {
+        if read(entry) & X86_PTE_PRESENT == 0 {
+            // A missing translation is not cached, so no flush is needed. A write then goes on
+            // below, which copies a shared page.
+            let Some(bits) = self.fill(address, prot) else {
                 return false;
             };
-            write(entry, frame | x86_leaf_flags(prot, false));
-            return true;
+            write(entry, bits);
         }
+        let value = read(entry);
         if !writing || value & X86_PTE_WRITE != 0 {
             return true;
         }
@@ -405,11 +496,11 @@ impl Space {
             return None;
         }
         let entry = leaf(self.pdpt, address, true)?;
-        let value = read(entry);
-        if value & X86_PTE_PRESENT == 0 {
-            let frame = lazy::allocate_frame()?;
-            write(entry, frame | x86_leaf_flags(prot, false));
-        } else if value & X86_PTE_SHARED != 0 {
+        if read(entry) & X86_PTE_PRESENT == 0 {
+            let bits = self.fill(address, prot)?;
+            write(entry, bits);
+        }
+        if read(entry) & X86_PTE_SHARED != 0 {
             copy_on_write(entry, address, prot).then_some(())?;
         }
         Some((read(entry) & ADDRESS) + (address % PAGE) as u64)
@@ -419,9 +510,7 @@ impl Space {
     fn release(&mut self, start: usize, end: usize) {
         let _ = visit(self.pdpt, start, end, |address, value, entry| {
             if value & X86_PTE_PRESENT != 0 {
-                if value & X86_PTE_SHARED == 0 {
-                    lazy::free_frame(value & ADDRESS);
-                }
+                drop_frame(value);
                 write(entry, 0);
                 invalidate(address);
             }
@@ -438,8 +527,8 @@ impl Drop for Space {
     }
 }
 
-/// Gives a shared page its own writable copy and maps it writable. The page is copied and the
-/// old shared frame stays with the kernel image.
+/// Gives a shared page its own writable copy and maps it writable. The page is copied. A kernel
+/// image page stays with the image, and a cached file page loses one reference.
 fn copy_on_write(entry: *mut u64, address: usize, prot: Prot) -> bool {
     let value = read(entry);
     let Some(frame) = lazy::allocate_frame() else {
@@ -450,7 +539,18 @@ fn copy_on_write(entry: *mut u64, address: usize, prot: Prot) -> bool {
     unsafe { copy_nonoverlapping((value & ADDRESS) as *const u8, frame as *mut u8, PAGE) };
     write(entry, frame | x86_leaf_flags(prot, false));
     invalidate(address);
+    drop_frame(value);
     true
+}
+
+/// Gives up the frame of an entry that was present. A cached file page loses one reference, a
+/// kernel image page is kept, and a private frame returns to the pool.
+fn drop_frame(value: u64) {
+    if value & lazy::CACHED != 0 {
+        lazy::unref(value & ADDRESS);
+    } else if value & X86_PTE_SHARED == 0 {
+        lazy::free_frame(value & ADDRESS);
+    }
 }
 
 /// Frees every table and private frame of a space, and then its PDPT. The aperture is shared
@@ -470,8 +570,8 @@ fn free_tree(pdpt: u64) {
             let table = table_entry & ADDRESS;
             for low in 0..512 {
                 let value = read(slot(table, low));
-                if value & X86_PTE_PRESENT != 0 && value & X86_PTE_SHARED == 0 {
-                    lazy::free_frame(value & ADDRESS);
+                if value & X86_PTE_PRESENT != 0 {
+                    drop_frame(value);
                 }
             }
             lazy::free_frame(table);
