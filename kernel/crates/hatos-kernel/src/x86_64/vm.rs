@@ -270,6 +270,11 @@ impl Space {
         Ok(dest)
     }
 
+    /// The regions of this space in address order. `/proc/self/maps` lists them.
+    pub(super) fn regions(&self) -> impl Iterator<Item = Region> + '_ {
+        self.regions.regions()
+    }
+
     /// Resolves an access that faulted or that the kernel is about to make. Returns false when
     /// the region does not allow the access (or the frame pool is empty).
     ///

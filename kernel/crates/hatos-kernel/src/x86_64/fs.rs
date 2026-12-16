@@ -798,8 +798,8 @@ impl Namespace {
             File::Memfd(file) => Ok(Stat {
                 st_mode: file_mode::S_IFREG | 0o777,
                 st_nlink: 0,
-                st_ino: file.inode,
-                st_size: i64::try_from(file.length).map_err(|_| -errno::EOVERFLOW)?,
+                st_ino: file.inode(),
+                st_size: i64::try_from(file.length()).map_err(|_| -errno::EOVERFLOW)?,
                 ..Stat::default()
             }),
             File::Regular {
@@ -865,6 +865,13 @@ impl Namespace {
         match kind {
             "proc" => {
                 volume.mkdir_all("/self", 0o555)?;
+                volume.mkdir_all("/self/fd", 0o555)?;
+                volume.mkdir_all("/self/task", 0o555)?;
+                volume.create_file("/self/stat", 0o444, false)?;
+                volume.create_file("/self/status", 0o444, false)?;
+                volume.create_file("/self/maps", 0o444, false)?;
+                volume.create_file("/cpuinfo", 0o444, false)?;
+                volume.create_file("/meminfo", 0o444, false)?;
                 volume.mkdir_all("/net", 0o555)?;
                 volume.create_file("/net/ip", 0o444, false)?;
                 let cmdline = volume.create_file("/cmdline", 0o444, false)?;
@@ -1423,9 +1430,72 @@ impl Namespace {
         Ok(Some(self.tree.root()))
     }
 
+    /// Whether the proc filesystem is mounted at `/proc`.
+    fn proc_mounted(&mut self) -> bool {
+        self.lookup("/proc")
+            .ok()
+            .and_then(|location| self.tree.spec(location.mount))
+            .is_some_and(|spec| spec.fstype == "proc")
+    }
+
+    /// Opens a new description of the open descriptor `source`, as `open("/proc/self/fd/N")`
+    /// does on Linux (contract K4). Only a memfd can be reopened; other kinds fail with `ENXIO`.
+    fn reopen_descriptor(&mut self, source: u64, flags: u32) -> Result<u64, i64> {
+        let id = self.descriptors.get(&source).ok_or(-errno::ENOENT)?.file;
+        let file = match self.files.get(&id).ok_or(-errno::ENOENT)? {
+            File::Memfd(memfd) => File::Memfd(memfd.reopen(flags)),
+            _ => return Err(-errno::ENXIO),
+        };
+        let fd = self.allocate_fd(0)?;
+        self.install(fd, file, flags & open_flags::O_CLOEXEC != 0);
+        Ok(fd)
+    }
+
+    /// Makes the files of thread `tid` exist under `/proc/self/task`, and removes those of threads
+    /// that have exited, so that `/proc/self/task` lists only the caller's threads.
+    fn ensure_thread_files(&mut self, tid: i32) -> Result<(), i64> {
+        let mount = self.lookup("/proc")?.mount;
+        let filesystem = self.tree.spec(mount).ok_or(-errno::ENOENT)?.fs;
+        let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
+        let current = alloc::format!("{tid}");
+        let task_directory = volume.lookup("/self/task")?;
+        let stale: Vec<String> = volume
+            .readdir(task_directory)?
+            .into_iter()
+            .map(|entry| entry.name)
+            .filter(|name| name != "." && name != ".." && *name != current)
+            .collect();
+        for name in stale {
+            let _ = volume.unlink(&alloc::format!("/self/task/{name}/stat"), false);
+            let _ = volume.unlink(&alloc::format!("/self/task/{name}"), true);
+        }
+        let directory = alloc::format!("/self/task/{current}");
+        if volume.lookup(&directory).is_err() {
+            volume.mkdir(&directory, 0o555)?;
+        }
+        let stat = alloc::format!("{directory}/stat");
+        if volume.lookup(&stat).is_err() {
+            volume.create_file(&stat, 0o444, false)?;
+        }
+        Ok(())
+    }
+
     fn open(&mut self, dir: Option<u64>, path: &str, flags: u32, mode: u32) -> Result<u64, i64> {
         let access = flags & open_flags::O_ACCMODE;
         let exclusive = flags & open_flags::O_CREAT != 0 && flags & open_flags::O_EXCL != 0;
+        // HATOS: `/proc/self/fd/N` reopens a descriptor, and `/proc/self/task/<tid>` names a thread.
+        if self.proc_mounted() {
+            let pid = super::user::current_pid();
+            if let Some(source) = kernel_core::procfs::descriptor_number(path, pid) {
+                return self.reopen_descriptor(source, flags);
+            }
+            if let Some(tid) = kernel_core::procfs::task_id(path, pid) {
+                if tid != super::user::current_tid() {
+                    return Err(-errno::ENOENT);
+                }
+                self.ensure_thread_files(tid)?;
+            }
+        }
         let fd = self.allocate_fd(0)?;
         let follow = !exclusive && flags & O_NOFOLLOW == 0;
         let location = match self.lookup_process_root(path, follow)? {
@@ -1462,6 +1532,9 @@ impl Namespace {
             }
             Err(error) => return Err(error),
         };
+        // HATOS: The descriptors of the caller, for the generated `/proc/self/fd` listing.
+        let descriptors: Vec<u64> = self.descriptors.keys().copied().collect();
+        let open_files = u32::try_from(descriptors.len()).unwrap_or(u32::MAX);
         let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
         let kind = volume.node_kind(inode)?;
         if location.is_some() && kind != NodeKind::Symlink {
@@ -1476,7 +1549,15 @@ impl Namespace {
                 if read_only && (access != open_flags::O_RDONLY || truncate) {
                     return Err(-errno::EROFS);
                 }
-                if fstype == "proc" && volume.node_path(inode)? == "/net/ip" {
+                let generated = if fstype == "proc" {
+                    super::procself::file_text(&volume.node_path(inode)?, open_files)
+                } else {
+                    None
+                };
+                if let Some(text) = generated {
+                    volume.truncate(inode, 0)?;
+                    volume.write_at(inode, 0, &text)?;
+                } else if fstype == "proc" && volume.node_path(inode)? == "/net/ip" {
                     let status = super::net::status_text();
                     volume.truncate(inode, 0)?;
                     volume.write_at(inode, 0, status.as_bytes())?;
@@ -1529,11 +1610,21 @@ impl Namespace {
                 let stat = self.stat_inode(filesystem, inode)?;
                 self.open_slave(index, flags, stat)?
             }
-            NodeKind::Directory if access == open_flags::O_RDONLY => File::Directory {
-                location: location.ok_or(-errno::ENOENT)?,
-                entries: volume.readdir(inode)?,
-                cursor: 0,
-            },
+            NodeKind::Directory if access == open_flags::O_RDONLY => {
+                let generated = if fstype == "proc" {
+                    super::procself::directory_entries(&volume.node_path(inode)?, &descriptors)
+                } else {
+                    None
+                };
+                File::Directory {
+                    location: location.ok_or(-errno::ENOENT)?,
+                    entries: match generated {
+                        Some(entries) => entries,
+                        None => volume.readdir(inode)?,
+                    },
+                    cursor: 0,
+                }
+            }
             NodeKind::Directory => return Err(-errno::EISDIR),
             NodeKind::Symlink => return Err(-errno::ELOOP),
             _ => return Err(-errno::ENODEV),
@@ -1616,11 +1707,7 @@ impl Namespace {
     fn read(&mut self, fd: u64, output: &mut [u8]) -> Result<usize, i64> {
         let id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
         match self.files.get_mut(&id).ok_or(-errno::EBADF)? {
-            File::Memfd(file) => {
-                let count = file.read_at(file.offset, output);
-                file.offset += count;
-                Ok(count)
-            }
+            File::Memfd(file) => file.read(output),
             File::Regular {
                 filesystem,
                 inode,
@@ -3049,7 +3136,7 @@ pub(super) fn pread(fd: u64, output: &mut [u8], offset: usize) -> i64 {
             return file.read_at(offset, output);
         }
         if let File::Memfd(file) = ns.file(fd)? {
-            return Ok(file.read_at(offset, output));
+            return file.read_at(offset, output);
         }
         let File::Regular {
             filesystem,

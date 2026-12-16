@@ -209,6 +209,8 @@ CONTRACT_FIXTURES = {
     "k5": ("tests/x86-k5-stack.rs", "HATOS K5 stack: PASS", [11]),
     "k7": ("tests/x86-k7-probes.rs", "HATOS K7 probes: PASS", []),
     "k3": ("tests/x86-k3-address-space.rs", "HATOS K3 address space: PASS", [11]),
+    "k4": ("tests/x86-k4-shared-memory.rs", "HATOS K4 shared memory: PASS", []),
+    "k6": ("tests/x86-k6-procfs.rs", "HATOS K6 procfs: PASS", []),
 }
 # Fixtures that are run only when selected by name, because they need kernel work that has not
 # landed. A plain run prints a SKIP line for each. Remove an entry when its task is done.

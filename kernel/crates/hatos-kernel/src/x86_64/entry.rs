@@ -61,6 +61,8 @@ mod pcicfg;
 mod pcm;
 #[path = "processors.rs"]
 mod processors;
+#[path = "procself.rs"]
+mod procself;
 #[path = "ps2.rs"]
 mod ps2;
 #[path = "random.rs"]
