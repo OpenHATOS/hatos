@@ -165,6 +165,38 @@ mod vm;
 #[path = "volume.rs"]
 mod volume;
 
+// The kernel image survives ExitBootServices, unlike the configuration array.
+// Zero denotes firmware with no ACPI root pointer.
+static ACPI_RSDP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// # Safety
+/// The caller must supply the live x64 EFI_SYSTEM_TABLE from firmware.
+unsafe fn capture_acpi_root(system_table: *const usize) {
+    use kernel_core::uefi::{ConfigurationTable, rsdp_address};
+
+    // SAFETY: NumberOfTableEntries and ConfigurationTable are at offsets 104
+    // and 112 respectively on x64. Firmware owns the array until boot exit.
+    let (count, tables) = unsafe {
+        (
+            system_table.add(13).read(),
+            system_table.add(14).read() as *const ConfigurationTable,
+        )
+    };
+    if count == 0
+        || tables.is_null()
+        || !tables.is_aligned()
+        || count > isize::MAX as usize / size_of::<ConfigurationTable>()
+    {
+        return;
+    }
+    // SAFETY: UEFI supplies count initialized entries at this aligned pointer.
+    // Only the physical address is copied out. No firmware borrow escapes.
+    let tables = unsafe { core::slice::from_raw_parts(tables, count) };
+    if let Some(root) = rsdp_address(tables) {
+        ACPI_RSDP.store(root.get(), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
     serial_init();
@@ -195,6 +227,8 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
         fail("invalid device memory pool address");
     }
 
+    // SAFETY: The firmware system table is still live before ExitBootServices.
+    unsafe { capture_acpi_root(system_table) };
     clock::init(system_table);
     // SAFETY: The EFI boot services pointer is still live at this point.
     let processors = processors::prepare(
@@ -253,6 +287,9 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             serial_hex((size / entry_size) as u64);
             serial("\r\n");
             let root = early_paging();
+            serial("HATOS x86 kernel: ACPI RSDP=");
+            serial_hex(ACPI_RSDP.load(core::sync::atomic::Ordering::Relaxed));
+            serial("\r\n");
             #[cfg(feature = "x86-hardware")]
             if let Some(framebuffer) = framebuffer {
                 // SAFETY: The kernel's tables are active and identity map the

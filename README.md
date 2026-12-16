@@ -162,7 +162,9 @@ on AArch64 and x86-64.
 `just smoke-sdroot-degraded-gui` opens the graphical Console and powers off with the data partition unavailable.
 
 `just smoke-x86-rust-uefi` boots the experimental x86-64 Rust kernel in a
-four-vCPU OVMF VM and runs a static musl fixture as PID 1. A CPU-bound
+four-vCPU OVMF VM and runs a static musl fixture as PID 1. It checks that
+the kernel retains the firmware ACPI root pointer across boot services exit.
+A CPU-bound
 pthread workload checks timer preemption and four distinct processor IDs.
 The fixture
 checks serial console and null-device I/O, anonymous memory mapping, heap growth, vectored reads and writes, descriptor polling and epoll, CPU random bytes, signal masks, the initial RAM-backed mounts,

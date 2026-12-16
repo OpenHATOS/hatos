@@ -39,6 +39,7 @@ pub mod swap;
 pub mod thermal;
 pub mod thread_base;
 pub mod timer;
+pub mod uefi;
 pub mod update;
 pub mod usb_class;
 pub mod v3d;
