@@ -11,6 +11,7 @@ import re
 import subprocess
 import tarfile
 
+from rack_format import MANIFEST_LIMIT, PACKAGE_GZIP_LIMIT, check_provenance
 from rack_output import atomic_output
 
 
@@ -24,7 +25,7 @@ ED25519_SPKI_HEADER = bytes.fromhex("302a300506032b6570032100")
 def read_package(path):
     with path.open("rb") as source:
         size = os.fstat(source.fileno()).st_size
-        if not 0 < size <= 64 * MIB:
+        if not 0 < size <= PACKAGE_GZIP_LIMIT:
             raise ValueError(f"{path}: invalid package size")
         digest = hashlib.file_digest(source, "sha256").hexdigest()
         source.seek(0)
@@ -33,7 +34,7 @@ def read_package(path):
             entry = tarfile.TarInfo.frombuf(header, "ascii", "strict")
             if (header[257:265] != b"ustar\x0000" or entry.name != "manifest.json"
                     or entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
-                    or not 0 < entry.size <= 256 * 1024):
+                    or not 0 < entry.size <= MANIFEST_LIMIT):
                 raise ValueError(f"{path}: expected bounded ustar manifest.json as the first entry")
             manifest_data = decoded.read(entry.size)
             if len(manifest_data) != entry.size:
@@ -41,6 +42,7 @@ def read_package(path):
             manifest = json.loads(manifest_data.decode("utf-8"), object_pairs_hook=unique_fields)
     if manifest["schema_version"] != 1 or manifest["target"] != TARGET:
         raise ValueError(f"{path}: unsupported manifest version or target")
+    check_provenance(manifest, {entry["path"] for entry in manifest["files"]})
     release = {**{field: manifest[field] for field in RELEASE_FIELDS}, "sha256": digest, "size": size}
     if "data_schema" in manifest:
         schema = manifest["data_schema"]

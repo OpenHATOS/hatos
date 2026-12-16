@@ -11,11 +11,19 @@ records what is built and tested, with the commands that produced each result.
 **Not implemented as a user feature.** Increment 1 (run and install) is in progress.
 Increment 2 (build Firefox on HATOS) follows it.
 
-Done so far (Phases 1 and 2 of [tasks.md](../specs/001-firefox-on-hatos/tasks.md)):
+Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-on-hatos/tasks.md)):
 
 - The payload recipe: [config/firefox/](../config/firefox/README.md), with a pinned
-  package lock, and `just build-firefox-package`, which builds the payload tree and prints its
-  size and entry count.
+  package lock. `just build-firefox-package` builds the payload, checks it, and writes a signed
+  Hat Rack package and an offline catalog under `build/firefox/` (see
+  [Build the package](#build-the-package)).
+- The Hat Rack changes that the package needs (T044, T055, T056): raised limits, `+` in paths,
+  and third-party packages with origin and licence fields. See
+  [docs/hat-rack-format.md](hat-rack-format.md) and
+  [ADR 0004](adr/0004-firefox-as-a-hat-rack-package-outside-the-atomic-base.md).
+- The static launcher `bin/firefox` (T057, [config/firefox/launcher.rs](../config/firefox/launcher.rs)),
+  the HATOS defaults (T058, [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)),
+  and the check that the Firefox binary matches the pinned Alpine archive (T060).
 - The gap-list converter `scripts/firefox_gaps.py` and its Rust counterpart for the same line
   format, `crates/hatos-gap-line`, with a fuzz target.
 - The kernel diagnostic option `hatos.syscall-log=1` (contract K8, T011), with the UEFI fixture
@@ -29,22 +37,56 @@ Done so far (Phases 1 and 2 of [tasks.md](../specs/001-firefox-on-hatos/tasks.md
   kernel (T016). It is a stand-in for a Rack store, because Rack refuses the payload. The
   results are in [Relocation](#relocation-on-the-linux-fallback-kernel-t016).
 
-Not done: the signed Hat Rack package and catalog (T059), the launcher (T057), and every smoke
-test. T015 and T016 are not checked off in [tasks.md](../specs/001-firefox-on-hatos/tasks.md):
-the Linux fallback kernel has no gap log, so it cannot produce gap lines, and Rack refuses the
-payload. The `just` recipes `smoke-x86-firefox`, `smoke-x86-firefox-crash` and
-`smoke-x86-firefox-lifecycle` are still stubs that fail with "not implemented".
+Not done: any run of the package on a guest or on the mini PC. The launcher has never started
+Firefox, and the install has been checked only in an Alpine container (see
+[What was tested](#what-was-tested-and-where)). The `just` recipes `smoke-x86-firefox`,
+`smoke-x86-firefox-crash` and `smoke-x86-firefox-lifecycle` are still stubs that fail with
+"not implemented" (T061 to T063). T015 and T016 are not checked off in
+[tasks.md](../specs/001-firefox-on-hatos/tasks.md): the Linux fallback kernel has no gap log, so
+it cannot produce gap lines, and Rack refused the payload when T016 ran.
 
-## Build the payload
+## Build the package
 
 ```sh
 just build-firefox-package
 ```
 
-Requires `podman`. The recipe builds [config/firefox/Containerfile](../config/firefox/Containerfile),
-which fetches each archive named in [packages.lock](../config/firefox/packages.lock) from its
-Alpine repository URL, checks its SHA-256, and copies the files it lists. The tree is written to
-`build/firefox/payload/`. The last lines of the output give the size and entry count.
+Requires `podman`, `jq`, `wget`, `openssl`, `rustc` and `cargo` with the
+`x86_64-unknown-linux-musl` target, and `git`. The steps are in
+[scripts/build-firefox-package.sh](../scripts/build-firefox-package.sh):
+
+1. The recipe builds [config/firefox/Containerfile](../config/firefox/Containerfile),
+   which fetches each archive named in [packages.lock](../config/firefox/packages.lock) from its
+   Alpine repository URL, checks its SHA-256, and copies the files it lists. The tree is written
+   to `build/firefox/payload/`.
+2. It adds the musl loader beside `libxul.so`, the defaults file
+   (`browser/defaults/preferences/hatos.js`) and the licence records
+   (`share/licenses/packages.spdx`).
+3. **The payload gate** (`scripts/firefox_payload_check.py`) refuses the build when a binary
+   needs a library the payload does not contain, or when a locked package has no licence record
+   in [config/licenses/firefox-packages.spdx](../config/licenses/firefox-packages.spdx). It
+   writes the list of files the launcher needs at run time.
+4. It fetches the pinned `firefox-esr` archive (cached in `build/firefox/apk/`), checks its
+   SHA-256 against the lock, and requires the payload's `firefox-esr` binary to be the one inside
+   it (T060).
+5. It runs the launcher's unit tests, then builds the static launcher for musl and installs it as
+   `bin/firefox` (T057).
+6. It writes the Hat Rack package with `rack-pack.py`, from
+   [config/firefox/manifest.json.in](../config/firefox/manifest.json.in).
+7. It signs the offline catalog with `rack-catalog.py`. If no key is given, it creates a
+   **development key** under `build/firefox/keys/`. That key is not a release key.
+8. It imports the catalog, installs the package and verifies it, in the Alpine image pinned in
+   the Containerfile, with the musl `rack` binary. The host is not used for this step: it has
+   its own `/usr/bin/firefox`, which Hat Rack refuses to shadow.
+
+The outputs are:
+
+- `build/firefox/payload/`, the payload tree.
+- `build/firefox/package/firefox-153.8.0-r0.tar.gz`, the Hat Rack package.
+- `build/firefox/catalog/hatos-firefox.tar` and `trust.json`, the signed offline catalog and the
+  public key that verifies it.
+- `build/firefox/release.json`, the digests: the package, the catalog, the pinned archive, the
+  binary, and the public key.
 
 The first build downloads every archive in the lock. Later builds reuse podman's cached
 layer while `packages.lock` and the scripts are unchanged. If `/tmp` is small, point buildah
@@ -61,27 +103,42 @@ layer, so the figures below were built with `TMPDIR` on `/home`.
 
 Measured 2026-12-15, Alpine 3.25.0 base image, `firefox-esr` 153.8.0-r0 with 123 packages:
 
-| Measure | Value | Hat Rack v1 limit |
-|---|---|---|
-| Entries (files and directories) | 1,739 (1,513 files, 226 directories) | 4,096 |
-| File bytes | 561,848,751 (535.8 MiB) | none stated |
-| Uncompressed ustar archive | 563,128,320 bytes (537.0 MiB) | 256 MiB |
-| Gzip of that archive | 213,121,172 bytes (203.2 MiB) | 64 MiB |
+| Measure | Value | Limit before T055 | Limit now |
+|---|---|---|---|
+| Entries (files and directories) | 1,739 (1,513 files, 226 directories) | 4,096 | 8,192 tar entries |
+| File bytes | 561,848,751 (535.8 MiB) | none stated | none stated |
+| Uncompressed ustar archive | 563,128,320 bytes (537.0 MiB) | 256 MiB | 768 MiB |
+| Gzip of that archive | 213,121,172 bytes (203.2 MiB) | 64 MiB | 256 MiB |
+
+The figures above are for the payload alone. The package that the build writes is
+**219,105,315 bytes** (209.0 MiB) with the launcher, the defaults, the licence records, the
+loader copy and the run-time file list (1,519 Hat Rack entries including the manifest).
+The catalog is 219,115,520 bytes. The new limits leave 22 % headroom in gzip bytes for the
+package, and 43 % in decoded bytes for the payload.
 
 The 123 packages include the base packages an empty root pulls in (`musl`, `busybox`,
 `ssl_client`). The payload has no symbolic links. Hat Rack v1 rejects them, so each link is a
 copy, which adds 115,972,953 bytes.
 
-The package is **over the v1 byte limits**. Increment 1 therefore needs the limits raised
-(T055), or a smaller set. The full figures, the link closure (88 files, 211 MB decoded) and the
-runtime-only files are in [research R14](../specs/001-firefox-on-hatos/research.md).
+The package was over the v1 byte limits, so T055 raised them (see
+[docs/hat-rack-format.md](hat-rack-format.md#v1-format-limits)). The full figures, the link
+closure (88 files, 211 MB decoded) and the runtime-only files are in
+[research R14](../specs/001-firefox-on-hatos/research.md).
 
-### Known packaging limits
+### Packaging decisions
 
 - Six paths contain `+`: `lib/libstdc++.so.6` (two files) and the glycin loaders under `2+/`.
-  Hat Rack v1 accepts only letters, digits, dots, underscores and hyphens. The format must
-  allow `+`, or the upstream names must change.
-- Symbolic links are copied as files, so some libraries appear twice in the package.
+  Hat Rack now accepts `+` in path components (T055). The upstream names are kept.
+- Symbolic links are copied as files, so some libraries appear twice in the package. Hat Rack
+  keeps refusing links, which is the decision recorded in
+  [ADR 0004](adr/0004-firefox-as-a-hat-rack-package-outside-the-atomic-base.md). The copies add
+  about 116 MB of decoded bytes, and the raised limits absorb them.
+- Licence records: `config/licenses/firefox-packages.spdx` has one line per locked package,
+  with its SPDX expression from the lock. **It is not the licence texts.** The texts are
+  shipped in the package only after T097.
+- `bin/firefox-esr` is Alpine's `/bin/sh` wrapper, which runs `/usr/lib/firefox-esr/firefox-esr`.
+  The package keeps it because the lock lists it, but nothing runs it, and the path does not exist
+  in the package. The launcher `bin/firefox` is the entry point.
 
 ## Gap list
 
@@ -168,9 +225,27 @@ The full list of requirements is in [research R14](../specs/001-firefox-on-hatos
 
 ## Install
 
-*Planned, not yet available.* Firefox will be installed from a terminal with Hat Rack,
-from a signed, offline catalog. It will not be part of the base image, so it does not
-change the base system. A launcher entry will appear in the COSMIC desktop after install.
+*Not yet run on a guest.* Firefox is installed from a terminal with Hat Rack, from the signed,
+offline catalog that the build writes. It is not part of the base image, so it does not change
+the base system. The CLI name is `firefox`, and the launcher entry appears in COSMIC after install
+(FR-009, T093). The steps, in a guest, are:
+
+```sh
+rack --trust <trust.json> import hatos-firefox.tar
+rack install firefox
+rack launch firefox
+```
+
+The guest's trust file path and the COSMIC desktop entry are checked by the guest smoke test
+(T061), not here.
+
+A release key is needed before a catalog is published. The build uses a development key unless
+`HATOS_FIREFOX_SIGNING_KEY` names another one (T108).
+
+The launcher `bin/firefox` finds the payload from its own path. It checks the files in
+`share/hatos/required-files.txt`, and if one is missing it prints the missing names and says to
+reinstall. The profile is kept. Then it sets the environment and runs the payload's loader on
+Firefox (see [config/firefox/launcher.rs](../config/firefox/launcher.rs)).
 
 ## Update
 
@@ -186,14 +261,22 @@ replaces a pinned archive; an update then means regenerating the lock.
 `README.md` will be kept in step. Known so far:
 
 - No content sandbox. This is a maintainer decision recorded in the feature plan.
-- Software rendering only.
+- Software rendering only. The defaults turn off the GPU buffer path and hardware video decoding
+  (see [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)).
 - Firefox follows Alpine 3.25's ESR build, which can lag upstream ESR.
-- The package exceeds the Hat Rack v1 byte limits and uses `+` in paths (see
-  [Known packaging limits](#known-packaging-limits)).
 - The measured gap list is a lower bound (128 keys per process; see
   [Measured gap list](#measured-gap-list-t015-rust-kernel)).
-- The relocated store needs two layout changes: a loader beside `libxul.so`, and
-  `/lib/ld-musl-x86_64.so.1` (see [Relocation](#relocation-on-the-linux-fallback-kernel-t016)).
+- Firefox starts its GPU probe (`glxtest`) with an interpreter at `/lib/ld-musl-x86_64.so.1`,
+  which the guest does not have. The probe's spawn fails with `ENOENT` (research R14, item 3).
+  The launcher cannot change that path. The probe is not expected to affect software rendering,
+  but this is not yet confirmed on a guest. Whether the base should provide that loader is open
+  (research R14, unknowns table).
+- The licence records name each package's SPDX expression. They do not yet ship the licence
+  texts (T097).
+- The package is built with a development signing key by default. A release catalog needs a
+  release key (T108).
+- The launcher has not started Firefox on a guest. The unit tests cover its paths, its messages
+  and its environment, not a running browser (T061 and T065).
 
 ## What was tested and where
 
@@ -204,11 +287,19 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 |---|---|---|
 | Gap-list grammar and converter, 21 cases including the shared fixture | `python3 -m unittest tests/test_firefox_gaps.py` | Pass |
 | Lock generator helpers, 19 cases | `python3 -m unittest tests/test_firefox_lock.py` | Pass |
-| All Python tests, including the two above | `just check-python` | 165 tests pass |
+| All Python tests, including the two above | `just check-python` | 238 tests pass (2026-12-15, after the T044 to T060 changes) |
 | Gap-line crate, 8 unit tests including the shared fixture | `cargo nextest run -p hatos-gap-line --locked` | Pass |
 | Gap-line crate lints and docs | `cargo clippy -p hatos-gap-line --all-targets --locked -- -D warnings`; `RUSTDOCFLAGS="-D warnings" cargo doc -p hatos-gap-line --no-deps --locked` | Pass |
 | Fuzz target for the gap line | `cargo +nightly fuzz run --fuzz-dir fuzz firefox_gap_line -- -max_total_time=30` | 1,094,867 runs in 31 s, no crash |
 | Payload build and measurement | `just build-firefox-package` | Built; figures above |
+| Hat Rack limits, `+` in paths, third-party origin and licence fields | `cargo nextest run -p hatos-rack`, 18 tests | Pass |
+| Hat Rack publishers: limits, entry count, origin and licence rules | `python3 -m unittest tests/test_rack_pack.py` (15 tests) | Pass |
+| Payload gate: fixture ELF closure, licence records, required list, build gate | `python3 -m unittest tests.test_firefox_package` (7 tests) | Pass |
+| Launcher: root, missing files, environment, arguments, messages | `rustc --edition 2024 --test config/firefox/launcher.rs` (9 tests), run by the build | Pass |
+| Launcher lints | `clippy-driver --edition 2024 -D warnings -W clippy::pedantic --test config/firefox/launcher.rs` | Pass |
+| Firefox binary matches the pinned archive | the build, step 4 | Pass: `binary_sha256` in `release.json` |
+| Package imports, installs and verifies in the pinned Alpine container | the build, step 8 | Pass |
+| Preference names exist in the shipped `libxul.so` | `grep -c -F` on each name (R7 list) | Pass: all five found |
 | Overlay planner for the throwaway image, 15 cases | `python3 -m unittest tests/test_firefox_stage.py` | Pass |
 | Gap runner: probe status, fault lines, waiting, outputs, refused arguments, 22 cases | `python3 -m unittest tests/test_firefox_gaps_run.py` | Pass |
 | Relocation: store layout, `debugfs` script, variants, size parser, 20 cases | `python3 -m unittest tests/test_firefox_relocate.py` | Pass |

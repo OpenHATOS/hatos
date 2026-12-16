@@ -18,6 +18,15 @@ use crate::{
     ustar::{Archive, invalid},
 };
 
+/// HATOS: Hat Rack v1 limits, raised for the measured Firefox package (specs/001-firefox-on-hatos,
+/// research R14, docs/hat-rack-format.md). Keep in step with `scripts/rack_format.py`.
+pub(crate) const PACKAGE_GZIP_LIMIT: u64 = 256 * 1024 * 1024;
+pub(crate) const DECODED_LIMIT: u64 = 768 * 1024 * 1024;
+pub(crate) const MANIFEST_LIMIT: u64 = 1024 * 1024;
+/// Tar entries in one package, counting `manifest.json`.
+pub(crate) const TAR_ENTRY_LIMIT: usize = 8192;
+pub(crate) const MAX_PAYLOAD_ENTRIES: usize = TAR_ENTRY_LIMIT - 1;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CliEntry {
@@ -48,6 +57,16 @@ struct PayloadFile {
     mode: String,
 }
 
+/// HATOS: who made the package contents. Absent means first-party, as in v1.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Origin {
+    kind: String,
+    name: Option<String>,
+    version: Option<String>,
+    source: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -63,8 +82,16 @@ struct Manifest {
     entry_points: EntryPoints,
     licenses: String,
     source_revision: String,
+    /// HATOS: required for a third-party package, which must also list `license_files`.
+    #[serde(default)]
+    origin: Option<Origin>,
+    /// HATOS: payload files that carry the licence record of this package.
+    #[serde(default)]
+    license_files: Vec<String>,
 }
 
+/// Payload paths: letters, digits, dots, underscores, hyphens and `+` (upstream names such as
+/// `libstdc++.so.6` need the plus sign; research R14).
 pub(crate) fn valid_path(path: &str) -> bool {
     path.len() <= 240
         && path.split('/').all(|part| {
@@ -73,7 +100,7 @@ pub(crate) fn valid_path(path: &str) -> bool {
                 && !matches!(part, "." | "..")
                 && part
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
         })
 }
 
@@ -87,6 +114,51 @@ fn mode(value: &str) -> io::Result<u32> {
 
 fn valid_text(value: &str, limit: usize) -> bool {
     !value.trim().is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
+}
+
+/// HATOS: a third-party package must name its upstream and ship its licence record.
+fn validate_origin(manifest: &Manifest) -> io::Result<()> {
+    if let Some(origin) = &manifest.origin {
+        match origin.kind.as_str() {
+            "first-party" => {
+                if origin.name.is_some() || origin.version.is_some() || origin.source.is_some() {
+                    return Err(invalid("first-party origin must not name an upstream"));
+                }
+            }
+            "third-party" => {
+                let named = [
+                    (&origin.name, 128),
+                    (&origin.version, 64),
+                    (&origin.source, 512),
+                ]
+                .iter()
+                .all(|(field, limit)| {
+                    field
+                        .as_deref()
+                        .is_some_and(|value| valid_text(value, *limit))
+                });
+                if !named {
+                    return Err(invalid(
+                        "third-party origin needs a name, version and source",
+                    ));
+                }
+                if manifest.license_files.is_empty() {
+                    return Err(invalid("third-party package needs a licence file"));
+                }
+            }
+            _ => return Err(invalid("unknown package origin")),
+        }
+    }
+    let files: BTreeSet<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    if manifest.license_files.len() > 64 {
+        return Err(invalid("too many licence files"));
+    }
+    for path in &manifest.license_files {
+        if !valid_path(path) || !files.contains(path.as_str()) {
+            return Err(invalid("licence file is not in the payload"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_manifest(manifest: &Manifest, release: &Release) -> io::Result<()> {
@@ -105,12 +177,12 @@ fn validate_manifest(manifest: &Manifest, release: &Release) -> io::Result<()> {
     if !valid_text(&manifest.licenses, 4096)
         || !valid_text(&manifest.source_revision, 256)
         || manifest.entry_points.cli.len() > 32
-        || manifest.files.len() > 4095
+        || manifest.files.len() > MAX_PAYLOAD_ENTRIES
         || (manifest.entry_points.cli.is_empty() && manifest.entry_points.wayland.is_none())
     {
         return Err(invalid("invalid manifest fields or entry count"));
     }
-    Ok(())
+    validate_origin(manifest)
 }
 
 fn check_elf(path: &Path) -> io::Result<()> {
@@ -246,7 +318,7 @@ fn unpack<R: Read>(
         } else {
             &entry.name
         };
-        if !valid_mode || !seen.insert(name.to_owned()) || seen.len() > 4095 {
+        if !valid_mode || !seen.insert(name.to_owned()) || seen.len() > MAX_PAYLOAD_ENTRIES {
             return Err(invalid("invalid or duplicate payload header"));
         }
         if entry.directory && name == "payload" && entry.size == 0 {
@@ -301,7 +373,7 @@ fn unpack<R: Read>(
 pub(crate) fn preview(source: &Path, release: &Release) -> io::Result<(EntryPoints, u64)> {
     let (_, manifest) = read_manifest(&mut package_archive(File::open(source)?), release)?;
     let bytes = manifest.files.iter().try_fold(8192_u64, |total, file| {
-        if file.size > 256 * 1024 * 1024 {
+        if file.size > DECODED_LIMIT {
             return Err(invalid("payload file exceeds format size limit"));
         }
         total
@@ -314,7 +386,7 @@ pub(crate) fn preview(source: &Path, release: &Release) -> io::Result<(EntryPoin
 fn verified_archive(source: &Path, release: &Release) -> io::Result<File> {
     use std::io::{Seek, SeekFrom};
     let mut file = File::open(source)?;
-    if !(1..=64 * 1024 * 1024).contains(&release.size)
+    if !(1..=PACKAGE_GZIP_LIMIT).contains(&release.size)
         || file.metadata()?.len() != release.size
         || hash(&mut file)? != release.sha256
     {
@@ -325,14 +397,14 @@ fn verified_archive(source: &Path, release: &Release) -> io::Result<File> {
 }
 
 fn package_archive(file: File) -> Archive<GzDecoder<BufReader<File>>> {
-    Archive::bounded(GzDecoder::new(BufReader::new(file)), 256 * 1024 * 1024)
+    Archive::bounded(GzDecoder::new(BufReader::new(file)), DECODED_LIMIT)
 }
 
 fn read_manifest(
     archive: &mut Archive<impl Read>,
     release: &Release,
 ) -> io::Result<(Vec<u8>, Manifest)> {
-    let size = archive.entry("manifest.json", 256 * 1024)?;
+    let size = archive.entry("manifest.json", MANIFEST_LIMIT)?;
     let mut raw = Vec::new();
     archive.contents(&mut raw, size)?;
     let manifest: Manifest = serde_json::from_slice(&raw).map_err(io::Error::other)?;
@@ -415,7 +487,7 @@ pub(crate) fn verify_installed(
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             visited += 1;
-            if visited > 4095 {
+            if visited > MAX_PAYLOAD_ENTRIES {
                 return Err(invalid("installed payload exceeds the entry limit"));
             }
             let kind = entry.file_type()?;
@@ -450,4 +522,251 @@ pub(crate) fn verify_installed(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::{Compression, write::GzEncoder};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::support::sample_executable;
+
+    const TARGET: &str = "x86_64-unknown-linux-musl";
+
+    fn sha(contents: &[u8]) -> String {
+        hex::encode(Sha256::digest(contents))
+    }
+
+    fn release_for(archive: &[u8]) -> Release {
+        Release {
+            id: "big".to_owned(),
+            version: "1.0.0".to_owned(),
+            revision: 0,
+            target: TARGET.to_owned(),
+            base_api: BaseApi { min: 1, max: 1 },
+            data_schema: None,
+            sha256: sha(archive),
+            size: u64::try_from(archive.len()).expect("archive length"),
+        }
+    }
+
+    fn tar_header(name: &str, mode: u32, size: usize, kind: u8) -> [u8; 512] {
+        let mut header = [0; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..107].copy_from_slice(format!("{mode:07o}").as_bytes());
+        header[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+        header[148..156].fill(b' ');
+        header[156] = kind;
+        header[257..265].copy_from_slice(b"ustar\0\x30\x30");
+        let sum = header.iter().map(|byte| u32::from(*byte)).sum::<u32>();
+        header[148..154].copy_from_slice(format!("{sum:06o}").as_bytes());
+        header[154] = 0;
+        header
+    }
+
+    /// A gzip-wrapped ustar package: `manifest.json` first, then each `(path, mode, bytes)`.
+    fn package(manifest: &Value, payload: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
+        let manifest = manifest.to_string();
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&tar_header("manifest.json", 0o644, manifest.len(), b'0'));
+        tar.extend_from_slice(manifest.as_bytes());
+        tar.resize(tar.len().next_multiple_of(512), 0);
+        for (path, mode, bytes) in payload {
+            tar.extend_from_slice(&tar_header(
+                &format!("payload/{path}"),
+                *mode,
+                bytes.len(),
+                b'0',
+            ));
+            tar.extend_from_slice(bytes);
+            tar.resize(tar.len().next_multiple_of(512), 0);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&tar).expect("gzip fixture");
+        encoder.finish().expect("finish gzip fixture")
+    }
+
+    /// Manifest lines for `files`, in the form Hat Rack v1 requires.
+    fn file_records(files: &[(String, u32, Vec<u8>)]) -> Vec<Value> {
+        files
+            .iter()
+            .map(|(path, mode, bytes)| {
+                json!({
+                    "path": path,
+                    "size": bytes.len(),
+                    "sha256": sha(bytes),
+                    "mode": format!("{mode:04o}"),
+                })
+            })
+            .collect()
+    }
+
+    fn manifest_with(files: &[(String, u32, Vec<u8>)], extra: Value) -> Value {
+        let mut manifest = json!({
+            "schema_version": 1, "id": "big", "version": "1.0.0", "revision": 0,
+            "target": TARGET, "base_api": {"min": 1, "max": 1},
+            "files": file_records(files),
+            "entry_points": {"cli": [{"name": "big", "executable": "bin/app"}], "wayland": null},
+            "licenses": "MIT", "source_revision": "fixture",
+        });
+        if let (Value::Object(base), Value::Object(extra)) = (&mut manifest, extra) {
+            base.extend(extra);
+        }
+        manifest
+    }
+
+    fn app_file() -> (String, u32, Vec<u8>) {
+        ("bin/app".to_owned(), 0o755, sample_executable())
+    }
+
+    fn numbered_files(count: usize) -> Vec<(String, u32, Vec<u8>)> {
+        (0..count)
+            .map(|index| (format!("data/f{index:05}.txt"), 0o644, b"x".to_vec()))
+            .collect()
+    }
+
+    /// Decode a manifest the way `package::extract` does, then validate it.
+    fn check_manifest(manifest: Value, files: &[(String, u32, Vec<u8>)]) -> io::Result<()> {
+        let mut payload = files.to_vec();
+        if !payload.iter().any(|(path, _, _)| path == "bin/app") {
+            payload.push(app_file());
+        }
+        let archive = package(&manifest, &payload);
+        let parsed: Manifest = serde_json::from_value(manifest).map_err(io::Error::other)?;
+        validate_manifest(&parsed, &release_for(&archive))
+    }
+
+    fn third_party(extra: Value) -> Value {
+        let mut origin = json!({
+            "kind": "third-party",
+            "name": "Mozilla Firefox ESR",
+            "version": "153.8.0esr",
+            "source": "alpine firefox-esr 153.8.0-r0",
+        });
+        if let (Value::Object(base), Value::Object(extra)) = (&mut origin, extra) {
+            base.extend(extra);
+        }
+        json!({
+            "origin": origin,
+            "license_files": ["share/licenses/packages.spdx"],
+        })
+    }
+
+    fn licence_file() -> (String, u32, Vec<u8>) {
+        (
+            "share/licenses/packages.spdx".to_owned(),
+            0o644,
+            b"musl MIT\n".to_vec(),
+        )
+    }
+
+    #[test]
+    fn plus_signs_are_valid_in_payload_names() {
+        assert!(valid_path("lib/libstdc++.so.6"));
+        assert!(valid_path("libexec/glycin-loaders/2+/loader.so"));
+        assert!(!valid_path("lib/a b"));
+        assert!(!valid_path("lib/a:b"));
+        assert!(!valid_path("lib/a/../b"));
+        assert!(!valid_path("lib//b"));
+    }
+
+    #[test]
+    fn accepts_a_package_above_the_old_4095_entry_limit() -> io::Result<()> {
+        let mut files = numbered_files(4200);
+        files.push(app_file());
+        let manifest = manifest_with(&files, json!({}));
+        let archive = package(&manifest, &files);
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("big.tar.gz");
+        fs::write(&source, &archive)?;
+        let stage = temp.path().join("stage");
+        fs::create_dir(&stage)?;
+        extract(&source, &release_for(&archive), &stage)?;
+        assert_eq!(fs::read_dir(stage.join("payload/data"))?.count(), 4200);
+        assert!(stage.join("manifest.json").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_above_the_old_256_kib_limit_is_read() -> io::Result<()> {
+        let mut files = numbered_files(4200);
+        files.push(app_file());
+        let manifest = manifest_with(&files, json!({}));
+        assert!(manifest.to_string().len() > 256 * 1024);
+        check_manifest(manifest, &files)
+    }
+
+    #[test]
+    fn entry_count_limit_counts_payload_files_and_the_manifest() {
+        let at_limit = numbered_files(8190);
+        let mut files = at_limit.clone();
+        files.push(app_file());
+        assert!(check_manifest(manifest_with(&files, json!({})), &files).is_ok());
+
+        let mut over = numbered_files(8191);
+        over.push(app_file());
+        assert!(check_manifest(manifest_with(&over, json!({})), &over).is_err());
+    }
+
+    #[test]
+    fn first_party_manifest_without_origin_is_accepted() {
+        let files = [app_file()];
+        assert!(check_manifest(manifest_with(&files, json!({})), &files).is_ok());
+    }
+
+    #[test]
+    fn third_party_manifest_with_origin_and_licence_is_accepted() {
+        let files = [app_file(), licence_file()];
+        let manifest = manifest_with(&files, third_party(json!({})));
+        assert!(check_manifest(manifest, &files).is_ok());
+    }
+
+    #[test]
+    fn third_party_manifest_requires_each_origin_field() {
+        let files = [app_file(), licence_file()];
+        for field in ["name", "version", "source"] {
+            let mut origin = third_party(json!({}));
+            origin["origin"].as_object_mut().unwrap().remove(field);
+            let manifest = manifest_with(&files, origin);
+            assert!(
+                check_manifest(manifest, &files).is_err(),
+                "a third-party origin without {field} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn third_party_manifest_requires_a_licence_file_in_the_payload() {
+        let files = [app_file(), licence_file()];
+
+        let mut without = third_party(json!({}));
+        without.as_object_mut().unwrap().remove("license_files");
+        assert!(check_manifest(manifest_with(&files, without), &files).is_err());
+
+        let mut dangling = third_party(json!({}));
+        dangling["license_files"] = json!(["share/licenses/missing.txt"]);
+        assert!(check_manifest(manifest_with(&files, dangling), &files).is_err());
+    }
+
+    #[test]
+    fn origin_kind_and_fields_are_checked() {
+        let files = [app_file(), licence_file()];
+
+        let mut vendored = third_party(json!({}));
+        vendored["origin"]["kind"] = json!("vendored");
+        assert!(check_manifest(manifest_with(&files, vendored), &files).is_err());
+
+        let mut blank = third_party(json!({}));
+        blank["origin"]["name"] = json!("   ");
+        assert!(check_manifest(manifest_with(&files, blank), &files).is_err());
+
+        let mut first_party_with_fields = third_party(json!({}));
+        first_party_with_fields["origin"]["kind"] = json!("first-party");
+        assert!(check_manifest(manifest_with(&files, first_party_with_fields), &files).is_err());
+    }
 }

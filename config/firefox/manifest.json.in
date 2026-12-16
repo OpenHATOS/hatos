@@ -1,0 +1,17 @@
+{
+  "id": "firefox",
+  "version": "153.8.0",
+  "revision": 0,
+  "base_api": {"min": 1, "max": 1},
+  "licenses": "@LICENCE@",
+  "source_revision": "@SOURCE_REVISION@",
+  "cli": {"name": "firefox", "executable": "bin/firefox"},
+  "wayland": {"name": "Firefox", "executable": "bin/firefox"},
+  "origin": {
+    "kind": "third-party",
+    "name": "Mozilla Firefox ESR",
+    "version": "153.8.0esr",
+    "source": "@APK_SOURCE@"
+  },
+  "license_files": ["share/licenses/packages.spdx"]
+}

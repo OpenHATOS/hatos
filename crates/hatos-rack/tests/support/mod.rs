@@ -27,18 +27,8 @@ fn append(archive: &mut Vec<u8>, name: &str, contents: &[u8]) {
     archive.resize(archive.len().next_multiple_of(512), 0);
 }
 
-pub fn bundle(key: &SigningKey, revision: u64, version: &str, expires: u64) -> Vec<u8> {
-    bundle_with_base(key, revision, version, expires, 1)
-}
-
-pub fn bundle_with_base(
-    key: &SigningKey,
-    revision: u64,
-    version: &str,
-    expires: u64,
-    max_base: u32,
-) -> Vec<u8> {
-    let mut tar = Vec::new();
+/// A minimal static x86-64 ELF executable that exits with status 0.
+pub fn sample_executable() -> Vec<u8> {
     let mut app = [0; 132];
     app[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     app[16] = 2;
@@ -60,6 +50,22 @@ pub fn bundle_with_base(
     app[112..120].copy_from_slice(&4096_u64.to_le_bytes());
     // Linux x86-64 exit(0).
     app[120..132].copy_from_slice(&[0xb8, 60, 0, 0, 0, 0xbf, 0, 0, 0, 0, 0x0f, 0x05]);
+    app.to_vec()
+}
+
+pub fn bundle(key: &SigningKey, revision: u64, version: &str, expires: u64) -> Vec<u8> {
+    bundle_with_base(key, revision, version, expires, 1)
+}
+
+pub fn bundle_with_base(
+    key: &SigningKey,
+    revision: u64,
+    version: &str,
+    expires: u64,
+    max_base: u32,
+) -> Vec<u8> {
+    let mut tar = Vec::new();
+    let app = sample_executable();
     let manifest = serde_json::json!({
         "schema_version": 1, "id": "sample", "version": version, "revision": 0,
         "target": TARGET, "base_api": {"min": 1, "max": max_base},
