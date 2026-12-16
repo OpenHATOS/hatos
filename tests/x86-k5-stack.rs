@@ -1,0 +1,208 @@
+//! Static musl /init for the x86-64 UEFI smoke of contract K5
+//! (specs/001-firefox-on-hatos/contracts/kernel-abi.md).
+//!
+//! `scripts/smoke-x86-rust-uefi.py` runs this with `HATOS_X86_SMOKE_CONTRACT=k5`. The
+//! fixture checks four things:
+//!
+//! - `getrlimit(RLIMIT_STACK)` reports the 8 MiB limit.
+//! - The initial thread uses about 7 MiB of stack, touching every page, and the stack grows
+//!   on demand to get there.
+//! - A child that overflows its stack with a handler on the alternate stack (`SA_ONSTACK`)
+//!   gets SIGSEGV on the alternate stack, and its handler runs there.
+//! - A child that overflows its stack with no handler ends by SIGSEGV.
+#![no_std]
+#![no_main]
+
+use core::{
+    ffi::{c_char, c_int, c_long, c_void},
+    hint::black_box,
+    panic::PanicInfo,
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+#[link(name = "c")]
+unsafe extern "C" {
+    fn syscall(number: c_long, ...) -> c_long;
+    fn fork() -> c_int;
+    fn write(fd: c_int, data: *const u8, length: usize) -> isize;
+    fn _exit(status: c_int) -> !;
+}
+
+const RT_SIGACTION: c_long = 13;
+const WAIT4: c_long = 61;
+const GETRLIMIT: c_long = 97;
+const SIGALTSTACK: c_long = 131;
+const RLIMIT_STACK: c_long = 3;
+const SIGSEGV: c_int = 11;
+const SA_SIGINFO: u64 = 0x4;
+const SA_ONSTACK: u64 = 0x0800_0000;
+const SA_RESTORER: u64 = 0x0400_0000;
+const EIGHT_MIB: u64 = 8 << 20;
+/// Bytes of stack used by one recursion frame in `touch_stack`.
+const FRAME_BYTES: usize = 64 * 1024;
+/// Frames that cover about 7 MiB, under the 8 MiB limit.
+const TOUCH_FRAMES: usize = 112;
+const ALT_STACK_SIZE: usize = 64 * 1024;
+
+/// The kernel's `struct sigaction` for x86-64: handler, flags, restorer and a one-word mask.
+#[repr(C)]
+#[allow(dead_code, reason = "fields are read by the kernel through a pointer")]
+struct SigAction {
+    handler: usize,
+    flags: u64,
+    restorer: usize,
+    mask: u64,
+}
+
+/// `stack_t`.
+#[repr(C)]
+#[allow(dead_code, reason = "fields are read by the kernel through a pointer")]
+struct StackT {
+    sp: *mut c_void,
+    flags: c_int,
+    size: usize,
+}
+
+/// `siginfo_t` as far as the handler reads it: `si_addr` is at offset 16.
+#[repr(C)]
+#[allow(dead_code, reason = "fields are read by the kernel through a pointer")]
+struct SigInfo {
+    signo: c_int,
+    errno: c_int,
+    code: c_int,
+    padding: c_int,
+    addr: usize,
+}
+
+static ALT_LOW: AtomicUsize = AtomicUsize::new(0);
+static ALT_HIGH: AtomicUsize = AtomicUsize::new(0);
+
+fn say(message: &[u8]) {
+    // SAFETY: The buffer is readable for its whole length, and fd 1 is the console.
+    unsafe { write(1, message.as_ptr(), message.len()) };
+}
+
+/// Restorer: `rt_sigreturn`. Unused by this fixture, because the handler never returns.
+#[unsafe(naked)]
+unsafe extern "C" fn restorer() {
+    core::arch::naked_asm!("mov eax, 15", "syscall")
+}
+
+/// Uses `depth` frames of `FRAME_BYTES` each, touching every page of each frame, and returns
+/// the sum of the bytes written so the calls cannot be optimised away.
+#[inline(never)]
+fn touch_stack(depth: usize) -> u64 {
+    let mut frame = [0_u8; FRAME_BYTES];
+    for offset in (0..FRAME_BYTES).step_by(4096) {
+        // SAFETY: The index is inside the frame array.
+        unsafe { ptr::write_volatile(frame.as_mut_ptr().add(offset), depth as u8) };
+    }
+    let below = if depth == 0 { 0 } else { touch_stack(depth - 1) };
+    below + u64::from(black_box(frame[0]))
+}
+
+/// Recurses until the stack overflows. Each frame is touched, so the access that overflows is
+/// a real page fault.
+#[inline(never)]
+fn overflow_stack(depth: usize) -> u64 {
+    let mut frame = [0_u8; FRAME_BYTES];
+    // SAFETY: The index is inside the frame array.
+    unsafe { ptr::write_volatile(frame.as_mut_ptr(), depth as u8) };
+    // black_box keeps the recursion from being proven endless, which the compiler rejects.
+    let below = if black_box(depth) == usize::MAX { 0 } else { overflow_stack(depth + 1) };
+    below + u64::from(black_box(frame[0]))
+}
+
+/// Handler for the overflow child: checks that it runs on the alternate stack, then ends the child.
+unsafe extern "C" fn overflow_handler(signal: c_int, info: *mut SigInfo, _: *mut c_void) {
+    // SAFETY: The kernel passes a complete siginfo_t for this frame.
+    let info = unsafe { &*info };
+    let marker = 0_u8;
+    let here = black_box(&marker) as *const u8 as usize;
+    let on_alternate = here >= ALT_LOW.load(Ordering::Relaxed) && here < ALT_HIGH.load(Ordering::Relaxed);
+    let code = if signal == SIGSEGV && on_alternate && info.addr != 0 { 0 } else { 3 };
+    // SAFETY: Ends this child with a status that the parent checks.
+    unsafe { _exit(code) }
+}
+
+/// Child that overflows with a handler on the alternate stack. It must exit with status 0.
+fn child_overflow_with_handler() -> ! {
+    let alternate = [0_u8; ALT_STACK_SIZE];
+    let base = alternate.as_ptr() as *mut c_void;
+    ALT_LOW.store(base as usize, Ordering::Relaxed);
+    ALT_HIGH.store(base as usize + ALT_STACK_SIZE, Ordering::Relaxed);
+    let stack = StackT {
+        sp: base,
+        flags: 0,
+        size: ALT_STACK_SIZE,
+    };
+    let action = SigAction {
+        handler: overflow_handler as *const () as usize,
+        flags: SA_SIGINFO | SA_ONSTACK | SA_RESTORER,
+        restorer: restorer as *const () as usize,
+        mask: 0,
+    };
+    // SAFETY: Both records are complete and the buffer outlives the faulting call.
+    let installed = unsafe {
+        syscall(SIGALTSTACK, &raw const stack, ptr::null_mut::<StackT>()) == 0
+            && syscall(RT_SIGACTION, c_long::from(SIGSEGV), &raw const action, ptr::null::<SigAction>(), 8 as c_long) == 0
+    };
+    if !installed {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(4) }
+    }
+    overflow_stack(0);
+    // SAFETY: Reached only if the overflow did not fault.
+    unsafe { _exit(5) }
+}
+
+/// Child that overflows with the default disposition. SIGSEGV must end it.
+fn child_overflow_default() -> ! {
+    overflow_stack(0);
+    // SAFETY: Reached only if the overflow did not fault.
+    unsafe { _exit(6) }
+}
+
+/// Forks a child, runs `body`, and returns its wait status.
+fn run_child(body: fn() -> !) -> Option<c_int> {
+    // SAFETY: The child calls only `body`, which never returns.
+    let child = unsafe { fork() };
+    if child == 0 {
+        body();
+    }
+    if child < 0 {
+        return None;
+    }
+    let mut status: c_int = -1;
+    // SAFETY: wait4 receives a valid pid and writable status storage.
+    let waited = unsafe { syscall(WAIT4, c_long::from(child), &raw mut status, 0 as c_long, 0 as c_long) };
+    (waited == c_long::from(child)).then_some(status)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *const c_char) -> c_int {
+    let mut limit = [0_u64; 2];
+    // SAFETY: getrlimit writes two 64-bit values into the complete array.
+    let limited = unsafe { syscall(GETRLIMIT, RLIMIT_STACK, limit.as_mut_ptr()) } == 0;
+    let mut passed = limited && limit[0] == EIGHT_MIB;
+    // The initial thread's stack grows to about 7 MiB, which is more than the boot-time reservation.
+    let touched = touch_stack(TOUCH_FRAMES - 1);
+    passed &= touched != 0;
+    passed &= matches!(run_child(child_overflow_with_handler), Some(0));
+    passed &= matches!(run_child(child_overflow_default), Some(status) if status & 0x7f == SIGSEGV && status >> 8 == 0);
+    if passed {
+        say(b"HATOS K5 stack: PASS\n");
+        0
+    } else {
+        say(b"HATOS K5 stack: FAIL\n");
+        1
+    }
+}
+
+#[panic_handler]
+fn panic(_: &PanicInfo<'_>) -> ! {
+    say(b"HATOS K5 stack: panic\n");
+    // SAFETY: Ends the whole fixture after a failed assertion.
+    unsafe { _exit(2) }
+}

@@ -82,6 +82,18 @@ pub enum Signal {
 }
 
 impl Signal {
+    /// The name the failure record prints, for example `SIGSEGV`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ill => "SIGILL",
+            Self::Trap => "SIGTRAP",
+            Self::Bus => "SIGBUS",
+            Self::Fpe => "SIGFPE",
+            Self::Segv => "SIGSEGV",
+        }
+    }
+
     /// The Linux signal number.
     #[must_use]
     pub const fn number(self) -> i32 {
@@ -266,6 +278,60 @@ const fn page_fault(error_code: u64, fault_address: u64) -> Fault {
         si_addr: Some(fault_address),
         cause,
     }
+}
+
+/// One process-ending fault, as the failure record needs it (`data-model.md`, Failure record).
+#[derive(Clone, Copy, Debug)]
+pub struct FailureRecord<'a> {
+    /// System time in nanoseconds when the fault was taken.
+    pub time_ns: u64,
+    /// Process id.
+    pub pid: u32,
+    /// Thread id.
+    pub tid: u32,
+    /// The process's command name (`comm`), as bytes.
+    pub command: &'a [u8],
+    /// The fault: signal, cause and address.
+    pub fault: Fault,
+    /// Instruction address where the fault was taken.
+    pub pc: u64,
+}
+
+/// Longest command name the record prints. Linux keeps 15 bytes of `comm` plus a NUL.
+const COMMAND_LIMIT: usize = 15;
+
+/// Writes one failure-record line, with the fields in `data-model.md` in this order:
+/// `time`, `pid`, `tid`, `command`, `signal`, `cause`, `address` and `pc`. The line has no
+/// newline. An address is 16 hex digits, as in the kernel's other serial lines, or `-` when
+/// the fault has none. A command byte outside `A-Za-z0-9._+-` prints as `?`.
+///
+/// # Errors
+/// Returns the writer's error. It never fails on its own.
+pub fn write_failure_record(
+    out: &mut impl core::fmt::Write,
+    record: &FailureRecord<'_>,
+) -> core::fmt::Result {
+    write!(
+        out,
+        "HATOS failure: time={} pid={} tid={} command=",
+        record.time_ns, record.pid, record.tid
+    )?;
+    for &byte in record.command.iter().take(COMMAND_LIMIT) {
+        let printable = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-');
+        out.write_char(if printable { char::from(byte) } else { '?' })?;
+    }
+    write!(
+        out,
+        " signal={} {} cause=\"{}\" address=",
+        record.fault.signal.number(),
+        record.fault.signal.name(),
+        record.fault.cause.as_str()
+    )?;
+    match record.fault.si_addr {
+        Some(address) => write!(out, "{address:016x}")?,
+        None => out.write_str("-")?,
+    }
+    write!(out, " pc={:016x}", record.pc)
 }
 
 #[cfg(test)]
@@ -457,5 +523,90 @@ mod tests {
         assert_eq!(Cause::Arithmetic.as_str(), "arithmetic");
         assert_eq!(Cause::Abort.as_str(), "abort");
         assert_eq!(Cause::Stack.as_str(), "stack");
+    }
+}
+
+#[cfg(test)]
+mod failure_record_tests {
+    use super::*;
+
+    const USER_PC: u64 = 0x0000_0040_1700_0000;
+
+    #[test]
+    fn signal_names_follow_signal_seven() {
+        assert_eq!(Signal::Ill.name(), "SIGILL");
+        assert_eq!(Signal::Trap.name(), "SIGTRAP");
+        assert_eq!(Signal::Bus.name(), "SIGBUS");
+        assert_eq!(Signal::Fpe.name(), "SIGFPE");
+        assert_eq!(Signal::Segv.name(), "SIGSEGV");
+    }
+
+    #[test]
+    fn failure_line_carries_every_data_model_field() {
+        // A write to address 0 from user mode: #PF, error code W|U, page not present.
+        let fault = classify_exception(VECTOR_PAGE_FAULT, 0b110, 0, USER_PC, true).unwrap();
+        let record = FailureRecord {
+            time_ns: 1_234,
+            pid: 12,
+            tid: 13,
+            command: b"firefox-esr",
+            fault,
+            pc: USER_PC,
+        };
+        let mut line = String::new();
+        write_failure_record(&mut line, &record).unwrap();
+        assert_eq!(
+            line,
+            "HATOS failure: time=1234 pid=12 tid=13 command=firefox-esr signal=11 SIGSEGV \
+             cause=\"bad address\" address=0000000000000000 pc=0000004017000000"
+        );
+    }
+
+    #[test]
+    fn failure_line_marks_a_fault_without_an_address() {
+        // #GP has no faulting address, so the field is a dash rather than zero.
+        let fault = classify_exception(VECTOR_GENERAL_PROTECTION, 0, 0, USER_PC, true).unwrap();
+        let record = FailureRecord {
+            time_ns: 0,
+            pid: 2,
+            tid: 2,
+            command: b"init",
+            fault,
+            pc: USER_PC,
+        };
+        let mut line = String::new();
+        write_failure_record(&mut line, &record).unwrap();
+        assert_eq!(
+            line,
+            "HATOS failure: time=0 pid=2 tid=2 command=init signal=11 SIGSEGV \
+             cause=\"protection\" address=- pc=0000004017000000"
+        );
+    }
+
+    #[test]
+    fn failure_line_keeps_the_command_to_linux_comm_length_and_printable_bytes() {
+        let fault = classify_exception(VECTOR_DIVIDE, 0, 0, USER_PC, true).unwrap();
+        let record = FailureRecord {
+            time_ns: 5,
+            pid: 3,
+            tid: 3,
+            command: b"0123456789abcdefgh",
+            fault,
+            pc: USER_PC,
+        };
+        let mut line = String::new();
+        write_failure_record(&mut line, &record).unwrap();
+        assert!(
+            line.contains(" command=0123456789abcde signal=8 SIGFPE "),
+            "{line}"
+        );
+
+        let odd = FailureRecord {
+            command: b"bad name\"\n",
+            ..record
+        };
+        let mut line = String::new();
+        write_failure_record(&mut line, &odd).unwrap();
+        assert!(line.contains(" command=bad?name?? "), "{line}");
     }
 }

@@ -96,25 +96,25 @@ This story does not need Firefox and starts in parallel with Phase 2.
 
 - [X] T021 [P] [US2] Unit tests for exception-to-signal mapping in `kernel/crates/kernel-core/src/fault.rs` (vector, error code, address to signal number, `si_code`, default action)
 - [X] T022 [P] [US2] Unit tests for the x86-64 `rt_sigframe`, `siginfo_t` and `ucontext_t` layout in `kernel/crates/kernel-core/src/sigframe.rs`, checked against the Linux UAPI sizes and offsets
-- [ ] T023 [P] [US2] UEFI fixture `tests/x86-k1-fault-survive.rs`: child faults by bad address, protection, illegal instruction, divide and breakpoint; parent checks `wait4` status; a sibling keeps running
-- [ ] T024 [P] [US2] UEFI fixture `tests/x86-k2-signal-handler.rs`: `SA_SIGINFO` handler reads `si_addr` and `uc_mcontext`, changes RIP, returns; covers `SA_ONSTACK`, `SA_NODEFER`, `SA_RESETHAND`
-- [ ] T025 [P] [US2] UEFI fixture `tests/x86-k5-stack.rs`: 8 MiB stack use, `getrlimit(RLIMIT_STACK)`, overflow handled on an alternate stack
-- [ ] T026 [P] [US2] UEFI fixture `tests/x86-k7-probes.rs`: each probe in contract K7 returns its defined error
+- [X] T023 [P] [US2] UEFI fixture `tests/x86-k1-fault-survive.rs`: child faults by bad address, protection, illegal instruction, divide and breakpoint; parent checks `wait4` status; a sibling keeps running
+- [X] T024 [P] [US2] UEFI fixture `tests/x86-k2-signal-handler.rs`: `SA_SIGINFO` handler reads `si_addr` and `uc_mcontext`, changes RIP, returns; covers `SA_ONSTACK`, `SA_NODEFER`, `SA_RESETHAND`
+- [X] T025 [P] [US2] UEFI fixture `tests/x86-k5-stack.rs`: 8 MiB stack use, `getrlimit(RLIMIT_STACK)`, overflow handled on an alternate stack
+- [X] T026 [P] [US2] UEFI fixture `tests/x86-k7-probes.rs`: each probe in contract K7 returns its defined error
 
 ### Implementation for User Story 2
 
 - [X] T027 [US2] Implement `kernel/crates/kernel-core/src/fault.rs` (mapping and default actions), satisfying T021
 - [X] T028 [US2] Add the x86-64 frame layout to `kernel/crates/kernel-core/src/sigframe.rs`, satisfying T022
-- [ ] T029 [US2] Install IDT entries for the remaining user-reachable exceptions and route user-mode faults to signal delivery instead of `halt()` in new module `kernel/crates/hatos-kernel/src/x86_64/signal.rs`; kernel-mode faults stay unchanged
-- [ ] T030 [US2] Implement frame push, alternate stack and `rt_sigreturn` in `kernel/crates/hatos-kernel/src/x86_64/signal.rs`, validating every user pointer
-- [ ] T031 [US2] Extend `rt_sigaction` in `kernel/crates/hatos-kernel/src/x86_64/user.rs` to accept handlers and the K2 flags for every signal except SIGKILL and SIGSTOP
-- [ ] T032 [US2] End the whole process on a default-action fault and report death by signal through `wait4` in `kernel/crates/hatos-kernel/src/x86_64/user.rs`
-- [ ] T033 [US2] Write the failure record log line with the fields `data-model.md` Failure record.`time`, `pid`, `tid`, `command`, `signal`, `cause`, `address` and `pc` in `kernel/crates/hatos-kernel/src/x86_64/signal.rs`
+- [X] T029 [US2] Install IDT entries for the remaining user-reachable exceptions and route user-mode faults to signal delivery instead of `halt()` in new module `kernel/crates/hatos-kernel/src/x86_64/signal.rs`; kernel-mode faults stay unchanged
+- [X] T030 [US2] Implement frame push, alternate stack and `rt_sigreturn` in `kernel/crates/hatos-kernel/src/x86_64/signal.rs`, validating every user pointer
+- [X] T031 [US2] Extend `rt_sigaction` in `kernel/crates/hatos-kernel/src/x86_64/user.rs` to accept handlers and the K2 flags for every signal except SIGKILL and SIGSTOP
+- [X] T032 [US2] End the whole process on a default-action fault and report death by signal through `wait4` in `kernel/crates/hatos-kernel/src/x86_64/user.rs`
+- [X] T033 [US2] Write the failure record log line with the fields `data-model.md` Failure record.`time`, `pid`, `tid`, `command`, `signal`, `cause`, `address` and `pc` in `kernel/crates/hatos-kernel/src/x86_64/signal.rs`
 - [ ] T034 [US2] Raise the initial stack limit to 8 MiB with growth on demand and report it from `getrlimit` in `kernel/crates/hatos-kernel/src/x86_64/user.rs` (K5)
-- [ ] T035 [US2] Return the K7 errors for `prctl(PR_SET_SECCOMP)`, `seccomp`, unknown `prctl` options and unknown `memfd_create` flags in `kernel/crates/hatos-kernel/src/x86_64/user.rs`
+- [X] T035 [US2] Return the K7 errors for `prctl(PR_SET_SECCOMP)`, `seccomp`, unknown `prctl` options and unknown `memfd_create` flags in `kernel/crates/hatos-kernel/src/x86_64/user.rs`
 - [ ] T036 [US2] Register T023 to T026 in `scripts/smoke-x86-rust-uefi.py` and run them on both kernels
 - [X] T037 [US2] Write ADR 1 "x86-64 fault delivery and the Linux signal-frame ABI" with `just adr-new`, in `docs/adr/`, and link it from `specs/001-firefox-on-hatos/plan.md`
-- [ ] T038 [US2] Update `docs/kernel-build.md` and `README.md` limits: user faults no longer halt the machine; close or update the matching limitation issues
+- [X] T038 [US2] Update `docs/kernel-build.md` and `README.md` limits: user faults no longer halt the machine; close or update the matching limitation issues
 
 **Checkpoint**: `just smoke-x86-rust-uefi` passes K1, K2, K5, K7 on both kernels. No user fault can stop the system.
 

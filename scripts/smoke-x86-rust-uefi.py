@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Boot the experimental x86-64 HATOS kernel and check a static musl /init."""
+"""Boot the experimental x86-64 HATOS kernel and check a static musl /init.
+
+A plain run (no HATOS_X86_SMOKE_* option set) boots the UEFI init fixture and then each
+contract fixture in CONTRACT_FIXTURES, one boot each. A contract fixture is selected with
+HATOS_X86_SMOKE_CONTRACT=<name>.
+"""
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -12,6 +17,7 @@ import struct
 from socketserver import BaseRequestHandler, UDPServer
 from threading import Thread
 import subprocess
+import sys
 import tempfile
 import zlib
 import time
@@ -194,6 +200,45 @@ def verify_sound(recording, periods, *, idle_probe=False):
         raise RuntimeError(f"PCM recording contains extra non-silent samples. See {recording}")
 
 
+# Contract fixtures (specs/001-firefox-on-hatos/contracts/kernel-abi.md). Each entry names the
+# fixture source, the line it prints on success, and the signals of the failure records the
+# kernel must write, in order. Records are written only for faults that end a process.
+CONTRACT_FIXTURES = {
+    "k1": ("tests/x86-k1-fault-survive.rs", "HATOS K1 fault survive: PASS", [11, 11, 4, 8, 5]),
+    "k2": ("tests/x86-k2-signal-handler.rs", "HATOS K2 signal handler: PASS", [11, 11]),
+    "k5": ("tests/x86-k5-stack.rs", "HATOS K5 stack: PASS", [11]),
+    "k7": ("tests/x86-k7-probes.rs", "HATOS K7 probes: PASS", []),
+}
+SIGNAL_NAMES = {4: "SIGILL", 5: "SIGTRAP", 7: "SIGBUS", 8: "SIGFPE", 11: "SIGSEGV"}
+# One failure record per process-ending fault (data-model.md, Failure record). Hex fields
+# use the kernel's 16-digit style; an absent address is "-".
+FAILURE_RECORD = re.compile(
+    r'HATOS failure: time=(\d+) pid=(\d+) tid=(\d+) command=(\S+) signal=(\d+) (SIG[A-Z]+)'
+    r' cause="([^"]+)" address=([0-9a-f]{16}|-) pc=([0-9a-f]{16})$'
+)
+
+
+def verify_failure_records(contract, serial):
+    """Check K1 and K9: each fatal fault writes one well-formed failure record."""
+    text = serial.read_text(errors="replace")
+    records = [FAILURE_RECORD.match(line) for line in text.splitlines() if line.startswith("HATOS failure:")]
+    if any(record is None for record in records):
+        raise RuntimeError(f"Malformed failure record. See {serial}")
+    signals = [int(record.group(5)) for record in records]
+    expected = CONTRACT_FIXTURES[contract][2]
+    if signals != expected:
+        raise RuntimeError(f"{contract} failure records {signals}, expected {expected}. See {serial}")
+    for record in records:
+        if SIGNAL_NAMES.get(int(record.group(5))) != record.group(6):
+            raise RuntimeError(f"Failure record names the wrong signal. See {serial}")
+        if record.group(7) == "bad address" and record.group(8) == "-":
+            raise RuntimeError(f"Failure record lacks the faulting address. See {serial}")
+    pids = [record.group(2) for record in records]
+    if len(set(pids)) != len(pids):
+        raise RuntimeError(f"Two failure records name the same process. See {serial}")
+    print(f"PASS: {contract} failure records: {', '.join(record.group(6) for record in records) or 'none'}")
+
+
 GAP_LOG_EXPECTED = {
     # (kind, name, result, process) -> total count, from tests/x86-k8-gap-log.rs.
     ("syscall", "9999", "ENOSYS", "init"): 3,
@@ -226,6 +271,9 @@ def verify_gap_log(serial):
 
 
 def main():
+    contract = os.environ.get("HATOS_X86_SMOKE_CONTRACT")
+    if contract is not None and contract not in CONTRACT_FIXTURES:
+        raise ValueError(f"HATOS_X86_SMOKE_CONTRACT must be one of {', '.join(CONTRACT_FIXTURES)}")
     virtio_gpu = os.environ.get("HATOS_X86_SMOKE_VIRTIO_GPU") == "1"
     virtio_block = os.environ.get("HATOS_X86_SMOKE_VIRTIO_BLOCK") == "1"
     virtio_sound = os.environ.get("HATOS_X86_SMOKE_VIRTIO_SOUND") == "1"
@@ -250,6 +298,9 @@ def main():
     if gop is not None and (virtio_gpu or not re.fullmatch(r"[1-9]\d{2,3}x[1-9]\d{2,3}", gop)):
         raise ValueError("GOP display needs WIDTHxHEIGHT and no VirtIO GPU")
     syscall_log = os.environ.get("HATOS_X86_SMOKE_SYSCALL_LOG") == "1"
+    if contract is not None and (syscall_log or hda or virtio_gpu or virtio_block or virtio_sound
+                                 or pcm_userspace or nic or nvme_data or gop or cosmic_memory or desktop_memory):
+        raise ValueError("HATOS_X86_SMOKE_CONTRACT runs alone: unset the other HATOS_X86_SMOKE_ options")
     hardware = hda or os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data or nic == "igb" or bool(gop)
     if syscall_log and (hardware or virtio_gpu or virtio_block or virtio_sound or pcm_userspace
                         or nic or cosmic_memory or desktop_memory):
@@ -279,6 +330,7 @@ def main():
             *(("--cfg", "hatos_hardware_input") if os.environ.get("HATOS_X86_HARDWARE_INPUT_WAIT") == "1" else ()),
             *(("--cfg", "hatos_net") if nic else ()),
             *(("--cfg", "hatos_hda") if hda else ()),
+            CONTRACT_FIXTURES[contract][0] if contract else
             "tests/x86-k8-gap-log.rs" if syscall_log else "tests/x86-uefi-init.rs", env=rust_env,
         )
         manifest = work / "initramfs.list"
@@ -440,6 +492,11 @@ def main():
                             pointer_sent = True
                         if "HATOS x86 kernel: /init exit=0000000000000000" in log and "HATOS x86 online CPUs=0000000000000004" not in log:
                             raise RuntimeError(f"Not all four processors came online. See {serial}")
+                        if contract and CONTRACT_FIXTURES[contract][1] in log and \
+                                "HATOS x86 kernel: /init exit=0000000000000000" in log:
+                            verify_failure_records(contract, serial)
+                            print(f"PASS: contract {contract}: {CONTRACT_FIXTURES[contract][1]}")
+                            break
                         if syscall_log and "HATOS K8 gap log: PASS" in log and "HATOS x86 kernel: /init exit=0000000000000000" in log:
                             verify_gap_log(serial)
                             break
@@ -497,4 +554,9 @@ def main():
 
 
 if __name__ == "__main__":
+    plain = not any(name.startswith("HATOS_X86_SMOKE_") for name in os.environ)
     main()
+    if plain:
+        for name in CONTRACT_FIXTURES:
+            subprocess.run([sys.executable, __file__], cwd=ROOT, check=True,
+                           env=os.environ | {"HATOS_X86_SMOKE_CONTRACT": name})

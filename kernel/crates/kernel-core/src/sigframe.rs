@@ -353,6 +353,38 @@ pub mod x86_64 {
         })
     }
 
+    /// `SA_NODEFER`: the signal is not blocked while its own handler runs.
+    pub const SA_NODEFER: u64 = 0x4000_0000;
+
+    /// The signal mask in force while a handler for `signal` runs (`signal(7)`).
+    ///
+    /// The mask in force, the handler's `sa_mask` and the signal itself are blocked, except
+    /// that `SA_NODEFER` leaves the signal itself unblocked. `SIGKILL` and `SIGSTOP` are
+    /// never blocked. `signal` is a Linux number from 1 to 64.
+    #[must_use]
+    pub const fn delivery_mask(current: u64, signal: u64, action_mask: u64, flags: u64) -> u64 {
+        let mut mask = current | action_mask;
+        if flags & SA_NODEFER == 0 {
+            mask |= 1 << (signal - 1);
+        }
+        mask & !UNBLOCKABLE
+    }
+
+    /// Whether `rt_sigaction` refuses `signal`: numbers outside 1 to 64, and `SIGKILL` and
+    /// `SIGSTOP`, which take no handler.
+    #[must_use]
+    pub const fn sigaction_signal_refused(signal: u64) -> bool {
+        !(signal >= 1 && signal <= 64) || signal == 9 || signal == 19
+    }
+
+    /// The `mxcsr` value a signal return may install. Bits the mask does not allow are
+    /// cleared, as Linux does with the `mxcsr_mask` of the saved FP state. A zero mask
+    /// means the architectural default, 0xffbf.
+    #[must_use]
+    pub const fn sanitize_mxcsr(value: u32, mask: u32) -> u32 {
+        value & if mask == 0 { 0xffbf } else { mask }
+    }
+
     /// Place a frame and its FP state below the user stack pointer `sp`.
     ///
     /// The FP state (`fpstate_len` bytes, for example [`FXSAVE_SIZE`]) sits at the top. It is
@@ -720,5 +752,56 @@ mod tests {
         for i in (1..MAX_SIGNAL_FRAMES as u64).rev() {
             assert_eq!(s.consume(1000 - i), Ok(()));
         }
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::x86_64::*;
+
+    const SIGINT: u64 = 2;
+    const SIGSEGV_BIT: u64 = 1 << 10;
+    const SIGKILL_BIT: u64 = 1 << 8;
+    const SIGSTOP_BIT: u64 = 1 << 18;
+
+    #[test]
+    fn delivery_blocks_the_signal_and_its_action_mask() {
+        // SIGSEGV blocks itself while its handler runs, and the action mask (SIGINT here) too.
+        assert_eq!(delivery_mask(0, 11, 0, 0), SIGSEGV_BIT);
+        assert_eq!(
+            delivery_mask(0, 11, 1 << (SIGINT - 1), 0),
+            SIGSEGV_BIT | (1 << 1)
+        );
+    }
+
+    #[test]
+    fn sa_nodefer_leaves_the_signal_unblocked() {
+        assert_eq!(delivery_mask(0, 11, 0, SA_NODEFER), 0);
+        // The mask already in force is kept either way.
+        assert_eq!(delivery_mask(1 << 1, 11, 0, SA_NODEFER), 1 << 1);
+    }
+
+    #[test]
+    fn delivery_never_blocks_sigkill_or_sigstop() {
+        let mask = delivery_mask(u64::MAX, 4, u64::MAX, 0);
+        assert_eq!(mask & (SIGKILL_BIT | SIGSTOP_BIT), 0);
+    }
+
+    #[test]
+    fn sigaction_accepts_every_signal_but_kill_and_stop() {
+        assert!(!sigaction_signal_refused(1));
+        assert!(!sigaction_signal_refused(4));
+        assert!(!sigaction_signal_refused(64));
+        assert!(sigaction_signal_refused(0));
+        assert!(sigaction_signal_refused(9));
+        assert!(sigaction_signal_refused(19));
+        assert!(sigaction_signal_refused(65));
+    }
+
+    #[test]
+    fn restored_mxcsr_keeps_only_the_mask_bits() {
+        // Reserved MXCSR bits (16 to 31) are cleared; the mask comes from the saved state.
+        assert_eq!(sanitize_mxcsr(0xffff_ffff, 0xffbf), 0xffbf);
+        assert_eq!(sanitize_mxcsr(0x0001_1f80, 0), 0x1f80);
     }
 }
