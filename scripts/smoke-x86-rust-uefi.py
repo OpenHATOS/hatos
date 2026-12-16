@@ -218,6 +218,7 @@ CONTRACT_FIXTURES = {
     "k14": ("tests/x86-k14-blocking-receive.rs", "HATOS K14 blocking receive: PASS", []),
     "k15": ("tests/x86-k15-gs-base.rs", "HATOS K15 GS base: PASS", []),
     "k18": ("tests/x86-k18-sigsuspend.rs", "HATOS K18 sigsuspend: PASS", []),
+    "k19": ("tests/x86-k19-pwritev2.rs", "HATOS K19 pwritev2: PASS", []),
 }
 # Contracts that map a file from the ext4 data volume. Such a run attaches the volume (as
 # HATOS_X86_SMOKE_NVME=1 does) and holds the file the fixture maps: `/data/shared/large.bin`.

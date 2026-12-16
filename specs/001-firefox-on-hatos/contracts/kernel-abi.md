@@ -281,6 +281,31 @@ the measured gap list are appended as K9 onwards during implementation.
   - `rt_sigtimedwait` and `rt_sigpending` are not implemented.
   - `pause` (34) is not implemented.
 
+## K19. `pwritev2` (328) writes a vector at an offset, or at the file position when the offset is -1
+
+- `pwritev2(fd, iov, iovcnt, pos_l, pos_h, flags)` (x86-64 328) gathers the `iovcnt` iovecs and
+  writes them at byte offset `pos_l` without changing the file position. On x86-64 `pos_h` is
+  ignored, as on Linux. A `pos_l` of -1 (all ones) writes at the file's current position and
+  advances it, as `writev` does.
+- A negative offset other than -1 returns `EINVAL`. Any nonzero `flags` returns `EOPNOTSUPP`, and
+  that is checked before the offset. HATOS implements no `RWF_*` flag, so `RWF_NOWAIT`,
+  `RWF_APPEND` and the other hints are refused rather than applied.
+- An iovec count above 1024 returns `EINVAL`, a null iovec array with a count of 1 or more returns
+  `EFAULT`, and a descriptor that is not open returns `EBADF`.
+- Status (x86-64 Rust kernel): implemented. The argument rules are in
+  `kernel-core/src/vectored.rs` with unit tests. Checked by `tests/x86-k19-pwritev2.rs` (contract
+  `k19`), which runs on an anonymous memfd.
+- The gap before K19 (run `firefox-esr-153.8.0-r0-rust-headless-b30713ec49a9-20261216T072712Z`):
+  `firefox-esr` pid 11 was refused syscall 328 with `ENOSYS` 5,301 times, in a tight loop that
+  began after its cache index write. The caller was not identified. See
+  [research.md R14](../research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr).
+- Limits, not part of this clause:
+  - `pwritev` (296), `preadv` (295) and `preadv2` (327) are still not routed on the x86-64 path.
+    The generic syscall module has a `pwritev` that this path does not call.
+  - `RWF_*` flags are refused, not applied. `RWF_DSYNC` and `RWF_SYNC` are not durable here.
+  - A fork that is refused in a Firefox child is not part of this clause. See
+    [research.md R14](../research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr).
+
 ## Gap-list scope for K9 to K12
 
 - Only `firefox-esr` entries were triaged for these clauses. Other processes in the same

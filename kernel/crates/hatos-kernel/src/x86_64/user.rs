@@ -2994,6 +2994,29 @@ fn writev(fd: u64, address: u64, count: u64) -> Result<i64, i64> {
     Ok(super::fs::write(fd, &bytes))
 }
 
+/// `pwritev2` (328, contract K19): `writev` at a byte offset, or at the file position when the
+/// position is -1 (the position then advances). The argument rules are in `kernel_core::vectored`.
+/// The high half of the position is ignored, as on Linux x86-64.
+fn pwritev2(args: &[u64; 6]) -> Result<i64, i64> {
+    use kernel_core::vectored::{WriteAt, pwritev2_request};
+    let [fd, address, count, position, _position_high, flags] = *args;
+    match pwritev2_request(position, flags)? {
+        WriteAt::CurrentPosition => writev(fd, address, count),
+        WriteAt::Offset(offset) => {
+            let IoVectors { ranges, length } = io_vectors(address, count, false)?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(length)
+                .map_err(|_| -errno::ENOMEM)?;
+            for (data, size) in ranges {
+                // SAFETY: Each range was validated as readable for this dispatch.
+                bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(data, size) });
+            }
+            Ok(super::fs::pwrite(fd, &bytes, offset))
+        }
+    }
+}
+
 fn readv(fd: u64, address: u64, count: u64) -> Result<i64, i64> {
     let IoVectors { ranges, length } = io_vectors(address, count, true)?;
     let mut bytes = Vec::new();
@@ -5047,6 +5070,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         131 => sigaltstack(args[0], args[1], frame.stack).unwrap_or_else(|error| error),
         37 => set_alarm(pid_arg(args[0]).cast_unsigned()).unwrap_or_else(|error| error),
         20 => writev(args[0], args[1], args[2]).unwrap_or_else(|error| error),
+        328 => pwritev2(&args).unwrap_or_else(|error| error),
         21 | 269 | 439 => access(number, args).unwrap_or_else(|error| error),
         32 => super::fs::fcntl(args[0], kernel_core::abi::fcntl::F_DUPFD, 0),
         33 => super::fs::dup2(args[0], args[1]),
