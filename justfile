@@ -51,6 +51,10 @@ sd-reset:
 sd-fsck:
     python3 scripts/hatos_launch.py fsck repair
 
+# Test backup retirement as a non-root user on an existing NFSv4.2 test mount.
+test-image-nfs directory:
+    HATOS_TEST_NFS_DIR="$(realpath -e -- {{quote(directory)}})" cargo test --locked -p hatos-image --lib -- --ignored --exact tests::nfs::readonly_retirement_on_nfs
+
 sd-fsck-check:
     python3 scripts/hatos_launch.py fsck check
 

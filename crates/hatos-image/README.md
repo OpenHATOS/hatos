@@ -239,8 +239,10 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   preserving the backup's mode and bytes. Host tests verify this fallback on
   local Linux ext4; it requires exclusive `flock(2)` on an `O_RDONLY` descriptor
   and fails safely without mutating the image or backup if the filesystem
-  rejects that lock (for example, NFS `flock(2)` emulation via `fcntl`
-  byte-range locks). An unreadable `.pre-fsck`
+  rejects that lock. The [Linux NFSv4.2 test](../../docs/storage.md#read-only-backups-on-nfs)
+  reproduced `EBADF` and also found that the mount refused the required
+  no-overwrite rename. A separate lock alone cannot enable retirement.
+  An unreadable `.pre-fsck`
   (such as mode `0000`) is still refused with a path-specific
   `PermissionDenied` error without mutating the image.
   An active `.pre-fsck` path returning `ENAMETOOLONG` is treated as

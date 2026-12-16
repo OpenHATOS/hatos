@@ -642,7 +642,9 @@ cargo fmt --check
 
 `hatos-fsprobe` and `hatos-image` need the host tools `e2fsprogs` 1.47.x
 (`mke2fs`, `debugfs`, `e2fsck`, `tune2fs`), `dosfstools` (`mkfs.fat`,
-`fsck.fat`) and `mkswap`; `hatos-mount` needs `mke2fs` and `debugfs`. Their
+`fsck.fat`) and `mkswap`; `hatos-mount` needs `mke2fs` and `debugfs`. The optional
+[NFSv4.2 regression](storage.md#read-only-backups-on-nfs) runs separately
+with `just test-image-nfs DIR` on a writable network mount. The default
 fixtures live under `build/fixtures/` (`hatos-mount` uses
 `build/fixtures/hatos-mount-tests/`), never `/tmp` and never a block device. `hatos-image`'s repair tests inject the checker
 and the publication operations to record their order and to fail or "crash" at
