@@ -317,8 +317,9 @@ watch backend also emits entry deletion and regular-file write notifications.
 The x86 smoke also checks binding a kobject uevent monitor for the fixed
 VM device set. The monitor has no hotplug event producer.
 The runtime supports signal masks and the default or ignored SIGPIPE disposition.
-Userspace handlers run for hardware faults and for the control, alarm and child-exit
-signals, as described under fault mapping below.
+Userspace handlers run for hardware faults, for the control signals that `kill`, `tkill` and
+`tgkill` deliver (SIGHUP, SIGINT, SIGABRT, SIGUSR1, SIGUSR2, SIGTERM and SIGRTMIN; contract K18),
+and for the alarm and child-exit signals, as described under fault mapping below.
 The x86 VM uses CPU RDRAND for `getrandom` and the ELF `AT_RANDOM` entry.
 A CPU without RDRAND returns `ENOSYS` for random bytes and omits `AT_RANDOM`.
 Timer waits still occupy the CPU until their deadlines. Service launch and desktop startup are tracked in
@@ -968,8 +969,64 @@ See [the combined VM test in #357](https://github.com/OpenHATOS/hatos/issues/357
     fixture does not yet show that the application-processor write matters. Physical x86 hardware
     has not been tested.
   - `kill(2)` delivers only the control signals HATOS supports, and it refuses PID 1. The signal check
-    therefore runs in a fork child with SIGINT. `kill(2)` returns `EOPNOTSUPP` for SIGUSR1, because
-    SIGUSR1 is not one of the control signals HATOS delivers. That is a separate gap.
+    therefore runs in a fork child with SIGINT. SIGUSR1 is one of the control signals from K18 on, so
+    `kill(2)` no longer returns `EOPNOTSUPP` for it
+    ([signal wait and delivery](#signal-wait-and-delivery-to-processes-and-threads-contract-k18)).
+
+### Signal wait and delivery to processes and threads (contract K18)
+
+- `kernel/crates/kernel-core/src/sigmask.rs` holds the pure rules, with unit tests run by
+  `just check-kernel`: the bit of each signal in a set, the `sigprocmask` change (`apply_how`;
+  SIGKILL and SIGSTOP are never blocked), the mask a signal frame restores (`restore_mask`), and
+  which pending signals may end a wait (`deliverable`) or are dropped because they are ignored and
+  not blocked (`discardable`).
+- `kernel/crates/hatos-kernel/src/x86_64/user.rs` holds the state and the calls. `CONTROL_SIGNALS`
+  lists the signals that `kill`, `tkill` and `tgkill` deliver: SIGHUP, SIGINT, SIGABRT, SIGUSR1,
+  SIGUSR2, SIGTERM and SIGRTMIN. Each has its own disposition in `SIGNALS`, and its `rt_sigaction`
+  handler needs `SA_RESTORER`, as the other control signals already did. `tkill` and `tgkill` use
+  the same path as `kill`, and a thread id that does not belong to the target process gives `ESRCH`.
+- `rt_sigsuspend` (`sigsuspend`, syscall 130) keeps the thread's mask in `SIGNALS.suspended_mask`
+  and installs the set it reads. It waits with the readiness pattern of `readiness_wait`: while
+  nothing is ready, the thread gives the processor to a runnable sibling, sets `READINESS_RESTART`
+  and re-executes the call when it runs again. `launch` does not lend a thread with
+  `readiness_restart` set to an application processor, so a waiting thread stays with the
+  dispatcher. `suspend_wake` drops the ignored signals that are not blocked, then reports whether a
+  signal, a due alarm or a child notice can be taken.
+- `enter_handler` (`signal.rs`) records `frame_mask()` in the frame and in `uc_sigmask`, which is
+  the saved mask while a wait is in progress. The handler runs with the wait's mask, plus the
+  signal's own blocked bit unless `SA_NODEFER` is set. Once the frame is written, the saved mask is
+  cleared. `rt_sigreturn` then restores the mask from before the call, and the interrupted call
+  returns `EINTR`, which the frame holds in `rax`.
+- A fork child and a new thread start with no saved mask.
+- Checked by `tests/x86-k18-sigsuspend.rs` (contract `k18`) in `just smoke-x86-rust-uefi`. A signal
+  that the parent sends to a child waiting in `rt_sigsuspend` is blocked in the child until that
+  wait, so the outcome does not depend on whether the signal lands before or during the wait. The
+  fixture checks nine things: a wait in a fork child that a SIGUSR1 ends, with the handler's mask and the mask after
+  `EINTR`; a blocked SIGUSR2 that stays pending until it is unblocked; an ignored SIGUSR2 that does
+  not end a wait, followed by SIGUSR1 that does; a signal already pending when the wait starts; a
+  running process that takes SIGUSR1 at its next system call; SIGTERM with no handler ending a
+  waiting child, which `wait4` reports; the `EINVAL` and `EFAULT` refusals; `ESRCH` from `kill`,
+  `tkill` and `tgkill` for a missing target; and `tgkill` to a worker thread that waits in
+  `rt_sigsuspend`, which runs the handler in that thread and returns `EINTR`.
+  `HATOS_X86_SMOKE_CONTRACT=k18` runs this fixture alone.
+- Mutation checks, run by hand against the k18 fixture and then reverted (`user.rs` was restored
+  byte for byte): dropping the discard of ignored signals fails 1 of the 9 checks (the ignored-signal
+  check); recording the temporary mask in the frame fails 3 (the wait and mask check, the pending-
+  when-the-wait-starts check and the tgkill check); a `rt_sigsuspend` that returns `EINTR` without
+  waiting fails 4 (the wait check, the ignored-signal check, the SIGTERM check and the tgkill check).
+- Known limits:
+  - A call to `rt_sigsuspend` from inside a handler cannot return: the kernel does not deliver a
+    signal while a handler runs, and nested delivery is not implemented.
+  - Outside `rt_sigsuspend`, an ignored SIGUSR1 or SIGUSR2 that is not blocked still ends a sleep
+    (`nanosleep`, a futex wait) with `EINTR`, and the signal is discarded then. Linux discards an
+    ignored signal when it is sent. The control signals that were there before K18 behave the same
+    way.
+  - A signal sent by `kill` has `si_code` `SI_KERNEL` and no `si_pid`. Linux reports `SI_USER` and
+    the sender's pid.
+  - `rt_sigtimedwait`, `rt_sigpending` and `pause` (34) are not implemented, and the rest of the
+    signals outside `CONTROL_SIGNALS` still return `EOPNOTSUPP` from `kill`. Issue
+    [#474](https://github.com/OpenHATOS/hatos/issues/474) tracks `rt_sigtimedwait`.
+  - Only the x86-64 Rust kernel has this. The Linux fallback kernel does not run the fixture.
 
 ### Process, task and descriptor limits (T053)
 

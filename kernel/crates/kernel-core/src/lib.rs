@@ -34,6 +34,7 @@ pub mod retry;
 pub mod ring;
 pub mod select;
 pub mod sigframe;
+pub mod sigmask;
 pub mod sigqueue;
 pub mod swap;
 pub mod thermal;
