@@ -15,5 +15,8 @@ if [ "$uid" != 1001 ]; then
     printf 'HATOS COSMIC session proof received unexpected UID %s\n' "$uid" >&2
     exit 1
 fi
+if [ -f /.cargo/config.toml ]; then
+    export PATH="/home/cosmic/.cargo/bin:$PATH"
+fi
 printf 'HATOS COSMIC authenticated session uid=%s\n' "$uid" >&2
 exec /usr/bin/dbus-run-session -- /bin/sh /usr/bin/hatos-cosmic-session-body

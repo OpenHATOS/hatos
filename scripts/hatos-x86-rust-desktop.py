@@ -32,7 +32,7 @@ def firmware_images():
 
 
 def boot(directory, scratch, graphical, *, kernel=None, cosmic=False,
-         data_disk=None, desktop_memory=False, audio=None):
+         data_disk=None, desktop_memory=False, audio=None, network=False):
     if kernel is None:
         kernel = BUILD / "boot.efi"
     machine = "q35,accel=kvm,max-ram-below-4g=3328M" if cosmic else "q35,accel=tcg,max-ram-below-4g=3328M" if desktop_memory else "q35,accel=tcg"
@@ -56,6 +56,9 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False,
             "-drive", f"if=none,id=data,format=raw,cache=writeback,file={qemu_path(data_disk)}",
             "-device", "virtio-blk-pci,drive=data,disable-legacy=on",
         ))
+    nic = ["-nic", "none"]
+    if network:
+        nic = ["-netdev", "user,id=net0", "-device", "virtio-net-pci,disable-legacy=on,netdev=net0"]
     audio_args = []
     if audio == "wav":
         recording = qemu_path(directory / "virtio-sound.wav")
@@ -69,7 +72,7 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False,
     return subprocess.Popen([
         "qemu-system-x86_64", "-machine", machine, "-cpu", cpu, "-name", name,
         "-smp", "4", "-m", memory, "-display", "gtk" if graphical else "none", *video,
-        "-monitor", "none", "-nic", "none", "-no-reboot",
+        "-monitor", "none", *nic, "-no-reboot",
         "-serial", f"file:{directory / 'serial.log'}",
         "-qmp", f"unix:{qemu_path(scratch / 'qmp')},server=on,wait=off",
         "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(code)}",
@@ -168,7 +171,10 @@ def main():
     parser.add_argument("--data-disk", type=Path, help="Ext4 data image for the native guest")
     parser.add_argument("--desktop-memory", action="store_true", help="Use the 20 GiB persistent desktop profile")
     parser.add_argument("--audio", choices=("wav", "pipewire"))
+    parser.add_argument("--network", action="store_true", help="Attach user-mode VirtIO Ethernet to the COSMIC data VM")
     args = parser.parse_args()
+    if args.network and not (args.cosmic and args.data_disk):
+        parser.error("--network requires --cosmic and --data-disk")
     if args.audio and not args.cosmic:
         parser.error("--audio requires --cosmic")
     if args.cosmic and args.smoke:
@@ -197,7 +203,7 @@ def main():
         vm = boot(
             directory, scratch, graphical=not args.smoke, kernel=kernel,
             cosmic=args.cosmic, data_disk=data_disk, desktop_memory=args.desktop_memory,
-            audio=args.audio,
+            audio=args.audio, network=args.network,
         )
         try:
             if args.smoke:

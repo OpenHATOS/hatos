@@ -853,10 +853,9 @@ start files and `libc.a`, with no `cc` and no `PATH` change:
 linker = "rust-lld"
 ```
 
-Dynamically linked output (`-C target-feature=-crt-static`) fails with
-`unable to find library -lgcc_s` and `-lc`. GUI apps need it, because static
-musl cannot `dlopen` the Wayland libraries. It needs musl's `libc.so`,
-`Scrt1.o`, `crti.o` and `crtn.o`, and a `libgcc_s.so` link.
+Dynamic musl output also needs startup objects, an interpreter and
+library search paths. The [persistent COSMIC configuration](kernel-build.md#cargo-in-the-cosmic-data-vm)
+provides a `cargo musl-dynamic` alias for a single executable.
 
 **Blockers in the x86 kernel:**
 
@@ -881,11 +880,10 @@ musl cannot `dlopen` the Wayland libraries. It needs musl's `libc.so`,
 - The original single-CPU test ran one build job at a time. The new scheduler
   can run sibling threads concurrently, but still serializes separate processes.
 
-**Payload gaps.** There is no CA bundle (`/etc/ssl/certs/ca-certificates.crt`),
-nothing copies the DHCP DNS server into `/etc/resolv.conf`, and there is no
-system cargo config, no musl link files and no `~/.cargo/bin` on the terminal
-`PATH` ([#411](https://github.com/OpenHATOS/hatos/issues/411)). Install with
-`rustup-init --default-host x86_64-unknown-linux-musl --profile minimal`,
+**Payload support.** Persistent COSMIC images include the CA bundle,
+DHCP resolver writer, system Cargo config, musl link files and
+`~/.cargo/bin` on the session path. The toolchain itself is separate.
+Use `rustup-init --default-host x86_64-unknown-linux-musl --profile minimal`,
 because a glibc host toolchain cannot run on the payload. Crates whose build
 scripts compile C (`ring`, `aws-lc-rs`, `*-sys`) also need a C compiler, which
 requires a C/C++ ledger decision.

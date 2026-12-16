@@ -676,7 +676,7 @@ the serial log in `build/x86-rust-kernel/run-*/`. This mode runs alone.
 The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
 system bus, session service, account daemon, and greetd. It uses Alpine x86-64 packages for
 COSMIC, Mesa, PAM, seatd, and D-Bus. QEMU runs with KVM, OVMF, a VirtIO GPU,
-8 GiB of guest RAM, and networking disabled. A logged-in session with the
+8 GiB of guest RAM, and networking disabled by default. A logged-in session with the
 panel and dock used about 3 GiB of host memory. The `x86-cosmic-memory` build
 allows 512 open descriptors per process so the
 panel can receive shared-memory buffers from its applets. The desktop session
@@ -737,6 +737,41 @@ HATOS_COSMIC_ROOT="$payload" HATOS_X86_RUST_DATA=1 just build-x86-cosmic
 cargo run --locked --release -p hatos-image -- build-volume --data-layout config/data-layout --out build/x86-cosmic/data.ext4
 python3 scripts/hatos-x86-rust-desktop.py --cosmic --data-disk build/x86-cosmic/data.ext4
 ```
+
+#### Cargo in the COSMIC data VM
+
+The data VM and installed image include the Alpine CA bundle at
+`/etc/ssl/certs/ca-certificates.crt`. With Ethernet attached, the existing
+`network.service` runs `hatos-net` to read the DHCP DNS address from
+`/proc/net/ip` and write `/run/hatos/resolv.conf`. The guest's
+`/etc/resolv.conf` links there. Without a lease, DNS can be unavailable.
+
+For a new 8 GiB data file instead of the 256 MiB test volume, use the
+following after building the data-enabled image above. The volume command
+refuses to replace an existing file. Reuse it by running just the second
+command. The optional `--network` flag attaches user-mode VirtIO Ethernet
+without host port forwarding. Only enable it for a trusted guest on a
+suitable host. Guest programs may reach host services, including those
+bound to loopback. Leave the flag off when host isolation is required.
+
+```sh
+cargo run --locked --release -p hatos-image -- build-volume --installed-volume data --data-layout config/data-layout --out build/x86-cosmic/rust-data.ext4
+python3 scripts/hatos-x86-rust-desktop.py --cosmic --data-disk build/x86-cosmic/rust-data.ext4 --network
+```
+
+After login, the COSMIC session adds `/home/cosmic/.cargo/bin` to the front
+of `PATH`. Cargo discovers `/.cargo/config.toml` above projects in the
+home directory. It selects `rust-lld` for `x86_64-unknown-linux-musl`
+without replacing the user's own configuration. Static linking remains
+the default. For a single binary, `cargo musl-dynamic` passes the loader
+path and startup objects to the final link. The build takes `Scrt1.o`,
+`crti.o` and `crtn.o` from the host Rust target's self-contained musl
+directory. They live under `/usr/lib` alongside `libc.so` and
+`libgcc_s.so` links to the guest musl loader and GCC runtime.
+
+The image does not install Rust or a C compiler. A full in-guest
+`rustup-init --default-host x86_64-unknown-linux-musl --profile minimal`
+and Cargo build remain part of [#412](https://github.com/OpenHATOS/hatos/issues/412).
 
 The x86 kernel supports alternate stacks for its userspace signal handlers.
 It preserves the active thread’s stack registration across signal return

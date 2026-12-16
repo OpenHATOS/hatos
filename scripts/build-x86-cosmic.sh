@@ -40,6 +40,11 @@ if [[ ${HATOS_X86_RUST_DATA:-0} == 1 ]]; then
     stage_args+=(--persistent-data)
     image=boot-data.efi
 fi
+if [[ ${HATOS_X86_RUST_DATA:-0} == 1 || ${HATOS_X86_INSTALLER:-0} == 1 ]]; then
+    # Reuse the musl startup files from the required guest Rust target.
+    libdir=$(rustc --print target-libdir --target x86_64-unknown-linux-musl)
+    cp "$libdir"/self-contained/{Scrt1,crti,crtn}.o "$stage/"
+fi
 if [[ ${HATOS_FIREFOX_THROWAWAY:-0} == 1 ]]; then
     # THROWAWAY (specs/001-firefox-on-hatos, T015): a measurement image, never shipped. It has
     # its own output file, so boot.efi is not replaced.

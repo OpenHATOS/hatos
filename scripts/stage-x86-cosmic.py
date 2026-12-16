@@ -88,6 +88,19 @@ def main():
                 path, relative, mode = line.split()
                 file(path, payload_file(alpine / relative), mode)
 
+    if args.persistent_data or args.installed:
+        # The base network service writes the resolver on DHCP readiness.
+        if not {"/bin/hatos-net", "/etc/hatos/units/network.service"} <= entries.keys():
+            parser.error("missing COSMIC network service or resolver writer")
+        symlink("/etc/resolv.conf", "../run/hatos/resolv.conf")
+        bundle = "etc/ssl/certs/ca-certificates.crt"
+        file("/" + bundle, payload_file(alpine / bundle))
+        file("/.cargo/config.toml", config / "cargo-config.toml")
+        for obj in ("Scrt1.o", "crti.o", "crtn.o"):
+            file("/usr/lib/" + obj, stage / obj)
+        symlink("/usr/lib/libc.so", "../../lib/ld-musl-x86_64.so.1")
+        symlink("/usr/lib/libgcc_s.so", "libgcc_s.so.1")
+
     pcm_path = "/usr/lib/gstreamer-1.0/libgsthatospcm.so"
     pcm_plugin = alpine / pcm_path.lstrip("/")
     if pcm_plugin.is_file():

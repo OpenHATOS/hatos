@@ -21,7 +21,7 @@ RUN git init -q \
 
 FROM docker.io/library/alpine:3.25.0
 RUN apk add --no-cache cosmic-session cosmic-edit cosmic-files cosmic-player cosmic-term mesa-dri-gallium mesa-egl font-dejavu eudev seatd dbus greetd \
-    git hicolor-icon-theme libnotify shared-mime-info xdg-desktop-portal xdg-desktop-portal-cosmic \
+    ca-certificates-bundle git hicolor-icon-theme libnotify shared-mime-info xdg-desktop-portal xdg-desktop-portal-cosmic \
     age wpa_supplicant iw libnl3 pcsc-lite-libs libcrypto3 libssl3 && apk info -v | sort > /cosmic-package-versions
 COPY --from=pcm-builder /libgsthatospcm.so /usr/lib/gstreamer-1.0/libgsthatospcm.so
 COPY --from=pcm-builder /pam_hatos_session.so /usr/lib/security/pam_hatos_session.so

@@ -1,0 +1,12 @@
+# Cargo reads /.cargo/config.toml above projects on the persistent home volume.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+
+# Apply executable startup objects only to the final binary, never to dependencies.
+[alias]
+musl-dynamic = [
+    "rustc", "--target", "x86_64-unknown-linux-musl", "--",
+    "-Ctarget-feature=-crt-static", "-Lnative=/usr/lib",
+    "-Clink-arg=/usr/lib/Scrt1.o", "-Clink-arg=/usr/lib/crti.o",
+    "-Clink-arg=/usr/lib/crtn.o", "-Clink-arg=--dynamic-linker=/lib/ld-musl-x86_64.so.1",
+]
