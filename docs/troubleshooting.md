@@ -67,11 +67,13 @@ invalid boot-critical file or service. On headless Pi QEMU boots use serial.
 Graphical boots select `console=tty1` on either kernel. At the `hatos>` prompt,
 type `help` with the virtual USB keyboard. Use `/bin/hatosctl poweroff` to exit.
 
-On the Rust kernel, the shell's text mode mirrors console output to the
-1024×768 RGB565 framebuffer. Earlier boot diagnostics remain on serial.
+On the Rust kernel, the embedded boot archive mirrors console output to the
+1024×768 RGB565 framebuffer and serial. Only the USB keyboard supplies input
+during graphical recovery. Choose a headless boot for serial input.
 The recovery console supports printable US ASCII, Shift, Backspace, Ctrl-U
-(clear line), and Enter, with up to 255 input bytes per line. Serial stays
-available. Graphics mode leaves keyboard events for the compositor.
+(clear line), and Enter, with up to 255 input bytes per line. A successful root
+switch ends framebuffer recovery and clears buffered input before the desktop
+takes over. External initrds and post-switch rescue shells retain serial I/O.
 
 If the guest reached the SD root but the launcher shows a storage warning,
 run `hatosctl logs storage.service` in the guest. A pending journal normally

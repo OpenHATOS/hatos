@@ -190,6 +190,8 @@ pub fn pivot_root(old: &str, path: &PathRequest) -> Result<(), i64> {
     let replacement = vfs.hold(new_root)?;
     vfs.mounts.pivot_dot(id)?;
     sched::replace_root_paths(&old_root, &replacement);
+    // The new system owns the display and evdev queues from this point.
+    crate::drivers::recovery::handoff();
     Ok(())
 }
 

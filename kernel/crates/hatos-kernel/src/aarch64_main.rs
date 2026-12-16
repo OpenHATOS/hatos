@@ -147,6 +147,7 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     } else {
         if !INITRAMFS.is_empty() {
             kprintln!("vfs: using embedded boot initramfs");
+            drivers::recovery::init(&full_cmdline);
         }
         INITRAMFS
     };
@@ -252,7 +253,6 @@ fn init_network_stack(board: &BoardInfo, cmdline: &str) {
     drivers::thermal::init();
     let _ = drivers::mailbox::set_gpio_expander(drivers::mailbox::EXPGPIO_ACT_LED, true);
     drivers::fb::init();
-    drivers::recovery::init(cmdline);
     drivers::vchiq::init();
     drivers::hdmi_audio::init();
     drivers::mmal::init();

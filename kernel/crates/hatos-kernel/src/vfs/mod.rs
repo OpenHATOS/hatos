@@ -2121,9 +2121,7 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
     let mut revents = 0i16;
     match &*file.object.lock() {
         FileObject::Console => {
-            if (events & poll::POLLIN) != 0
-                && (drivers::pl011::has_rx_data() || drivers::recovery::readable())
-            {
+            if (events & poll::POLLIN) != 0 && drivers::recovery::readable() {
                 revents |= poll::POLLIN;
             }
             if (events & poll::POLLOUT) != 0 {
@@ -2290,10 +2288,7 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
         let mut obj = file.object.lock();
         match &mut *obj {
             FileObject::Console => {
-                let mut n = drivers::pl011::read_rx(dst);
-                if n == 0 {
-                    n = drivers::recovery::read(dst);
-                }
+                let n = drivers::recovery::read(dst);
                 if n == 0 { Err(-errno::EAGAIN) } else { Ok(n) }
             }
             FileObject::Null

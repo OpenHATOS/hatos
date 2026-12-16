@@ -41,8 +41,8 @@ executables are static ELF64 files for its own architecture (AArch64 or
 x86-64). When the Rust kernel receives `hatos.root=`, it leaves `/data` for
 the selected system to mount. If the initramfs cannot mount or validate the
 root, it opens a recovery console. In Pi QEMU, graphical boots use the display
-and USB keyboard. Headless boots use serial. The Rust kernel keeps serial
-available in both cases. If storage setup fails after the handoff, the requested
+and USB keyboard. Headless boots use serial. The Rust kernel also mirrors graphical
+recovery output to serial. If storage setup fails after the handoff, the requested
 session starts with a storage warning and without persistent data.
 The SD root and the recovery archive both include `/bin/sync`. It flushes
 writes on the guest’s mounted filesystems.

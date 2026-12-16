@@ -119,6 +119,10 @@ static KBD_QUEUE: IrqSpinLock<VecDeque<InputEvent>> = IrqSpinLock::new(VecDeque:
 static MOUSE_QUEUE: IrqSpinLock<VecDeque<InputEvent>> = IrqSpinLock::new(VecDeque::new());
 static HID_MANAGER: SpinLock<HidManager> = SpinLock::new(HidManager::new());
 
+pub(super) fn discard_keyboard() {
+    KBD_QUEUE.lock().clear();
+}
+
 pub(super) fn pop_keyboard() -> Option<InputEvent> {
     KBD_QUEUE.lock().pop_front()
 }
