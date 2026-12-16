@@ -232,11 +232,13 @@ takes over the GPU output. Normal boots continue to use the OVMF GOP framebuffer
 File sync calls complete on the RAM filesystem without device writeback.
 Directory-relative rename can atomically replace a file within one RAM
 mount. The smoke writes, syncs, renames, and reads back a temporary file.
-The kernel stores SIGBUS and SIGSEGV dispositions across thread switches
-and fork and resets caught dispositions on exec. Delivery of hardware faults
-as SIGBUS or SIGSEGV is still pending. `rt_sigaction` accepts the default or
-ignored disposition for every other catchable signal and returns
-`EOPNOTSUPP` for a handler on them; SIGKILL and SIGSTOP return `EINVAL`.
+The kernel stores every signal's disposition per process, shares it across the
+threads of a process, copies it at fork and resets caught dispositions on exec.
+`rt_sigaction` accepts a handler for every signal except SIGKILL and SIGSTOP,
+which return `EINVAL`. A handler for SIGPIPE returns `EOPNOTSUPP`, and a control,
+alarm or child-exit handler needs `SA_RESTORER` with a restorer (`EOPNOTSUPP`
+otherwise). A user-mode fault runs its handler; see
+[Fault mapping and signal frames](#fault-mapping-and-signal-frames-contracts-k1-k2).
 Rust programs such as uutils `cat` reset these dispositions at startup. The smoke checks that a vfork child can change its own
 disposition without changing the parent’s registration.
 The RAM root reads unchanged file bytes directly from the embedded archive
@@ -302,7 +304,8 @@ watch backend also emits entry deletion and regular-file write notifications.
 The x86 smoke also checks binding a kobject uevent monitor for the fixed
 VM device set. The monitor has no hotplug event producer.
 The runtime supports signal masks and the default or ignored SIGPIPE disposition.
-Signal delivery and userspace handlers are pending.
+Userspace handlers run for hardware faults and for the control, alarm and child-exit
+signals, as described under fault mapping below.
 The x86 VM uses CPU RDRAND for `getrandom` and the ELF `AT_RANDOM` entry.
 A CPU without RDRAND returns `ENOSYS` for random bytes and omits `AT_RANDOM`.
 Timer waits still occupy the CPU until their deadlines. Service launch and desktop startup are tracked in
@@ -380,26 +383,75 @@ helper. The desktop account retains its ordinary group membership.
 
 ### Fault mapping and signal frames (contracts K1, K2)
 
-`kernel-core` holds the pure logic for turning a user-mode CPU exception into a Linux
-signal and for building the x86-64 signal frame. The kernel does not use it yet.
+`kernel-core` holds the pure logic for turning a CPU exception into a Linux signal and for
+building the x86-64 signal frame. The kernel uses it in
+`kernel/crates/hatos-kernel/src/x86_64/signal.rs`.
 
-- `kernel/crates/kernel-core/src/fault.rs` maps a vector, error code and fault address to
-  a signal, `si_code`, `si_addr` and failure-record cause, following
-  `arch/x86/kernel/traps.c` and `arch/x86/mm/fault.c` in `linux/`. Not mapped: `#DB`,
-  `#NM`, `#MF` and `#XM` (their `si_code` needs FPU or debug-register state the function
-  does not receive), and NMI, `#DF` and `#MC` (fatal in Linux). A `#PF` on a page that is
-  not present but whose mapping forbids the access must be reported as `SEGV_ACCERR` by the
-  virtual-memory layer.
+- `kernel/crates/kernel-core/src/fault.rs` maps a vector, error code and fault address to a
+  signal, `si_code`, `si_addr` and failure-record cause, following
+  `arch/x86/kernel/traps.c` and `arch/x86/mm/fault.c` in `linux/`. Vectors `#DB` (1), `#NM`
+  (7), `#MF` (16) and `#XM` (19) have no mapping: in user mode the kernel ends the process
+  with SIGSEGV (`SI_KERNEL`, protection cause) instead of the Linux signal. This is an
+  approximation until those vectors get the FPU and debug-register details. NMI, `#DF` (8)
+  and `#MC` (18) have no IDT entry, so they remain machine-level faults.
+- The kernel makes the virtual-memory decision for `#PF`. An address outside the user window
+  and its on-demand regions has no mapping for the process, so it is `SEGV_MAPERR` even when
+  the hardware reports the page present; the kernel's own low mappings are present but
+  supervisor-only. Inside those regions the hardware error code chooses `SEGV_MAPERR` or
+  `SEGV_ACCERR`.
 - `kernel/crates/kernel-core/src/sigframe.rs`, module `x86_64`, defines `stack_t`,
   `sigcontext`, `ucontext`, `siginfo_t` and `rt_sigframe` with the Linux UAPI sizes and
   offsets. It also builds a frame from saved registers, checks and parses one back for
   `rt_sigreturn`, and computes the frame and FP-state placement. The FP state is only the
   FXSAVE size and alignment; the XSAVE layout is not included.
 
-Both files have host unit tests in `kernel-core`, run by `just check-kernel`. The x86
-kernel still halts on a user-mode fault (contract K9) until the IDT and signal glue
-(tasks T029 to T033 in `specs/001-firefox-on-hatos/tasks.md`) is written. The decision is
-recorded in [ADR 0003](adr/0003-x86-64-fault-delivery-and-the-linux-signal-frame-abi.md).
+A user-mode fault takes this path:
+
+1. A page fault in the user window or an on-demand region is resolved, and the instruction
+   runs again.
+2. Otherwise, if the process has a handler for the signal and the signal is not blocked, the
+   kernel builds a Linux `rt_sigframe` on the alternate stack (`SA_ONSTACK`, when one is
+   registered) or below the stack, saves the FP state in it, and enters the handler.
+   `SA_RESETHAND` restores the default disposition first; `SA_NODEFER` keeps the signal
+   unblocked inside its own handler.
+3. `rt_sigreturn` (syscall 15) copies the frame from user memory and checks it with
+   `parse_frame` before any register changes. A frame that fails the check ends the process
+   with SIGSEGV.
+4. Otherwise the default action ends the whole process by that signal. The kernel writes one
+   failure record line to the serial console, and `wait4` reports the signal as the
+   termination status:
+
+```text
+HATOS failure: time=122954945 pid=4 tid=4 command=init signal=11 SIGSEGV cause="bad address" address=0000000000000020 pc=00000001000013f4
+```
+
+The UEFI smoke runs the contract fixtures on the Rust kernel after the base boot:
+`tests/x86-k1-fault-survive.rs` (K1: default actions, failure records and `wait4`),
+`tests/x86-k2-signal-handler.rs` (K2: handlers, `SA_*` flags, nested faults, the alternate
+stack and `rt_sigaction` refusals), `tests/x86-k5-stack.rs` and `tests/x86-k7-probes.rs`.
+`just smoke-x86-rust-uefi` runs them all. `HATOS_X86_SMOKE_CONTRACT=k1` (or `k2`, `k5`, `k7`)
+runs one of them. The kernel-core unit tests run in `just check-kernel`.
+
+Not covered yet: no fixture rejects a bad `rt_sigreturn` frame, the XSAVE and AVX state is not
+saved in signal frames ([#140](https://github.com/OpenHATOS/hatos/issues/140)), and the
+Linux fallback kernel does not run these fixtures (the UEFI harness boots only the Rust kernel).
+
+### Stack limit and refused probes (contracts K5, K7)
+
+- The initial thread's stack is 8 MiB at the top of the process window (`STACK_SIZE` in
+  `user.rs`). It is reserved and zeroed when the initial image is built, so it is a fixed
+  reservation, not growth on demand. Growth on demand is not implemented; it is task T034 in
+  `specs/001-firefox-on-hatos/tasks.md`. A process that grows past the reservation faults and
+  ends with SIGSEGV, unless it has a SIGSEGV handler on an alternate stack.
+- `getrlimit(RLIMIT_STACK)` reports a soft and a hard limit of 8 MiB. `setrlimit` accepts
+  exactly that pair and fails with `EPERM` for any other value.
+- Refused probes: `prctl(PR_SET_SECCOMP)` returns `EINVAL`; `seccomp(2)` returns `ENOSYS`;
+  `socket` with `AF_NETLINK` or `AF_INET6` returns `EAFNOSUPPORT`; `setsockopt` with an
+  unknown option on an `AF_INET` stream socket returns `ENOPROTOOPT`; `memfd_create` with
+  unknown flags returns `EINVAL`.
+- Decision: an unknown `prctl` option returns `ENOSYS`, where Linux returns `EINVAL`. The K8
+  syscall-log contract pins option 9999 at `ENOSYS` (`HATOS gap: kind=option`), so K7 does
+  not probe that option. Changing it requires updating both contracts together.
 
 ### Refused-request log (contract K8)
 

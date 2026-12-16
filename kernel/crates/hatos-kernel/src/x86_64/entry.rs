@@ -144,6 +144,8 @@ mod display;
 mod drm;
 #[path = "memfd.rs"]
 mod memfd;
+#[path = "signal.rs"]
+mod signal;
 #[path = "user.rs"]
 mod user;
 #[path = "virtio_block.rs"]

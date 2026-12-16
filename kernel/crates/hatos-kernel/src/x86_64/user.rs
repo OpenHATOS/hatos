@@ -33,7 +33,8 @@ const BRK_BASE: usize = if cfg!(feature = "x86-desktop-memory") {
 } else {
     48 * 1024 * 1024
 };
-const STACK_SIZE: usize = 256 * 1024;
+/// Stack reserved for the initial thread: the 8 MiB that `RLIMIT_STACK` reports (contract K5).
+const STACK_SIZE: usize = 8 * 1024 * 1024;
 const PAGE_SIZE: usize = 4096;
 const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
 const NX: u64 = 1 << 63;
@@ -439,11 +440,7 @@ fn gate(handler: unsafe extern "C" fn()) -> [u64; 2] {
 /// The kernel's page tables must be active and interrupts masked.
 pub(super) unsafe fn install_descriptors() {
     // SAFETY: Installed before unmasking interrupts or starting APs.
-    unsafe {
-        IDT[6] = gate(no_code_fault);
-        IDT[13] = gate(protection_fault);
-        IDT[14] = gate(page_fault);
-    }
+    unsafe { super::signal::install_exception_gates() };
     parallel::init_bsp();
 }
 
@@ -515,30 +512,30 @@ pub(super) fn enter(program: Entry) -> ! {
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
-struct FloatingPointState([u8; 512]);
+pub(super) struct FloatingPointState(pub(super) [u8; 512]);
 
-static mut FLOATING_POINT_STATE: FloatingPointState = FloatingPointState([0; 512]);
+pub(super) static mut FLOATING_POINT_STATE: FloatingPointState = FloatingPointState([0; 512]);
 
 // Stack layout shared by the timer, system calls and AP handoff. A timer
 // may interrupt any instruction, so RCX/R11 are independent of RIP/RFLAGS.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct SyscallFrame {
-    args: [u64; 6],
-    r15: u64,
-    r14: u64,
-    r13: u64,
-    r12: u64,
-    rbp: u64,
-    rbx: u64,
-    rcx: u64,
-    r11: u64,
-    rax: i64,
-    instruction: u64,
-    cs: u64,
-    flags: u64,
-    stack: u64,
-    ss: u64,
+pub(super) struct SyscallFrame {
+    pub(super) args: [u64; 6],
+    pub(super) r15: u64,
+    pub(super) r14: u64,
+    pub(super) r13: u64,
+    pub(super) r12: u64,
+    pub(super) rbp: u64,
+    pub(super) rbx: u64,
+    pub(super) rcx: u64,
+    pub(super) r11: u64,
+    pub(super) rax: i64,
+    pub(super) instruction: u64,
+    pub(super) cs: u64,
+    pub(super) flags: u64,
+    pub(super) stack: u64,
+    pub(super) ss: u64,
 }
 
 const _: () = assert!(size_of::<SyscallFrame>() == 160);
@@ -556,6 +553,7 @@ struct Identity {
     pending_control: u64,
     control_senders: [(i32, u32); CONTROL_SIGNALS.len()],
     nofile: [u64; 2],
+    comm: [u8; 16],
 }
 
 const CONTROL_SIGNALS: [u8; 5] = [1, 2, 6, 15, 34];
@@ -572,19 +570,18 @@ const CHILD_MASK: u64 = 1 << (SIGCHLD - 1);
 const ALARM_MASK: u64 = 1 << (SIGALRM - 1);
 const SECONDS_NS: i128 = 1_000_000_000;
 
-const SA_ONSTACK: u64 = 0x0800_0000;
 const SS_ONSTACK: u32 = 1;
-const SS_DISABLE: u32 = 2;
-const SS_AUTODISARM: u32 = 0x8000_0000;
+pub(super) const SS_DISABLE: u32 = 2;
+pub(super) const SS_AUTODISARM: u32 = 0x8000_0000;
 const MIN_SIGNAL_STACK: u64 = 2048;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct SignalStack {
-    base: u64,
-    flags: u32,
-    padding: u32,
-    size: u64,
+pub(super) struct SignalStack {
+    pub(super) base: u64,
+    pub(super) flags: u32,
+    pub(super) padding: u32,
+    pub(super) size: u64,
 }
 
 impl SignalStack {
@@ -595,40 +592,16 @@ impl SignalStack {
         size: 0,
     };
 
-    fn contains(self, stack: u64) -> bool {
+    pub(super) fn contains(self, stack: u64) -> bool {
         stack > self.base && stack - self.base <= self.size
     }
 
-    fn status(mut self, stack: u64) -> Self {
+    pub(super) fn status(mut self, stack: u64) -> Self {
         if self.flags & SS_AUTODISARM == 0 && self.contains(stack) {
             self.flags |= SS_ONSTACK;
         }
         self
     }
-
-    fn frame_address(self, current: u64, flags: u64) -> Option<u64> {
-        let on_alternate = self.contains(current);
-        let switch = flags & SA_ONSTACK != 0 && self.size != 0 && !on_alternate;
-        let top = if switch {
-            self.base.checked_add(self.size)?
-        } else {
-            current.checked_sub(128)?
-        };
-        // Return address, 304-byte ucontext and 128-byte siginfo.
-        // Align for a userspace call and preserve the current stack's red zone.
-        let stack = (top.checked_sub(440)? & !15).checked_sub(8)?;
-        (!(switch || on_alternate) || self.contains(stack)).then_some(stack)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SignalReturn {
-    frame: SyscallFrame,
-    floating_point: FloatingPointState,
-    mask: u64,
-    signal_stack: SignalStack,
-    result: i64,
-    stack: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -638,7 +611,7 @@ struct UserSignals {
     control_actions: [[u64; 4]; CONTROL_SIGNALS.len()],
     child_exit: Option<ChildNotification>,
     deadline: Option<i128>,
-    saved: Option<SignalReturn>,
+    handler_depth: u32,
     stack: SignalStack,
 }
 
@@ -655,7 +628,7 @@ static mut SIGNALS: UserSignals = UserSignals {
     control_actions: [[0; 4]; CONTROL_SIGNALS.len()],
     child_exit: None,
     deadline: None,
-    saved: None,
+    handler_depth: 0,
     stack: SignalStack::DISABLED,
 };
 
@@ -670,8 +643,7 @@ struct Context {
     signal_mask: u64,
     sigpipe: [u64; 4],
     signals: UserSignals,
-    saved_sigbus: [u64; 4],
-    saved_sigsegv: [u64; 4],
+    saved_handlers: [[u64; 4]; 65],
     wait_deadline: Option<i128>,
     readiness_restart: bool,
     futex: Option<FutexWait>,
@@ -686,8 +658,7 @@ struct Image {
     next_mapping: usize,
     program_break: usize,
     shared: SharedMappings,
-    sigbus: [u64; 4],
-    sigsegv: [u64; 4],
+    handlers: [[u64; 4]; 65],
 }
 
 struct Task {
@@ -707,6 +678,7 @@ static mut ACTIVE: Identity = Identity {
     pending_control: 0,
     control_senders: [(0, 0); CONTROL_SIGNALS.len()],
     nofile: [super::fs::FD_LIMIT; 2],
+    comm: *b"init\0\0\0\0\0\0\0\0\0\0\0\0",
 };
 static mut ACTIVE_MEMORY: Option<Vec<MaybeUninit<u8>>> = None;
 static mut SHARED_MAPPINGS: SharedMappings = BTreeMap::new();
@@ -715,8 +687,9 @@ static mut RUNNABLE: VecDeque<Task> = VecDeque::new();
 static mut NEXT_PID: i32 = 2;
 static mut SIGNAL_MASK: u64 = 0;
 static mut SIGPIPE_ACTION: [u64; 4] = [0; 4];
-static mut SIGBUS_ACTION: [u64; 4] = [0; 4];
-static mut SIGSEGV_ACTION: [u64; 4] = [0; 4];
+/// Dispositions of every signal in the process, indexed by signal number. Shared by the
+/// threads of a process, copied at fork, reset to default at exec (contract K2).
+static mut HANDLERS: [[u64; 4]; 65] = [[0; 4]; 65];
 static mut WAIT_DEADLINE: Option<i128> = None;
 static mut READINESS_RESTART: bool = false;
 
@@ -793,8 +766,7 @@ fn new_image() -> Result<Image, i64> {
         next_mapping: 0,
         program_break: BRK_BASE,
         shared: BTreeMap::new(),
-        sigbus: [0; 4],
-        sigsegv: [0; 4],
+        handlers: [[0; 4]; 65],
     })
 }
 
@@ -814,8 +786,7 @@ fn exchange_image(image: &mut Image) {
         let shared = &mut *addr_of_mut!(SHARED_MAPPINGS);
         update_shared_pages(shared, false);
         core::mem::swap(shared, &mut image.shared);
-        core::ptr::swap(addr_of_mut!(SIGBUS_ACTION), &raw mut image.sigbus);
-        core::ptr::swap(addr_of_mut!(SIGSEGV_ACTION), &raw mut image.sigsegv);
+        core::ptr::swap(addr_of_mut!(HANDLERS), &raw mut image.handlers);
         update_shared_pages(shared, true);
     }
     refresh_user_pages();
@@ -849,13 +820,13 @@ fn reset_exec_address_space() {
                 *action = [0; 4];
             }
         }
-        SIGNALS.saved = None;
+        SIGNALS.handler_depth = 0;
         SIGNALS.stack = SignalStack::DISABLED;
-        if SIGBUS_ACTION[0] > 1 {
-            SIGBUS_ACTION = [0; 4];
-        }
-        if SIGSEGV_ACTION[0] > 1 {
-            SIGSEGV_ACTION = [0; 4];
+        // A caught signal returns to its default disposition at exec; ignored ones stay ignored.
+        for action in &mut *addr_of_mut!(HANDLERS) {
+            if action[0] > 1 {
+                *action = [0; 4];
+            }
         }
         &mut *addr_of_mut!(SHARED_MAPPINGS)
     };
@@ -879,8 +850,7 @@ fn save_context(frame: &SyscallFrame, result: i64) -> Context {
             signal_mask: SIGNAL_MASK,
             sigpipe: SIGPIPE_ACTION,
             signals: SIGNALS,
-            saved_sigbus: SIGBUS_ACTION,
-            saved_sigsegv: SIGSEGV_ACTION,
+            saved_handlers: HANDLERS,
             wait_deadline: WAIT_DEADLINE,
             readiness_restart: READINESS_RESTART,
             futex: FUTEX_WAIT,
@@ -952,7 +922,7 @@ fn pid_arg(value: u64) -> i32 {
     i32::from_le_bytes([a, b, c, d])
 }
 
-fn current_tid() -> i32 {
+pub(super) fn current_tid() -> i32 {
     // SAFETY: Only this CPU updates the active identity at dispatch boundaries.
     unsafe { ACTIVE.pid }
 }
@@ -1150,8 +1120,7 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         image.next_mapping = NEXT_MAPPING;
         image.program_break = PROGRAM_BREAK;
         image.shared.clone_from(&*addr_of_mut!(SHARED_MAPPINGS));
-        image.sigbus = SIGBUS_ACTION;
-        image.sigsegv = SIGSEGV_ACTION;
+        image.handlers = HANDLERS;
 
         let pid = NEXT_PID;
         let mut context = save_context(frame, 0);
@@ -1295,8 +1264,7 @@ fn exec_vector(address: u64) -> Result<Vec<String>, i64> {
 fn new_vfork_image() -> Result<Image, i64> {
     let mut image = new_image()?;
     // SAFETY: This CPU owns the inherited disposition for the active child.
-    image.sigbus = unsafe { SIGBUS_ACTION };
-    image.sigsegv = unsafe { SIGSEGV_ACTION };
+    image.handlers = unsafe { HANDLERS };
     Ok(image)
 }
 
@@ -1418,6 +1386,8 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
     super::fs::finish_exec(executable);
     super::gap_log::exec_image(path.as_bytes());
+    // SAFETY: The dispatcher owns the active identity, and the exec has succeeded.
+    unsafe { ACTIVE.comm = comm_of(path.as_bytes()) };
     if let Some(mut image) = previous_image {
         let child = save_context(frame, 0);
         // SAFETY: This is the vfork parent observed before the address-space swap.
@@ -1427,8 +1397,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         exchange_image(&mut image);
         // SAFETY: Only this dispatcher restores the vfork parent and queues the child.
         unsafe {
-            SIGBUS_ACTION = parent.saved_sigbus;
-            SIGSEGV_ACTION = parent.saved_sigsegv;
+            HANDLERS = parent.saved_handlers;
             (*addr_of_mut!(RUNNABLE)).push_back(Task {
                 context: child,
                 image: Some(image),
@@ -1503,8 +1472,7 @@ fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
                 parent.signals.child_exit.get_or_insert(notice);
             }
             super::fs::switch_task(ACTIVE.tgid, parent.id.tgid, true);
-            SIGBUS_ACTION = parent.saved_sigbus;
-            SIGSEGV_ACTION = parent.saved_sigsegv;
+            HANDLERS = parent.saved_handlers;
             return Some(restore_context(frame, &parent));
         }
         let runnable = &mut *addr_of_mut!(RUNNABLE);
@@ -2273,12 +2241,13 @@ pub(super) fn interrupt_pty_group(session: i32, group: u32) -> bool {
 
 fn pending_control_signal() -> Option<u8> {
     // SAFETY: The dispatcher owns the current signal state.
-    let (pending, mask, saved) = unsafe { (ACTIVE.pending_control, SIGNAL_MASK, SIGNALS.saved) };
+    let (pending, mask, depth) =
+        unsafe { (ACTIVE.pending_control, SIGNAL_MASK, SIGNALS.handler_depth) };
     if pending & control_mask(SIGKILL) != 0 {
         return Some(SIGKILL);
     }
     CONTROL_SIGNALS.into_iter().find(|&signal| {
-        saved.is_none() && pending & control_mask(signal) != 0 && mask & control_mask(signal) == 0
+        depth == 0 && pending & control_mask(signal) != 0 && mask & control_mask(signal) == 0
     })
 }
 
@@ -2398,8 +2367,6 @@ fn sigaction(args: &[u64; 6]) -> i64 {
         return -errno::EINVAL;
     }
     let disposition = match (signal, mask_size) {
-        (7, 8) => addr_of_mut!(SIGBUS_ACTION),
-        (11, 8) => addr_of_mut!(SIGSEGV_ACTION),
         (13, 8) => addr_of_mut!(SIGPIPE_ACTION),
         // SAFETY: Only the syscall dispatcher accesses this task-owned action.
         (14, 8) => unsafe { addr_of_mut!(SIGNALS.alarm_action) },
@@ -2414,28 +2381,16 @@ fn sigaction(args: &[u64; 6]) -> i64 {
                     .add(index)
             }
         }
-        // Every other signal can hold the default disposition. The kernel has no
-        // delivery path for a real handler on them yet, and no code raises them.
+        // Every other signal keeps its disposition in the process table. Fault signals
+        // and the signals the kernel raises have a delivery path (contract K2).
         _ => {
-            if new != 0 {
-                let Some(input) = user_buffer(new, 32, false) else {
-                    return -errno::EFAULT;
-                };
-                // SAFETY: The user range holds a complete Linux x86-64 sigaction.
-                let action = unsafe { input.cast::<[u64; 4]>().read_unaligned() };
-                if action[0] > 1 {
-                    return -errno::EOPNOTSUPP;
-                }
+            // SAFETY: `signal` is in 1..=64 and the table holds 65 entries, so the index is in
+            // bounds; only the active process's dispatcher reaches this table.
+            unsafe {
+                addr_of_mut!(HANDLERS)
+                    .cast::<[u64; 4]>()
+                    .add(usize::try_from(signal).unwrap_or(0))
             }
-            if old != 0 {
-                let Some(output) = user_buffer(old, 32, true) else {
-                    return -errno::EFAULT;
-                };
-                // SAFETY: The checked output is writable; the default disposition
-                // has no handler, flags or mask.
-                unsafe { output.cast::<[u64; 4]>().write_unaligned([0; 4]) };
-            }
-            return 0;
         }
     };
     let mut next = None;
@@ -2510,23 +2465,23 @@ fn set_alarm(seconds: u32) -> Result<i64, i64> {
 
 fn alarm_due() -> bool {
     // SAFETY: The active timer and mask are owned by the syscall dispatcher.
-    let (deadline, mask, saved) = unsafe { (SIGNALS.deadline, SIGNAL_MASK, SIGNALS.saved) };
+    let (deadline, mask, depth) = unsafe { (SIGNALS.deadline, SIGNAL_MASK, SIGNALS.handler_depth) };
     mask & ALARM_MASK == 0
-        && saved.is_none()
+        && depth == 0
         && deadline.is_some_and(|end| monotonic_ns().is_ok_and(|now| now >= end))
 }
 
 fn child_signal_due() -> bool {
     // SAFETY: The dispatcher exclusively owns the notification state.
-    let (pending, action, mask, saved) = unsafe {
+    let (pending, action, mask, depth) = unsafe {
         (
             SIGNALS.child_exit,
             SIGNALS.child_action,
             SIGNAL_MASK,
-            SIGNALS.saved,
+            SIGNALS.handler_depth,
         )
     };
-    pending.is_some() && action[0] > 1 && mask & CHILD_MASK == 0 && saved.is_none()
+    pending.is_some() && action[0] > 1 && mask & CHILD_MASK == 0 && depth == 0
 }
 
 fn signal_info(signal: u8, notice: Option<ChildNotification>) -> [u32; 7] {
@@ -2547,6 +2502,94 @@ fn signal_info(signal: u8, notice: Option<ChildNotification>) -> [u32; 7] {
         info[2] = 128;
     }
     info
+}
+
+/// The process name for the failure record: `comm`, NUL-padded, for the active thread.
+fn comm_of(path: &[u8]) -> [u8; 16] {
+    let name = kernel_core::gap_log::comm_from_path(path);
+    let mut comm = [0_u8; 16];
+    let length = name.len().min(15);
+    comm[..length].copy_from_slice(&name.as_bytes()[..length]);
+    comm
+}
+
+/// The active thread's `comm`.
+pub(super) fn current_command() -> [u8; 16] {
+    // SAFETY: The dispatcher and the exception entry run on the one CPU that owns the active identity.
+    unsafe { ACTIVE.comm }
+}
+
+/// The disposition of `signal` in this process.
+pub(super) fn handler_action(signal: u8) -> [u64; 4] {
+    // SAFETY: The handler table belongs to the active process, and signal is below 65.
+    unsafe { HANDLERS[usize::from(signal)] }
+}
+
+/// Returns `signal` to its default disposition (`SA_RESETHAND`).
+pub(super) fn reset_handler(signal: u8) {
+    // SAFETY: The handler table belongs to the active process, and signal is below 65.
+    unsafe { HANDLERS[usize::from(signal)] = [0; 4] };
+}
+
+/// Whether `signal` is blocked for the active thread.
+pub(super) fn signal_blocked(signal: u8) -> bool {
+    // SAFETY: The signal mask belongs to the active thread.
+    unsafe { SIGNAL_MASK & (1 << (u32::from(signal) - 1)) != 0 }
+}
+
+/// The signal mask of the active thread.
+pub(super) fn signal_mask() -> u64 {
+    // SAFETY: The signal mask belongs to the active thread.
+    unsafe { SIGNAL_MASK }
+}
+
+/// Sets the signal mask of the active thread. `SIGKILL` and `SIGSTOP` are never blocked.
+pub(super) fn set_signal_mask(mask: u64) {
+    // SAFETY: The signal mask belongs to the active thread.
+    unsafe { SIGNAL_MASK = mask & !((1 << 8) | (1 << 18)) };
+}
+
+/// The alternate signal stack of the active thread.
+pub(super) fn signal_stack() -> SignalStack {
+    // SAFETY: The signal state belongs to the active thread.
+    unsafe { SIGNALS.stack }
+}
+
+/// Restores the alternate signal stack from a signal frame (`rt_sigreturn`).
+pub(super) fn restore_signal_stack(base: u64, flags: i32, size: u64) {
+    // SAFETY: The signal state belongs to the active thread.
+    unsafe {
+        SIGNALS.stack = SignalStack {
+            base,
+            flags: flags.cast_unsigned(),
+            padding: 0,
+            size,
+        };
+    }
+}
+
+/// Records that a handler has been entered. The alternate stack disarms when the handler
+/// asked for it (`SS_AUTODISARM`).
+pub(super) fn enter_handler_state(disarm_stack: bool) {
+    // SAFETY: The signal state belongs to the active thread.
+    unsafe {
+        SIGNALS.handler_depth += 1;
+        if disarm_stack {
+            SIGNALS.stack = SignalStack::DISABLED;
+        }
+    }
+}
+
+/// Records that a handler has returned.
+pub(super) fn leave_handler_state() {
+    // SAFETY: The signal state belongs to the active thread.
+    unsafe { SIGNALS.handler_depth = SIGNALS.handler_depth.saturating_sub(1) };
+}
+
+/// Ends the whole process by `signal` (the default action of a fault). The return value is the
+/// result of the next runnable task, as for `exit`.
+pub(super) fn end_faulted(frame: &mut SyscallFrame, signal: u8) -> i64 {
+    finish_task(frame, i32::from(signal), true, u64::from(signal))
 }
 
 fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(), i32> {
@@ -2570,7 +2613,7 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             )
         }
     };
-    let [handler, flags, restorer, mask] = action;
+    let [handler, flags, _, _] = action;
     if handler <= 1 {
         return if handler == 0 && signal != SIGCHLD {
             Err(i32::from(signal))
@@ -2578,67 +2621,19 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             Ok(())
         };
     }
-    if user_buffer(handler, 1, false).is_none() || user_buffer(restorer, 1, false).is_none() {
-        return Err(11);
-    }
+    let info = super::signal::siginfo_from_words(signal_info(signal, notice));
+    super::signal::enter_handler(
+        frame,
+        signal,
+        action,
+        info,
+        result,
+        super::signal::Trap::NONE,
+    )
+    .map_err(|()| i32::from(super::signal::SIGSEGV))?;
     // SAFETY: The dispatcher owns the active thread's signal configuration.
-    let alternate = unsafe { SIGNALS.stack };
-    let stack = alternate.frame_address(frame.stack, flags).ok_or(11)?;
-    let output = user_buffer(stack, 440, true).ok_or(11)?;
-    // SAFETY: The complete user frame is writable. Register and mask state is owned by this CPU.
     unsafe {
-        output.write_bytes(0, 440);
-        output.cast::<u64>().write_unaligned(restorer);
-        output
-            .add(24)
-            .cast::<SignalStack>()
-            .write_unaligned(alternate.status(frame.stack));
-        let registers = [
-            frame.args[4],
-            frame.args[5],
-            frame.args[3],
-            frame.r11,
-            frame.r12,
-            frame.r13,
-            frame.r14,
-            frame.r15,
-            frame.args[0],
-            frame.args[1],
-            frame.rbp,
-            frame.rbx,
-            frame.args[2],
-            result.cast_unsigned(),
-            frame.rcx,
-            frame.stack,
-            frame.instruction,
-            frame.flags,
-            0x001b_0000_0000_0023,
-        ];
-        core::ptr::copy_nonoverlapping(
-            registers.as_ptr().cast::<u8>(),
-            output.add(48),
-            size_of::<[u64; 19]>(),
-        );
-        output.add(304).cast::<u64>().write_unaligned(SIGNAL_MASK);
-        let info = signal_info(signal, notice);
-        core::ptr::copy_nonoverlapping(
-            info.as_ptr().cast::<u8>(),
-            output.add(312),
-            size_of::<[u32; 7]>(),
-        );
-        SIGNALS.saved = Some(SignalReturn {
-            frame: *frame,
-            floating_point: FLOATING_POINT_STATE,
-            mask: SIGNAL_MASK,
-            signal_stack: alternate,
-            result,
-            stack,
-        });
-        if alternate.flags & SS_AUTODISARM != 0 {
-            SIGNALS.stack = SignalStack::DISABLED;
-        }
-        SIGNAL_MASK = (SIGNAL_MASK | mask | (1 << (signal - 1))) & !((1 << 8) | (1 << 18));
-        if flags & 0x8000_0000 != 0 {
+        if flags & super::signal::SA_RESETHAND != 0 {
             if signal == SIGCHLD {
                 SIGNALS.child_action = [0; 4];
             } else if let Some(index) = control_index(signal) {
@@ -2648,28 +2643,7 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             }
         }
     }
-    frame.stack = stack;
-    frame.instruction = handler;
-    frame.args[..3].copy_from_slice(&[u64::from(signal), stack + 312, stack + 8]);
     Ok(())
-}
-
-fn return_from_signal(frame: &mut SyscallFrame) -> i64 {
-    // SAFETY: The kernel-owned context is restored only for the active handler.
-    unsafe {
-        let Some(saved) = SIGNALS.saved else {
-            return -errno::EINVAL;
-        };
-        if frame.stack != saved.stack + 8 {
-            return -errno::EINVAL;
-        }
-        SIGNALS.saved = None;
-        *frame = saved.frame;
-        FLOATING_POINT_STATE = saved.floating_point;
-        SIGNAL_MASK = saved.mask;
-        SIGNALS.stack = saved.signal_stack;
-        saved.result
-    }
 }
 
 fn sigprocmask(args: &[u64; 6]) -> i64 {
@@ -3651,6 +3625,8 @@ fn process_prctl([option, value, third, fourth, fifth, _]: [u64; 6]) -> Result<i
                 }
             }
         }
+        // PR_SET_SECCOMP: no filter mode exists, so the call is refused (contract K7).
+        22 => return Err(-errno::EINVAL),
         _ => return Err(-errno::ENOSYS),
     }
     Ok(0)
@@ -4564,7 +4540,12 @@ fn exit_task(frame: &mut SyscallFrame, status: u64, group_exit: bool) -> i64 {
     finish_task(frame, wait_status, group_exit, status)
 }
 
-fn finish_task(frame: &mut SyscallFrame, wait_status: i32, group_exit: bool, status: u64) -> i64 {
+pub(super) fn finish_task(
+    frame: &mut SyscallFrame,
+    wait_status: i32,
+    group_exit: bool,
+    status: u64,
+) -> i64 {
     // SAFETY: The active task owns the pointer, which is checked again at exit.
     let clear_address = unsafe { CLEAR_CHILD_TID };
     if let Some(tid) = user_buffer(clear_address, 4, true) {
@@ -4922,7 +4903,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         12 => brk(args[0]),
         13 => sigaction(&args),
         14 => sigprocmask(&args),
-        15 => return_from_signal(frame),
+        15 => super::signal::return_from_handler(frame),
         131 => sigaltstack(args[0], args[1], frame.stack).unwrap_or_else(|error| error),
         37 => set_alarm(pid_arg(args[0]).cast_unsigned()).unwrap_or_else(|error| error),
         20 => writev(args[0], args[1], args[2]).unwrap_or_else(|error| error),
@@ -4964,10 +4945,34 @@ pub(super) fn descriptor_limit() -> u64 {
     unsafe { ACTIVE.nofile[0] }
 }
 
+/// `RLIMIT_STACK`. The soft and hard limits are both 8 MiB, the size the initial stack
+/// reaches (contract K5). A request for another value fails.
+fn stack_resource_limit(new: u64, old: u64) -> Result<i64, i64> {
+    let limits = [
+        kernel_core::resource::DEFAULT_STACK_SOFT,
+        kernel_core::resource::DEFAULT_STACK_HARD,
+    ];
+    if old != 0 {
+        let output = user_buffer(old, 16, true).ok_or(-errno::EFAULT)?;
+        // SAFETY: The checked output holds both limits.
+        unsafe { output.cast::<[u64; 2]>().write_unaligned(limits) };
+    }
+    if new != 0 {
+        let input = user_buffer(new, 16, false).ok_or(-errno::EFAULT)?;
+        // SAFETY: Both consecutive u64 values are readable.
+        let requested = unsafe { input.cast::<[u64; 2]>().read_unaligned() };
+        if requested != limits {
+            return Err(-errno::EPERM);
+        }
+    }
+    Ok(0)
+}
+
 fn fd_resource_limit(
     number: u64,
     [first, second, third, fourth, ..]: [u64; 6],
 ) -> Result<i64, i64> {
+    const RLIMIT_STACK: u64 = 3;
     let (resource, new, old) = match number {
         97 if second != 0 => (first, 0, second),
         160 if second != 0 => (first, second, 0),
@@ -4975,6 +4980,9 @@ fn fd_resource_limit(
         _ if first == 0 || pid_arg(first) == current_pid() => (second, third, fourth),
         _ => return Err(-errno::ESRCH),
     };
+    if resource == RLIMIT_STACK {
+        return stack_resource_limit(new, old);
+    }
     if resource != 7 {
         return Err(-errno::EINVAL);
     }
@@ -5044,59 +5052,18 @@ fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
     }
 }
 
-#[unsafe(naked)]
-unsafe extern "C" fn no_code_fault() {
-    naked_asm!("mov edi, 6", "xor esi, esi", "mov rdx, [rsp]", "and rsp, -16", "call {report}", "ud2", report = sym fault);
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn protection_fault() {
-    naked_asm!("mov edi, 13", "mov rsi, [rsp]", "mov rdx, [rsp + 8]", "and rsp, -16", "call {report}", "ud2", report = sym fault);
-}
-
-// Saves the registers a Rust call may change, and the floating-point state
-// (the interrupted kernel code may be using it), then returns to the faulting
-// instruction if the handler gave the page a frame. The CPU leaves the stack
-// 16-byte aligned below the error code; nine pushes and 520 bytes keep it so.
-#[unsafe(naked)]
-unsafe extern "C" fn page_fault() {
-    naked_asm!(
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "push rsi",
-        "push rdi",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "sub rsp, 520",
-        "fxsave64 [rsp]",
-        "mov rdi, cr2",
-        "mov rsi, [rsp + 592]",
-        "mov rdx, [rsp + 600]",
-        "cld",
-        "call {handler}",
-        "fxrstor64 [rsp]",
-        "add rsp, 520",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rdi",
-        "pop rsi",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        "add rsp, 8",
-        "iretq",
-        handler = sym page_fault_handler,
-    );
-}
-
 /// Backs a demand-paged kernel page, or a page of the user window whose
-/// backing page had no frame yet. Any other page fault is fatal.
-extern "sysv64" fn page_fault_handler(address: u64, code: u64, pc: u64) {
+/// backing page had no frame yet. Returns false for any other page fault,
+/// which the caller then delivers as a signal or halts on.
+/// Whether `address` lies in the user window or in a region backed on demand. Any other
+/// address is unmapped to the process, whatever the P bit of the hardware error code says:
+/// the kernel's own low mappings are present but supervisor-only (contract K1, `SEGV_MAPERR`).
+pub(super) fn user_address(address: u64) -> bool {
+    let address = address as usize;
+    (USER_BASE..USER_BASE + USER_SIZE).contains(&address) || super::lazy::contains(address)
+}
+
+pub(super) fn resolve_page_fault(address: u64, code: u64) -> bool {
     if code & 4 != 0 {
         parallel::rendezvous();
     }
@@ -5107,7 +5074,7 @@ extern "sysv64" fn page_fault_handler(address: u64, code: u64, pc: u64) {
         unsafe {
             if !present {
                 super::lazy::resolve(address as *const u8);
-                return;
+                return true;
             }
             if write && super::lazy::copy_on_write(address) {
                 // The user window still maps the shared frame; drop that entry
@@ -5118,7 +5085,7 @@ extern "sysv64" fn page_fault_handler(address: u64, code: u64, pc: u64) {
                     USER_PAGES.add(offset / PAGE_SIZE).write(0);
                     asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
                 }
-                return;
+                return true;
             }
         }
     } else if let Some(offset) = address
@@ -5136,7 +5103,7 @@ extern "sysv64" fn page_fault_handler(address: u64, code: u64, pc: u64) {
                 let (physical, shared) = super::lazy::resolve_shared(backing);
                 let flags = if shared { flags & !WRITE } else { flags };
                 USER_PAGES.add(page).write(physical | flags);
-                return;
+                return true;
             }
             if allowed
                 && write
@@ -5147,14 +5114,14 @@ extern "sysv64" fn page_fault_handler(address: u64, code: u64, pc: u64) {
                     .add(page)
                     .write(super::lazy::resolve(backing) | flags);
                 asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
-                return;
+                return true;
             }
         }
     }
-    fault(14, code, pc)
+    false
 }
 
-extern "sysv64" fn fault(vector: u64, code: u64, pc: u64) -> ! {
+pub(super) extern "sysv64" fn fault(vector: u64, code: u64, pc: u64) -> ! {
     serial("HATOS x86 kernel: exception vector=");
     serial_hex(vector);
     serial(" code=");
