@@ -3129,6 +3129,52 @@ pub(super) fn archive_file(fd: u64) -> Option<&'static [u8]> {
     .ok()
 }
 
+/// The file behind a descriptor, when a mapping may take it as file pages (research R4): a
+/// regular file that is not in the boot archive. `None` for other descriptors, and `EACCES` for a
+/// write-only one.
+pub(super) fn mapped_file(fd: u64) -> Result<Option<kernel_core::filemap::FileId>, i64> {
+    with_root(|ns| {
+        // HATOS: A descriptor that is not a regular file (a memfd, the framebuffer, or a bad
+        // number) is not this path's to judge, so the caller tries the other mapping paths.
+        let Ok(File::Regular {
+            filesystem,
+            inode,
+            flags,
+            ..
+        }) = ns.file(fd)
+        else {
+            return Ok(None);
+        };
+        if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+            return Err(-errno::EACCES);
+        }
+        let volume = ns.volumes.get(*filesystem).ok_or(-errno::ENOENT)?;
+        if let Volume::Memory(memory) = volume
+            && let Some(kernel_core::vfs::InodeKind::File(alloc::borrow::Cow::Borrowed(_))) =
+                memory.inode(*inode).map(|inode| &inode.kind)
+        {
+            return Ok(None);
+        }
+        Ok(Some(kernel_core::filemap::FileId {
+            filesystem: *filesystem,
+            inode: *inode,
+        }))
+    })
+}
+
+/// Reads `output.len()` bytes of a file from `offset`, for the file cache. Returns the count, which
+/// is short at the end of the file.
+pub(super) fn read_file(
+    file: kernel_core::filemap::FileId,
+    offset: usize,
+    output: &mut [u8],
+) -> Result<usize, i64> {
+    with_root(|ns| {
+        let volume = ns.volumes.get(file.filesystem).ok_or(-errno::ENOENT)?;
+        volume.read_at(file.inode, offset, output)
+    })
+}
+
 pub(super) fn pread(fd: u64, output: &mut [u8], offset: usize) -> i64 {
     with_root(|ns| {
         #[cfg(feature = "x86-installed")]

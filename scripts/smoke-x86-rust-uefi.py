@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import array
 import socket
 import struct
 from socketserver import BaseRequestHandler, UDPServer
@@ -211,7 +212,12 @@ CONTRACT_FIXTURES = {
     "k3": ("tests/x86-k3-address-space.rs", "HATOS K3 address space: PASS", [11]),
     "k4": ("tests/x86-k4-shared-memory.rs", "HATOS K4 shared memory: PASS", []),
     "k6": ("tests/x86-k6-procfs.rs", "HATOS K6 procfs: PASS", []),
+    "shared-file-map": ("tests/x86-shared-file-map.rs", "HATOS shared file map: PASS", []),
 }
+# Contracts that map a file from the ext4 data volume. Such a run attaches the volume (as
+# HATOS_X86_SMOKE_NVME=1 does) and holds the file the fixture maps: `/data/shared/large.bin`.
+DATA_CONTRACTS = {"shared-file-map"}
+SHARED_FILE_BYTES = 32 << 20
 # Fixtures that are run only when selected by name, because they need kernel work that has not
 # landed. A plain run prints a SKIP line for each. Remove an entry when its task is done.
 PENDING_CONTRACT_FIXTURES = {}
@@ -222,6 +228,15 @@ FAILURE_RECORD = re.compile(
     r'HATOS failure: time=(\d+) pid=(\d+) tid=(\d+) command=(\S+) signal=(\d+) (SIG[A-Z]+)'
     r' cause="([^"]+)" address=([0-9a-f]{16}|-) pc=([0-9a-f]{16})$'
 )
+
+
+def write_shared_file(path, size):
+    """Write the file that tests/x86-shared-file-map.rs maps: the little-endian word at byte
+    offset o is (o ^ SALT) * MULT, wrapping at 64 bits."""
+    salt, mult, mask = 0x6a09E667F3BCC908, 0x9E3779B97F4A7C15, (1 << 64) - 1
+    words = array.array("Q", (((offset ^ salt) * mult) & mask for offset in range(0, size, 8)))
+    with path.open("wb") as handle:
+        words.tofile(handle)
 
 
 def verify_failure_records(contract, serial):
@@ -297,7 +312,8 @@ def main():
     nic = os.environ.get("HATOS_X86_SMOKE_NET")
     if nic not in (None, "igb", "virtio"):
         raise ValueError("HATOS_X86_SMOKE_NET must be igb or virtio")
-    nvme_data = os.environ.get("HATOS_X86_SMOKE_NVME") == "1"
+    nvme_env = os.environ.get("HATOS_X86_SMOKE_NVME") == "1"
+    nvme_data = nvme_env or contract in DATA_CONTRACTS
     gop = os.environ.get("HATOS_X86_SMOKE_GOP_DISPLAY")
     if hda and (virtio_gpu or virtio_block or virtio_sound or gop or nvme_data):
         raise ValueError("Only the network fixture can follow the HD Audio fixture")
@@ -305,7 +321,7 @@ def main():
         raise ValueError("GOP display needs WIDTHxHEIGHT and no VirtIO GPU")
     syscall_log = os.environ.get("HATOS_X86_SMOKE_SYSCALL_LOG") == "1"
     if contract is not None and (syscall_log or hda or virtio_gpu or virtio_block or virtio_sound
-                                 or pcm_userspace or nic or nvme_data or gop or cosmic_memory or desktop_memory):
+                                 or pcm_userspace or nic or nvme_env or gop or cosmic_memory or desktop_memory):
         raise ValueError("HATOS_X86_SMOKE_CONTRACT runs alone: unset the other HATOS_X86_SMOKE_ options")
     hardware = hda or os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data or nic == "igb" or bool(gop)
     if syscall_log and (hardware or virtio_gpu or virtio_block or virtio_sound or pcm_userspace
@@ -442,6 +458,9 @@ def main():
             tree = work / "data-tree"
             (tree / "home").mkdir(parents=True)
             (tree / "var").mkdir()
+            if contract in DATA_CONTRACTS:
+                (tree / "shared").mkdir()
+                write_shared_file(tree / "shared" / "large.bin", SHARED_FILE_BYTES)
             ext4 = work / "data.ext4"
             with ext4.open("xb") as handle:
                 handle.truncate((last - first + 1) * 512)
