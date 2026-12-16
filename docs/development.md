@@ -31,6 +31,49 @@ stripping, overflow checks, and abort-on-panic. The UI, compositor, and Iced tin
 software renderer override optimization to level 3 for latency. A guest panic is not a recovery
 strategy: report expected errors and preserve PID 1's ability to supervise.
 
+## Spec Kit in worktrees
+
+Git tracks the [constitution](../.specify/memory/constitution.md), [feature specs](../specs/),
+shared scripts, templates, workflows, manifests and agent skills. These files come from
+[GitHub Spec Kit](https://github.com/github/spec-kit) under its [MIT license](../.specify/LICENSE).
+A fresh worktree needs no `specify init`. Install the CLI once per machine with
+[uv](https://docs.astral.sh/uv/), using the repository pin. The recipes also use
+Bash, Git, jq, Python 3 and just.
+
+```sh
+uv tool install "specify-cli==$(jq -r .speckit_version .specify/init-options.json)"
+just speckit-check
+```
+
+Start a new agent session in the worktree to discover the skills. To create a feature,
+use `/speckit-specify` in Claude or `$speckit-specify` in Codex. To resume an existing
+feature, pass its directory name under `specs/`. For example, to resume Firefox and
+check that its plan and tasks exist, run
+
+```sh
+just speckit-feature 001-firefox-on-hatos
+.specify/scripts/bash/check-prerequisites.sh --json --require-tasks
+```
+
+Selection writes only the ignored `.specify/feature.json` in this checkout. It persists
+across branch switches here. Leave `SPECIFY_FEATURE_DIRECTORY` and `SPECIFY_INIT_DIR`
+unset when using the local selection. If an older worktree has untracked Spec Kit files,
+back them up outside the checkout before pulling and compare local edits afterward.
+
+Claude is the default integration. Keep its generated skills in `.claude/skills/`
+and Codex's in `.agents/skills/`. Their command syntax differs. For each new
+`hatos-*` skill, add a relative link from `.claude/skills/<name>` to
+`../../.agents/skills/<name>`. Linking the entire directory would let the two
+installers overwrite each other's files.
+
+To upgrade, install a chosen CLI release with `uv tool install --force "specify-cli==VERSION"`
+and run `just speckit-upgrade VERSION` in a clean topic worktree. Replace `VERSION`
+with the same release number in both commands. Review the generated diff, including
+the pin, license and manifests. Preserve the HATOS constitution and existing specs.
+Run `just speckit-check` in a fresh worktree of the resulting commit before merging.
+The regular `just check` tests file hashes, skill links and feature selection without
+requiring the Specify CLI.
+
 ## Host and guest are different targets
 
 `cargo nextest run` builds and tests native host code. The guest build targets

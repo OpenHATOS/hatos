@@ -123,6 +123,53 @@ rack-catalog *args:
 # Check userspace, kernel, and dependency licences.
 check: check-userspace check-kernel check-licenses check-python check-adr
 
+# Verify the pinned CLI and both agent integrations.
+speckit-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unset SPECIFY_INIT_DIR
+    pin=$(jq -er .speckit_version .specify/init-options.json)
+    if [[ "$(specify version --json | jq -er .cli_version)" != "$pin" ]]; then
+        echo "Install specify-cli==$pin" >&2
+        exit 1
+    fi
+    specify integration status --json | jq -e 'if .status == "ok" then .installed_integrations else error(.) end'
+    python3 -m unittest discover -s tests -p test_speckit.py
+
+# Select an existing spec in this checkout, including one without a plan yet.
+[positional-arguments]
+speckit-feature name:
+    #!/usr/bin/env bash
+    set -eu
+    if [[ ! "$1" =~ ^[[:alnum:]][[:alnum:]_.-]*$ || ! -f "specs/$1/spec.md" ]]; then
+        echo "Expected the name of a directory under specs/ containing spec.md" >&2
+        exit 1
+    fi
+    pointer=$(mktemp .specify/feature.json.XXXXXX)
+    trap 'rm -f "$pointer"' EXIT
+    printf '{"feature_directory":"specs/%s"}\n' "$1" > "$pointer"
+    mv "$pointer" .specify/feature.json
+
+# Regenerate with an explicitly installed CLI version in a clean checkout.
+[positional-arguments]
+speckit-upgrade version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unset SPECIFY_INIT_DIR
+    installed=$(specify version --json | jq -er .cli_version)
+    if [[ "$installed" != "$1" ]]; then
+        echo "Expected specify-cli $1, found $installed" >&2
+        exit 1
+    fi
+    changes=$(git status --porcelain -- .specify .agents/skills .claude/skills)
+    if [[ -n "$changes" ]]; then
+        echo "Commit or move local Spec Kit and skill changes first" >&2
+        exit 1
+    fi
+    specify init --here --force --non-interactive --integration claude
+    specify integration upgrade codex --integration-options="--skills"
+    just speckit-check
+
 # Check ADRs with adrs doctor and that docs/adr/README.md matches `just adr-toc` (requires adrs).
 check-adr:
     adrs doctor
