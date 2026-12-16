@@ -1,0 +1,710 @@
+//! Static musl /init for the x86-64 UEFI smoke of contract K18
+//! (specs/001-firefox-on-hatos/contracts/kernel-abi.md).
+//!
+//! `scripts/smoke-x86-rust-uefi.py` runs this with `HATOS_X86_SMOKE_CONTRACT=k18`. It checks:
+//!
+//! - `rt_sigsuspend` in a fork child with SIGTERM blocked. The parent sends SIGUSR1, the handler
+//!   runs with SIGUSR1 blocked, the frame records the mask from before the wait (SIGUSR2), and
+//!   the call returns EINTR. The mask after the return is the one from before the wait.
+//! - A blocked signal stays pending. A SIGUSR2 sent to a child that blocks it runs the handler
+//!   only after the child unblocks it, and the handler's mask is the empty set.
+//! - A signal that is ignored and not blocked does not end a wait. A later SIGUSR1 does.
+//! - A signal that is pending and blocked when the wait starts is taken as soon as the wait
+//!   unblocks it, and the call returns EINTR at once.
+//! - A process that is not waiting takes SIGUSR1 at its next system call.
+//! - SIGTERM with no handler ends a child waiting in `rt_sigsuspend`, and `wait4` reports death
+//!   by SIGTERM. `kill(pid, 0)` finds the child.
+//! - `rt_sigsuspend` refuses a set size other than 8 with EINVAL, and an unreadable set with EFAULT.
+//! - `kill`, `tkill` and `tgkill` to a process or thread that does not exist return ESRCH.
+//! - `tgkill` delivers SIGUSR2 to a thread waiting in `rt_sigsuspend`. The handler runs in that
+//!   thread, and the thread returns EINTR.
+#![no_std]
+#![no_main]
+
+use core::{
+    arch::naked_asm,
+    ffi::{c_char, c_int, c_long, c_ulong, c_void},
+    panic::PanicInfo,
+    ptr,
+    sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
+};
+
+#[link(name = "c")]
+unsafe extern "C" {
+    fn syscall(number: c_long, ...) -> c_long;
+    fn fork() -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn read(fd: c_int, buffer: *mut u8, length: usize) -> isize;
+    fn write(fd: c_int, data: *const u8, length: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn _exit(status: c_int) -> !;
+    fn __errno_location() -> *mut c_int;
+    fn pthread_create(
+        thread: *mut c_ulong,
+        attributes: *const c_void,
+        start: extern "C" fn(*mut c_void) -> *mut c_void,
+        argument: *mut c_void,
+    ) -> c_int;
+    fn pthread_join(thread: c_ulong, result: *mut *mut c_void) -> c_int;
+}
+
+const WAIT4: c_long = 61;
+const KILL: c_long = 62;
+const RT_SIGACTION: c_long = 13;
+const RT_SIGPROCMASK: c_long = 14;
+const RT_SIGSUSPEND: c_long = 130;
+const SCHED_YIELD: c_long = 24;
+const GETPID: c_long = 39;
+const GETTID: c_long = 186;
+const TKILL: c_long = 200;
+const TGKILL: c_long = 234;
+
+const SIG_BLOCK: c_long = 0;
+const SIG_UNBLOCK: c_long = 1;
+const SIG_SETMASK: c_long = 2;
+const SIGUSR1: c_int = 10;
+const SIGUSR2: c_int = 12;
+const SIGTERM: c_int = 15;
+const SIGKILL: c_int = 9;
+const SIG_IGN: usize = 1;
+const SA_SIGINFO: u64 = 0x4;
+const SA_RESTORER: u64 = 0x0400_0000;
+const EINTR: c_int = 4;
+const ESRCH: c_int = 3;
+const EFAULT: c_int = 14;
+const EINVAL: c_int = 22;
+
+/// Signal sets, one bit per signal (signal `n` is bit `n - 1`).
+const USR1: u64 = 1 << 9;
+const USR2: u64 = 1 << 11;
+const TERM: u64 = 1 << 14;
+
+/// A process id and thread id that no process holds in this fixture.
+const MISSING: c_long = 4000;
+
+/// Handler records, shared by the threads of one process. Each fork child has its own copy.
+static RUNS: AtomicUsize = AtomicUsize::new(0);
+static SEEN_SIGNAL: AtomicI32 = AtomicI32::new(0);
+/// The mask the frame records to restore (`uc_sigmask`).
+static SEEN_MASK: AtomicU64 = AtomicU64::new(0);
+/// The blocked set read inside the handler.
+static SEEN_INSIDE: AtomicU64 = AtomicU64::new(0);
+static SEEN_TID: AtomicI32 = AtomicI32::new(0);
+static ENTERED: AtomicUsize = AtomicUsize::new(0);
+static RETURNED: AtomicUsize = AtomicUsize::new(0);
+static WORKER_TID: AtomicI32 = AtomicI32::new(0);
+static WORKER_OK: AtomicUsize = AtomicUsize::new(0);
+
+/// `stack_t`-less `ucontext_t` for the Linux x86-64 layout; `uc_sigmask` is at offset 296.
+#[repr(C)]
+#[allow(dead_code, reason = "fields are read by the kernel through a pointer")]
+struct UContext {
+    flags: u64,
+    link: u64,
+    stack: [u64; 3],
+    gregs: [u64; 23],
+    fpstate: u64,
+    reserved: [u64; 8],
+    sigmask: u64,
+}
+
+/// The kernel's `struct sigaction` for x86-64: handler, flags, restorer and a one-word mask.
+#[repr(C)]
+#[allow(dead_code, reason = "fields are read by the kernel through a pointer")]
+struct SigAction {
+    handler: usize,
+    flags: u64,
+    restorer: usize,
+    mask: u64,
+}
+
+type Handler = unsafe extern "C" fn(c_int, *mut c_void, *mut UContext);
+
+fn say(message: &[u8]) {
+    // SAFETY: The buffer is readable for its whole length, and fd 1 is the console.
+    unsafe { write(1, message.as_ptr(), message.len()) };
+}
+
+fn errno() -> c_int {
+    // SAFETY: musl returns a pointer to this thread's errno, which is always valid.
+    unsafe { *__errno_location() }
+}
+
+/// Writes `value` in decimal. Used only in diagnostic lines.
+fn say_int(value: c_long) {
+    let mut digits = [0_u8; 21];
+    let mut position = digits.len();
+    let mut rest = value.unsigned_abs();
+    loop {
+        position -= 1;
+        digits[position] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        position -= 1;
+        digits[position] = b'-';
+    }
+    say(&digits[position..]);
+}
+
+fn check(name: &[u8], passed: bool) -> bool {
+    let prefix: &[u8] = if passed { b"ok: " } else { b"FAIL: " };
+    say(prefix);
+    say(name);
+    say(b"\n");
+    passed
+}
+
+/// Restorer: `rt_sigreturn`. The kernel returns here through the handler's return address.
+#[unsafe(naked)]
+unsafe extern "C" fn restorer() {
+    naked_asm!("mov eax, 15", "syscall")
+}
+
+/// Records one handler run: the signal, the saved mask, the mask blocked inside the handler, and
+/// the thread that ran it.
+unsafe extern "C" fn record(signal: c_int, _info: *mut c_void, context: *mut UContext) {
+    // SAFETY: The kernel passes the ucontext_t of this frame, valid until the handler returns.
+    let saved = unsafe { (*context).sigmask };
+    let mut inside: u64 = 0;
+    // SAFETY: `inside` is a writable 8-byte set, and a null set only reads the mask.
+    unsafe { syscall(RT_SIGPROCMASK, SIG_BLOCK, ptr::null::<u64>(), &raw mut inside, 8 as c_long) };
+    SEEN_SIGNAL.store(signal, Ordering::Relaxed);
+    SEEN_MASK.store(saved, Ordering::Relaxed);
+    SEEN_INSIDE.store(inside, Ordering::Relaxed);
+    SEEN_TID.store(gettid(), Ordering::Relaxed);
+    RUNS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Installs `handler` for `signal` with the raw Linux x86-64 `rt_sigaction` layout.
+fn install(signal: c_int, handler: Handler) -> c_long {
+    let action = SigAction {
+        handler: handler as *const () as usize,
+        flags: SA_SIGINFO | SA_RESTORER,
+        restorer: restorer as *const () as usize,
+        mask: 0,
+    };
+    // SAFETY: The action is a complete kernel sigaction for an 8-byte mask.
+    unsafe {
+        syscall(
+            RT_SIGACTION,
+            c_long::from(signal),
+            &raw const action,
+            ptr::null::<SigAction>(),
+            8 as c_long,
+        )
+    }
+}
+
+/// Sets `signal` to ignored.
+fn ignore(signal: c_int) -> c_long {
+    let action = SigAction {
+        handler: SIG_IGN,
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    };
+    // SAFETY: The action is a complete kernel sigaction for an 8-byte mask.
+    unsafe {
+        syscall(
+            RT_SIGACTION,
+            c_long::from(signal),
+            &raw const action,
+            ptr::null::<SigAction>(),
+            8 as c_long,
+        )
+    }
+}
+
+fn set_mask(how: c_long, set: u64) -> c_long {
+    // SAFETY: `set` is a readable 8-byte set for the duration of the call.
+    unsafe { syscall(RT_SIGPROCMASK, how, &raw const set, ptr::null::<u64>(), 8 as c_long) }
+}
+
+fn current_mask() -> u64 {
+    let mut mask: u64 = 0;
+    // SAFETY: `mask` is a writable 8-byte set, and a null set only reads the mask.
+    unsafe { syscall(RT_SIGPROCMASK, SIG_BLOCK, ptr::null::<u64>(), &raw mut mask, 8 as c_long) };
+    mask
+}
+
+/// `rt_sigsuspend` with the set at `set`. Returns -1 with errno set when it returns.
+///
+/// # Safety
+/// `set` must be readable for 8 bytes, or null for the EFAULT path.
+unsafe fn suspend(set: *const u64) -> c_long {
+    // SAFETY: The caller passes a readable set, or a bad address that the kernel refuses.
+    unsafe { syscall(RT_SIGSUSPEND, set, 8 as c_long) }
+}
+
+fn kill(pid: c_long, signal: c_long) -> c_long {
+    // SAFETY: kill takes two integers and reads no user memory.
+    unsafe { syscall(KILL, pid, signal) }
+}
+
+fn gettid() -> c_int {
+    // SAFETY: gettid takes no arguments and reads no user memory.
+    unsafe { syscall(GETTID) as c_int }
+}
+
+fn getpid() -> c_long {
+    // SAFETY: getpid takes no arguments and reads no user memory.
+    unsafe { syscall(GETPID) }
+}
+
+fn yield_now() {
+    // SAFETY: sched_yield takes no arguments and reads no user memory.
+    unsafe { syscall(SCHED_YIELD) };
+}
+
+fn pipe_pair() -> Option<[c_int; 2]> {
+    let mut fds: [c_int; 2] = [-1; 2];
+    // SAFETY: `fds` holds the two descriptors that pipe writes.
+    if unsafe { pipe(fds.as_mut_ptr()) } == 0 { Some(fds) } else { None }
+}
+
+/// Closes a pipe end this process holds, so that a dead peer reads as end of file.
+fn close_end(fd: c_int) {
+    // SAFETY: `fd` is a pipe end this process opened and has not closed.
+    unsafe { close(fd) };
+}
+
+/// Writes one byte to `fd`, as the child's "ready" or the parent's "go".
+fn signal_peer(fd: c_int) {
+    let byte = 1_u8;
+    // SAFETY: One readable byte, and the descriptor is a pipe end this process holds.
+    unsafe { write(fd, &raw const byte, 1) };
+}
+
+/// Blocks until one byte arrives on `fd`. Returns false if the read fails.
+fn wait_peer(fd: c_int) -> bool {
+    let mut byte = 0_u8;
+    // SAFETY: One writable byte, and the descriptor is a pipe end this process holds.
+    unsafe { read(fd, &raw mut byte, 1) == 1 }
+}
+
+/// Reaps `child` and checks its wait status: `expect` is 0 for a normal exit, or the signal
+/// number for death by that signal. The wait is bounded, so a child that never ends fails the
+/// check instead of hanging the fixture: after the bound the child is killed.
+fn reaped_with_status(child: c_int, expect: c_int) -> bool {
+    const WNOHANG: c_long = 1;
+    for _ in 0..100_000 {
+        let mut status: c_int = -1;
+        // SAFETY: wait4 receives a valid pid and writable status storage.
+        let waited = unsafe { syscall(WAIT4, c_long::from(child), &raw mut status, WNOHANG, 0 as c_long) };
+        if waited == c_long::from(child) {
+            if status == expect {
+                return true;
+            }
+            say(b"  child wait status ");
+            say_int(c_long::from(status));
+            say(b", expected ");
+            say_int(c_long::from(expect));
+            say(b"\n");
+            return false;
+        }
+        if waited < 0 {
+            say(b"  wait4 failed, errno ");
+            say_int(c_long::from(errno()));
+            say(b"\n");
+            return false;
+        }
+        yield_now();
+    }
+    say(b"  child did not end within the bound; killed\n");
+    kill(c_long::from(child), c_long::from(SIGKILL));
+    false
+}
+
+/// Ends the check for `child`. A step that failed ends the child with SIGKILL first, so the
+/// fixture never waits on a child that cannot finish. Returns whether the steps held and the
+/// child ended with `expect`.
+fn finish(child: c_int, steps_held: bool, expect: c_int) -> bool {
+    if !steps_held {
+        kill(c_long::from(child), c_long::from(SIGKILL));
+    }
+    let ended = reaped_with_status(child, expect);
+    steps_held && ended
+}
+
+/// Forks. The child runs `body` and never returns from it. Returns the child's pid in the parent.
+fn fork_child(body: fn() -> !) -> Option<c_int> {
+    // SAFETY: The child calls only `body`, which never returns.
+    let child = unsafe { fork() };
+    if child == 0 {
+        body();
+    }
+    (child > 0).then_some(child)
+}
+
+fn reset_records() {
+    RUNS.store(0, Ordering::Relaxed);
+    SEEN_SIGNAL.store(0, Ordering::Relaxed);
+    SEEN_MASK.store(0, Ordering::Relaxed);
+    SEEN_INSIDE.store(0, Ordering::Relaxed);
+}
+
+/// Child: waits with SIGTERM blocked, and the original mask holds SIGUSR2.
+fn child_suspend_wakes() -> ! {
+    // The pipe ends are kept in statics, so a child that starts from fork reads them there.
+    let ready = READY.load(Ordering::Relaxed);
+    reset_records();
+    // SIGUSR1 is blocked until the wait. Otherwise a signal the parent sends right after the
+    // ready byte could be taken on the return from the write, before `rt_sigsuspend` starts.
+    if install(SIGUSR1, record) != 0 || set_mask(SIG_SETMASK, USR1 | USR2) != 0 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(11) }
+    }
+    signal_peer(ready);
+    let temporary = TERM;
+    // SAFETY: `temporary` is a readable 8-byte set.
+    let result = unsafe { suspend(&raw const temporary) };
+    if result != -1 || errno() != EINTR {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(12) }
+    }
+    if RUNS.load(Ordering::Relaxed) != 1 || SEEN_SIGNAL.load(Ordering::Relaxed) != SIGUSR1 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(13) }
+    }
+    if SEEN_MASK.load(Ordering::Relaxed) != USR1 | USR2 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(14) }
+    }
+    if SEEN_INSIDE.load(Ordering::Relaxed) != TERM | USR1 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(15) }
+    }
+    if current_mask() != USR1 | USR2 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(16) }
+    }
+    // SAFETY: Ends this child with success.
+    unsafe { _exit(0) }
+}
+
+/// The pipe ends a child needs. The parent sets them before the fork, and the child reads them.
+static READY: AtomicI32 = AtomicI32::new(-1);
+static GO: AtomicI32 = AtomicI32::new(-1);
+
+/// Whether `child` has ended, without waiting for it. An ended child is reaped.
+fn ended_without_waiting(child: c_int) -> bool {
+    const WNOHANG: c_long = 1;
+    let mut status: c_int = -1;
+    // SAFETY: wait4 receives a valid pid and writable status storage.
+    let waited = unsafe { syscall(WAIT4, c_long::from(child), &raw mut status, WNOHANG, 0 as c_long) };
+    waited != 0
+}
+
+fn check_suspend_wakes() -> bool {
+    let Some(ready) = pipe_pair() else { return false };
+    READY.store(ready[1], Ordering::Relaxed);
+    let Some(child) = fork_child(child_suspend_wakes) else { return false };
+    close_end(ready[1]);
+    if !wait_peer(ready[0]) {
+        return finish(child, false, 0);
+    }
+    // No signal has been sent, so the child must still be in rt_sigsuspend. A child that has
+    // ended here returned from the call without a signal.
+    for _ in 0..16 {
+        yield_now();
+    }
+    if ended_without_waiting(child) {
+        say(b"  child ended before any signal was sent\n");
+        return finish(child, false, 0);
+    }
+    let sent = kill(c_long::from(child), c_long::from(SIGUSR1)) == 0;
+    finish(child, sent, 0)
+}
+
+/// Child: SIGUSR2 is blocked, so a signal sent while it waits stays pending until it unblocks it.
+fn child_blocked_pending() -> ! {
+    let ready = READY.load(Ordering::Relaxed);
+    let go = GO.load(Ordering::Relaxed);
+    reset_records();
+    if install(SIGUSR2, record) != 0 || set_mask(SIG_SETMASK, USR2) != 0 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(21) }
+    }
+    signal_peer(ready);
+    if !wait_peer(go) {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(22) }
+    }
+    if RUNS.load(Ordering::Relaxed) != 0 {
+        // SAFETY: Ends this child with a distinct failure status. The handler ran while blocked.
+        unsafe { _exit(23) }
+    }
+    if set_mask(SIG_UNBLOCK, USR2) != 0 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(24) }
+    }
+    // The pending signal is taken on the return from the unblocking call.
+    if RUNS.load(Ordering::Relaxed) != 1 || SEEN_SIGNAL.load(Ordering::Relaxed) != SIGUSR2 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(25) }
+    }
+    if SEEN_MASK.load(Ordering::Relaxed) != 0 || current_mask() != 0 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(26) }
+    }
+    // SAFETY: Ends this child with success.
+    unsafe { _exit(0) }
+}
+
+fn check_blocked_pending() -> bool {
+    let (Some(ready), Some(go)) = (pipe_pair(), pipe_pair()) else { return false };
+    READY.store(ready[1], Ordering::Relaxed);
+    GO.store(go[0], Ordering::Relaxed);
+    let Some(child) = fork_child(child_blocked_pending) else { return false };
+    close_end(ready[1]);
+    close_end(go[0]);
+    let sent = wait_peer(ready[0]) && kill(c_long::from(child), c_long::from(SIGUSR2)) == 0;
+    // The child is blocked and has the signal pending. "go" is written even when the send
+    // failed, so the child is never left waiting on it.
+    signal_peer(go[1]);
+    finish(child, sent, 0)
+}
+
+/// Child: SIGUSR2 is ignored, so its arrival must not end the wait. SIGUSR1 ends it.
+fn child_ignored_no_wake() -> ! {
+    let ready = READY.load(Ordering::Relaxed);
+    reset_records();
+    // SIGUSR1 is blocked until the empty-set wait, for the same reason as in check 1.
+    if install(SIGUSR1, record) != 0 || ignore(SIGUSR2) != 0 || set_mask(SIG_SETMASK, USR1) != 0 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(31) }
+    }
+    signal_peer(ready);
+    let empty: u64 = 0;
+    // SAFETY: `empty` is a readable 8-byte set.
+    let result = unsafe { suspend(&raw const empty) };
+    if result != -1 || errno() != EINTR {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(32) }
+    }
+    // The ignored signal never runs a handler. The first run must be SIGUSR1.
+    if RUNS.load(Ordering::Relaxed) != 1 || SEEN_SIGNAL.load(Ordering::Relaxed) != SIGUSR1 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(33) }
+    }
+    // SAFETY: Ends this child with success.
+    unsafe { _exit(0) }
+}
+
+fn check_ignored_no_wake() -> bool {
+    let Some(ready) = pipe_pair() else { return false };
+    READY.store(ready[1], Ordering::Relaxed);
+    let Some(child) = fork_child(child_ignored_no_wake) else { return false };
+    close_end(ready[1]);
+    let mut sent = wait_peer(ready[0]) && kill(c_long::from(child), c_long::from(SIGUSR2)) == 0;
+    // The child must still be waiting: it yields to this parent a few times before SIGUSR1.
+    for _ in 0..4 {
+        yield_now();
+    }
+    sent = sent && kill(c_long::from(child), c_long::from(SIGUSR1)) == 0;
+    finish(child, sent, 0)
+}
+
+/// Child: SIGUSR1 is blocked when the wait starts, and is already pending. The wait takes it at
+/// once, so the call returns without waiting for another signal.
+fn child_pending_first() -> ! {
+    reset_records();
+    if install(SIGUSR1, record) != 0 || set_mask(SIG_SETMASK, USR1) != 0 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(41) }
+    }
+    if kill(getpid(), c_long::from(SIGUSR1)) != 0 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(42) }
+    }
+    if RUNS.load(Ordering::Relaxed) != 0 {
+        // SAFETY: Ends this child with a distinct failure status. A blocked signal ran.
+        unsafe { _exit(43) }
+    }
+    let empty: u64 = 0;
+    // SAFETY: `empty` is a readable 8-byte set.
+    let result = unsafe { suspend(&raw const empty) };
+    if result != -1 || errno() != EINTR {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(44) }
+    }
+    if RUNS.load(Ordering::Relaxed) != 1 || SEEN_SIGNAL.load(Ordering::Relaxed) != SIGUSR1 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(45) }
+    }
+    if SEEN_MASK.load(Ordering::Relaxed) != USR1 || current_mask() != USR1 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(46) }
+    }
+    // SAFETY: Ends this child with success.
+    unsafe { _exit(0) }
+}
+
+fn check_pending_first() -> bool {
+    let Some(child) = fork_child(child_pending_first) else { return false };
+    finish(child, true, 0)
+}
+
+/// Child: a process that is not waiting takes SIGUSR1 at its next system call.
+fn child_running() -> ! {
+    let ready = READY.load(Ordering::Relaxed);
+    reset_records();
+    if install(SIGUSR1, record) != 0 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(61) }
+    }
+    signal_peer(ready);
+    for _ in 0..20_000 {
+        if RUNS.load(Ordering::Relaxed) != 0 {
+            break;
+        }
+        yield_now();
+    }
+    if RUNS.load(Ordering::Relaxed) != 1 || SEEN_SIGNAL.load(Ordering::Relaxed) != SIGUSR1 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(62) }
+    }
+    // SAFETY: Ends this child with success.
+    unsafe { _exit(0) }
+}
+
+fn check_running() -> bool {
+    let Some(ready) = pipe_pair() else { return false };
+    READY.store(ready[1], Ordering::Relaxed);
+    let Some(child) = fork_child(child_running) else { return false };
+    close_end(ready[1]);
+    let sent = wait_peer(ready[0]) && kill(c_long::from(child), c_long::from(SIGUSR1)) == 0;
+    finish(child, sent, 0)
+}
+
+/// Child: waits with no handler for SIGTERM. The parent's SIGTERM ends it.
+fn child_terminated() -> ! {
+    let ready = READY.load(Ordering::Relaxed);
+    signal_peer(ready);
+    let empty: u64 = 0;
+    // SAFETY: `empty` is a readable 8-byte set.
+    unsafe { suspend(&raw const empty) };
+    // Reached only if SIGTERM did not end the process.
+    // SAFETY: Ends this child with a distinct failure status.
+    unsafe { _exit(51) }
+}
+
+fn check_default_terminates() -> bool {
+    let Some(ready) = pipe_pair() else { return false };
+    READY.store(ready[1], Ordering::Relaxed);
+    let Some(child) = fork_child(child_terminated) else { return false };
+    close_end(ready[1]);
+    let sent = wait_peer(ready[0])
+        && kill(c_long::from(child), 0) == 0
+        && kill(c_long::from(child), c_long::from(SIGTERM)) == 0;
+    finish(child, sent, SIGTERM)
+}
+
+/// Child: the refusals. A set size other than 8 is EINVAL, and an unreadable set is EFAULT. Both
+/// return without waiting, so the child exits 0 when they hold.
+fn child_refusals() -> ! {
+    let set: u64 = 0;
+    // SAFETY: `set` is readable, and the size check refuses the call before it is read.
+    let short = unsafe { syscall(RT_SIGSUSPEND, &raw const set, 4 as c_long) } == -1 && errno() == EINVAL;
+    // SAFETY: Address 0x10 is not mapped, so the kernel refuses it with EFAULT and does not wait.
+    let bad = unsafe { syscall(RT_SIGSUSPEND, 0x10_usize, 8 as c_long) } == -1 && errno() == EFAULT;
+    // SAFETY: Ends this child with a result the parent checks.
+    unsafe { _exit(if short && bad { 0 } else { 71 }) }
+}
+
+fn check_refusals() -> bool {
+    let Some(child) = fork_child(child_refusals) else { return false };
+    finish(child, true, 0)
+}
+
+/// `kill`, `tkill` and `tgkill` to a process or thread that does not exist return ESRCH.
+fn check_missing() -> bool {
+    // SAFETY: Each call takes integers and reads no user memory. Errors are read through errno.
+    unsafe {
+        let kill_missing = syscall(KILL, MISSING, c_long::from(SIGUSR1)) == -1 && errno() == ESRCH;
+        let probe_missing = syscall(KILL, MISSING, 0 as c_long) == -1 && errno() == ESRCH;
+        let tgkill_missing =
+            syscall(TGKILL, getpid(), MISSING, c_long::from(SIGUSR1)) == -1 && errno() == ESRCH;
+        let tkill_missing = syscall(TKILL, MISSING, c_long::from(SIGUSR1)) == -1 && errno() == ESRCH;
+        kill_missing && probe_missing && tgkill_missing && tkill_missing
+    }
+}
+
+/// Worker thread: waits in `rt_sigsuspend` until a SIGUSR2 is sent to it with tgkill.
+extern "C" fn worker(_argument: *mut c_void) -> *mut c_void {
+    WORKER_TID.store(gettid(), Ordering::Release);
+    // Blocked before ENTERED, so a SIGUSR2 sent early stays pending until the wait.
+    let masked = set_mask(SIG_SETMASK, USR2) == 0;
+    ENTERED.store(1, Ordering::Release);
+    let empty: u64 = 0;
+    // SAFETY: `empty` is a readable 8-byte set.
+    let result = unsafe { suspend(&raw const empty) };
+    let ok = masked
+        && result == -1
+        && errno() == EINTR
+        && RUNS.load(Ordering::Relaxed) == 1
+        && SEEN_SIGNAL.load(Ordering::Relaxed) == SIGUSR2
+        && SEEN_TID.load(Ordering::Relaxed) == WORKER_TID.load(Ordering::Acquire)
+        && SEEN_MASK.load(Ordering::Relaxed) == USR2;
+    WORKER_OK.store(usize::from(ok), Ordering::Release);
+    RETURNED.store(1, Ordering::Release);
+    ptr::null_mut()
+}
+
+fn check_tgkill_thread() -> bool {
+    if install(SIGUSR2, record) != 0 {
+        return false;
+    }
+    let mut thread: c_ulong = 0;
+    // SAFETY: `thread` is writable, the attributes are the defaults, and `worker` takes no state.
+    if unsafe { pthread_create(&raw mut thread, ptr::null(), worker, ptr::null_mut()) } != 0 {
+        return false;
+    }
+    while ENTERED.load(Ordering::Acquire) == 0 {
+        yield_now();
+    }
+    // Give the worker time to block, so the signal finds it waiting.
+    for _ in 0..8 {
+        yield_now();
+    }
+    let still_waiting = RETURNED.load(Ordering::Acquire) == 0;
+    let tid = WORKER_TID.load(Ordering::Acquire);
+    // SAFETY: tgkill takes integers and reads no user memory.
+    let sent = unsafe { syscall(TGKILL, getpid(), c_long::from(tid), c_long::from(SIGUSR2)) } == 0;
+    // SAFETY: The thread was created above, and its result pointer is not used.
+    let joined = unsafe { pthread_join(thread, ptr::null_mut()) } == 0;
+    still_waiting && sent && joined && WORKER_OK.load(Ordering::Acquire) == 1
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *const c_char) -> c_int {
+    let mut passed = true;
+    passed &= check(b"rt_sigsuspend waits; SIGUSR1 runs the handler; EINTR; the mask is restored", check_suspend_wakes());
+    passed &= check(b"a blocked signal stays pending until its mask is cleared", check_blocked_pending());
+    passed &= check(b"an ignored signal does not end the wait; a later SIGUSR1 does", check_ignored_no_wake());
+    passed &= check(b"a signal pending when the wait starts ends it at once", check_pending_first());
+    passed &= check(b"a process that is not waiting takes SIGUSR1 at its next system call", check_running());
+    passed &= check(b"SIGTERM with no handler ends a waiting process; wait4 reports it", check_default_terminates());
+    passed &= check(b"rt_sigsuspend refuses a set size other than 8 and an unreadable set", check_refusals());
+    passed &= check(b"kill, tkill and tgkill to a missing process or thread are ESRCH", check_missing());
+    passed &= check(b"tgkill delivers to a thread waiting in rt_sigsuspend, which returns EINTR", check_tgkill_thread());
+    if passed {
+        say(b"HATOS K18 sigsuspend: PASS\n");
+        // SAFETY: Ends the fixture.
+        unsafe { _exit(0) }
+    }
+    say(b"HATOS K18 sigsuspend: FAIL\n");
+    // SAFETY: Ends the fixture.
+    unsafe { _exit(1) }
+}
+
+#[panic_handler]
+fn panic(_: &PanicInfo<'_>) -> ! {
+    say(b"HATOS K18 sigsuspend: panic\n");
+    // SAFETY: Ends the whole fixture after a failed assertion.
+    unsafe { _exit(2) }
+}

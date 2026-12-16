@@ -350,6 +350,9 @@ pub(super) fn enter_handler(
     {
         return Err(());
     }
+    // The mask the frame records. Inside `rt_sigsuspend` it is the mask from before the wait,
+    // and the handler still runs with the wait's mask (contract K18).
+    let restore = user::frame_mask();
     let alternate = user::signal_stack();
     let current = frame.stack;
     let on_alternate = alternate.contains(current);
@@ -392,7 +395,7 @@ pub(super) fn enter_handler(
         (frame.cs & 0xffff) | ((frame.ss & 0xffff) << 48),
         trap.error,
         trap.vector,
-        user::signal_mask(),
+        restore,
         trap.cr2,
     ];
     let mut gregs: frame_abi::Gregs = [0; frame_abi::NGREG];
@@ -404,14 +407,7 @@ pub(super) fn enter_handler(
         pad: 0,
         ss_size: alternate.size,
     };
-    let record = frame_abi::build_frame(
-        &info,
-        &gregs,
-        user::signal_mask(),
-        stack,
-        restorer,
-        layout.fpstate,
-    );
+    let record = frame_abi::build_frame(&info, &gregs, restore, stack, restorer, layout.fpstate);
 
     // SAFETY: The FP state and the frame are written only after both ranges are checked as user
     // memory. The FP buffer is the kernel's copy of this thread's state, and the record is a
@@ -427,6 +423,8 @@ pub(super) fn enter_handler(
         copy_nonoverlapping((&raw const record).cast::<u8>(), frame_out, FRAME_BYTES);
     }
 
+    // The frame holds the restored mask, so a `rt_sigsuspend` wait ends here.
+    user::end_suspension();
     let blocked =
         frame_abi::delivery_mask(user::signal_mask(), u64::from(signal), action_mask, flags);
     user::set_signal_mask(blocked);

@@ -247,6 +247,40 @@ the measured gap list are appended as K9 onwards during implementation.
 - `PR_SET_NAME` returning `ENOSYS` is a gap for a Linux-compatible kernel: Linux returns `0`.
   No issue has been filed yet for this list.
 
+## K18. `rt_sigsuspend` waits for a signal; `kill`, `tkill` and `tgkill` deliver to a process or thread
+
+- `rt_sigsuspend` (x86-64 130) reads an 8-byte signal set. A size other than 8 returns `EINVAL`,
+  and an unreadable set returns `EFAULT`. The call runs the thread with that set as its mask
+  (SIGKILL and SIGSTOP are never blocked) and waits until a signal arrives that is neither blocked
+  nor ignored. An alarm or child-exit notice that is due also ends the wait.
+- A handler for that signal runs. Its signal frame records the mask from before the call, so
+  `rt_sigreturn` restores that mask, and the call returns `-1` with `EINTR`. A signal whose
+  default action is to end the process ends it, as K1 describes, and `wait4` reports death by
+  that signal.
+- An ignored signal that is not blocked does not end the wait. A blocked signal stays pending until
+  the mask allows it, and its handler runs when the thread returns from the call that unblocked it.
+- `kill`, `tkill` and `tgkill` deliver SIGHUP, SIGINT, SIGABRT, SIGUSR1, SIGUSR2, SIGTERM and
+  SIGRTMIN. `tkill` and `tgkill` deliver to the thread they name. Signal 0 checks only that the
+  target exists. A process or thread that does not exist returns `ESRCH`. Other signals still
+  return `EOPNOTSUPP`, and `kill` still refuses PID 1 with `EPERM`.
+- Status (x86-64 Rust kernel): implemented. The pure rules (signal sets, `sigprocmask` changes,
+  the mask a frame restores, and which pending signals may end a wait) are in
+  `kernel-core/src/sigmask.rs` with unit tests. Checked by `tests/x86-k18-sigsuspend.rs`
+  (contract `k18`). The gap before K18 (issue #474): Firefox called `rt_sigsuspend` 467,280 times
+  in one run, each refused with `ENOSYS` (`syscall unimplemented=0x82`), and `kill` with SIGUSR1
+  returned `EOPNOTSUPP`.
+- Limits, not part of this clause:
+  - A call to `rt_sigsuspend` from inside a signal handler waits for a signal that the kernel does
+    not deliver while a handler runs, so it does not return. Nested delivery is not implemented.
+  - Outside `rt_sigsuspend`, an ignored SIGUSR1 or SIGUSR2 that is not blocked still ends a sleep
+    (`nanosleep`, a futex wait) with `EINTR`, and the kernel then discards it. Linux discards an
+    ignored signal when it is sent. The same holds for the signals that were control signals
+    before K18 (SIGHUP, SIGINT, SIGABRT, SIGTERM, SIGRTMIN).
+  - The siginfo of a signal sent by `kill` has `si_code` `SI_KERNEL` and no `si_pid`. Linux
+    reports `SI_USER` and the sender's pid.
+  - `rt_sigtimedwait` and `rt_sigpending` are not implemented.
+  - `pause` (34) is not implemented.
+
 ## Gap-list scope for K9 to K12
 
 - Only `firefox-esr` entries were triaged for these clauses. Other processes in the same
