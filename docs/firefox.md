@@ -163,16 +163,20 @@ The full analysis, with the before and after runs, is in
 [research.md R14](../specs/001-firefox-on-hatos/research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr),
 under "Re-measurement".
 
-**Current result (run `firefox-esr-153.8.0-r0-rust-headless-f1ec262c002b-20261216T034722Z`).**
-Firefox starts, prints `*** You are running in headless mode.`, and then stops. Its
-main process (pid 11) aborts in its WebAssembly runtime, which needs `arch_prctl(ARCH_SET_GS)`.
-The kernel refuses that call with `EINVAL` (K15, not implemented), and the abort then writes
-to address 0. The kernel delivers that as SIGSEGV (K1, K2) and keeps running. This run
-does not show Firefox loading a page.
+**Current result (run `firefox-esr-153.8.0-r0-rust-headless-b30713ec49a9-20261216T074332Z`,
+after K19; the before run is `...072712Z`, see [research.md R14](../specs/001-firefox-on-hatos/research.md#re-measurement-after-k18-and-the-k19-fix-t052-t053)).**
+The probe ends normally after 60 seconds (status 143 is its own SIGTERM). Firefox prints
+`*** You are running in headless mode.`, uses its profile directory and loads `about:blank`.
+This run does not show a window or a page load. The main process does not fail. A child
+`firefox-esr` process aborts in `MOZ_CRASH(failed to fork)`: its `fork` was refused, and the kernel
+does not log the refusal (see the blocker row below). The `rt_sigsuspend` loop (K18) and the
+`pwritev2` loop (K19) are gone.
 
 | Kind | Name | Result | Status |
 |---|---|---|---|
-| option | `arch_prctl(ARCH_SET_GS)`, `158:0:4097` | `EINVAL` | **blocker**, not implemented (K15) |
+| crash | child `fork` refused: `MOZ_CRASH(failed to fork)` at `libxul+0x45dbc29`, SIGSEGV at address 0 | `EAGAIN` or `ENOMEM` (not logged) | **top blocker**, not implemented. Cause not established: see R14 |
+| syscall | `pwritev2` (328) | was `ENOSYS`, 5,301 times | implemented (K19) |
+| option | `arch_prctl(ARCH_SET_GS)`, `158:0:4097` | was `EINVAL` | implemented (K15) |
 | syscall | `readahead` (187), `membarrier` (324) | was `ENOSYS` | implemented (K10, #457, #458) |
 | option | `setsockopt(SO_PASSCRED)` on AF_UNIX, `54:1:16` | was `ENOTSOCK`, aborting the crash reporter | implemented (K13) |
 | option | `prctl` option 22, `PR_SET_SECCOMP` | was `ENOSYS` | `EINVAL` (K11, K7) |
@@ -183,7 +187,8 @@ does not show Firefox loading a page.
 | path | library search misses under `/lib`, `/usr/local/lib` and `/usr/lib/firefox-esr` | `ENOENT` | loader search order, not gaps |
 
 Before and after, for `firefox-esr` keys: the first run had 128 keys (the cap, which hid the
-rest); the uncapped run had 243 keys; the last run had 736 keys. The limits of the measurement
+rest); the uncapped run had 243 keys; the run at `b77c933` (K10 to K15) had 1025 keys and timed out;
+the run at `b30713e` (K18) had 1021 keys, and the run after K19 had 1023. The limits of the measurement
 are in research R14. The kernel does not log `EMFILE`, `EAGAIN`, `ENOMEM` or `ENFILE`, so this
 run cannot show whether Firefox needs the process, task or descriptor limits (T053).
 
