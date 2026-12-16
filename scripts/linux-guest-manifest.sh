@@ -41,6 +41,7 @@ file /bin/brush $guest_tools/bin/brush 755 0 0
 file /bin/coreutils $guest_tools/bin/coreutils 755 0 0
 file /bin/diffutils $guest_tools/bin/diffutils 755 0 0
 file /bin/hatos-console $guest_bins/hatos-console 755 0 0
+file /bin/hatos-clock $guest_bins/hatos-clock 755 0 0
 file /bin/hatos-mount $guest_bins/hatos-mount 755 0 0
 file /bin/hatosctl $guest_bins/hatosctl 755 0 0
 file /bin/hatos-net $guest_bins/hatos-net 755 0 0

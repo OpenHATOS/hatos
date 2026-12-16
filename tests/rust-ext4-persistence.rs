@@ -151,6 +151,19 @@ fn verify_each() -> std::io::Result<()> {
     Ok(())
 }
 
+fn check_clock() -> std::io::Result<()> {
+    let saved = fs::read_to_string("/data/var/lib/hatos/clock-unix")?;
+    let floor: u64 = saved.trim_end().parse().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    println!("OFFLINE CLOCK saved={floor} now={now}");
+    assert!((1_800_000_000..1_800_000_600).contains(&floor));
+    assert!((floor..floor + 600).contains(&now));
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     assert!(
         fs::read_to_string("/proc/cmdline")?
@@ -160,6 +173,7 @@ fn main() -> std::io::Result<()> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         Some("write") => {
+            check_clock()?;
             write_each()?;
             println!("RUST EXT4 FOUR PERSISTENT PATHS WRITTEN");
         }
@@ -169,6 +183,7 @@ fn main() -> std::io::Result<()> {
                 fs::read_to_string("/etc/generation")?.trim_end(),
                 generation
             );
+            check_clock()?;
             verify_each()?;
             println!("RUST EXT4 FOUR PERSISTENT PATHS VERIFIED");
         }

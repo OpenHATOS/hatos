@@ -1159,7 +1159,11 @@ The serial logs are `build/linux-root-handoff.log` and
 
 `just smoke-rust-sd` boots the Rust kernel from the read-only ext4 SD root.
 It supplies the minimal boot archive and uses a disposable writable QEMU
-image. The fixture creates and syncs files under
+image. Without network time the first boot saves Unix second 1800000000
+plus elapsed time. The next boot supplies an older seed (1600000000),
+then the third omits the seed. Each must report `OFFLINE CLOCK` with
+realtime at or above the saved second and within ten minutes of it.
+The fixture creates and syncs files under
 all four persistent paths. The fixture checks sparse writes, truncate,
 rename over an open file, symlinks, and directory permissions. The smoke
 kills QEMU, checks that the data partition needs recovery, rebuilds the

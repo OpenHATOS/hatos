@@ -694,6 +694,9 @@ mod tests {
         let storage = manager.units.get_mut("storage.service").unwrap();
         storage.detail = "test storage failure\nnext line".into();
         storage.state = State::Failed;
+        assert!(manager.ordered("clock.service"));
+        assert!(!manager.ordered("compositor.service"));
+        manager.units.get_mut("clock.service").unwrap().state = State::Active;
         manager.update_degraded();
         manager.update_degraded();
         assert!(manager.ordered("compositor.service"));
@@ -813,7 +816,7 @@ mod tests {
             m.activate("graphical.target", true).unwrap();
             let all = request(&mut m, "status", None);
             assert!(all.ok);
-            assert_eq!(all.units.len(), 9);
+            assert_eq!(all.units.len(), 10);
             assert!(
                 all.units
                     .iter()

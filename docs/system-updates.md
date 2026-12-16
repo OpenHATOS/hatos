@@ -54,8 +54,9 @@ server in `/proc/net/ip`. The Pi needs an accurate UTC clock for HTTPS
 certificate checks and channel expiry. For the bench, set the clock from the
 trusted operator's current time with `date -u -s @UNIX_SECONDS`, or use the
 existing `hatos.clock_unix=SECONDS` boot argument with a fresh timestamp.
-A Pi 3 B without a configured time source needs its clock set after a cold
-boot.
+After a cold boot the [offline clock](services.md#offline-wall-time)
+restores a lower bound from the data partition. Verify UTC again because
+the Pi 3 B cannot count time while powered off.
 
 ```sh
 hatosctl update status

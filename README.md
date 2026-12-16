@@ -533,6 +533,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatos-apps` | App catalog and launch allowlist |
 | `crates/hatos-ui` | Iced launcher and apps with a tiny-skia software renderer and AccessKit-compatible semantic tree (`a11y`) |
 | `crates/hatos-telemetry` | Thermal, CPU, memory, and filesystem sampling |
+| `crates/hatos-clock` | [Offline clock](docs/services.md#offline-wall-time) for Pi SD boots. Saves a lower bound, with no correction for time powered off. |
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
 | `crates/hatos-sshd` | SSH server with public-key auth, exec, and PTY sessions |
 | `crates/hatos-russh` | HATOS build of russh with pure-Rust ciphers instead of `ring` |
