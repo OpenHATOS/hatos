@@ -1173,7 +1173,11 @@ pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
         FileObject::Console => handle_console_ioctl(req, arg),
         FileObject::Framebuffer { .. } => handle_fb_ioctl(req, arg),
         // KDSETMODE (0x4b3a) and KDSKBMODE (0x4b45) used by hatos-console / hatos-compositor on /dev/tty1.
-        FileObject::Tty1 if req == 0x4b3a || req == 0x4b45 => 0,
+        FileObject::Tty1 if req == 0x4b3a => {
+            crate::drivers::recovery::set_mode(arg == 0);
+            0
+        }
+        FileObject::Tty1 if req == 0x4b45 => 0,
         _ => -errno::ENOTTY,
     }
 }

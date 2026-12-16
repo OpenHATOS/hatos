@@ -16,6 +16,7 @@ pub mod irq;
 pub mod mailbox;
 pub mod mmal;
 pub mod pl011;
+pub mod recovery;
 pub mod rng;
 pub mod sdhost;
 pub mod sdio;

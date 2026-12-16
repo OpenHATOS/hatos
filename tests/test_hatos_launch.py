@@ -56,6 +56,7 @@ class SdLaunchTests(unittest.TestCase):
         self.assertEqual(command[command.index("-drive") + 1], "if=sd,format=raw,file=/a,,b.img")
         self.assertIn("hatos.root=LABEL=hatos-root", command[command.index("-append") + 1])
         self.assertIn("hatos.generation=id", command[command.index("-append") + 1])
+        self.assertIn("console=tty1", command[command.index("-append") + 1].split())
         self.assertEqual(command[command.index("-serial") + 1], "vc")
         self.assertNotIn("-initrd", command)
 
@@ -66,6 +67,7 @@ class SdLaunchTests(unittest.TestCase):
         }):
             command = hatos_launch.qemu_command("rust", Path("/card.img"), "id", 7123, False, None)
         boot_args = command[command.index("-append") + 1].split()
+        self.assertIn("console=ttyAMA0,115200", boot_args)
         self.assertEqual([arg for arg in boot_args if arg.startswith("hatos.otel=")],
                          [f"hatos.otel={receiver}"])
         self.assertTrue(any(arg.startswith("hatos.clock_unix=") for arg in boot_args))

@@ -252,6 +252,7 @@ fn init_network_stack(board: &BoardInfo, cmdline: &str) {
     drivers::thermal::init();
     let _ = drivers::mailbox::set_gpio_expander(drivers::mailbox::EXPGPIO_ACT_LED, true);
     drivers::fb::init();
+    drivers::recovery::init(cmdline);
     drivers::vchiq::init();
     drivers::hdmi_audio::init();
     drivers::mmal::init();

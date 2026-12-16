@@ -104,10 +104,11 @@ Run `just smoke-sdroot-preflight` and
 with a missing `/sbin/init`, a malformed console unit, or a truncated
 `hatos-console` executable. The launcher checks the image generation as
 usual. Each boot must report the failed preflight, run `/bin/sync` and answer from the
-initramfs recovery console, and power off without switching root. Linux also
-boots without a drive and without a root selector with serial disabled. In
-those cases the test powers off through the framebuffer console on `tty1`
-using the virtual USB keyboard.
+initramfs recovery console, and power off without switching root. Both kernels
+also boot with serial disabled in three cases, with no drive, no root selector,
+or a root missing `/sbin/init`. The Rust test checks the rendered `hatos>`
+prompt in a QEMU framebuffer dump. Both tests require guest shutdown after
+typing `/bin/hatosctl poweroff` with the virtual USB keyboard.
 
 The host preflight tests accept a synthetic ELF64 header for the running
 architecture and reject an otherwise valid header for the other supported
