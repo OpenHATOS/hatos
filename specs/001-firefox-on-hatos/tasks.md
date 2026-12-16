@@ -132,8 +132,8 @@ This story does not need Firefox and starts in parallel with Phase 2.
 
 - [X] T039 [P] [US1] Unit tests and a fuzz target for the address-space region map in `kernel/crates/kernel-core/src/vmspace.rs` and `fuzz/fuzz_targets/vmspace_regions.rs` (reserve, commit, split, merge, `MAP_FIXED_NOREPLACE`, accounting)
 - [X] T040 [P] [US1] UEFI fixture `tests/x86-k3-address-space.rs`: several 8 GiB `PROT_NONE` reservations, commit by `mprotect`, `ENOMEM` at the limit with the system still responsive. Passes in `just smoke-x86-rust-uefi` (`HATOS_X86_SMOKE_CONTRACT=k3`) since T047 landed
-- [ ] T041 [P] [US1] UEFI fixture `tests/x86-k4-shared-memory.rs`: memfd read-only reopen through `/proc/self/fd/N`, `MAP_SHARED` at an offset, `SCM_RIGHTS` passing, cross-process visibility
-- [ ] T042 [P] [US1] UEFI fixture `tests/x86-k6-procfs.rs`: every file named in contract K6
+- [X] T041 [P] [US1] UEFI fixture `tests/x86-k4-shared-memory.rs`: memfd read-only reopen through `/proc/self/fd/N`, `MAP_SHARED` at an offset, `SCM_RIGHTS` passing, cross-process visibility
+- [X] T042 [P] [US1] UEFI fixture `tests/x86-k6-procfs.rs`: every file named in contract K6
 - [ ] T043 [P] [US1] UEFI fixture `tests/x86-shared-file-map.rs`: two processes map one large file from ext4 read-only and share its pages; private writes are copied (#409)
 - [X] T044 [P] [US1] Unit tests in `crates/hatos-rack/src/package.rs` and `tests/test_rack_pack.py` for the raised size and entry limits and for the third-party origin and licence fields Done: `cargo nextest run -p hatos-rack` 18 passed; `python3 -m unittest tests.test_rack_pack` 15 OK.
 - [X] T045 [P] [US1] Test in `tests/test_firefox_package.py` for `scripts/build-firefox-package.sh`: the build fails when a payload binary needs a library that is not in the payload (`data-model.md` Firefox package.`payload`) or when a package has no licence record (`data-model.md` Supporting file set.`licence`) Done: `python3 -m unittest tests.test_firefox_package` 7 OK; the build refuses a missing library and a missing licence record.
@@ -144,8 +144,8 @@ This story does not need Firefox and starts in parallel with Phase 2.
 - [X] T047 [US1] Implement per-process page tables for a sparse address space in new module `kernel/crates/hatos-kernel/src/x86_64/vm.rs`, replacing the fixed 768 MiB window; move `mmap`, `munmap`, `mprotect` and `brk` in `user.rs` onto it (K3, #408)
 - [X] T048 [US1] Add `mremap` and `madvise` on the new address space in `kernel/crates/hatos-kernel/src/x86_64/vm.rs`
 - [ ] T049 [US1] Implement shared, demand-paged, read-only file pages with copy on private write for files outside the boot archive in `kernel/crates/hatos-kernel/src/x86_64/lazy.rs` (#409, research R4)
-- [ ] T050 [US1] Implement read-only memfd descriptions and the `/proc/self/fd/N` reopen in `kernel/crates/hatos-kernel/src/x86_64/memfd.rs` and `fs.rs` (K4, research R5)
-- [ ] T051 [US1] Generate the K6 process information files in `kernel/crates/kernel-core/src/procfs.rs` and mount them from `kernel/crates/hatos-kernel/src/x86_64/fs.rs`
+- [X] T050 [US1] Implement read-only memfd descriptions and the `/proc/self/fd/N` reopen in `kernel/crates/hatos-kernel/src/x86_64/memfd.rs` and `fs.rs` (K4, research R5)
+- [X] T051 [US1] Generate the K6 process information files in `kernel/crates/kernel-core/src/procfs.rs` and mount them from `kernel/crates/hatos-kernel/src/x86_64/fs.rs`
 - [ ] T052 [US1] Implement the remaining calls from the measured gap list (clauses K9 onwards) in `kernel/crates/hatos-kernel/src/x86_64/user.rs`, each with a fixture under `tests/x86-k*.rs`
 - [ ] T053 [US1] Raise the process-slot, task-queue and descriptor limits to what the gap list shows Firefox needs in `kernel/crates/hatos-kernel/src/x86_64/user.rs` and `fs.rs`, and record the new values in `docs/kernel-build.md`
 - [X] T054 [US1] Write ADR 2 "Sparse per-process address space" in `docs/adr/` and link it from `specs/001-firefox-on-hatos/plan.md`

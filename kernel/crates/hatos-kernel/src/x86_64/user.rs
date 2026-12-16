@@ -811,6 +811,89 @@ pub(super) fn current_tid() -> i32 {
     unsafe { ACTIVE.pid }
 }
 
+/// What `/proc/self` reports about the calling thread and its process (contract K6).
+pub(super) struct ProcessInfo {
+    /// The calling thread's id.
+    pub(super) tid: i32,
+    /// The process id, which is the thread group id.
+    pub(super) tgid: i32,
+    /// The parent process id.
+    pub(super) parent: i32,
+    /// The command name, NUL-padded.
+    pub(super) comm: [u8; 16],
+    /// The calling thread's credentials.
+    pub(super) credentials: kernel_core::cred::Credentials,
+    /// Whether `no_new_privs` is set.
+    pub(super) no_new_privileges: bool,
+    /// Every thread of the process, the calling thread first.
+    pub(super) threads: Vec<i32>,
+}
+
+/// The identity of the calling thread, and the threads that share its process.
+pub(super) fn process_info() -> ProcessInfo {
+    // SAFETY: The dispatcher is the only writer of the active identity and the runnable queue,
+    // and this is called from it.
+    unsafe {
+        let threads = core::iter::once(ACTIVE.pid)
+            .chain(
+                (*core::ptr::addr_of!(RUNNABLE))
+                    .iter()
+                    .filter(|task| task.context.id.tgid == ACTIVE.tgid)
+                    .map(|task| task.context.id.pid),
+            )
+            .collect();
+        ProcessInfo {
+            tid: ACTIVE.pid,
+            tgid: ACTIVE.tgid,
+            parent: ACTIVE.parent,
+            comm: ACTIVE.comm,
+            credentials: ACTIVE.credentials,
+            no_new_privileges: ACTIVE.no_new_privileges,
+            threads,
+        }
+    }
+}
+
+/// One range of the calling process's address space, for `/proc/self/maps`. `prot` holds the
+/// `PROT_*` bits.
+pub(super) struct MappedRange {
+    pub(super) start: u64,
+    pub(super) end: u64,
+    pub(super) prot: u64,
+    pub(super) shared: bool,
+    pub(super) offset: u64,
+}
+
+/// Every range the calling process maps: the regions of its window, then the shared mappings
+/// in the framebuffer aperture, in address order.
+pub(super) fn mapped_ranges() -> Vec<MappedRange> {
+    let mut ranges: Vec<MappedRange> = active()
+        .regions()
+        .map(|region| MappedRange {
+            start: region.start,
+            end: region.end,
+            prot: region.prot.bits(),
+            shared: false,
+            offset: 0,
+        })
+        .collect();
+    // SAFETY: The dispatcher is the only reader and writer of the shared mappings, and it is
+    // the caller here.
+    let shared = unsafe { &*core::ptr::addr_of!(SHARED_MAPPINGS) };
+    for (&start, mapping) in shared.iter() {
+        let first = (super::gop::USER_FB_BASE + start) as u64;
+        ranges.push(MappedRange {
+            start: first,
+            end: first + mapping.length as u64,
+            prot: if mapping.writable { 3 } else { 1 },
+            shared: true,
+            offset: mapping.offset as u64,
+        });
+    }
+    ranges.sort_by_key(|range| range.start);
+    ranges
+}
+
 pub(super) fn current_pid() -> i32 {
     // SAFETY: The single CPU dispatches syscalls synchronously.
     unsafe { ACTIVE.tgid }
@@ -1772,8 +1855,9 @@ fn mmap(arguments: &[u64; 6]) -> i64 {
     let mut arguments = *arguments;
     // Commit is charged when a region is committed, so NORESERVE has no further effect.
     arguments[3] &= !MAP_NORESERVE;
-    let [hint, length, protection, flags, fd, offset] = arguments;
-    if hint == 0 && matches!(protection, 1 | 3) && flags == MAP_SHARED {
+    // HATOS: A hint is advisory for a shared mapping (contract K3), so it is not checked here.
+    let [_, length, protection, flags, fd, offset] = arguments;
+    if matches!(protection, 1 | 3) && flags == MAP_SHARED {
         match map_framebuffer(fd, length, protection == 3, offset) {
             Err(error) if error == -errno::ENODEV && protection == 1 => {
                 // Read-only file consumers can use a snapshot of the RAM file.

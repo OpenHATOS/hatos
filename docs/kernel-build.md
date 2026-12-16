@@ -505,6 +505,77 @@ Limits of this implementation:
   syscall-log contract pins option 9999 at `ENOSYS` (`HATOS gap: kind=option`), so K7 does
   not probe that option. Changing it requires updating both contracts together.
 
+### Shared memory and process information (contracts K4, K6)
+
+Tasks T041, T042, T050 and T051. Fixtures: `tests/x86-k4-shared-memory.rs` (contract `k4`) and
+`tests/x86-k6-procfs.rs` (contract `k6`). Both pass in the plain `just smoke-x86-rust-uefi` run.
+Both mount procfs on the initramfs's empty `/proc` first, as the base fixture does, because the
+kernel does not mount it before `/init`.
+
+**Shared memory (K4).** The bytes, size and seals of a memfd belong to one object, and each open
+descriptor has its own offset and access mode (`x86_64/memfd.rs`, `MemObject` and `MemFile`).
+
+- `memfd_create` accepts `MFD_CLOEXEC` and `MFD_ALLOW_SEALING` and returns `EINVAL` for other
+  flags.
+- `open("/proc/self/fd/N", flags)` returns a new description of the same memfd with `flags`
+  (`fs.rs`, `reopen_descriptor`). With `O_RDONLY`, `write` fails with `EBADF`, and
+  `mmap(MAP_SHARED, PROT_WRITE)` fails with `EACCES`. `O_RDWR` and `O_WRONLY` reopens are writable,
+  and a read through a `O_WRONLY` reopen fails with `EBADF`.
+- `mmap(MAP_SHARED)` of a memfd works with `PROT_READ` or `PROT_READ|PROT_WRITE`, at a non-zero
+  page-aligned offset, and with an address hint (advisory, K3). Writes through one mapping are
+  visible through every other mapping of the object, in every process.
+- A descriptor passes over `SCM_RIGHTS` with the same object.
+- Shared mappings live in the framebuffer aperture (`gop.rs`, `user.rs`), which the kernel
+  repaints for the active process at each switch. They are not in the sparse user window (ADR
+  0005), so the mapping code in `vm.rs` is unchanged. `vm.rs` gains only a read-only `regions()`
+  accessor that `/proc/self/maps` uses.
+
+Limits, each a gap against Linux:
+
+- `/proc/self/fd/N` reopens only memfd descriptors. Other kinds return `ENXIO`. Linux also
+  reopens pipes and regular files.
+- A shared mapping counts against the aperture: 64 MiB per process in the default profile and
+  128 MiB in the desktop profile (`APERTURE_BYTES`). A larger one returns `ENOMEM`.
+- `MAP_SHARED` is accepted only on its own. Any other flag, such as `MAP_FIXED`, makes the call
+  fail with `EINVAL`.
+- The hint of a shared mapping is ignored. The mapping goes to the first gap in the aperture that
+  fits, so the address is not the hint.
+- `O_TRUNC` on a reopen is ignored. `memfd_create` keeps no name, so `/proc/self/maps` lists a
+  shared memfd mapping without a pathname.
+- `stat`, `lstat` and `readlink` do not see `/proc/self/fd/N`. Only `open` does.
+
+**Process information (K6, and K12 for the per-thread file).** `/proc/self/fd` lists one entry per
+open descriptor, and `/proc/self/task` lists the threads of the caller. `/proc/self/stat`,
+`/proc/self/status`, `/proc/self/maps`, `/proc/self/task/<tid>/stat`, `/proc/cpuinfo` and
+`/proc/meminfo` are in Linux format. `/proc/self/ns/user` does not exist.
+
+- The text is built by `kernel-core/src/procfs.rs` (host tests `process_info_tests` and
+  `proc_path_tests`) and written into the file when it is opened. The mount and the open paths are
+  in `x86_64/fs.rs`, and the per-process facts are gathered in `x86_64/procself.rs`. The mount
+  creates the placeholder files and directories, and `open` fills them in.
+- Fields HATOS does not supply are zero, as K6 requires. In `stat` only the pid, command, state,
+  parent, thread count and virtual size (field 23) are real. `status` takes the names, ids, uids
+  and gids and the capability sets from the process credentials, and its memory fields are zero.
+  `meminfo` takes `MemTotal` and `MemFree` from the frame pool, with `MemAvailable` equal to
+  `MemFree`, and the other keys are zero. `cpuinfo` has one entry per CPU with the `processor`
+  and `core id` numbers, `physical id` 0, `siblings` and `cpu cores` 1, and `cpu MHz`, `cache
+  size` and `flags` empty or zero.
+
+Limits, each a gap against Linux:
+
+- A generated file is a snapshot taken at `open`. A later read through the same descriptor
+  returns that snapshot, where Linux regenerates it on each read.
+- `stat`, `lstat` and `readlink` do not see `/proc/self/task/<tid>/stat`. Only `open` does.
+- `/proc/self/task/<tid>` for another thread returns `ENOENT`, as an exited thread's directory
+  is removed when a new thread's files are made.
+- Generated files exist only under `/proc/self`. `/proc/<own pid>/fd/N` also reopens, but other
+  processes' `/proc/<pid>/...` names are not generated.
+- `stat` of a generated file reports the size of its placeholder, which is 0. The text appears
+  only when the file is opened.
+- `/proc/self/maps` shows no pathnames. The `[stack]` and `[heap]` labels are not supplied.
+- `/proc/meminfo` has only the keys listed above, and `/proc/cpuinfo` has only the fields listed
+  above. Other Linux keys are absent.
+
 ### Refused-request log (contract K8)
 
 Add `hatos.syscall-log=1` to `/etc/hatos/x86-cmdline` and the Rust kernel writes one

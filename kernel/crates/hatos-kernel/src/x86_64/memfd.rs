@@ -14,6 +14,9 @@ use core::{
 };
 use kernel_core::abi::{errno, open_flags};
 
+// HATOS: Descriptions of one memfd share a `MemObject`, so a reopened descriptor sees the same
+// bytes, size and seals. `MemFile` is one open file description: its offset and access mode.
+
 const PAGE: usize = 4096;
 const SEAL_SEAL: u32 = 1;
 const SEAL_SHRINK: u32 = 2;
@@ -73,29 +76,26 @@ impl Drop for Lease {
     }
 }
 
-pub(super) struct MemFile {
+/// The bytes, size, seals and mappings of one memfd. Every descriptor of the memfd refers to it.
+pub(super) struct MemObject {
     pub(super) inode: u64,
     pub(super) length: usize,
-    pub(super) flags: u32,
-    pub(super) offset: usize,
     seals: u32,
     backing: Option<Rc<Backing>>,
 }
 
-impl MemFile {
-    pub(super) fn new(inode: u64, allow_sealing: bool) -> Self {
+impl MemObject {
+    fn new(inode: u64, allow_sealing: bool) -> Self {
         Self {
             inode,
             length: 0,
-            flags: open_flags::O_RDWR,
-            offset: 0,
             seals: if allow_sealing { 0 } else { SEAL_SEAL },
             backing: None,
         }
     }
 
     // Return whether live page tables need to be refreshed after relocation.
-    pub(super) fn resize(&mut self, length: usize, from_truncate: bool) -> Result<bool, i64> {
+    fn resize(&mut self, length: usize, from_truncate: bool) -> Result<bool, i64> {
         if (length < self.length && self.seals & SEAL_SHRINK != 0)
             || (length > self.length && self.seals & SEAL_GROW != 0)
         {
@@ -192,7 +192,7 @@ impl MemFile {
         Ok(refresh)
     }
 
-    pub(super) fn read_at(&self, offset: usize, output: &mut [u8]) -> usize {
+    fn read_at(&self, offset: usize, output: &mut [u8]) -> usize {
         let count = output.len().min(self.length.saturating_sub(offset));
         if count != 0
             && let Some(backing) = &self.backing
@@ -209,31 +209,13 @@ impl MemFile {
         count
     }
 
-    pub(super) fn write(&mut self, input: &[u8]) -> Result<usize, i64> {
-        let offset = if self.flags & open_flags::O_APPEND != 0 {
-            self.length
-        } else {
-            self.offset
-        };
-        let count = self.write_at(offset, input)?;
-        if count != 0 {
-            self.offset = offset + count;
-        }
-        Ok(count)
-    }
-
-    pub(super) fn write_at(&mut self, offset: usize, input: &[u8]) -> Result<usize, i64> {
+    fn write_at(&mut self, offset: usize, input: &[u8]) -> Result<usize, i64> {
         if input.is_empty() {
             return Ok(0);
         }
         if self.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0 {
             return Err(-errno::EPERM);
         }
-        let offset = if self.flags & open_flags::O_APPEND != 0 {
-            self.length
-        } else {
-            offset
-        };
         let end = offset.checked_add(input.len()).ok_or(-errno::EFBIG)?;
         if end > self.length {
             self.resize(end, false)?;
@@ -250,15 +232,11 @@ impl MemFile {
         Ok(input.len())
     }
 
-    pub(super) fn seek(&mut self, offset: i64, whence: u64) -> Result<i64, i64> {
-        super::fs::seek_offset(&mut self.offset, self.length, offset, whence)
-    }
-
-    pub(super) fn seals(&self) -> u32 {
+    fn seals(&self) -> u32 {
         self.seals
     }
 
-    pub(super) fn add_seals(&mut self, mask: u64) -> Result<(), i64> {
+    fn add_seals(&mut self, mask: u64) -> Result<(), i64> {
         const VALID: u32 = SEAL_SEAL | SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE;
         let mask = u32::try_from(mask).map_err(|_| -errno::EINVAL)?;
         if mask & !VALID != 0 {
@@ -279,12 +257,7 @@ impl MemFile {
         Ok(())
     }
 
-    pub(super) fn mapping(
-        &self,
-        offset: usize,
-        length: usize,
-        writable: bool,
-    ) -> Result<Rc<Lease>, i64> {
+    fn mapping(&self, offset: usize, length: usize, writable: bool) -> Result<Rc<Lease>, i64> {
         if writable && self.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0 {
             return Err(-errno::EPERM);
         }
@@ -304,5 +277,133 @@ impl MemFile {
             count.set(count.get() + 1);
         }
         Ok(Rc::new(Lease { backing, writable }))
+    }
+}
+
+/// One open file description of a memfd (`File::Memfd`). The bytes live in the shared
+/// [`MemObject`]; the offset and the access mode belong to this description alone.
+pub(super) struct MemFile {
+    object: Rc<RefCell<MemObject>>,
+    pub(super) offset: usize,
+    pub(super) flags: u32,
+}
+
+impl MemFile {
+    /// A new memfd with no bytes, opened read and write.
+    pub(super) fn new(inode: u64, allow_sealing: bool) -> Self {
+        Self {
+            object: Rc::new(RefCell::new(MemObject::new(inode, allow_sealing))),
+            offset: 0,
+            flags: open_flags::O_RDWR,
+        }
+    }
+
+    /// A new description of the same memfd, opened with `flags` (contract K4). Its offset starts
+    /// at zero. An `O_RDONLY` description cannot be written or mapped writable.
+    pub(super) fn reopen(&self, flags: u32) -> Self {
+        Self {
+            object: Rc::clone(&self.object),
+            offset: 0,
+            flags,
+        }
+    }
+
+    fn access(&self) -> u32 {
+        self.flags & open_flags::O_ACCMODE
+    }
+
+    fn readable(&self) -> bool {
+        self.access() != open_flags::O_WRONLY
+    }
+
+    fn writable(&self) -> bool {
+        self.access() != open_flags::O_RDONLY
+    }
+
+    /// The memfd's inode number, as `fstat` reports it.
+    pub(super) fn inode(&self) -> u64 {
+        self.object.borrow().inode
+    }
+
+    /// The memfd's size in bytes.
+    pub(super) fn length(&self) -> usize {
+        self.object.borrow().length
+    }
+
+    /// Reads at `offset`, returning the bytes copied. A write-only description fails with `EBADF`.
+    pub(super) fn read_at(&self, offset: usize, output: &mut [u8]) -> Result<usize, i64> {
+        if !self.readable() {
+            return Err(-errno::EBADF);
+        }
+        Ok(self.object.borrow().read_at(offset, output))
+    }
+
+    /// Reads from the offset and advances it.
+    pub(super) fn read(&mut self, output: &mut [u8]) -> Result<usize, i64> {
+        let count = self.read_at(self.offset, output)?;
+        self.offset += count;
+        Ok(count)
+    }
+
+    /// Writes at the offset and advances it. A read-only description fails with `EBADF`.
+    pub(super) fn write(&mut self, input: &[u8]) -> Result<usize, i64> {
+        let offset = if self.flags & open_flags::O_APPEND != 0 {
+            self.length()
+        } else {
+            self.offset
+        };
+        let count = self.write_at(offset, input)?;
+        if count != 0 {
+            self.offset = offset + count;
+        }
+        Ok(count)
+    }
+
+    /// Writes at `offset`, without moving the offset. A read-only description fails with `EBADF`.
+    pub(super) fn write_at(&mut self, offset: usize, input: &[u8]) -> Result<usize, i64> {
+        if !self.writable() {
+            return Err(-errno::EBADF);
+        }
+        self.object.borrow_mut().write_at(offset, input)
+    }
+
+    /// Sets the size. A read-only description fails with `EINVAL`, as `ftruncate` on Linux does.
+    /// Returns whether live page tables need to be refreshed after relocation.
+    pub(super) fn resize(&mut self, length: usize, from_truncate: bool) -> Result<bool, i64> {
+        if !self.writable() {
+            return Err(-errno::EINVAL);
+        }
+        self.object.borrow_mut().resize(length, from_truncate)
+    }
+
+    pub(super) fn seek(&mut self, offset: i64, whence: u64) -> Result<i64, i64> {
+        let length = self.length();
+        super::fs::seek_offset(&mut self.offset, length, offset, whence)
+    }
+
+    pub(super) fn seals(&self) -> u32 {
+        self.object.borrow().seals()
+    }
+
+    /// `F_ADD_SEALS`. It needs a writable description, as on Linux.
+    pub(super) fn add_seals(&mut self, mask: u64) -> Result<(), i64> {
+        if !self.writable() {
+            return Err(-errno::EPERM);
+        }
+        self.object.borrow_mut().add_seals(mask)
+    }
+
+    /// A mapping of `length` bytes at `offset` for `mmap(MAP_SHARED)`. A writable mapping needs
+    /// a writable description (`EACCES`, as Linux), and the memfd must not be sealed against it.
+    pub(super) fn mapping(
+        &self,
+        offset: usize,
+        length: usize,
+        writable: bool,
+    ) -> Result<Rc<Lease>, i64> {
+        if !self.readable() || (writable && !self.writable()) {
+            return Err(-errno::EACCES);
+        }
+        self.object.borrow().mapping(offset, length, writable)
     }
 }
