@@ -119,7 +119,18 @@ static KBD_QUEUE: IrqSpinLock<VecDeque<InputEvent>> = IrqSpinLock::new(VecDeque:
 static MOUSE_QUEUE: IrqSpinLock<VecDeque<InputEvent>> = IrqSpinLock::new(VecDeque::new());
 static HID_MANAGER: SpinLock<HidManager> = SpinLock::new(HidManager::new());
 
+pub(super) fn has_keyboard() -> bool {
+    HID_MANAGER
+        .lock()
+        .endpoints
+        .iter()
+        .any(|ep| matches!(ep.decoder, HidDecoder::Keyboard(_)))
+}
+
 pub(super) fn discard_keyboard() {
+    // Polling holds this lock from report decoding through queue publication.
+    // Wait for any in-flight batch before clearing the queue in the same order.
+    let _manager = HID_MANAGER.lock();
     KBD_QUEUE.lock().clear();
 }
 

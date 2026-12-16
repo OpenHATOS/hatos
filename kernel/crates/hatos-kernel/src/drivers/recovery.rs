@@ -4,7 +4,7 @@ use crate::{
     drivers::{fb, hid, pl011},
     sync::SpinLock,
 };
-use kernel_core::text_console::Console;
+use kernel_core::text_console::{Console, use_keyboard};
 
 struct Display {
     pitch: usize,
@@ -17,9 +17,7 @@ static DISPLAY: SpinLock<Display> = SpinLock::new(Display {
 });
 
 pub fn init(cmdline: &str) {
-    if cmdline
-        .split_ascii_whitespace()
-        .any(|arg| arg == "console=tty1")
+    if use_keyboard(cmdline, hid::has_keyboard())
         && let Some(info) = fb::info()
         && (info.width, info.height, info.bpp) == (1024, 768, 16)
         && info.pitch >= 2048

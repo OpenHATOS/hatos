@@ -8,6 +8,18 @@ const COLS: usize = 1024 / WIDTH;
 const ROWS: usize = 768 / HEIGHT;
 const LINE: usize = 256;
 
+/// Use the final console selection. The direct Pi SD image requests serial
+/// after tty1, whereas graphical QEMU explicitly selects only tty1.
+#[must_use]
+pub fn use_keyboard(cmdline: &str, keyboard_present: bool) -> bool {
+    keyboard_present
+        && cmdline
+            .split_ascii_whitespace()
+            .rev()
+            .find_map(|arg| arg.strip_prefix("console="))
+            == Some("tty1")
+}
+
 /// Text and pending USB input, entirely independent of the serial console.
 pub struct Console {
     cells: [[u8; COLS]; ROWS],
@@ -196,6 +208,18 @@ fn printable(code: u16, shift: bool) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_console_wins_and_missing_keyboard_preserves_serial() {
+        assert!(!use_keyboard("", true));
+        assert!(!use_keyboard("console=tty1", false));
+        assert!(!use_keyboard("console=tty1 console=ttyAMA0,115200", true));
+        assert!(!use_keyboard("other.console=tty1", true));
+        assert!(use_keyboard(
+            "console=ttyAMA0,115200 console=tty1 rdinit=/init",
+            true
+        ));
+    }
 
     fn press(console: &mut Console, keys: &[u16]) {
         for &key in keys {
