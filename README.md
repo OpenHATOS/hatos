@@ -686,6 +686,9 @@ how to run `just check` and smoke tests, and the pull request process. Please
 follow the [code of conduct](CODE_OF_CONDUCT.md) and report security issues as
 described in [SECURITY.md](SECURITY.md).
 
+Fresh worktrees include [GitHub Spec Kit for Claude and Codex](docs/development.md#spec-kit-in-worktrees).
+Run `just speckit-check` to verify the setup. Each worktree tracks its own active feature.
+
 Pull requests are reviewed by [CodeRabbit](https://coderabbit.ai) (configured in
 `.coderabbit.yaml`, "chill" profile) and scanned by SonarCloud
 (`sonar-project.properties` and `.github/workflows/sonarcloud.yml`). The scan
