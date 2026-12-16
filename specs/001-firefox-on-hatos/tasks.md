@@ -70,11 +70,15 @@ it fail before the implementation task that makes it pass.
 - [X] T013 Write `config/firefox/Containerfile` and `config/firefox/packages.lock`: pinned Alpine 3.25 `firefox-esr` and its complete private library set, with exact versions and checksums per `data-model.md` Supporting file set.`package`, the file list per `data-model.md` Supporting file set.`entries`, and files not found by following library dependencies marked per `data-model.md` Supporting file set.`loaded_at_run_time`
 - [X] T014 Write `scripts/build-firefox-package.sh` to produce the payload tree and print the package size and entry count per `data-model.md` Firefox package.`size`, `entries`; record both figures in `specs/001-firefox-on-hatos/research.md` R14
 - [ ] T015 Build a throwaway COSMIC image with Firefox staged (never shipped) and implement `just firefox-gaps` in `justfile` to boot it with T011 enabled on both kernels and write `build/firefox/gaps/<run>.json`
+  - Status (2026-12-15): not complete. The Rust-kernel run is measured: `build/firefox/gaps/firefox-esr-153.8.0-r0-rust-headless-1dcee797c265-20261215T232720Z.partial.json`. The Linux fallback cannot produce gap lines (it has no `hatos.syscall-log` option), and the run ended at a kernel fault, so the file is `<run>.partial.json`, not `<run>.json`. See `docs/firefox.md`.
 - [ ] T016 Run the relocated payload from a Rack store on the Linux fallback kernel with `scripts/hatos-x86-linux.py`; record which paths needed environment settings in `specs/001-firefox-on-hatos/research.md` R14
-- [ ] T017 Append clauses K9 onwards to `specs/001-firefox-on-hatos/contracts/kernel-abi.md` from the measured gap list, and open one GitHub issue per gap not covered by #408 to #412
+  - Status (2026-12-15): not complete. `rack-pack.py` refuses the payload, so the run used a relocated store layout, not a Rack store. The relocated store ran headless on the Linux fallback kernel. The findings are in R14.
+- [X] T017 Append clauses K9 onwards to `specs/001-firefox-on-hatos/contracts/kernel-abi.md` from the measured gap list, and open one GitHub issue per gap not covered by #408 to #412
+  - Status (2026-12-15): done from the `firefox-esr` entries of the measured gap run. K9 to K12 are appended. Two new issues: #457 (`readahead`) and #458 (`membarrier`). The other Firefox gaps were already tracked: fault (#139), `PR_SET_SECCOMP` (#326), `/proc` files (#101). This uses 'not covered by an open issue' as the test; the strict reading of #408 to #412 alone would duplicate #139, #326 and #101.
 - [ ] T018 [P] On the mini PC, read the USB descriptors of the front-jack device `0d8c:0014` (class version, alternate settings, rates) and record them in `docs/x86-mini-pc.md` (research R16)
 - [ ] T019 [P] On the mini PC, run `just smoke-x86-rust-hda` output image with the monitor's speaker as sink; record the codec log, the Flint capture level and the webcam microphone level in `docs/x86-mini-pc.md` and on issue #390 (research R16)
-- [ ] T020 Record the M0 findings in `specs/001-firefox-on-hatos/research.md` (unknowns table) and revise Phases 4 to 6 of this file if a finding changes them
+- [X] T020 Record the M0 findings in `specs/001-firefox-on-hatos/research.md` (unknowns table) and revise Phases 4 to 6 of this file if a finding changes them
+  - Status (2026-12-15): done. The Unknowns table in `research.md` is updated, and a note on Phase 4 and the Rack work is added.
 
 **Checkpoint**: Gap list exists for both kernels; package size is known; both sound paths have a measured starting point.
 

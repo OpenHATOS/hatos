@@ -109,3 +109,56 @@ the measured gap list are appended as K9 onwards during implementation.
 - Checked by `just smoke-x86-rust-syscall-log`, which runs
   `tests/x86-k8-gap-log.rs` and parses the serial log with `scripts/firefox_gaps.py`.
   The Linux fallback kernel has no such option and does not run this fixture.
+- Measured on the Firefox run (T015, run `firefox-esr-153.8.0-r0-rust-headless-1dcee797c265-20261215T232720Z`):
+  `firefox-esr` reached the per-process limit, so its list is incomplete. The later
+  refusals were not logged. The run also ended at a fault before the process exited, so
+  the count lines were never written.
+
+## K9. A browser fault is delivered to the process
+
+- A user-mode fault in one process is delivered to that process as its Linux signal
+  (K2), and the system keeps running (K1).
+- Measured (T015): after its headless banner, `firefox-esr` (pid 12) took a write page
+  fault at address 0 (`pc=0x40175a36da`). The kernel printed
+  `HATOS x86 kernel: exception vector=000000000000000e code=0000000000000007 pc=00000040175a36da address=0000000000000000 pid=000000000000000c`
+  and stopped the machine. The gap runner stops at that line.
+- Tracked by #139 (signal delivery) and #445 (Firefox user story 2).
+
+## K10. Advisory and memory-ordering syscalls do not report `ENOSYS`
+
+- `readahead(2)` (x86-64 187) on a regular file returns `0`. It may do no prefetching,
+  because the call is advisory. A bad descriptor returns `EBADF`.
+- `membarrier(2)` (x86-64 324) with `MEMBARRIER_CMD_QUERY` returns the mask of commands
+  HATOS supports. A command in the mask succeeds, and a command outside it returns
+  `EINVAL`.
+- Measured: `firefox-esr` was refused both calls with `ENOSYS` (`kind=syscall name=187`
+  and `name=324`). The Firefox headless run went on past them. Tracked by #457 and #458.
+
+## K11. `prctl(PR_SET_SECCOMP)` returns the errno K7 specifies
+
+- K7 says `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, NULL)` returns `EINVAL`.
+- Measured: `firefox-esr` was refused option 22 with `ENOSYS` (`kind=option name=157:0:22`).
+  The gap line does not record the arguments, so it is not known whether Firefox made the
+  K7 call. Until that is known, the measurement and K7 disagree.
+- This clause concerns the errno only. The sandbox itself is out of scope (R13). Tracked
+  by #326.
+
+## K12. Per-process procfs files exist in Linux format
+
+- K6 says `/proc/self/stat` and `/proc/self/task/<tid>/stat` exist in Linux format.
+- Measured: `firefox-esr` got `ENOENT` for `/proc/self/stat` and `/proc/self/task/17/stat`.
+  This contradicts K6.
+- `/proc/self/ns/user` returns `ENOENT`, which K6 states is correct.
+- Tracked by #101.
+
+## Gap-list scope for K9 to K12
+
+- Only `firefox-esr` entries were triaged for these clauses. Other processes in the same
+  run were refused other requests: the COSMIC probe (`/dev/dri/renderD128`,
+  `/proc/bus/input/devices`), PID 1 (`/root`, `/run/user/0`), dbus-daemon and seatd
+  sockets, and the greeter (`/proc/self/cgroup`). Those entries are in the gap JSON and
+  are not clauses here. They are not Firefox's gaps.
+- Not kernel gaps: 121 library search misses across 41 library names. The musl loader
+  searches `/lib`, `/usr/local/lib` and `/usr/lib/firefox-esr` before it finds the library
+  in the payload's `/usr/lib`. One optional read of `/etc/ld-musl-x86_64.path` also
+  misses. The run loaded every library: it printed its headless banner.
