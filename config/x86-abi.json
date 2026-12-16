@@ -1,0 +1,19 @@
+{
+  "linux": "c75c928bb4af01748aa107d9fb254e7ac79c49a9",
+  "config_sha256": "082337169e68ec9acccb31928aa6634475d2ce0c1540f5f484baba1e6020a6a4",
+  "logged_unimplemented": {"273": "set_robust_list", "334": "rseq"},
+  "cases": {
+    "errno":   {"rust": "ok", "scope": "open an absent path returns ENOENT"},
+    "static":  {"rust": "ok", "scope": "static PIE coreutils uname -m prints x86_64"},
+    "compare": {"rust": "ok", "scope": "static PIE diffutils cmp accepts two equal files"},
+    "dynamic": {"rust": "ok", "scope": "host /usr/bin/true exits successfully using the glibc interpreter and libc"},
+    "signals": {"rust": "gap", "scope": "musl raise(SIGUSR1) invokes a registered handler in PID 1"},
+    "threads": {"rust": "ok", "scope": "spawn and join a thread with a return value"},
+    "procfs":  {"rust": "ok", "scope": "/proc/self/status includes a Pid field"},
+    "sysfs":   {"rust": "gap", "scope": "/sys/devices/system/cpu/online lists CPU 0"},
+    "devfs":   {"rust": "gap", "scope": "read 32 zero bytes from /dev/zero"},
+    "ioctl":   {"rust": "gap", "scope": "TIOCGWINSZ succeeds on /dev/console"},
+    "netlink": {"rust": "gap", "scope": "open and close a NETLINK_ROUTE socket"},
+    "cpu":     {"rust": "gap", "scope": "both CPUID leaf 1 and /proc/cpuinfo report SSE2"}
+  }
+}

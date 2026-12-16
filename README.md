@@ -369,6 +369,13 @@ the card under its VirtIO PCI device when the diagnostic is enabled. See the
 [kernel build guide](docs/kernel-build.md) for the QEMU
 smoke command and current display limitations.
 
+### x86-64 Linux compatibility
+
+Run `just smoke-x86-abi` to compare identical stock programs and ABI probes on
+Linux 7.3.7 and the Rust kernel. The [first comparison](docs/x86-linux-abi.md)
+matched six of twelve cases, including all three stock programs. The remaining
+gaps include signal delivery, CPU reporting, virtual files, ioctl and netlink.
+
 ### x86-64 Linux VM
 
 Use QEMU x86-64 and OVMF to run HATOS's Wayland desktop with the pinned Linux
