@@ -3134,12 +3134,14 @@ pub(super) fn archive_file(fd: u64) -> Option<&'static [u8]> {
 /// write-only one.
 pub(super) fn mapped_file(fd: u64) -> Result<Option<kernel_core::filemap::FileId>, i64> {
     with_root(|ns| {
-        let File::Regular {
+        // HATOS: A descriptor that is not a regular file (a memfd, the framebuffer, or a bad
+        // number) is not this path's to judge, so the caller tries the other mapping paths.
+        let Ok(File::Regular {
             filesystem,
             inode,
             flags,
             ..
-        } = ns.file(fd)?
+        }) = ns.file(fd)
         else {
             return Ok(None);
         };
