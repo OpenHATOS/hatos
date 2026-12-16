@@ -203,21 +203,26 @@ the measured gap list are appended as K9 onwards during implementation.
 - Pipes and datagram sockets are unchanged. Datagram pairs already waited in `recvfrom`.
 - Checked by `tests/x86-k14-blocking-receive.rs` (contract `k14`).
 
-## K15. `arch_prctl(ARCH_SET_GS)` succeeds (not implemented)
+## K15. `arch_prctl(ARCH_SET_GS)` and `ARCH_GET_GS` set and read the thread's GS base
 
-- K15 is a measured gap. `arch_prctl(ARCH_SET_FS)` (0x1002) is implemented. Every other
-  code returns `EINVAL`, including `ARCH_SET_GS` (0x1001), `ARCH_GET_FS` (0x1003) and
-  `ARCH_GET_GS` (0x1004).
-- Measured (run `...034722Z`): `kind=option name=158:0:4097 result=EINVAL pid=11 comm=firefox-esr`.
-  The Firefox process then printed `wasm_rt_syscall_set_segue_base error: Invalid argument`
-  and `Redirecting call to abort() to mozalloc_abort`, and took SIGSEGV at address 0 at
-  `pc=0x10000036909` (`mozalloc_abort` in the `firefox-esr` binary). Firefox's WebAssembly
-  runtime needs the GS base for its memory access, so this is the next blocker.
-- Not implemented. The kernel's interrupt entry and exit use `swapgs`, and the
-  application processors run threads from the rendezvous, so a per-thread GS base needs
-  saving and restoring on every switch and on the application processors too. No issue
-  has been filed yet.
-- Checked by the K8 fixture, which logs the refusal as `158:0:30583` (an unknown code).
+- `arch_prctl(ARCH_SET_GS, base)` makes `base` the calling thread's GS base. A `base` at or above
+  `TASK_SIZE_MAX` (`0x7ffffffff000`) returns `EPERM` and leaves the base unchanged, as on Linux.
+- `arch_prctl(ARCH_GET_GS, out)` writes the base to the user word at `out`. An `out` that is not
+  writable returns `EFAULT`.
+- Each thread keeps its own base across context switches and on the application processors. A
+  fork child inherits the base. An exec clears it. Signal delivery and `rt_sigreturn` leave it
+  unchanged.
+- `ARCH_GET_FS` (`0x1003`) and the other codes still return `EINVAL`. `ARCH_SET_FS` (`0x1002`) is
+  unchanged.
+- The gap before K15 (run `...f1ec262c002b-20261216T034722Z`): `kind=option name=158:0:4097
+  result=EINVAL pid=11 comm=firefox-esr`. The WebAssembly runtime then aborted and Firefox took
+  SIGSEGV at address 0. Run `...b77c933b6c57-20261216T050706Z` no longer logs this refusal, and
+  it no longer stops at the abort. See [research.md R14](../research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr).
+- The design is recorded in [ADR 0007](../../../docs/adr/0007-per-thread-gs-base-on-x86-64.md).
+- Checked by `tests/x86-k15-gs-base.rs` (contract `k15`). Limit: the application-processor
+  handoff of the base is not proven by this fixture. See
+  [docs/kernel-build.md](../../../docs/kernel-build.md#per-thread-gs-base-contract-k15).
+- The effect on Firefox is measured in [research.md R14](../research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr).
 
 ## K16. Procfs, sysfs and device paths Firefox reads (measured, not implemented)
 
