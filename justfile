@@ -187,7 +187,7 @@ adr-toc:
 
 # Run short cargo-fuzz smoke across all parser fuzz targets (requires nightly + cargo-fuzz).
 fuzz seconds="10":
-    for target in pe_parse fsprobe_parse syslog_frame service_ipc kernel_elf_cpio firefox_gap_line; do cargo +nightly fuzz run --target x86_64-unknown-linux-gnu --fuzz-dir fuzz "$target" -- -max_total_time={{seconds}} || exit 1; done
+    for target in pe_parse fsprobe_parse syslog_frame service_ipc kernel_elf_cpio firefox_gap_line vmspace_regions; do cargo +nightly fuzz run --target x86_64-unknown-linux-gnu --fuzz-dir fuzz "$target" -- -max_total_time={{seconds}} || exit 1; done
 
 # Scan Cargo dependencies and code with Snyk, then apply the reviewed gate (needs `snyk auth` or SNYK_TOKEN).
 snyk:
