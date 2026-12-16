@@ -741,7 +741,7 @@ check-wincompat:
 
 # Firefox on HATOS (specs/001-firefox-on-hatos). Implemented: build-firefox-package, build-firefox-throwaway, firefox-gaps, firefox-relocate-linux. The smoke recipes below are still stubs.
 
-# Build the Firefox ESR payload from config/firefox/packages.lock under build/firefox/payload and print its size and entry count. The signed package and catalog are not built yet (T059).
+# Build the Firefox ESR payload, the signed Hat Rack package and the offline catalog under build/firefox/ (T059, T060). Requires podman. The guest install is checked by the smoke test (T061).
 build-firefox-package:
     bash scripts/build-firefox-package.sh
 

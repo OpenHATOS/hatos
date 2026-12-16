@@ -3,7 +3,8 @@
 This is the interoperability contract for implementing Hat Rack. The
 [Hat Rack RFC](https://github.com/OpenHATOS/hatos/wiki/Hat-Rack-RFC) describes
 the manager, generation transactions and release gates. The first version
-handles optional first-party applications on x86-64. The RFC’s earlier
+handles optional applications on x86-64: first-party applications, and third-party
+applications that name their origin and licence (see [Origin and licence fields](#origin-and-licence-fields)). The RFC’s earlier
 Pi target informs a later ARM64 port. The immutable base image and its A/B
 updater use the separate [system release format](system-updates.md). Hat Rack
 packages do not supply base files, service units, install scripts or shared
@@ -41,9 +42,18 @@ nonzero bytes after the tar end marker, format extensions, sparse entries,
 special files, hard links and symbolic links. The ustar end marker consists of
 two zero blocks. Additional zero padding inside the member is permitted.
 
+Symbolic links are refused in the archive and in the installed tree. A package
+that needs a link carries a copy of the file the link resolves to instead, and
+its build records each link with its target (the Firefox package does this).
+The copy is chosen over validated relative links because a link is a new kind
+of entry in a signed archive, which would need its own containment checks
+during extraction; the cost of the copies is within the raised limits. See
+[ADR 0004](adr/0004-firefox-as-a-hat-rack-package-outside-the-atomic-base.md).
+
 A payload path is relative to `payload/` and comprises one or more nonempty
 slash-separated ASCII components. Components contain only letters, digits,
-dots, underscores and hyphens. Reject `.` and `..` as components, leading or
+dots, underscores, hyphens and plus signs (`+`, for upstream names such as
+`libstdc++.so.6`). Reject `.` and `..` as components, leading or
 trailing slashes, duplicate paths and directory/file conflicts. A path can have
 at most 240 bytes and each component at most 100 bytes. Validate the effective
 ustar name after joining the prefix and name fields. Directory headers may
@@ -63,6 +73,31 @@ arguments.
 An app that needs shared libraries can supply a static entry point that
 starts its private runtime from the payload. The package must include that
 runtime's complete library set and any app-specific trust material it needs.
+
+### Origin and licence fields
+
+Two optional manifest fields say who made the payload. A manifest that has
+neither is first-party, as in the original v1 format. The new fields keep
+`schema_version` at 1. A reader that predates them refuses the package, because
+v1 refuses unknown fields.
+
+* `origin` is an object. Its `kind` is `first-party`, which carries no other
+  fields, or `third-party`. A third-party origin must carry `name` (the upstream
+  project, at most 128 bytes), `version` (at most 64 bytes) and `source` (where
+  the upstream artifact came from, with its SHA-256, at most 512 bytes). Each
+  must be nonempty text with no control characters. Any other `kind` is refused.
+* `license_files` is an array of up to 64 payload paths. Each must name a file
+  listed in `files`. A third-party package must list at least one, and those
+  files are its licence records. Any package may list them.
+
+`licenses` (the SPDX expression) stays required for every package. The host
+publisher refuses a third-party package without a licence file, and the guest
+refuses a package whose licence file is not in the payload when it is installed.
+
+```json
+"origin": {"kind": "third-party", "name": "Mozilla Firefox ESR", "version": "153.8.0esr", "source": "https://cdn.alpinelinux.org/v3.25/community/x86_64/firefox-esr-153.8.0-r0.apk sha256:dc0f150c541c58377f675b84c4abee8a8ceb16363490004039240cbba63afc7c"},
+"license_files": ["share/licenses/packages.spdx"]
+```
 
 ### Manifest example
 
@@ -187,16 +222,19 @@ it, and a second app declaring a `notes` CLI name in the same generation.
 
 | Item | Limit |
 | --- | ---: |
-| Manifest JSON | 256 KiB |
+| Manifest JSON | 1 MiB |
 | Catalog JSON | 1 MiB |
 | Releases in one catalog | 256 |
 | CLI entries in one package | 32 |
-| Files and directories in one package | 4,096 tar entries including the manifest |
-| Complete package gzip bytes | 64 MiB |
-| Decoded package bytes including headers and padding | 256 MiB |
+| Files and directories in one package | 8,192 tar entries including the manifest |
+| Complete package gzip bytes | 256 MiB |
+| Decoded package bytes including headers and padding | 768 MiB |
 | Complete offline bundle bytes including headers and padding | 1 GiB |
 
-The limits apply to counts and bytes actually read. Use checked size arithmetic
+The package limits were raised for the measured Firefox package (research R14:
+203.2 MiB gzipped, 537.0 MiB decoded, 1,739 entries). They are the same in
+`crates/hatos-rack/src/package.rs` and `scripts/rack_format.py`. The limits
+apply to counts and bytes actually read. Use checked size arithmetic
 and stream archives to bound memory use. Declare an error on exceeding a limit
 before activation. These are wire limits. The installer still preflights free
 space for the incoming artifacts and retained generations. The size budget
@@ -217,6 +255,13 @@ just rack-package --id notes --version 1.2.0 \
   --source-revision "$(git rev-parse HEAD)" --wayland Notes bin/notes \
   --payload path/to/staged-payload --output build/notes-1.2.0.tar.gz
 ```
+
+`just rack-package` runs `scripts/rack-pack.py`. For a third-party package, the
+upstream is given with `--third-party NAME VERSION SOURCE`, and each licence record
+with `--license-file PATH` (repeatable). The Firefox build passes these from
+`scripts/build-firefox-package.sh`, which is the reference invocation. The command
+requires `--third-party` and a `--license-file` for it, and refuses a licence file
+that is not in the payload.
 
 Combine app archives into an offline bundle with the host catalog publisher.
 Use an Ed25519 PEM key and the desired UTC expiry as Unix seconds. Signing

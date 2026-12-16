@@ -12,15 +12,19 @@ import stat
 import struct
 import tarfile
 
+from rack_format import (
+    DECODED_LIMIT, MANIFEST_LIMIT, MAX_PAYLOAD_ENTRIES, PACKAGE_GZIP_LIMIT,
+    check_provenance,
+)
 from rack_output import atomic_output
 
 
 TARGET = "x86_64-unknown-linux-musl"
-MIB = 1024 * 1024
 ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
                      r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
-COMPONENT = re.compile(r"[A-Za-z0-9._-]{1,100}")
+# HATOS: `+` is allowed, for upstream names such as libstdc++.so.6 (research R14).
+COMPONENT = re.compile(r"[A-Za-z0-9._+-]{1,100}")
 
 
 def require(condition, message):
@@ -81,7 +85,8 @@ def package_files(root):
             require(not mode & 0o7000, f"reserved mode bits: {relative}")
             size = path.stat().st_size
             total += 512 + ((size + 511) // 512) * 512
-            require(total <= 256 * MIB and len(records) < 4095, "payload exceeds format limits")
+            require(len(records) < MAX_PAYLOAD_ENTRIES, "payload exceeds format limits")
+            require(total <= DECODED_LIMIT, "decoded archive exceeds 768 MiB")
             with path.open("rb") as source:
                 sha = hashlib.file_digest(source, "sha256").hexdigest()
             records[relative.as_posix()] = {
@@ -96,6 +101,14 @@ def add(archive, name, size, mode, source):
     info.size = size
     info.mode = mode
     archive.addfile(info, source)
+
+
+def origin_fields(args):
+    """HATOS: the third-party origin named on the command line, or None for first-party."""
+    if args.third_party is None:
+        return None
+    name, version, source = args.third_party
+    return {"kind": "third-party", "name": name, "version": version, "source": source}
 
 
 def build(args):
@@ -114,6 +127,10 @@ def build(args):
             "the output must be outside the payload directory")
 
     files, total = package_files(args.payload)
+    for path in args.license_file:
+        require(path in files, f"licence file is not in the payload: {path}")
+    origin = origin_fields(args)
+    require(origin is None or args.license_file, "third-party package needs a licence file")
     cli = [{"name": name, "executable": path} for name, path in args.cli]
     names = {entry["name"] for entry in cli}
     require(len(cli) <= 32 and len(names) == len(cli) and
@@ -139,11 +156,16 @@ def build(args):
     if args.data_schema is not None:
         require(1 <= args.data_schema <= 2**32 - 1, "invalid app data schema")
         manifest["data_schema"] = args.data_schema
+    if origin is not None:
+        manifest["origin"] = origin
+    if args.license_file:
+        manifest["license_files"] = list(args.license_file)
+    check_provenance(manifest, files)
     contents = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
-    require(len(contents) <= 256 * 1024, "manifest exceeds 256 KiB")
+    require(len(contents) <= MANIFEST_LIMIT, "manifest exceeds 1 MiB")
     total += 512 + ((len(contents) + 511) // 512) * 512
-    require(((total + 10239) // 10240) * 10240 <= 256 * MIB,
-            "decoded archive exceeds 256 MiB")
+    require(((total + 10239) // 10240) * 10240 <= DECODED_LIMIT,
+            "decoded archive exceeds 768 MiB")
     with atomic_output(args.output) as temporary:
         temporary.touch(mode=0o600, exist_ok=False)
         with temporary.open("wb") as output:
@@ -154,7 +176,7 @@ def build(args):
                     for path, info in files.items():
                         with (args.payload / path).open("rb") as source:
                             add(archive, f"payload/{path}", info["size"], int(info["mode"], 8), source)
-            require(output.tell() <= 64 * MIB, "compressed archive exceeds 64 MiB")
+            require(output.tell() <= PACKAGE_GZIP_LIMIT, "compressed archive exceeds 256 MiB")
 
 
 def main():
@@ -169,6 +191,10 @@ def main():
     parser.add_argument("--source-revision", required=True)
     parser.add_argument("--cli", nargs=2, action="append", default=[], metavar=("NAME", "PATH"))
     parser.add_argument("--wayland", nargs=2, metavar=("DISPLAY_NAME", "PATH"))
+    parser.add_argument("--third-party", nargs=3, metavar=("NAME", "VERSION", "SOURCE"),
+                        help="upstream of a third-party package; needs --license-file")
+    parser.add_argument("--license-file", action="append", default=[], metavar="PATH",
+                        help="payload file that carries the licence record (repeatable)")
     parser.add_argument("--payload", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

@@ -1,10 +1,10 @@
 # Firefox package recipe
 
-Status: **payload recipe built; not yet a signed Hat Rack package.** This directory holds the
-recipe for the Firefox Hat Rack package described in
-[specs/001-firefox-on-hatos](../../specs/001-firefox-on-hatos/plan.md) (Increment 1). No
-file here is built into a shipped system image. `just build-firefox-package` builds the payload
-tree under `build/firefox/payload/`. `just build-firefox-throwaway` and `just firefox-gaps` use
+Status: **the signed Hat Rack package and offline catalog are built; the guest smoke test is not
+written yet (T061).** This directory holds the recipe for the Firefox Hat Rack package described in
+[specs/001-firefox-on-hatos](../../specs/001-firefox-on-hatos/plan.md) (Increment 1). No file here
+is built into a shipped system image. `just build-firefox-package` builds the payload, the package
+and the catalog under `build/firefox/`. `just build-firefox-throwaway` and `just firefox-gaps` use
 the files in `throwaway/` to build and measure a test-only image (T015), and
 `just firefox-relocate-linux` runs the payload from a store layout (T016). The smoke recipes are
 still stubs that fail with "not implemented" (see the justfile). See
@@ -31,10 +31,10 @@ still stubs that fail with "not implemented" (see the justfile). See
 | `packages.lock` | Every package (123) with version, repository URL, SHA-256 and licence; every file and link with its payload path, mode and owner; `runtime=yes` for entries not reached by link dependencies | Written (T013) |
 | `Containerfile` | Pinned Alpine stage that builds the payload from the lock | Written (T013) |
 | `payload-tree.sh` | Fetches, checks and unpacks each archive, then copies the locked files; links become copies | Written (T014) |
-| `launcher.rs` | Static launcher that sets the library, schema, font and data paths | Planned (T057) |
+| `launcher.rs` | Static launcher `bin/firefox`: sets the library, schema, font and data paths; reports a clear message when Firefox cannot start | Written (T057); unit tests run by the build |
 | `alsa-hatos-pcm.c` | alsa-lib I/O plug-in that writes to `/dev/hatos-pcm` | Planned (T078) |
-| `hatos-prefs.js` | HATOS defaults, each with a reason | Planned (T058) |
-| `manifest.json.in` | Hat Rack manifest template | Planned (T059) |
+| `hatos-prefs.js` | HATOS defaults, each with a reason; installed as `browser/defaults/preferences/hatos.js` | Written (T058) |
+| `manifest.json.in` | Hat Rack manifest template, filled in by the build | Written (T059) |
 | `UPDATING.md` | Manual update procedure (within 14 days of an Alpine security update) | Planned (T098) |
 | `throwaway/hatos-firefox-probe.sh`, `throwaway/firefox-probe.service` | THROWAWAY probe for the gap run: runs `firefox-esr --headless` for 60 seconds and prints `FIREFOX PROBE START` and `FIREFOX PROBE END status=N`. Added to a test image only; never shipped | Written (T015) |
 
@@ -44,9 +44,11 @@ still stubs that fail with "not implemented" (see the justfile). See
 just build-firefox-package
 ```
 
-This needs `podman`. It writes `build/firefox/payload/` and prints the entry count and the size
-as a plain tar and as gzip, each compared with the Hat Rack v1 limit. The figures and the
-packaging limits are in [docs/firefox.md](../../docs/firefox.md#build-the-payload).
+This needs `podman`, `jq`, `wget`, `openssl`, `rustc` and `cargo` (with the musl target). It
+writes the payload, the launcher, the Hat Rack package `build/firefox/package/`, and the signed
+catalog `build/firefox/catalog/`. It checks the Firefox binary against the pinned Alpine archive
+and verifies the package in an Alpine container. The steps, the outputs and the limits are in
+[docs/firefox.md](../../docs/firefox.md#build-the-package).
 
 ## Regenerate the lock
 
@@ -68,8 +70,9 @@ An update means a new firefox-esr version, so the lock changes with it.
 Alpine records the `firefox-esr` package as
 `GPL-3.0-only AND LGPL-2.1-only AND LGPL-3.0-only AND MPL-2.0`. The lock records each
 package's own licence, as apk reports it. Each library in the private set needs its own file
-in [config/licenses/](../licenses/), and the package build fails if one is missing. That check
-and those files are T097 and T045, and are not written yet.
+in [config/licenses/](../licenses/). `firefox-packages.spdx` there holds one record per locked
+package, with its SPDX expression, and the build fails if a locked package has no record (T045).
+The full licence texts are not shipped yet (T097).
 
 ## Not part of the base payload
 

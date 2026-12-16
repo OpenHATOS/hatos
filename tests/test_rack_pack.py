@@ -1,5 +1,7 @@
 """Validate Hat Rack producer output through the host CLI."""
+import gzip
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -142,6 +144,130 @@ class RackPackTests(unittest.TestCase):
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn(b"duplicate release identity", rejected.stderr)
         self.assertEqual(output.read_bytes(), first)
+
+    def write_payload_file(self, relative, size=1):
+        path = self.payload / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * size)
+        return path
+
+    def read_manifest(self):
+        with tarfile.open(self.output, "r:gz") as archive:
+            with archive.extractfile("manifest.json") as manifest_file:
+                return json.load(manifest_file)
+
+    def test_plus_sign_is_valid_in_payload_names(self):
+        self.write_payload_file("lib/libstdc++.so.6")
+
+        result = self.pack()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(self.output, "r:gz") as archive:
+            self.assertIn("payload/lib/libstdc++.so.6", archive.getnames())
+        paths = {entry["path"] for entry in self.read_manifest()["files"]}
+        self.assertIn("lib/libstdc++.so.6", paths)
+
+    def test_accepts_more_than_4095_payload_files(self):
+        for index in range(4200):
+            self.write_payload_file(f"data/f{index:05d}.txt")
+
+        result = self.pack()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(self.output, "r:gz") as archive:
+            self.assertEqual(len(archive.getnames()), 4202)
+        self.assertGreater(len(json.dumps(self.read_manifest())), 256 * 1024)
+
+    def test_entry_limit_is_8192_tar_entries_including_the_manifest(self):
+        for index in range(8190):
+            self.write_payload_file(f"data/f{index:05d}.txt")
+        at_limit = self.pack()
+        self.assertEqual(at_limit.returncode, 0, at_limit.stderr)
+
+        self.write_payload_file("data/extra.txt")
+        over = self.pack()
+
+        self.assertNotEqual(over.returncode, 0)
+        self.assertIn(b"payload exceeds format limits", over.stderr)
+
+    def test_refuses_decoded_size_above_768_mib(self):
+        with (self.payload / "big.bin").open("wb") as big:
+            big.truncate(800 * 1024 * 1024)
+
+        result = self.pack()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"decoded archive exceeds 768 MiB", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_first_party_package_has_no_origin_or_licence_fields(self):
+        result = self.pack()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = self.read_manifest()
+        self.assertNotIn("origin", manifest)
+        self.assertNotIn("license_files", manifest)
+
+    def test_third_party_package_records_origin_and_licence_file(self):
+        self.write_payload_file("share/licenses/packages.spdx")
+
+        result = self.pack(
+            "--third-party", "Mozilla Firefox ESR", "153.8.0esr", "alpine firefox-esr 153.8.0-r0",
+            "--license-file", "share/licenses/packages.spdx",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = self.read_manifest()
+        self.assertEqual(manifest["origin"], {
+            "kind": "third-party", "name": "Mozilla Firefox ESR",
+            "version": "153.8.0esr", "source": "alpine firefox-esr 153.8.0-r0",
+        })
+        self.assertEqual(manifest["license_files"], ["share/licenses/packages.spdx"])
+
+    def test_third_party_package_refuses_missing_licence_file_argument(self):
+        result = self.pack("--third-party", "Mozilla Firefox ESR", "153.8.0esr", "alpine")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"third-party package needs a licence file", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_licence_file_must_be_part_of_the_payload(self):
+        result = self.pack(
+            "--third-party", "Mozilla Firefox ESR", "153.8.0esr", "alpine",
+            "--license-file", "share/licenses/missing.spdx",
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"licence file is not in the payload", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_catalog_refuses_third_party_package_without_licence_record(self):
+        manifest = {
+            "schema_version": 1, "id": "test-app", "version": "1.0.0", "revision": 0,
+            "target": "x86_64-unknown-linux-musl", "base_api": {"min": 1, "max": 1},
+            "files": [], "entry_points": {"cli": [{"name": "test-app", "executable": "app"}],
+                                          "wayland": None},
+            "licenses": "MIT", "source_revision": "fixture",
+            "origin": {"kind": "third-party", "name": "Upstream", "version": "1",
+                       "source": "fixture"},
+        }
+        data = (json.dumps(manifest) + "\n").encode()
+        package = self.root / "third-party.tar.gz"
+        with package.open("wb") as raw:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
+                with tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+                    info = tarfile.TarInfo("manifest.json")
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+        result = subprocess.run(
+            [sys.executable, str(SCRIPTS / "rack-catalog.py"), "--repository", "test",
+             "--revision", "1", "--expires-unix", "1893456000", "--key", "missing.pem",
+             "--output", str(self.root / "bundle.tar"), str(package)],
+            capture_output=True, check=False,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"third-party package needs a licence file", result.stderr)
 
 
 if __name__ == "__main__":

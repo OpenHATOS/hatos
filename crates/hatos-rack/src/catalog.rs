@@ -11,10 +11,12 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ustar::{Archive, invalid};
+use crate::{
+    package::{DECODED_LIMIT, MANIFEST_LIMIT, PACKAGE_GZIP_LIMIT},
+    ustar::{Archive, invalid},
+};
 
 const CATALOG_LIMIT: u64 = 1 << 20;
-const PACKAGE_LIMIT: u64 = 64 << 20;
 const TRUST_STATE_LIMIT: u64 = 16 << 20;
 const SIGNATURE_PREFIX: &[u8] = b"HATOS-RACK-CATALOG\0";
 const TARGET: &str = "x86_64-unknown-linux-musl";
@@ -54,8 +56,8 @@ struct ManifestIdentity {
 
 impl ManifestIdentity {
     fn verify(path: &Path, release: &Release) -> io::Result<()> {
-        let mut package = Archive::new(GzDecoder::new(File::open(path)?));
-        let size = package.entry("manifest.json", 256 * 1024)?;
+        let mut package = Archive::bounded(GzDecoder::new(File::open(path)?), DECODED_LIMIT);
+        let size = package.entry("manifest.json", MANIFEST_LIMIT)?;
         let mut raw = Vec::new();
         package.contents(&mut raw, size)?;
         let manifest: Self = serde_json::from_slice(&raw).map_err(io::Error::other)?;
@@ -110,7 +112,7 @@ impl Release {
             || self.target != TARGET
             || self.base_api.min > self.base_api.max
             || !is_digest(&self.sha256)
-            || !(1..=PACKAGE_LIMIT).contains(&self.size)
+            || !(1..=PACKAGE_GZIP_LIMIT).contains(&self.size)
         {
             return Err(invalid("invalid catalog release"));
         }
@@ -697,5 +699,27 @@ mod tests {
         fs::write(&v1, altered)?;
         assert!(verify(store, 1, Some("sample")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn release_size_limit_fits_a_firefox_sized_package() {
+        let mut release = Release {
+            id: "firefox".to_owned(),
+            version: "153.8.0".to_owned(),
+            revision: 0,
+            target: TARGET.to_owned(),
+            base_api: BaseApi { min: 1, max: 1 },
+            data_schema: None,
+            sha256: "a".repeat(64),
+            size: 213_121_172,
+        };
+        assert!(release.validate().is_ok(), "203 MiB package is refused");
+        release.size = 256 << 20;
+        assert!(release.validate().is_ok(), "the 256 MiB limit is refused");
+        release.size = (256 << 20) + 1;
+        assert!(
+            release.validate().is_err(),
+            "a package above 256 MiB is accepted"
+        );
     }
 }

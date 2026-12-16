@@ -1,0 +1,127 @@
+# Licence records for the Firefox payload (specs/001-firefox-on-hatos, FR-026, T045).
+# One line per package in config/firefox/packages.lock: NAME VERSION SPDX-EXPRESSION.
+# The SPDX expression is copied from the lock. The build fails if a locked package has no
+# matching line. Full licence texts are not shipped yet (T097); this file is the record.
+alsa-lib 1.2.16.1-r0 LGPL-2.1-or-later
+aom-libs 3.15.3-r0 BSD-2-Clause AND custom
+at-spi2-core 2.62.2-r0 LGPL-2.1-or-later
+at-spi2-core-libs 2.62.2-r0 LGPL-2.1-or-later
+avahi-libs 0.9_rc5-r1 LGPL-2.1-or-later
+brotli-libs 1.2.1-r0 MIT
+bubblewrap 0.13.1-r1 LGPL-2.1-or-later
+busybox 1.38.0-r9 GPL-2.0-only
+busybox-binsh 1.38.0-r9 GPL-2.0-only
+cairo 1.18.4-r1 LGPL-2.1-or-later OR MPL-1.1
+cairo-gobject 1.18.4-r1 LGPL-2.1-or-later OR MPL-1.1
+cups-libs 2.4.21-r0 Apache-2.0
+dbus-libs 1.16.6-r0 AFL-2.1 OR GPL-2.0-or-later
+ffmpeg7-libavcodec 7.1.5-r3 GPL-2.0-or-later AND LGPL-2.1-or-later
+ffmpeg7-libavutil 7.1.5-r3 GPL-2.0-or-later AND LGPL-2.1-or-later
+ffmpeg7-libswresample 7.1.5-r3 GPL-2.0-or-later AND LGPL-2.1-or-later
+firefox-esr 153.8.0-r0 GPL-3.0-only AND LGPL-2.1-only AND LGPL-3.0-only AND MPL-2.0
+fontconfig 2.18.4-r0 MIT
+freetype 2.14.3-r0 FTL OR GPL-2.0-or-later
+fribidi 1.0.18-r1 LGPL-2.1-or-later
+gdk-pixbuf 2.44.8-r0 LGPL-2.1-or-later
+glib 2.90.2-r0 LGPL-2.1-or-later
+glycin-image-rs 2.2.6-r0 MPL-2.0 OR LGPL-2.0-or-later
+glycin-svg 2.2.6-r0 MPL-2.0 OR LGPL-2.0-or-later
+gmp 6.3.0-r4 LGPL-3.0-or-later OR GPL-2.0-or-later
+gnutls 3.8.14-r0 LGPL-2.1-or-later
+gobject-introspection 1.86.0-r2 LGPL-2.0-or-later AND GPL-2.0-or-later AND MIT
+graphite2 1.3.15-r0 LGPL-2.1-or-later OR MPL-1.1
+gtk+3.0 3.24.52-r0 LGPL-2.1-or-later
+harfbuzz 15.1.0-r0 MIT
+hwdata-pci 0.413-r0 GPL-2.0-or-later OR XFree86-1.1
+icu-data-en 78.3-r0 ICU
+icu-libs 78.3-r0 ICU
+lame-libs 3.100-r5 LGPL-2.0-or-later
+lcms2 2.19.1-r0 MIT
+libSvtAv1Enc 4.3.1-r0 BSD-3-Clause-Clear
+libatk-1.0 2.62.2-r0 LGPL-2.1-or-later
+libatk-bridge-2.0 2.62.2-r0 LGPL-2.1-or-later
+libblkid 2.42.4-r3 LGPL-2.1-or-later
+libbsd 0.12.2-r0 BSD-3-Clause
+libbz2 1.0.8-r6 bzip2-1.0.6
+libcap2 2.78-r1 BSD-3-Clause OR GPL-2.0-only
+libcrypto3 3.5.10-r0 Apache-2.0
+libdav1d 1.5.5-r0 BSD-2-Clause
+libdrm 2.4.134-r0 MIT
+libeconf 0.8.8-r0 MIT
+libepoxy 1.5.10-r1 MIT
+libevent 2.1.13-r0 BSD-3-Clause
+libexpat 2.11.0-r0 MIT
+libffi 3.8.3-r0 MIT
+libgcc 15.2.0-r9 GPL-2.0-or-later AND LGPL-2.1-or-later
+libglycin 2.2.6-r0 MPL-2.0 OR LGPL-2.0-or-later
+libgomp 15.2.0-r9 GPL-2.0-or-later AND LGPL-2.1-or-later
+libhwy 1.4.0-r1 Apache-2.0
+libidn2 2.3.8-r0 GPL-2.0-or-later OR LGPL-3.0-or-later
+libintl 1.0-r0 LGPL-2.1-or-later
+libjpeg-turbo 3.1.3-r0 BSD-3-Clause AND IJG AND Zlib
+libjxl 0.12.0-r1 Apache-2.0
+libmd 1.3.0-r0 BSD-3-Clause AND BSD-2-Clause AND ISC AND Beerware AND Public Domain
+libmount 2.42.4-r3 LGPL-2.1-or-later
+libogg 1.3.6-r0 BSD-3-Clause
+libpciaccess 0.19-r0 X11
+libpng 1.6.59-r0 Libpng
+librsvg 2.63.4-r0 LGPL-2.1-or-later
+libseccomp 2.6.2-r0 LGPL-2.1-or-later
+libsharpyuv 1.6.0-r0 BSD-3-Clause
+libssl3 3.5.10-r0 Apache-2.0
+libstdc++ 15.2.0-r9 GPL-2.0-or-later AND LGPL-2.1-or-later
+libtasn1 4.21.0-r0 LGPL-2.1-or-later
+libtheora 1.2.0-r1 BSD-3-Clause
+libunistring 1.4.2-r0 GPL-2.0-or-later OR LGPL-3.0-or-later
+libva 2.24.1-r0 MIT
+libvdpau 1.5-r4 MIT
+libvorbis 1.3.7-r2 BSD-3-Clause
+libvpl 2.17.0-r0 MIT
+libvpx 1.17.0-r0 BSD-3-Clause
+libwebp 1.6.0-r0 BSD-3-Clause
+libwebpdemux 1.6.0-r0 BSD-3-Clause
+libwebpmux 1.6.0-r0 BSD-3-Clause
+libx11 1.8.14-r0 X11
+libxau 1.0.12-r0 MIT
+libxcb 1.17.0-r2 MIT
+libxcomposite 0.4.7-r0 MIT
+libxcursor 1.2.3-r0 MIT
+libxdamage 1.1.7-r0 MIT
+libxdmcp 1.1.5-r1 MIT
+libxext 1.3.7-r0 MIT
+libxfixes 6.0.2-r0 MIT
+libxft 2.3.9-r0 MIT
+libxi 1.8.4-r0 MIT AND X11
+libxinerama 1.1.6-r0 MIT
+libxkbcommon 1.13.2-r0 MIT AND MIT-open-group AND HPND AND HPND-sell-variant AND LicenseRef-digital-equipment-corporation
+libxml2 2.13.9-r5 MIT
+libxrandr 1.5.5-r0 MIT
+libxrender 0.9.13-r0 MIT
+libxtst 1.2.6-r0 MIT
+musl 1.2.6-r7 MIT
+nettle 3.10.2-r0 GPL-2.0-or-later OR LGPL-3.0-or-later
+nspr 4.38.2-r0 MPL-2.0
+nss 3.134-r0 MPL-2.0
+numactl 2.0.19-r0 LGPL-2.1-only
+opus 1.6.1-r0 BSD-3-Clause
+p11-kit 0.26.2-r1 BSD-3-Clause
+pango 1.58.2-r0 LGPL-2.1-or-later
+pcre2 10.49-r0 BSD-3-Clause
+pixman 0.46.4-r0 MIT
+pkgconf 3.0.11-r0 ISC
+rav1e-libs 0.8.1-r0 BSD-2-Clause custom
+scudo-malloc 23.1.6-r0 Apache-2.0 WITH LLVM-exception
+shared-mime-info 2.4-r7 GPL-2.0-or-later
+soxr 0.1.3-r7 LGPL-2.1-or-later
+sqlite-libs 3.54.1-r0 blessing
+ssl_client 1.38.0-r9 GPL-2.0-only
+wayland-libs-client 1.26.0-r0 MIT
+wayland-libs-cursor 1.26.0-r0 MIT
+wayland-libs-egl 1.26.0-r0 MIT
+x264-libs 0.164.3108-r1 GPL-2.0-or-later
+x265-libs 4.2-r0 GPL-2.0-or-later
+xkeyboard-config 2.49-r0 MIT
+xvidcore 1.3.7-r2 GPL-2.0-or-later
+xz-libs 5.8.5-r0 GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later
+zlib 1.4-r0 Zlib
+zstd-libs 1.6.0-r1 BSD-3-Clause OR GPL-2.0-or-later
