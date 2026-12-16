@@ -750,7 +750,9 @@ For a new 8 GiB data file instead of the 256 MiB test volume, use the
 following after building the data-enabled image above. The volume command
 refuses to replace an existing file. Reuse it by running just the second
 command. The optional `--network` flag attaches user-mode VirtIO Ethernet
-without host port forwarding.
+without host port forwarding. Only enable it for a trusted guest on a
+suitable host. Guest programs may reach host services, including those
+bound to loopback. Leave the flag off when host isolation is required.
 
 ```sh
 cargo run --locked --release -p hatos-image -- build-volume --installed-volume data --data-layout config/data-layout --out build/x86-cosmic/rust-data.ext4
