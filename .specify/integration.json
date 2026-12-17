@@ -3,7 +3,8 @@
   "integration_state_schema": 1,
   "installed_integrations": [
     "claude",
-    "codex"
+    "codex",
+    "omp"
   ],
   "integration_settings": {
     "claude": {
@@ -17,6 +18,10 @@
         "skills": true
       },
       "invoke_separator": "-"
+    },
+    "omp": {
+      "script": "sh",
+      "invoke_separator": "."
     }
   },
   "integration": "claude",
