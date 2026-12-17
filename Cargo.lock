@@ -3140,6 +3140,7 @@ dependencies = [
  "hatos-service",
  "hatos-xdg",
  "libc",
+ "opentelemetry_sdk",
  "proptest",
  "rand 0.10.4",
  "tempfile",
