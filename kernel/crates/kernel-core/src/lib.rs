@@ -25,6 +25,7 @@ pub mod jobctl;
 pub mod limits;
 pub mod lock;
 pub mod mount;
+pub mod obs;
 pub mod oom;
 pub mod periph;
 pub mod pmap;
