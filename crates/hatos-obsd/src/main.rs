@@ -17,24 +17,16 @@ fn main() {
         hatos_otel::LOCAL_RECEIVER,
         Standard::from_cmdline(SERVICE, &cmdline, &boot),
     );
-    let mut drainer = match Drainer::open(Paths::default(), sink) {
-        Ok(drainer) => Some(drainer),
-        Err(error) => {
-            hatos_obs::report_error("events", &error);
-            None
+    let mut drainer = Drainer::open(Paths::default(), sink);
+    // Readiness is signalled before the replay is shipped, so a slow
+    // collector never holds up the units ordered after this one.
+    drainer.start(|| {
+        if let Err(error) = hatos_service::ready() {
+            hatos_obs::report_error("ready", &error);
         }
-    };
-    if let Some(drainer) = &mut drainer {
-        drainer.start();
-    }
-    // Never hold up boot: other units wait for this notification.
-    if let Err(error) = hatos_service::ready() {
-        hatos_obs::report_error("ready", &error);
-    }
+    });
     loop {
         std::thread::sleep(POLL);
-        if let Some(drainer) = &mut drainer {
-            drainer.tick();
-        }
+        drainer.tick();
     }
 }

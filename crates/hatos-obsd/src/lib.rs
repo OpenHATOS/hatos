@@ -31,55 +31,38 @@ const READ_BUF: usize = 4096;
 /// Reads per drain; the ring holds 256 records.
 const MAX_READS: usize = 1024;
 
-/// Split drained text into records. `# lost N` lines become `gap` records.
+/// Decode one `read` of `/proc/hatos/events`.
+///
+/// The kernel returns exactly one line per `read`: a `# lost N` line or one
+/// whole record. The chunk is never split further, because record bodies keep
+/// raw newlines and a body line may itself look like a header or a gap line.
+/// `# lost N` becomes a `gap` record; anything undecodable is `None`.
 #[must_use]
-pub fn parse_events(buf: &str) -> Vec<DecodedRecord> {
-    let mut out = Vec::new();
-    let mut current: Option<String> = None;
-    for line in buf.split_inclusive('\n') {
-        if let Some(count) = line.trim_end().strip_prefix("# lost ") {
-            flush(&mut current, &mut out);
-            if let Ok(count) = count.parse() {
-                out.push(gap(count));
-            }
-        } else if is_header(line) {
-            flush(&mut current, &mut out);
-            current = Some(line.to_owned());
-        } else if let Some(text) = &mut current {
-            text.push_str(line);
-        }
+pub fn parse_event(chunk: &str) -> Option<DecodedRecord> {
+    if let Some(count) = chunk.strip_prefix("# lost ") {
+        return count
+            .strip_suffix('\n')
+            .unwrap_or(count)
+            .parse()
+            .ok()
+            .map(gap);
     }
-    flush(&mut current, &mut out);
-    out
-}
-
-/// `HATOSn kind=...`: the first line of a record.
-fn is_header(line: &str) -> bool {
-    line.strip_prefix("HATOS")
-        .and_then(|rest| rest.split_once(' '))
-        .is_some_and(|(version, rest)| {
-            !version.is_empty()
-                && version.bytes().all(|b| b.is_ascii_digit())
-                && rest.starts_with("kind=")
-        })
-}
-
-/// Decode the record collected in `current`, if any. The kernel ends every
-/// record with a newline; drop it unless it belongs to the truncation marker.
-fn flush(current: &mut Option<String>, out: &mut Vec<DecodedRecord>) {
-    let Some(text) = current.take() else {
-        return;
-    };
+    // The kernel ends every record with a newline; drop it unless it belongs
+    // to the truncation marker (or is the header's own line end).
     let marker = std::str::from_utf8(hatos_obs_record::MARKER).unwrap_or_default();
-    let text = match text.split_once('\n') {
+    let text = match chunk.split_once('\n') {
         Some((_, body)) if !body.is_empty() && !body.ends_with(marker) => {
-            text.strip_suffix('\n').unwrap_or(&text)
+            chunk.strip_suffix('\n').unwrap_or(chunk)
         }
-        _ => &text,
+        _ => chunk,
     };
-    if let Ok(record) = hatos_obs_record::decode(text.as_bytes()) {
-        out.push(record);
-    }
+    hatos_obs_record::decode(text.as_bytes()).ok()
+}
+
+/// Decode a sequence of `read` chunks with [`parse_event`], skipping bad ones.
+#[must_use]
+pub fn parse_events<'a>(chunks: impl IntoIterator<Item = &'a str>) -> Vec<DecodedRecord> {
+    chunks.into_iter().filter_map(parse_event).collect()
 }
 
 /// The `gap` record for a `# lost N` line.
@@ -193,42 +176,56 @@ impl Default for Paths {
     }
 }
 
+/// Which operations failed last time, so each failure is logged once.
+#[derive(Clone, Copy, Debug, Default)]
+struct Failed {
+    ship: bool,
+    read: bool,
+    target: bool,
+}
+
 /// Reads the event ring and applies the panic-target file.
 pub struct Drainer<S> {
     paths: Paths,
     sink: S,
-    events: Option<File>,
+    events: Option<Box<dyn Read + Send>>,
     cursor: Option<u64>,
     replaying: bool,
-    ship_failed: bool,
-    drain_failed: bool,
+    failed: Failed,
     last_target: Option<Vec<u8>>,
 }
 
 impl<S: Sink> Drainer<S> {
-    /// Open the event ring. A missing ring (Linux fallback) is not an error.
-    ///
-    /// # Errors
-    /// Opening the ring failed for a reason other than its absence.
-    pub fn open(paths: Paths, sink: S) -> io::Result<Self> {
-        let events = match File::open(&paths.events) {
-            Ok(file) => Some(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
+    /// Open the event ring. Without a usable ring (Linux fallback, or an
+    /// open error, which is logged) the drainer still handles the
+    /// panic-target file.
+    pub fn open(paths: Paths, sink: S) -> Self {
+        let events: Option<Box<dyn Read + Send>> = match File::open(&paths.events) {
+            Ok(file) => Some(Box::new(file)),
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    hatos_obs::report_error("events", &error);
+                }
+                None
+            }
         };
+        Self::with_events(paths, sink, events)
+    }
+
+    /// Drainer reading records from `events`, one record per `read` call.
+    pub fn with_events(paths: Paths, sink: S, events: Option<Box<dyn Read + Send>>) -> Self {
         let cursor = std::fs::read_to_string(&paths.cursor)
             .ok()
             .and_then(|text| text.trim().parse().ok());
-        Ok(Self {
+        Self {
             paths,
             sink,
             events,
             cursor,
             replaying: true,
-            ship_failed: false,
-            drain_failed: false,
+            failed: Failed::default(),
             last_target: None,
-        })
+        }
     }
 
     /// Whether the kernel has an event ring.
@@ -243,56 +240,81 @@ impl<S: Sink> Drainer<S> {
         &self.sink
     }
 
-    /// First pass: replay the ring and apply the panic-target file.
-    pub fn start(&mut self) {
+    /// First pass: read the replay and apply the panic-target file, call
+    /// `ready`, then deliver the replay. Readiness never waits on the collector.
+    pub fn start(&mut self, ready: impl FnOnce()) {
         if !self.has_events() {
             tracing::info!("no {EVENTS}: kernel event ring absent (Linux fallback)");
         }
-        self.tick();
+        let replay = self.read_new();
+        self.check_panic_target();
+        ready();
+        self.finish(replay);
     }
 
     /// One poll: deliver new records and check the panic-target file.
     /// Errors are logged once until the next success.
     pub fn tick(&mut self) {
-        match self.drain() {
-            Ok(_) => self.drain_failed = false,
-            Err(error) => {
-                if !self.drain_failed {
+        let records = self.read_new();
+        self.finish(records);
+        self.check_panic_target();
+    }
+
+    /// Deliver what [`Self::read_new`] returned and log a read error once.
+    fn finish(&mut self, read: (Vec<DecodedRecord>, Option<io::Error>)) {
+        let (records, failure) = read;
+        if !records.is_empty() {
+            self.deliver(&records);
+        }
+        match failure {
+            None => self.failed.read = false,
+            Some(error) => {
+                if !self.failed.read {
                     hatos_obs::report_error("events", &error);
                 }
-                self.drain_failed = true;
+                self.failed.read = true;
             }
         }
-        self.check_panic_target();
     }
 
     /// Read every record available now and deliver the new ones.
     ///
     /// # Errors
-    /// Reading the ring failed.
+    /// Reading the ring failed; records read before the failure are still
+    /// delivered.
     pub fn drain(&mut self) -> io::Result<Vec<DecodedRecord>> {
-        let Some(file) = &mut self.events else {
-            return Ok(Vec::new());
+        let (records, failure) = self.read_new();
+        if !records.is_empty() {
+            self.deliver(&records);
+        }
+        failure.map_or(Ok(records), Err)
+    }
+
+    /// Read until the ring returns 0 and keep the records not yet delivered.
+    /// A read error stops reading but keeps the records already read, since
+    /// the kernel cursor has moved past them.
+    fn read_new(&mut self) -> (Vec<DecodedRecord>, Option<io::Error>) {
+        let Some(events) = &mut self.events else {
+            return (Vec::new(), None);
         };
-        let mut text = Vec::new();
         let mut buf = vec![0u8; READ_BUF];
         let mut failure = None;
+        let mut fresh = Vec::new();
+        let before = self.cursor;
         // Bounded so a busy ring cannot starve the panic-target check.
         for _ in 0..MAX_READS {
-            match file.read(&mut buf) {
+            let n = match events.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => text.extend_from_slice(&buf[..n]),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
-                    // Keep the records already read: the kernel cursor moved past them.
                     failure = Some(error);
                     break;
                 }
-            }
-        }
-        let before = self.cursor;
-        let mut fresh = Vec::new();
-        for record in parse_events(&String::from_utf8_lossy(&text)) {
+            };
+            let Some(record) = parse_event(&String::from_utf8_lossy(&buf[..n])) else {
+                continue;
+            };
             let (new, cursor) = next_cursor(self.cursor, &record);
             self.cursor = cursor;
             // Only a replay can repeat records an earlier run already shipped.
@@ -301,29 +323,26 @@ impl<S: Sink> Drainer<S> {
             }
         }
         self.replaying = false;
-        if !fresh.is_empty() {
-            self.deliver(&fresh);
-        }
         if let (Some(cursor), true) = (self.cursor, self.cursor != before) {
             // Best effort: without it a restart ships some records twice.
             let _ = std::fs::write(&self.paths.cursor, format!("{cursor}\n"));
         }
-        failure.map_or(Ok(fresh), Err)
+        (fresh, failure)
     }
 
     fn deliver(&mut self, records: &[DecodedRecord]) {
         match self.sink.ship(records) {
             Ok(()) => {
-                if self.ship_failed {
+                if self.failed.ship {
                     tracing::info!("collector reachable; shipping kernel events");
                 }
-                self.ship_failed = false;
+                self.failed.ship = false;
             }
             Err(error) => {
-                if !self.ship_failed {
+                if !self.failed.ship {
                     tracing::info!(error = %error, "collector unavailable; kernel events go to the journal");
                 }
-                self.ship_failed = true;
+                self.failed.ship = true;
                 for record in records {
                     journal(record);
                 }
@@ -358,6 +377,8 @@ impl<S: Sink> Drainer<S> {
             .write(true)
             .open(&self.paths.panic_proc)
             .and_then(|mut proc| proc.write_all(&bytes));
+        let failed = self.failed.target;
+        self.failed.target = false;
         match written {
             Ok(()) => {
                 tracing::info!(path, target = %format!("{ip}:{port}"), "panic target applied");
@@ -371,7 +392,12 @@ impl<S: Sink> Drainer<S> {
                 TargetOutcome::Unsupported
             }
             Err(error) => {
-                hatos_obs::report_error("panic-target", &error);
+                if !failed {
+                    hatos_obs::report_error("panic-target", &error);
+                }
+                // Retry on the next poll (the failure may be transient); log once.
+                self.failed.target = true;
+                self.last_target = None;
                 TargetOutcome::Failed
             }
         }
@@ -411,6 +437,8 @@ mod tests {
     use super::*;
     use hatos_obs::{JournalLayer, Standard};
     use hatos_obs_record::{MAX_RECORD, Record, encode};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::layer::SubscriberExt;
 
@@ -418,15 +446,54 @@ mod tests {
     struct Recorder {
         shipped: Vec<DecodedRecord>,
         fail: bool,
+        ready: Option<Arc<AtomicBool>>,
+        ready_at_ship: Vec<bool>,
     }
 
     impl Sink for Recorder {
         fn ship(&mut self, records: &[DecodedRecord]) -> io::Result<()> {
+            if let Some(ready) = &self.ready {
+                self.ready_at_ship.push(ready.load(Ordering::SeqCst));
+            }
             if self.fail {
                 return Err(io::Error::other("collector down"));
             }
             self.shipped.extend_from_slice(records);
             Ok(())
+        }
+    }
+
+    /// Stand-in for `/proc/hatos/events`: each `read` returns one queued
+    /// chunk (a record or a `# lost N` line) or error, then 0 when empty.
+    #[derive(Clone, Default)]
+    struct Ring(Arc<Mutex<VecDeque<Result<String, io::ErrorKind>>>>);
+
+    impl Ring {
+        fn push(&self, chunk: String) {
+            self.0.lock().unwrap().push_back(Ok(chunk));
+        }
+        fn fail(&self, kind: io::ErrorKind) {
+            self.0.lock().unwrap().push_back(Err(kind));
+        }
+        fn reader(&self) -> Box<dyn Read + Send> {
+            Box::new(self.clone())
+        }
+    }
+
+    impl Read for Ring {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.lock().unwrap().pop_front() {
+                None => Ok(0),
+                Some(Err(kind)) => Err(kind.into()),
+                Some(Ok(chunk)) => {
+                    // Like the kernel: the whole line fits, or EINVAL.
+                    let dst = buf
+                        .get_mut(..chunk.len())
+                        .ok_or(io::ErrorKind::InvalidInput)?;
+                    dst.copy_from_slice(chunk.as_bytes());
+                    Ok(chunk.len())
+                }
+            }
         }
     }
 
@@ -454,6 +521,7 @@ mod tests {
         (out, text)
     }
 
+    /// One record as the kernel returns it from a `read`.
     fn record(t: u64, body: &str) -> String {
         let mut out = [0u8; MAX_RECORD];
         let n = encode(
@@ -477,7 +545,7 @@ mod tests {
     }
 
     struct Fixture {
-        dir: tempfile::TempDir,
+        _dir: tempfile::TempDir,
         paths: Paths,
     }
 
@@ -489,49 +557,60 @@ mod tests {
             target_files: vec![dir.path().join("local-target"), dir.path().join("target")],
             cursor: dir.path().join("cursor"),
         };
-        Fixture { dir, paths }
-    }
-
-    fn append(path: &Path, text: &str) {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .unwrap();
-        f.write_all(text.as_bytes()).unwrap();
+        Fixture { _dir: dir, paths }
     }
 
     fn bodies(records: &[DecodedRecord]) -> Vec<&str> {
         records.iter().map(|r| r.body.as_str()).collect()
     }
 
+    fn cursor_file(fx: &Fixture) -> String {
+        std::fs::read_to_string(&fx.paths.cursor)
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
     #[test]
     fn replays_existing_events_once_then_follows() {
         let fx = fixture();
-        append(
-            &fx.paths.events,
-            &(record(10, "msg=a") + &record(20, "msg=b")),
-        );
-        let mut drainer = Drainer::open(fx.paths.clone(), Recorder::default()).unwrap();
+        let ring = Ring::default();
+        ring.push(record(10, "msg=a"));
+        ring.push(record(20, "msg=b"));
+        let mut drainer =
+            Drainer::with_events(fx.paths.clone(), Recorder::default(), Some(ring.reader()));
         assert!(drainer.has_events());
         assert_eq!(bodies(&drainer.drain().unwrap()), ["msg=a", "msg=b"]);
         assert_eq!(drainer.drain().unwrap(), Vec::<DecodedRecord>::new());
-        append(&fx.paths.events, &record(30, "msg=c"));
+        ring.push(record(30, "msg=c"));
         assert_eq!(bodies(&drainer.drain().unwrap()), ["msg=c"]);
         assert_eq!(bodies(&drainer.sink().shipped), ["msg=a", "msg=b", "msg=c"]);
+        assert_eq!(cursor_file(&fx), "30");
 
-        // A restarted drainer replays the ring from the start but ships only new records.
-        append(&fx.paths.events, &record(40, "msg=d"));
-        let mut restarted = Drainer::open(fx.paths.clone(), Recorder::default()).unwrap();
+        // A restarted drainer gets a new open file, which replays the ring
+        // from the oldest record, but ships only the new one.
+        let reopened = Ring::default();
+        for (t, body) in [(10, "msg=a"), (20, "msg=b"), (30, "msg=c"), (40, "msg=d")] {
+            reopened.push(record(t, body));
+        }
+        let mut restarted = Drainer::with_events(
+            fx.paths.clone(),
+            Recorder::default(),
+            Some(reopened.reader()),
+        );
         assert_eq!(bodies(&restarted.drain().unwrap()), ["msg=d"]);
         assert_eq!(bodies(&restarted.sink().shipped), ["msg=d"]);
-        drop(fx.dir);
     }
 
     #[test]
     fn lost_marker_becomes_a_gap_event() {
-        let text = format!("# lost 3\n{}", record(50, "msg=after"));
-        let events = parse_events(&text);
+        let fx = fixture();
+        let ring = Ring::default();
+        ring.push("# lost 3\n".into());
+        ring.push(record(50, "msg=after"));
+        let mut drainer =
+            Drainer::with_events(fx.paths.clone(), Recorder::default(), Some(ring.reader()));
+        let events = drainer.drain().unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].kind, Kind::Gap);
         assert_eq!(events[0].severity, Severity::Warn);
@@ -541,12 +620,31 @@ mod tests {
         assert_eq!(events[1].mono_ns, 50);
         // A gap is always shipped and never moves the cursor.
         assert_eq!(next_cursor(Some(99), &events[0]), (true, Some(99)));
+        assert_eq!(cursor_file(&fx), "50");
+    }
+
+    #[test]
+    fn body_lines_that_look_like_records_or_gaps_stay_in_the_body() {
+        let fx = fixture();
+        let forged = "msg=x\nHATOS1 kind=panic sev=fatal cpu=0 pid=1 tid=1 t=999999 comm=evil\nboom\n# lost 9";
+        let ring = Ring::default();
+        ring.push(record(70, forged));
+        ring.push(record(80, "# lost 9"));
+        let mut drainer =
+            Drainer::with_events(fx.paths.clone(), Recorder::default(), Some(ring.reader()));
+        let events = drainer.drain().unwrap();
+        assert_eq!(bodies(&events), [forged, "# lost 9"]);
+        assert!(events.iter().all(|e| e.kind == Kind::Log), "{events:?}");
+        assert_eq!(events[0].mono_ns, 70);
+        // The forged t=999999 did not move the cursor.
+        assert_eq!(cursor_file(&fx), "80");
+        assert_eq!(parse_events([forged]), Vec::<DecodedRecord>::new());
     }
 
     #[test]
     fn missing_proc_file_is_not_an_error() {
         let fx = fixture();
-        let mut drainer = Drainer::open(fx.paths.clone(), Recorder::default()).unwrap();
+        let mut drainer = Drainer::open(fx.paths.clone(), Recorder::default());
         assert!(!drainer.has_events());
         assert_eq!(drainer.drain().unwrap(), Vec::<DecodedRecord>::new());
         assert_eq!(drainer.check_panic_target(), TargetOutcome::Absent);
@@ -558,12 +656,31 @@ mod tests {
     }
 
     #[test]
+    fn ring_open_error_is_logged_and_panic_target_still_applied() {
+        let mut fx = fixture();
+        let blocker = fx.paths.cursor.with_file_name("not-a-dir");
+        std::fs::write(&blocker, "").unwrap();
+        fx.paths.events = blocker.join("events");
+        std::fs::write(&fx.paths.target_files[1], "ip=10.0.2.2\nport=6600\n").unwrap();
+        std::fs::write(&fx.paths.panic_proc, "").unwrap();
+        let (mut drainer, log) = logged(|| Drainer::open(fx.paths.clone(), Recorder::default()));
+        assert!(log.starts_with("ERROR "), "{log}");
+        assert!(!drainer.has_events());
+        let ((), _) = logged(|| drainer.start(|| {}));
+        assert!(
+            std::fs::read_to_string(&fx.paths.panic_proc)
+                .unwrap()
+                .contains("10.0.2.2")
+        );
+    }
+
+    #[test]
     fn panic_target_file_written_to_proc_when_valid() {
         let fx = fixture();
         let text = "# Kudzu\nip=10.0.2.2\nport=6600\n";
         std::fs::write(&fx.paths.target_files[1], text).unwrap();
         std::fs::write(&fx.paths.panic_proc, "").unwrap();
-        let mut drainer = Drainer::open(fx.paths.clone(), Recorder::default()).unwrap();
+        let mut drainer = Drainer::open(fx.paths.clone(), Recorder::default());
         let (outcome, log) = logged(|| drainer.check_panic_target());
         assert_eq!(outcome, TargetOutcome::Applied);
         assert!(log.contains("panic target applied"), "{log}");
@@ -583,11 +700,33 @@ mod tests {
     }
 
     #[test]
+    fn failed_target_write_is_retried_and_logged_once() {
+        let fx = fixture();
+        std::fs::write(&fx.paths.target_files[1], "ip=10.0.2.2\nport=6600\n").unwrap();
+        // A directory cannot be opened for writing: a non-NotFound failure.
+        std::fs::create_dir(&fx.paths.panic_proc).unwrap();
+        let mut drainer = Drainer::open(fx.paths.clone(), Recorder::default());
+        let ((a, b), log) = logged(|| (drainer.check_panic_target(), drainer.check_panic_target()));
+        assert_eq!((a, b), (TargetOutcome::Failed, TargetOutcome::Failed));
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.starts_with("ERROR "), "{log}");
+        // Same file text, but the control file now works: the retry applies it.
+        std::fs::remove_dir(&fx.paths.panic_proc).unwrap();
+        std::fs::write(&fx.paths.panic_proc, "").unwrap();
+        assert_eq!(drainer.check_panic_target(), TargetOutcome::Applied);
+        assert!(
+            std::fs::read_to_string(&fx.paths.panic_proc)
+                .unwrap()
+                .contains("10.0.2.2")
+        );
+    }
+
+    #[test]
     fn invalid_target_file_is_logged_not_applied() {
         let fx = fixture();
         std::fs::write(&fx.paths.target_files[1], "ip=0.0.0.0\nport=0\n").unwrap();
         std::fs::write(&fx.paths.panic_proc, "").unwrap();
-        let mut drainer = Drainer::open(fx.paths.clone(), Recorder::default()).unwrap();
+        let mut drainer = Drainer::open(fx.paths.clone(), Recorder::default());
         let (outcome, log) = logged(|| drainer.check_panic_target());
         assert_eq!(outcome, TargetOutcome::Invalid);
         assert!(log.starts_with("WARN "), "{log}");
@@ -621,24 +760,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_events_keeps_multiline_bodies_and_skips_garbage() {
-        let text = format!(
-            "noise\n{}{}# lost x\n",
-            record(5, "line one\nline two"),
-            record(6, "")
-        );
-        let events = parse_events(&text);
+    fn parse_event_handles_multiline_empty_truncated_and_garbage_chunks() {
+        let multi = record(5, "line one\nline two");
+        let empty = record(6, "");
+        let events = parse_events([multi.as_str(), "noise\n", empty.as_str(), "# lost x\n"]);
         assert_eq!(bodies(&events), ["line one\nline two", ""]);
-        let cut = format!("{}...truncated\n", record(7, "partial").trim_end());
-        let cut = cut.replace("partial...", "partial\n...");
-        let events = parse_events(&cut);
-        assert!(events[0].truncated, "{cut:?}");
-        assert_eq!(parse_events(""), Vec::<DecodedRecord>::new());
+        let cut = format!("{}\n...truncated\n", record(7, "partial").trim_end());
+        assert!(parse_event(&cut).unwrap().truncated, "{cut:?}");
+        assert_eq!(parse_event(""), None);
+        assert_eq!(parse_event("# lost 4").unwrap().body, "lost=4");
     }
 
     #[test]
     fn next_cursor_skips_records_at_or_before_cursor() {
-        let rec = &parse_events(&record(20, "x"))[0];
+        let rec = &parse_event(&record(20, "x")).unwrap();
         assert_eq!(next_cursor(None, rec), (true, Some(20)));
         assert_eq!(next_cursor(Some(10), rec), (true, Some(20)));
         assert_eq!(next_cursor(Some(20), rec), (false, Some(20)));
@@ -648,43 +783,72 @@ mod tests {
     #[test]
     fn failed_ship_keeps_records_in_journal() {
         let fx = fixture();
-        append(&fx.paths.events, &record(10, "msg=kept"));
+        let ring = Ring::default();
+        ring.push(record(10, "msg=kept"));
         let sink = Recorder {
             fail: true,
             ..Recorder::default()
         };
-        let mut drainer = Drainer::open(fx.paths.clone(), sink).unwrap();
+        let mut drainer = Drainer::with_events(fx.paths.clone(), sink, Some(ring.reader()));
         let (records, log) = logged(|| drainer.drain().unwrap());
         assert_eq!(bodies(&records), ["msg=kept"]);
         assert!(log.contains("collector unavailable"), "{log}");
         assert!(log.contains("kernel event"), "{log}");
         assert!(log.contains("msg=kept"), "{log}");
         // The cursor still moves: a restart does not ship the record again.
-        assert_eq!(
-            std::fs::read_to_string(&fx.paths.cursor).unwrap().trim(),
-            "10"
-        );
+        assert_eq!(cursor_file(&fx), "10");
+        // Recovery is logged once.
+        drainer.sink.fail = false;
+        ring.push(record(11, "msg=sent"));
+        let (_, log) = logged(|| drainer.drain().unwrap());
+        assert!(log.contains("collector reachable"), "{log}");
     }
 
     #[test]
-    fn unreadable_ring_is_an_error() {
+    fn read_error_keeps_records_already_read_and_logs_once() {
         let fx = fixture();
-        std::fs::create_dir(&fx.paths.events).unwrap();
-        let mut drainer = Drainer::open(fx.paths.clone(), Recorder::default()).unwrap();
+        let ring = Ring::default();
+        ring.push(record(10, "msg=before"));
+        ring.fail(io::ErrorKind::Other);
+        ring.push(record(20, "msg=after"));
+        ring.fail(io::ErrorKind::Other);
+        ring.fail(io::ErrorKind::Interrupted);
+        let mut drainer =
+            Drainer::with_events(fx.paths.clone(), Recorder::default(), Some(ring.reader()));
         assert!(drainer.drain().is_err());
+        assert_eq!(bodies(&drainer.sink().shipped), ["msg=before"]);
         let ((), log) = logged(|| {
             drainer.tick();
             drainer.tick();
         });
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(log.starts_with("ERROR "), "{log}");
+        assert_eq!(bodies(&drainer.sink().shipped), ["msg=before", "msg=after"]);
+    }
+
+    #[test]
+    fn start_signals_ready_before_shipping_the_replay() {
+        let fx = fixture();
+        let ring = Ring::default();
+        ring.push(record(10, "msg=early"));
+        let ready = Arc::new(AtomicBool::new(false));
+        let sink = Recorder {
+            ready: Some(ready.clone()),
+            ..Recorder::default()
+        };
+        let mut drainer = Drainer::with_events(fx.paths.clone(), sink, Some(ring.reader()));
+        drainer.start(|| ready.store(true, Ordering::SeqCst));
+        assert_eq!(drainer.sink().ready_at_ship, [true]);
+        assert_eq!(bodies(&drainer.sink().shipped), ["msg=early"]);
     }
 
     #[test]
     fn start_reports_absent_ring() {
         let fx = fixture();
-        let mut drainer = Drainer::open(fx.paths.clone(), Recorder::default()).unwrap();
-        let ((), log) = logged(|| drainer.start());
+        let mut drainer = Drainer::open(fx.paths.clone(), Recorder::default());
+        let mut called = false;
+        let ((), log) = logged(|| drainer.start(|| called = true));
+        assert!(called);
         assert!(log.contains("kernel event ring absent"), "{log}");
     }
 }

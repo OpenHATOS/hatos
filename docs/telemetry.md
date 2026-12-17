@@ -203,7 +203,11 @@ services. It does three things:
 - **Replay, then follow.** It opens `/proc/hatos/events` and reads until the
   kernel returns 0, which replays every record the ring still holds (see
   [kernel build](kernel-build.md#panic-target-and-prochatos) for the read
-  rules). It then signals readiness and polls the same open file every 500 ms.
+  rules). Each `read` is decoded on its own as one record or one `# lost N`
+  line, so a record body line that looks like a header or a gap line stays in
+  the body. After reading the replay and checking the panic-target file it
+  signals readiness, then ships the replay, so a slow collector cannot hold up
+  startup. It then polls the same open file every 500 ms.
   A `# lost N` line becomes a `kind=gap sev=warn` record with body `lost=N`.
   The monotonic time of the newest record is kept in `/run/hatos-obsd.cursor`,
   so after a service restart the replay skips records it already delivered.
@@ -228,16 +232,19 @@ services. It does three things:
   valid target in the kernel's `ip=`/`port=` format, it writes the text to
   `/proc/hatos/panic-target` in one write and logs
   `panic target applied target="IP:PORT"`. Invalid text is logged once as a
-  warning and not written. Without the control file (AArch64, Linux) it logs
+  warning and not written. A failed write is logged once and retried on each
+  poll. Without the control file (AArch64, Linux) it logs
   that the file was not applied.
 
 On the Linux fallback kernel `/proc/hatos/events` does not exist. The drainer
 logs `kernel event ring absent (Linux fallback)`, signals readiness and keeps
-polling only the panic-target file. No error from the ring, the collector or
+polling only the panic-target file. Any other error opening the ring is logged
+and the panic-target file is still handled. No error from the ring, the collector or
 the panic-target file stops the service.
 
-Tested by host unit tests (`cargo test -p hatos-obsd`) with file fixtures for
-the ring and the control file, and a Unix-socket stub collector.
+Tested by host unit tests (`cargo test -p hatos-obsd`) with a ring stub that
+returns one record per `read` like the kernel, file fixtures for the
+panic-target files, and a Unix-socket stub collector.
 
 Limits: drained records reach OpenObserve as ordinary OTLP logs (the default
 logs stream, `service_name=hatos-obsd`), not the `hatos_events` stream that the
