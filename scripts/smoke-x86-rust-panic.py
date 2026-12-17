@@ -2,7 +2,7 @@
 """Force an x86-64 kernel panic (`hatos.test=panic`) and check the panic record.
 
 Boots the x86-64 Rust UEFI kernel in headless QEMU q35 (OVMF, TCG, 4 CPUs)
-twice and asserts each time that:
+three times and asserts each time that:
 
 * COM1 carries exactly one record whose header starts with
   `HATOS1 kind=panic sev=fatal` and whose body has `msg=hatos.test=panic`,
@@ -13,9 +13,13 @@ twice and asserts each time that:
   `/init` never starts, and every vCPU is halted with interrupts masked (the
   other CPUs were parked by the stop NMI).
 
-Run 1 sets `hatos.panic=10.0.2.2:6600` and attaches a VirtIO NIC (the cached
-target path; Task 7b adds the transmitter). Run 2 builds the mini PC's
-`x86-hardware` drivers and sets no target and no NIC.
+Runs 1 and 2 start a host UDP listener on a free loopback port, set
+`hatos.panic=10.0.2.2:PORT` (QEMU user networking forwards 10.0.2.2 to the
+host) and attach a NIC: VirtIO net in run 1, QEMU's `igb` (82576, the igc
+driver) with the mini PC's `x86-hardware` drivers in run 2. With a target,
+`hatos.test=panic` first waits for DHCP and a next hop. The listener must
+receive exactly one datagram whose payload is the same record as on serial.
+Run 3 builds the `x86-hardware` drivers and sets no target and no NIC.
 """
 from __future__ import annotations
 
@@ -45,10 +49,13 @@ sys.path.insert(0, str(SCRIPTS))
 _SPEC.loader.exec_module(PANIC)
 from hatos_launch import qmp_request  # noqa: E402  (needs SCRIPTS on sys.path)
 
+# QEMU user networking's address for the host's loopback interface.
+GUEST_HOST = "10.0.2.2"
 RUNS = (
-    # (name, kernel features, panic target, NIC)
-    ("target-virtio", "x86-uefi", "10.0.2.2:6600", "virtio-net-pci,disable-legacy=on"),
-    ("no-target-hardware", "x86-uefi,x86-hardware", None, None),
+    # (name, kernel features, send to a host UDP listener, NIC)
+    ("target-virtio", "x86-uefi", True, "virtio-net-pci,disable-legacy=on"),
+    ("target-igb", "x86-uefi,x86-hardware", True, "igb"),
+    ("no-target-hardware", "x86-uefi,x86-hardware", False, None),
 )
 
 
@@ -72,6 +79,32 @@ def check_halted(log: bytes) -> None:
             raise RuntimeError(f"unexpected {marker.decode()!r} on serial")
     if b"HATOS x86 kernel: kernel CR3=" not in log:
         raise RuntimeError("kernel did not reach the forced panic point")
+
+
+def receive_datagrams(listener: socket.socket, seconds: float) -> list[bytes]:
+    """Every datagram that arrives on `listener` within `seconds`."""
+    received = []
+    deadline = time.monotonic() + seconds
+    while (left := deadline - time.monotonic()) > 0:
+        listener.settimeout(left)
+        try:
+            received.append(listener.recv(65536))
+        except TimeoutError:
+            break
+    return received
+
+
+def check_datagram(datagrams: list[bytes], record: list[bytes]) -> str:
+    """Exactly one datagram, holding the same record as serial."""
+    if len(datagrams) != 1:
+        raise RuntimeError(f"expected exactly one panic datagram, received {len(datagrams)}")
+    payload = datagrams[0]
+    if not payload.startswith(HEADER):
+        raise RuntimeError(f"panic datagram does not start with {HEADER.decode()!r}: {payload[:64]!r}")
+    decoded = PANIC.panic_record(payload)
+    if decoded != record:
+        raise RuntimeError(f"panic datagram record {decoded!r} differs from serial {record!r}")
+    return f"one {len(payload)}-byte datagram matching serial"
 
 
 def check_cpus_stopped(qmp: Path, cpus: int) -> str:
@@ -151,12 +184,15 @@ def wait_for_record(vm: subprocess.Popen, serial: Path, timeout: float) -> bytes
     raise RuntimeError("no panic record on serial")
 
 
-def boot(name: str, features: str, target: str | None, nic: str | None) -> str:
+def boot(name: str, features: str, listen: bool, nic: str | None) -> str:
     results = BUILD / name
     shutil.rmtree(results, ignore_errors=True)
     results.mkdir(parents=True)
     with (tempfile.TemporaryDirectory(dir=BUILD) as tmp,
-          tempfile.TemporaryDirectory(prefix="hatos-x86-panic-") as qmp_dir):
+          tempfile.TemporaryDirectory(prefix="hatos-x86-panic-") as qmp_dir,
+          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener):
+        listener.bind(("127.0.0.1", 0))
+        target = f"{GUEST_HOST}:{listener.getsockname()[1]}" if listen else None
         work = Path(tmp)
         disk = build_kernel(work, features, target)
         variables = work / "vars.fd"
@@ -191,6 +227,8 @@ def boot(name: str, features: str, target: str | None, nic: str | None) -> str:
                 PANIC.check_record(record)
                 check_halted(log)
                 cpus = check_cpus_stopped(qmp, 4)
+                sent = (check_datagram(receive_datagrams(listener, 3), record)
+                        if listen else "no target")
             except RuntimeError as error:
                 raise RuntimeError(f"{name}: {error}. See {serial}") from error
             finally:
@@ -199,13 +237,14 @@ def boot(name: str, features: str, target: str | None, nic: str | None) -> str:
                     vm.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     vm.kill()
-    return f"{name}: one record ({len(record) - 1} body lines), panic screen {screen}, {cpus}"
+    return (f"{name}: one record ({len(record) - 1} body lines), panic screen {screen}, "
+            f"{cpus}, {sent}")
 
 
 def main() -> None:
     BUILD.mkdir(parents=True, exist_ok=True)
-    for name, features, target, nic in RUNS:
-        print(f"PASS: {boot(name, features, target, nic)}", flush=True)
+    for name, features, listen, nic in RUNS:
+        print(f"PASS: {boot(name, features, listen, nic)}", flush=True)
 
 
 if __name__ == "__main__":

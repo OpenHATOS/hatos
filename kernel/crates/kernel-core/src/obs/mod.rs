@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod evring;
 pub mod frame;
 pub mod logo_data;

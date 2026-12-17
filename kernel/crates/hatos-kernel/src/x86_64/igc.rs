@@ -2,7 +2,7 @@
 
 use core::{
     ptr::{read_volatile, write_volatile},
-    sync::atomic::{Ordering, fence},
+    sync::atomic::{AtomicUsize, Ordering, fence},
 };
 
 use super::{
@@ -96,6 +96,15 @@ const IMC: usize = 0xd8;
 const ENABLE: u32 = 1 << 25;
 const RING: usize = 32;
 const BUFFER: usize = 2048;
+/// Advanced data descriptor command: EOP, insert FCS, report status, DEXT,
+/// DTYP data.
+const TX_COMMAND: u32 = 0x2b30_0000;
+
+/// Register BAR, TX descriptor ring and TX buffers of the opened controller,
+/// for [`panic_send`]; 0 until [`Report::open`] succeeds.
+static PANIC_BASE: AtomicUsize = AtomicUsize::new(0);
+static PANIC_RING: AtomicUsize = AtomicUsize::new(0);
+static PANIC_BUFFERS: AtomicUsize = AtomicUsize::new(0);
 
 fn rd(base: usize, offset: usize) -> u32 {
     // SAFETY: `base` is the register BAR below 4 GiB (see `probe`).
@@ -204,7 +213,7 @@ impl Tx {
             let result = fill(&mut bytes[..len]);
             write_volatile(desc as *mut u64, buffer as u64);
             // Advanced data, EOP, insert FCS, report status, extended.
-            write_volatile((desc + 8) as *mut u32, len as u32 | 0x2b30_0000);
+            write_volatile((desc + 8) as *mut u32, len as u32 | TX_COMMAND);
             write_volatile((desc + 12) as *mut u32, (len as u32) << 14);
             fence(Ordering::Release);
             self.tail = (self.tail + 1) % RING;
@@ -212,6 +221,66 @@ impl Tx {
             result
         }
     }
+}
+
+/// Send one Ethernet frame from the panic path: no lock, no allocation.
+///
+/// Reads the tail from the TDT register (the hardware's view, not the
+/// driver's `Tx`, which the panicking CPU may have been changing), waits while
+/// `more` allows for the slot after it to be free (the ring keeps one slot
+/// empty), writes the frame into the tail slot's preallocated buffer, moves
+/// TDT and polls that slot's DD bit while `more` allows. A descriptor the
+/// normal path had written but not yet published is overwritten.
+pub(super) fn panic_send(frame: &[u8], mut more: impl FnMut() -> bool) -> bool {
+    let base = PANIC_BASE.load(Ordering::Acquire);
+    let ring = PANIC_RING.load(Ordering::Relaxed);
+    let buffers = PANIC_BUFFERS.load(Ordering::Relaxed);
+    let Ok(len) = u32::try_from(frame.len()) else {
+        return false;
+    };
+    if base == 0 || frame.is_empty() || frame.len() > BUFFER {
+        return false;
+    }
+    let tail = rd(base, TDT) as usize;
+    if tail >= RING {
+        return false;
+    }
+    let next = (tail + 1) % RING;
+    let Ok(next_tdt) = u32::try_from(next) else {
+        return false;
+    };
+    let done = |slot: usize| {
+        // SAFETY: The TX ring is permanent identity-mapped DMA memory.
+        let status = unsafe { read_volatile((ring + slot * 16 + 12) as *const u32) };
+        fence(Ordering::Acquire);
+        status & 1 != 0
+    };
+    while !done(next) {
+        if !more() {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    let desc = ring + tail * 16;
+    let buffer = buffers + tail * BUFFER;
+    // SAFETY: Slot `tail` is not yet given to the NIC (TDT points at it) and
+    // the other CPUs are stopped, so this CPU alone writes the slot and its
+    // buffer before moving TDT past it.
+    unsafe {
+        core::slice::from_raw_parts_mut(buffer as *mut u8, frame.len()).copy_from_slice(frame);
+        write_volatile(desc as *mut u64, buffer as u64);
+        write_volatile((desc + 8) as *mut u32, len | TX_COMMAND);
+        write_volatile((desc + 12) as *mut u32, len << 14);
+    }
+    fence(Ordering::Release);
+    wr(base, TDT, next_tdt);
+    while !done(tail) {
+        if !more() {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
 }
 
 impl Report {
@@ -293,6 +362,9 @@ impl Report {
             }
             wr(base, TCTL, 1 << 1 | 1 << 3 | 0x0f << 4 | 0x3f << 12);
         }
+        PANIC_RING.store(tx, Ordering::Relaxed);
+        PANIC_BUFFERS.store(tx_buffers, Ordering::Relaxed);
+        PANIC_BASE.store(base, Ordering::Release);
         Some((
             mac,
             NetDevice::Intel(

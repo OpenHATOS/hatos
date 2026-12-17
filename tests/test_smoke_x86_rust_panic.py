@@ -24,11 +24,44 @@ class CommandLineTests(unittest.TestCase):
             "hatos.target=console.target hatos.test=panic hatos.panic=10.0.2.2:6600\n",
         )
 
-    def test_runs_cover_target_and_no_target(self) -> None:
-        targets = [target for _, _, target, _ in SMOKE.RUNS]
-        self.assertIn(None, targets)
-        self.assertTrue(any(targets))
-        self.assertTrue(any("x86-hardware" in features for _, features, _, _ in SMOKE.RUNS))
+    def test_runs_cover_both_nics_and_no_target(self) -> None:
+        listening = {nic for _, _, listen, nic in SMOKE.RUNS if listen}
+        self.assertIn("igb", listening)
+        self.assertTrue(any(nic.startswith("virtio-net") for nic in listening))
+        self.assertTrue(any(not listen and nic is None for _, _, listen, nic in SMOKE.RUNS))
+        igb = [features for _, features, _, nic in SMOKE.RUNS if nic == "igb"]
+        self.assertTrue(all("x86-hardware" in features for features in igb))
+
+
+RECORD = b"HATOS1 kind=panic sev=fatal cpu=0\nmsg=hatos.test=panic\nloc=a.rs:1\nbt=0x10\n"
+
+
+class DatagramTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.record = SMOKE.PANIC.panic_record(b"boot\r\n" + RECORD.replace(b"\n", b"\r\n"))
+
+    def test_one_matching_datagram_passes(self) -> None:
+        self.assertEqual(SMOKE.check_datagram([RECORD], self.record),
+                         f"one {len(RECORD)}-byte datagram matching serial")
+
+    def test_missing_or_repeated_datagram_fails(self) -> None:
+        for datagrams in ([], [RECORD, RECORD]):
+            with self.subTest(count=len(datagrams)):
+                with self.assertRaisesRegex(RuntimeError, "exactly one panic datagram"):
+                    SMOKE.check_datagram(datagrams, self.record)
+
+    def test_other_payload_fails(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "does not start with"):
+            SMOKE.check_datagram([b"hello"], self.record)
+        with self.assertRaisesRegex(RuntimeError, "differs from serial"):
+            SMOKE.check_datagram([RECORD.replace(b"bt=0x10", b"bt=0x20")], self.record)
+
+    def test_receive_collects_datagrams(self) -> None:
+        with (SMOKE.socket.socket(SMOKE.socket.AF_INET, SMOKE.socket.SOCK_DGRAM) as listener,
+              SMOKE.socket.socket(SMOKE.socket.AF_INET, SMOKE.socket.SOCK_DGRAM) as sender):
+            listener.bind(("127.0.0.1", 0))
+            sender.sendto(RECORD, listener.getsockname())
+            self.assertEqual(SMOKE.receive_datagrams(listener, 0.3), [RECORD])
 
 
 class HaltTests(unittest.TestCase):

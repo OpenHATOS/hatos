@@ -1893,15 +1893,37 @@ mini PC builds do). Firmware relocates other builds, and the record does not
 carry the load base. `hatos.test=panic` panics after the devices and the network start,
 just before `/init`; `just smoke-x86-rust-panic` uses it.
 
-The x86-64 kernel also caches what a later network transmitter needs,
-without locks or allocation: the target from `hatos.panic=IP:PORT` in
-`/etc/hatos/x86-cmdline`, the MAC, leased address and gateway from each DHCP
-lease, and the next-hop MAC learned from received frames (ARP and IPv4
+The x86-64 kernel also sends the record as one UDP datagram, without locks
+or allocation. While it runs it caches the target from `hatos.panic=IP:PORT`
+in `/etc/hatos/x86-cmdline`, the MAC, leased address and gateway from each
+DHCP lease, and the next-hop MAC learned from received frames (ARP and IPv4
 senders), because `smoltcp` keeps its neighbour cache private. At panic time
-it builds the UDP frame (`kernel_core::obs::panicnet`) when the target and a
-next hop are known. No NIC sends it yet: the polled `igc` and `virtio_net`
-transmit paths are still to come, so today the record reaches COM1, the
-ring and the screen only.
+it builds the Ethernet/IPv4/UDP frame (`kernel_core::obs::panicnet`, source
+port 6600, UDP checksum 0) when the target and a next hop are known, after
+the screen is drawn, and hands it to the boot NIC's polled `panic_send`:
+
+- VirtIO net (`x86_64/virtio_net.rs`) uses a TX descriptor and buffer that
+  only the panic path uses, appends it after the last published available
+  index, rings the doorbell and polls the used index.
+- igc (`x86_64/igc.rs`, `x86-hardware` builds) reads the tail from the TDT
+  register rather than the driver's state, waits for the slot after it to be
+  free, copies the frame into the tail slot's preallocated buffer, moves TDT
+  and polls that descriptor's DD bit.
+
+Each wait ends after 50 ms, or after a fixed number of polls when the clock
+is not calibrated (`kernel_core::obs::budget`; the CPU-stop wait uses the
+same rule). A send the driver had half done when the panic hit is either
+already published, so it goes first, or dropped. The frame is sent once;
+there is no retry and no acknowledgement. The VirtIO path and the igc path
+are tested in QEMU (`virtio-net-pci` and the emulated 82576 `igb`); the igc
+path is not yet verified on the mini PC's I225/I226.
+
+The x86 NMI gate (vector 2) runs on its own 4 KiB per-CPU IST stack, so a
+stop NMI that lands between `SYSCALL` and the kernel stack switch does not
+push onto a user stack. The panic path issues `sfence` after drawing, in case
+the firmware maps the framebuffer write-combining. With a target set,
+`hatos.test=panic` polls the network for up to 60 s until DHCP and a next hop
+are known before it panics, so the smoke test can receive the datagram.
 
 ## Insecure HTTP netboot is opt-in (`HATOS_ALLOW_INSECURE_NETBOOT`)
 

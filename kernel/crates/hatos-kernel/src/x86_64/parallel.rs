@@ -24,6 +24,18 @@ const POSTED: u8 = 1;
 const RUNNING: u8 = 2;
 const RETURNED: u8 = 3;
 
+/// Interrupt-stack-table slot of the NMI gate. An NMI that lands between
+/// `SYSCALL` and the kernel stack switch still has a user RSP; IST makes the
+/// CPU switch to [`NmiStack`] instead of pushing onto it.
+const NMI_IST: u64 = 1;
+/// Offset of IST1 in the 64-bit TSS.
+const TSS_IST1: usize = 0x24;
+
+/// Per-CPU NMI stack. `obs::nmi_entry` pushes nothing beyond the CPU's own
+/// frame, so one page is ample.
+#[repr(C, align(16))]
+struct NmiStack([u8; 4096]);
+
 #[repr(C)]
 struct Local {
     top: usize,
@@ -32,6 +44,7 @@ struct Local {
     gdt: [u64; 7],
     tss: [u8; 104],
     stack: KernelStack,
+    nmi: NmiStack,
 }
 
 static mut LOCAL: [Local; MAX_CPUS] = [const {
@@ -42,6 +55,7 @@ static mut LOCAL: [Local; MAX_CPUS] = [const {
         gdt: [0; 7],
         tss: [0; 104],
         stack: KernelStack([0; 32768]),
+        nmi: NmiStack([0; 4096]),
     }
 }; MAX_CPUS];
 static mut AP_IDT: [[u64; 2]; 256] = [[0; 2]; 256];
@@ -86,9 +100,9 @@ pub(super) fn init_bsp() {
         AP_IDT[6] = gate(collect);
         AP_IDT[13] = gate(ap_fault);
         AP_IDT[14] = gate(ap_fault);
-        // The panic path stops the other CPUs with an NMI.
-        AP_IDT[2] = gate(super::super::obs::nmi_entry);
-        super::IDT[2] = gate(super::super::obs::nmi_entry);
+        // The panic path stops the other CPUs with an NMI, on the IST stack.
+        AP_IDT[2] = nmi_gate();
+        super::IDT[2] = nmi_gate();
         super::IDT[processors::TICK] = gate(super::timer_entry);
         super::IDT[255] = gate(spurious);
     }
@@ -99,6 +113,12 @@ pub(in super::super) fn init_ap(index: usize) {
     init_local(index, addr_of_mut!(AP_IDT).cast());
 }
 
+/// The vector 2 gate: `obs::nmi_entry` on IST slot [`NMI_IST`].
+fn nmi_gate() -> [u64; 2] {
+    let [low, high] = gate(super::super::obs::nmi_entry);
+    [low | NMI_IST << 32, high]
+}
+
 fn init_local(index: usize, idt: *mut [u64; 2]) {
     let top = ap_stack(index);
     // SAFETY: Only this CPU initializes its descriptor tables and kernel GS
@@ -107,6 +127,14 @@ fn init_local(index: usize, idt: *mut [u64; 2]) {
         let local = addr_of_mut!(LOCAL[index]);
         (*local).top = top;
         (*local).index = index;
+        // IST1 is the NMI stack. Set before `load_tables` loads the IDT, so
+        // an NMI never finds the IST gate with an empty slot.
+        let nmi_top = addr_of_mut!((*local).nmi) as usize + size_of::<NmiStack>();
+        addr_of_mut!((*local).tss)
+            .cast::<u8>()
+            .add(TSS_IST1)
+            .cast::<u64>()
+            .write_unaligned(nmi_top as u64);
         load_tables(
             addr_of_mut!((*local).gdt).cast(),
             addr_of_mut!((*local).tss).cast(),

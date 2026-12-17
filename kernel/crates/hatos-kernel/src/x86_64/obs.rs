@@ -10,10 +10,12 @@
 //! # Panic order
 //!
 //! Serial first (QEMU and boards with a UART), then [`RING`], then the screen,
-//! then the network. The mini PC has no serial port, so the GOP framebuffer is
-//! the channel that must always work: the panic path never waits on a UART
-//! that does not drain, and it draws only through a geometry that
-//! `gop::discover` validated and [`Xrgb8888Sink::new`] checks again.
+//! then the network: one UDP datagram through the boot NIC's polled
+//! `panic_send` (`virtio_net` or `igc`) when the target and next hop are
+//! known. The mini PC has no serial port, so the GOP framebuffer is the
+//! channel that must always work: the panic path never waits on a UART that
+//! does not drain, and it draws only through a geometry that `gop::discover`
+//! validated and [`Xrgb8888Sink::new`] checks again.
 //!
 //! # Panic-path stack use
 //!
@@ -28,7 +30,7 @@
     reason = "Panic handler reads RIP/RBP/RSP, walks raw stack memory, owns a static scratch buffer and draws to the GOP framebuffer"
 )]
 
-use super::{COM1_PRESENT, clock, gop, halt, processors, user, vm};
+use super::{COM1_PRESENT, clock, gop, halt, processors, user, virtio_net, vm};
 use core::{
     arch::{asm, naked_asm},
     cell::UnsafeCell,
@@ -36,6 +38,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use kernel_core::obs::{
+    budget::Budget,
     evring::EventRing,
     frame::MAX_FRAME,
     panicnet::{PanicNet, prepare_panic_datagram},
@@ -73,6 +76,14 @@ static FB_LENGTH: AtomicU32 = AtomicU32::new(0);
 const STACK_SPAN: u64 = 32 * 1024;
 /// How long the panicking CPU waits for the others to park.
 const PARK_WAIT_NS: i128 = 50_000_000;
+/// How long the NIC may take to send the panic datagram.
+const SEND_WAIT_NS: i128 = 50_000_000;
+/// Polls that stand in for a 50 ms wait when the clock is not calibrated:
+/// about 50 ms of `pause` loops on current x86 cores, less on older ones.
+const UNTIMED_POLLS: u32 = 1_000_000;
+/// How long `hatos.test=panic` waits for DHCP and a next hop before it panics
+/// when a target is set.
+const TEST_ROUTE_WAIT_NS: i128 = 60_000_000_000;
 /// Line-status polls per byte before the panic path gives up on COM1.
 const UART_SPINS: u32 = 100_000;
 
@@ -136,22 +147,44 @@ pub(super) fn learn_frame(frame: &[u8]) {
 
 /// Test only: panic here when the command line has `hatos.test=panic`
 /// (`just smoke-x86-rust-panic`). The record's `loc=` names the caller.
+///
+/// With a `hatos.panic=` target it first polls the network stack (at most
+/// [`TEST_ROUTE_WAIT_NS`]) until DHCP has given a lease and a next hop is
+/// known, so the smoke test can receive the datagram.
 #[track_caller]
 pub(super) fn test_panic_point() {
-    assert!(
-        !TEST_PANIC.load(Ordering::Relaxed),
-        "{}",
-        testopt::TEST_PANIC
-    );
+    if !TEST_PANIC.load(Ordering::Relaxed) {
+        return;
+    }
+    if NET.target().is_some() {
+        wait_for_route();
+    }
+    panic!("{}", testopt::TEST_PANIC);
 }
 
-/// Send one finished panic frame on the boot NIC without locks or interrupts.
-///
-/// Task 7b wires this to polled `panic_send` paths in `igc` and `virtio_net`.
-/// Until then no transmitter exists and the record goes to serial, the ring
-/// and the screen only.
+/// Poll the network until a panic datagram could be built, or time runs out.
+fn wait_for_route() {
+    let mut probe = [0u8; 64];
+    let mut budget = Budget::new(mono_ns(), TEST_ROUTE_WAIT_NS, 0);
+    while prepare_panic_datagram(&NET, b"x", &mut probe).is_none() && budget.more(mono_ns()) {
+        super::net::poll_now();
+        core::hint::spin_loop();
+    }
+}
+
+/// Send one finished panic frame on the boot NIC without locks or interrupts,
+/// waiting at most [`SEND_WAIT_NS`] (or [`UNTIMED_POLLS`] polls) for it to
+/// complete. Returns whether the NIC reported it sent.
 fn transmit_panic_frame(frame: &[u8]) -> bool {
-    let _ = frame;
+    let mut budget = Budget::new(mono_ns(), SEND_WAIT_NS, UNTIMED_POLLS);
+    let mut more = || budget.more(mono_ns());
+    if virtio_net::panic_send(frame, &mut more) {
+        return true;
+    }
+    #[cfg(feature = "x86-hardware")]
+    if super::igc::panic_send(frame, &mut more) {
+        return true;
+    }
     false
 }
 
@@ -184,19 +217,16 @@ fn mono_ns() -> Option<i128> {
 /// Stop the other CPUs with an NMI and wait briefly until they have parked.
 ///
 /// The NMI reaches a CPU even with interrupts masked. A CPU that does not
-/// park within [`PARK_WAIT_NS`] is left running and the panic goes on.
+/// park within [`PARK_WAIT_NS`] (or [`UNTIMED_POLLS`] polls when the clock is
+/// not calibrated) is left running and the panic goes on.
 fn stop_other_cpus() {
     STOP.store(true, Ordering::Release);
     let others = processors::count().saturating_sub(1);
     if others == 0 || !processors::nmi_others() {
         return;
     }
-    let Some(start) = mono_ns() else {
-        return;
-    };
-    while PARKED.load(Ordering::Acquire) < others
-        && mono_ns().is_some_and(|now| now - start < PARK_WAIT_NS)
-    {
+    let mut budget = Budget::new(mono_ns(), PARK_WAIT_NS, UNTIMED_POLLS);
+    while PARKED.load(Ordering::Acquire) < others && budget.more(mono_ns()) {
         core::hint::spin_loop();
     }
 }
@@ -313,11 +343,14 @@ fn draw(text: &[u8]) {
         32,
     ) {
         screen::draw_panic(&mut sink, text);
+        // SAFETY: a store fence only. Firmware may map the framebuffer
+        // write-combining; drain those buffers before the CPU halts.
+        unsafe { asm!("sfence", options(nostack, preserves_flags)) };
     }
 }
 
 /// The kernel panic path: one structured record to serial, ring, screen and
-/// (from Task 7b) the network.
+/// the network.
 ///
 /// Masks interrupts, then takes the once-only guard: a second entry (a panic
 /// inside this handler, or a second CPU) writes [`REENTRANT_LINE`] to COM1
@@ -325,7 +358,7 @@ fn draw(text: &[u8]) {
 /// RBP chain (bounded and checked, see `kernel_core::obs::unwind`; the kernel
 /// is not built with frame pointers, so frames after RIP are call sites found
 /// from whatever RBP holds), then writes the record to COM1, to [`RING`], to
-/// the GOP framebuffer, and builds the panic datagram when the target and the
+/// the GOP framebuffer, and sends the panic datagram when the target and the
 /// next hop are known. It never allocates and takes no lock.
 pub(super) fn panic(info: &PanicInfo<'_>) -> ! {
     // SAFETY: masking interrupts on this CPU; it never unmasks them again.
