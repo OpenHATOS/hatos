@@ -57,7 +57,11 @@ stops the other CPUs, builds the record without allocating, and then:
 | Serial | PL011 UART | COM1 when boot found a 16550 (the mini PC has none) |
 | Event ring | Cut copy (256-byte slot) | Cut copy (256-byte slot) |
 | Screen | RGB565 framebuffer, when initialised | UEFI GOP framebuffer (XRGB8888) |
-| Network | None (no panic transmitter for `smsc95xx`) | One UDP datagram through VirtIO net or igc, when a target and next hop are known |
+| Network | None (no panic transmitter for `smsc95xx`) | One UDP datagram through VirtIO net or igc, when a target and next hop are known and every other CPU stopped |
+
+The event ring keeps only the first 256 bytes of the panic record (one ring
+slot), cut with the `...truncated` line, so most `bt=` lines are missing
+there. The full record is on serial, the screen and the datagram.
 
 Then the CPU halts. A second panic on the same or another CPU prints
 `HATOS panic: re-entered` and halts. The forced-panic option
@@ -72,7 +76,8 @@ a palette bitmap by `just gen-panic-logo`), the title `HATOS kernel panic`, and
 then the record text in the kernel's 8x13 font, wrapped and clipped to the
 screen. The text is the same record as on serial, so a photo or capture of the
 screen holds the message, location, build ID and frames. The screen stays until
-power-off. Without a framebuffer, the record still goes to serial and the
+power-off.
+ Without a framebuffer, the record still goes to serial and the
 network.
 
 ### Panic datagram (x86-64)

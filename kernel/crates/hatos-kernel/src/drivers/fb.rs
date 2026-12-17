@@ -103,8 +103,13 @@ pub fn draw_panic(record_text: &[u8]) {
         return;
     };
     let va = mm::phys_to_virt(info.phys_addr);
-    // SAFETY: `info` describes the VideoCore framebuffer inside PhysMap. Other
-    // CPUs are parked and user tasks no longer run, so nothing else writes it.
+    // SAFETY: `info` describes the VideoCore framebuffer inside PhysMap, and
+    // `info.size` bytes from `va` are mapped. No other Rust reference to it
+    // exists: `write_at` copies through a raw pointer and userland writes
+    // through its `/dev/fb0` mapping. A CPU that did not park (one spinning
+    // with IRQs masked) or a user mapping could still write pixels while the
+    // screen is drawn; the screen could then show mixed pixels, which is the
+    // accepted cost of never waiting for it.
     let buf = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, info.size) };
     let Some(mut sink) = Rgb565Sink::new(buf, info.width, info.height, info.pitch, info.bpp) else {
         return;

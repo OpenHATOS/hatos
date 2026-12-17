@@ -197,8 +197,9 @@ fn gate(handler: unsafe extern "C" fn(), user_callable: bool) -> [u64; 2] {
     ]
 }
 
-/// Installs the exception entries in the IDT that `entry.rs` loads. Vector 8 (#DF), NMI (2) and
-/// #MC (18) stay unset, as before: they are machine-level and not user faults (contract K1).
+/// Installs the exception entries in the IDT that `entry.rs` loads. Vector 8 (#DF) and #MC (18)
+/// stay unset, as before: they are machine-level and not user faults (contract K1). The NMI gate
+/// (2) is not a user fault either; `parallel::init_bsp` installs it for the panic CPU stop.
 ///
 /// # Safety
 /// Called once on the boot processor, before user code runs and before interrupts are unmasked.

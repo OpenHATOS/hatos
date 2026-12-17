@@ -31,7 +31,10 @@ pub enum FrameError {
 ///
 /// [`FrameError::TooLarge`] if `payload` is longer than [`MAX_PAYLOAD`],
 /// [`FrameError::BufferTooSmall`] if the frame does not fit in `out`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each header field is a separate value the caller already has"
+)]
 pub fn build_udp_frame(
     out: &mut [u8],
     src_mac: [u8; 6],
@@ -49,8 +52,10 @@ pub fn build_udp_frame(
     let Some(f) = out.get_mut(..len) else {
         return Err(FrameError::BufferTooSmall);
     };
-    // Both lengths are at most MAX_FRAME, so they fit in 16 bits.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "both lengths are at most MAX_FRAME, so they fit in 16 bits"
+    )]
     let (ip_len, udp_len) = ((len - 14) as u16, (len - 34) as u16);
 
     f[0..6].copy_from_slice(&dst_mac);
@@ -111,8 +116,10 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    // The fold above leaves at most 16 bits.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the fold above leaves at most 16 bits"
+    )]
     let folded = sum as u16;
     !folded
 }

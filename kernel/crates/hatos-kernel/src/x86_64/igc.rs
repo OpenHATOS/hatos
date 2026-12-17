@@ -230,7 +230,9 @@ impl Tx {
 /// `more` allows for the slot after it to be free (the ring keeps one slot
 /// empty), writes the frame into the tail slot's preallocated buffer, moves
 /// TDT and polls that slot's DD bit while `more` allows. A descriptor the
-/// normal path had written but not yet published is overwritten.
+/// normal path had written but not yet published is overwritten. Call only
+/// when no other CPU can be in the normal send path (the panic path checks
+/// that every other CPU parked).
 pub(super) fn panic_send(frame: &[u8], mut more: impl FnMut() -> bool) -> bool {
     let base = PANIC_BASE.load(Ordering::Acquire);
     let ring = PANIC_RING.load(Ordering::Relaxed);
@@ -264,10 +266,13 @@ pub(super) fn panic_send(frame: &[u8], mut more: impl FnMut() -> bool) -> bool {
     let desc = ring + tail * 16;
     let buffer = buffers + tail * BUFFER;
     // SAFETY: Slot `tail` is not yet given to the NIC (TDT points at it) and
-    // the other CPUs are stopped, so this CPU alone writes the slot and its
-    // buffer before moving TDT past it.
+    // the panic path calls this only after every other CPU parked, so this
+    // CPU alone writes the slot and its buffer before moving TDT past it. The
+    // copy goes through raw pointers: no Rust reference to the DMA buffer,
+    // which the normal path also uses through its own slice, is formed here.
+    // The buffer is `BUFFER` bytes and `frame.len() <= BUFFER` (checked above).
     unsafe {
-        core::slice::from_raw_parts_mut(buffer as *mut u8, frame.len()).copy_from_slice(frame);
+        core::ptr::copy_nonoverlapping(frame.as_ptr(), buffer as *mut u8, frame.len());
         write_volatile(desc as *mut u64, buffer as u64);
         write_volatile((desc + 8) as *mut u32, len | TX_COMMAND);
         write_volatile((desc + 12) as *mut u32, len << 14);

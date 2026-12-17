@@ -100,6 +100,9 @@ const SEND_WAIT_NS: i128 = 50_000_000;
 /// Polls that stand in for a 50 ms wait when the clock is not calibrated:
 /// about 50 ms of `pause` loops on current x86 cores, less on older ones.
 const UNTIMED_POLLS: u32 = 1_000_000;
+/// Hard poll cap of the panic waits (about a second of `pause` loops): ends
+/// a wait whose clock reads but does not move.
+const PANIC_HARD_POLLS: u32 = 20 * UNTIMED_POLLS;
 /// How long `hatos.test=panic` waits for DHCP and a next hop before it panics
 /// when a target is set.
 const TEST_ROUTE_WAIT_NS: i128 = 60_000_000_000;
@@ -155,26 +158,23 @@ pub(super) fn set_target(source: Source, target: Option<PanicTarget>) {
 /// Copy the target in effect to [`NET`].
 fn apply_target() {
     let before = NET.target();
-    match SOURCES.effective_source() {
-        Some((target, source)) => {
-            NET.set_target(target);
-            if before != Some(target) {
-                let [a, b, c, d] = target.ip;
-                let line = alloc::format!(
-                    "panic target {a}.{b}.{c}.{d}:{} source={}",
-                    target.port,
-                    source.as_str()
-                );
-                super::serial(&alloc::format!("{line}\r\n"));
-                emit(Severity::Info, alloc::format!("msg={line}").as_bytes());
-            }
+    let Some((target, source)) = SOURCES.effective_source() else {
+        NET.clear_target();
+        if before.is_some() {
+            super::serial("panic target: none\r\n");
         }
-        None => {
-            NET.clear_target();
-            if before.is_some() {
-                super::serial("panic target: none\r\n");
-            }
-        }
+        return;
+    };
+    NET.set_target(target);
+    if before != Some(target) {
+        let [a, b, c, d] = target.ip;
+        let line = alloc::format!(
+            "panic target {a}.{b}.{c}.{d}:{} source={}",
+            target.port,
+            source.as_str()
+        );
+        super::serial(&alloc::format!("{line}\r\n"));
+        emit(Severity::Info, alloc::format!("msg={line}").as_bytes());
     }
 }
 
@@ -276,22 +276,28 @@ fn wait_for_route() {
         super::net::poll_now();
         core::hint::spin_loop();
     }
+    if !ready(&mut probe) {
+        super::serial(
+            "hatos.test=panic: no route to the panic target in time; panicking anyway\r\n",
+        );
+    }
 }
 
 /// Send one finished panic frame on the boot NIC without locks or interrupts,
 /// waiting at most [`SEND_WAIT_NS`] (or [`UNTIMED_POLLS`] polls) for it to
 /// complete. Returns whether the NIC reported it sent.
+///
+/// One budget covers both drivers: only one of them has a device (each
+/// returns at once when it was not opened), and the total wait stays
+/// bounded by a single [`SEND_WAIT_NS`] even if both were tried.
 fn transmit_panic_frame(frame: &[u8]) -> bool {
-    let mut budget = Budget::new(mono_ns(), SEND_WAIT_NS, UNTIMED_POLLS);
+    let mut budget =
+        Budget::new(mono_ns(), SEND_WAIT_NS, UNTIMED_POLLS).with_hard_cap(PANIC_HARD_POLLS);
     let mut more = || budget.more(mono_ns());
-    if virtio_net::panic_send(frame, &mut more) {
-        return true;
-    }
+    let sent = virtio_net::panic_send(frame, &mut more);
     #[cfg(feature = "x86-hardware")]
-    if super::igc::panic_send(frame, &mut more) {
-        return true;
-    }
-    false
+    let sent = sent || super::igc::panic_send(frame, &mut more);
+    sent
 }
 
 /// Stop-NMI entry for every CPU (vector 2 in both IDTs).
@@ -324,17 +330,23 @@ fn mono_ns() -> Option<i128> {
 ///
 /// The NMI reaches a CPU even with interrupts masked. A CPU that does not
 /// park within [`PARK_WAIT_NS`] (or [`UNTIMED_POLLS`] polls when the clock is
-/// not calibrated) is left running and the panic goes on.
-fn stop_other_cpus() {
+/// not calibrated) is left running and the panic goes on. Returns whether
+/// every other CPU parked (always true on a single CPU).
+fn stop_other_cpus() -> bool {
     STOP.store(true, Ordering::Release);
     let others = processors::count().saturating_sub(1);
-    if others == 0 || !processors::nmi_others() {
-        return;
+    if others == 0 {
+        return true;
     }
-    let mut budget = Budget::new(mono_ns(), PARK_WAIT_NS, UNTIMED_POLLS);
+    if !processors::nmi_others() {
+        return false;
+    }
+    let mut budget =
+        Budget::new(mono_ns(), PARK_WAIT_NS, UNTIMED_POLLS).with_hard_cap(PANIC_HARD_POLLS);
     while PARKED.load(Ordering::Acquire) < others && budget.more(mono_ns()) {
         core::hint::spin_loop();
     }
+    PARKED.load(Ordering::Acquire) >= others
 }
 
 /// RIP, RBP and RSP of the caller (inlined so they are the caller's).
@@ -439,7 +451,11 @@ fn draw(text: &[u8]) {
     }
     // SAFETY: `gop::discover` checked that `base..base + length` is the
     // XRGB8888 framebuffer and lies below `IDENTITY_END`, which every address
-    // space identity maps. The other CPUs are stopped or halted.
+    // space identity maps. No other Rust reference to the framebuffer exists:
+    // the text console (`fb::put`) and the display path write through raw
+    // pointers, and userland through its page mapping. A CPU that did not
+    // park could still write pixels that way; the screen could then show
+    // mixed pixels, which is the accepted cost of never waiting for it.
     let buf = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, length) };
     if let Some(mut sink) = Xrgb8888Sink::new(
         buf,
@@ -465,7 +481,9 @@ fn draw(text: &[u8]) {
 /// is not built with frame pointers, so frames after RIP are call sites found
 /// from whatever RBP holds), then writes the record to COM1, to [`RING`], to
 /// the GOP framebuffer, and sends the panic datagram when the target and the
-/// next hop are known. It never allocates and takes no lock.
+/// next hop are known and every other CPU parked (a CPU still running might
+/// be inside the NIC driver's own send path). It never allocates and takes
+/// no lock.
 pub(super) fn panic(info: &PanicInfo<'_>) -> ! {
     // SAFETY: masking interrupts on this CPU; it never unmasks them again.
     unsafe { asm!("cli", options(nomem, nostack)) };
@@ -474,7 +492,7 @@ pub(super) fn panic(info: &PanicInfo<'_>) -> ! {
         serial_write(REENTRANT_LINE);
         halt();
     }
-    stop_other_cpus();
+    let all_parked = stop_other_cpus();
 
     // SAFETY: this CPU won `PANIC.enter()`, so it is the only user of SCRATCH.
     let scratch = unsafe { &mut *SCRATCH.0.get() };
@@ -513,7 +531,9 @@ pub(super) fn panic(info: &PanicInfo<'_>) -> ! {
     }
     RING.push(text);
     draw(text);
-    if let Some(len) = prepare_panic_datagram(&NET, text, &mut scratch.tx) {
+    if !all_parked {
+        serial_write(b"panic: a CPU did not stop; no panic datagram\n");
+    } else if let Some(len) = prepare_panic_datagram(&NET, text, &mut scratch.tx) {
         let _ = transmit_panic_frame(&scratch.tx[..len]);
     }
     halt()

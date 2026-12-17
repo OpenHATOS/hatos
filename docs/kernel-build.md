@@ -1869,7 +1869,9 @@ build ID, see [observability](observability.md#build-id-and-symbols)) and
 masks IRQs, lets only the first panicking CPU continue (a second entry prints
 `HATOS panic: re-entered` and halts), asks the other CPUs to park at their
 next IRQ (there is no IPI yet, so it waits at most 50 ms), then writes the
-record to the PL011 UART, pushes it to the kernel event ring, and draws the
+record to the PL011 UART, pushes it to the kernel event ring (cut to one
+256-byte ring slot with the `...truncated` line, so most `bt=` lines are only
+on serial and the screen), and draws the
 HATOS hat panic screen on the RGB565 framebuffer when one is initialised. It
 does not allocate, and it gives up waiting for the UART TX lock after a
 bounded spin. The first `bt=` line is the PC in the handler. The kernel is
@@ -1923,9 +1925,13 @@ the screen is drawn, and hands it to the boot NIC's polled `panic_send`:
 
 Each wait ends after 50 ms, or after a fixed number of polls when the clock
 is not calibrated (`kernel_core::obs::budget`; the CPU-stop wait uses the
-same rule). A send the driver had half done when the panic hit is either
-already published, so it goes first, or dropped. The frame is sent once;
-there is no retry and no acknowledgement. The VirtIO path and the igc path
+same rule). A hard poll cap (about a second of polls) also ends a wait whose
+clock reads but does not move. A send the driver had half done when the panic
+hit is either already published, so it goes first, or dropped. The frame is
+sent once; there is no retry and no acknowledgement. When a CPU did not park
+within the stop wait, the kernel sends no datagram (that CPU could be inside
+the driver's own send path) and writes `panic: a CPU did not stop; no panic
+datagram` to COM1; the serial record and the screen are still written. The VirtIO path and the igc path
 are tested in QEMU (`virtio-net-pci` and the emulated 82576 `igb`); the igc
 path is not yet verified on the mini PC's I225/I226.
 
@@ -1937,7 +1943,8 @@ the firmware maps the framebuffer write-combining. With a target set,
 are known before it panics, so the smoke test can receive the datagram. With
 a NIC but no target yet it waits the same way until the first lease, because
 the target can arrive in DHCP option 224; if the lease has no target it
-panics at once.
+panics at once. When the wait runs out it writes `hatos.test=panic: no route
+to the panic target in time; panicking anyway` to COM1 and panics.
 
 ### Panic target and `/proc/hatos`
 

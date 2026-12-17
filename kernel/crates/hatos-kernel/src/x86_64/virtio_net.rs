@@ -231,8 +231,10 @@ pub(super) fn panic_send(frame: &[u8], mut more: impl FnMut() -> bool) -> bool {
     };
     let q = addr_of_mut!(TX);
     // SAFETY: `open` configured this queue and stored its notify address.
-    // The panic slot belongs to this function alone and the other CPUs are
-    // stopped. The device reads the buffer only after the index is published.
+    // The panic slot belongs to this function alone, and the panic path
+    // calls this only after every other CPU parked, so nothing else moves the
+    // available index. The device reads the buffer only after the index is
+    // published.
     unsafe {
         let buffer = &mut (*q).buffers[PANIC_SLOT];
         buffer[..HEADER].fill(0);

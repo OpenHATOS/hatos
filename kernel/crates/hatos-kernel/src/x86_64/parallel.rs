@@ -102,11 +102,15 @@ pub(super) fn init_bsp() {
         AP_IDT[14] = gate(ap_fault);
         // The panic path stops the other CPUs with an NMI, on the IST stack.
         AP_IDT[2] = nmi_gate();
-        super::IDT[2] = nmi_gate();
         super::IDT[processors::TICK] = gate(super::timer_entry);
         super::IDT[255] = gate(spurious);
     }
     init_local(0, addr_of_mut!(super::IDT).cast());
+    // SAFETY: The boot CPU alone writes its IDT during setup. The IST gate
+    // goes in only now, after `init_local` loaded the TSS whose IST1 holds
+    // the NMI stack: an NMI before this point uses the old gate, never an
+    // IST slot that is still empty.
+    unsafe { super::IDT[2] = nmi_gate() };
 }
 
 pub(in super::super) fn init_ap(index: usize) {

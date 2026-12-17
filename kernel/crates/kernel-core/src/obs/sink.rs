@@ -12,8 +12,10 @@ pub const fn rgb565(rgb: u32) -> u16 {
     let r = (rgb >> 19) & 0x1f;
     let g = (rgb >> 10) & 0x3f;
     let b = (rgb >> 3) & 0x1f;
-    // Each field is masked, so the packed value fits in 16 bits.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "each field is masked, so the packed value fits in 16 bits"
+    )]
     let v = ((r << 11) | (g << 5) | b) as u16;
     v
 }

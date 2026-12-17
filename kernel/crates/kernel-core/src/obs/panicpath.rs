@@ -148,7 +148,10 @@ fn put_build(w: &mut SliceWriter<'_>, build: u64) {
 /// fit, or the message exceeds 256 bytes, or more than 64 frames are given,
 /// the record ends with the visible `\n...truncated\n` marker (the same one
 /// the encoder uses), so [`record::decode`] reports `truncated`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the record header fields come from separate arch-specific sources"
+)]
 pub fn build_panic_record(
     out: &mut [u8],
     cpu: u8,

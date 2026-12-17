@@ -83,7 +83,7 @@ static SCRATCH: ScratchCell = ScratchCell(UnsafeCell::new(Scratch {
 /// Encode `rec` and push it to [`RING`]. Never blocks or allocates.
 ///
 /// Records longer than one ring slot are cut with the truncation marker.
-#[allow(dead_code, reason = "first callers are the fault and stall records")]
+#[expect(dead_code, reason = "first callers are the fault and stall records")]
 pub fn emit(rec: &Record<'_>) {
     let mut buf = [0u8; SLOT];
     let n = record::encode(rec, &mut buf);
@@ -178,12 +178,15 @@ fn is_return_address(ret: u64) -> bool {
 
 /// Read one stack word if it lies in cached kernel RAM.
 fn read_stack_word(addr: u64) -> Option<u64> {
-    let phys = crate::mm::virt_to_phys(addr);
-    if addr < crate::mm::PHYS_OFFSET || phys.saturating_add(8) > CACHED_RAM_END {
+    if !addr.is_multiple_of(8) || addr < crate::mm::PHYS_OFFSET {
         return None;
     }
-    // SAFETY: `addr` is 8-byte aligned (callers pass 16-byte aligned frame
-    // records) and inside RAM that the boot tables map Normal write-back.
+    let phys = crate::mm::virt_to_phys(addr);
+    if phys.saturating_add(8) > CACHED_RAM_END {
+        return None;
+    }
+    // SAFETY: `addr` is 8-byte aligned (checked above) and inside RAM that
+    // the boot tables map Normal write-back.
     Some(unsafe { (addr as *const u64).read_volatile() })
 }
 
@@ -209,6 +212,11 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
     let (pc, fp, sp) = registers();
     if PANIC.enter() == Entry::Reentrant {
         drivers::pl011::panic_write(REENTRANT_LINE);
+        // With IRQs masked this CPU never reaches `park_if_stopping`; count
+        // it here so the first panicking CPU does not wait the full
+        // `PARK_WAIT_MS` for it. (On the first CPU itself, re-entering, the
+        // count no longer matters.)
+        PARKED.fetch_add(1, Ordering::AcqRel);
         arch::halt_forever();
     }
     stop_other_cpus();
