@@ -411,6 +411,11 @@ just smoke-telemetry    # posts a span through the gateway and finds it in OpenO
   `127.0.0.1:5090` (see [telemetry](telemetry.md#mcp-endpoint-for-ai-agents)).
 - The gateway uses the collector's certificates from `~/.config/hatos-logd/tls`,
   so a guest needs the same client certificate as for journal forwarding.
+- The gateway also receives kernel panic datagrams on UDP port 6600 of the same
+  IP address (loopback by default) and stores them in the `hatos_events` stream
+  (see [telemetry](telemetry.md#kernel-panic-records-hatos_events)). With a LAN
+  `HATOS_OTEL_BIND`, the installer opens UDP 6600 in firewalld when it is closed
+  and it can use `sudo -n`; otherwise it prints the `firewall-cmd` command to run.
 - Operate with `systemctl --user status hatos-openobserve.service hatos-otel-gateway.service`
   and `journalctl --user -u hatos-otel-gateway.service`. See
   [telemetry](telemetry.md#opentelemetry-export-to-kudzu) for what is recorded.

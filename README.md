@@ -526,7 +526,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatos-otel` | Guest OpenTelemetry instrumentation and OTLP transport |
 | `crates/hatos-otel-collector` | Guest [OTLP collector](docs/telemetry.md#guest-otlp-collector) for logs, metrics, and traces |
 | `crates/hatos-mcp` | Host-only read-only MCP endpoint (loopback `127.0.0.1:5090`) over the OpenObserve telemetry, for AI agents |
-| `crates/hatos-otel-gateway` | Host mutual-TLS gateway that forwards guest OTLP to OpenObserve with host-side credentials |
+| `crates/hatos-otel-gateway` | Host mutual-TLS gateway that forwards guest OTLP to OpenObserve with host-side credentials, and receives kernel panic datagrams (UDP 6600) into the `hatos_events` stream |
 | `crates/hatos-syslog` | Shared TLS configuration (`rustls` on the pure-Rust `rustls-rustcrypto` provider) and syslog framing |
 | `crates/hatos-gap-line` | Parser for the Firefox-on-HATOS gap-list serial line (host tooling; see [docs/firefox.md](docs/firefox.md)) |
 | `crates/hatos-console` | Text-console session setup and shell entry point |

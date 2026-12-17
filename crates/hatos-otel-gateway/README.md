@@ -14,3 +14,11 @@ Accepts only `POST /v1/{traces,metrics,logs}` over HTTP/1.1 with `Content-Length
 up to 4 MiB; no chunked bodies. Heads are limited to 16 KiB and 10 s; at most 32
 concurrent connections. Only the upstream status code is relayed to the client
 (the body is dropped).
+
+It also receives kernel panic datagrams (`HATOS1` records) on UDP port 6600 of the
+`HATOS_OTEL_BIND` IP address and stores each in the OpenObserve stream `hatos_events`
+(`POST /api/{org}/hatos_events/_json`). Records are decoded with
+`kernel_core::obs::record` (path dependency on `kernel/crates/kernel-core`). Datagrams
+over 1500 bytes, without the `HATOS` magic, of another schema, malformed, or over 20
+per second from one sender are dropped and counted; control characters in `comm` and
+`body` are stored as `\xNN`. See `docs/telemetry.md` (Kernel panic records).

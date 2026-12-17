@@ -234,6 +234,43 @@ The `hatos.run=smoke|bench` kinds exist but no smoke script sets them yet.
 Compositor key and focus hooks have unit tests for the tracker only; the wiring is
 verified by the QEMU end-to-end run.
 
+### Kernel panic records (`hatos_events`)
+
+A panicking x86-64 Rust kernel sends its `HATOS1` record as one UDP datagram to
+the panic target (see [kernel build](kernel-build.md#panic-target-and-prochatos)).
+`hatos-otel-gateway` receives these on UDP port 6600 of the IP address it listens
+on for OTLP (`127.0.0.1` by default, the `HATOS_OTEL_BIND` address when set), so
+`HATOS_OTEL_BIND=0.0.0.0:4318 just telemetry-install` also opens the panic receiver to
+the LAN. Point a guest at it with `hatos.panic=<Kudzu>:6600` or DHCP option 224.
+
+- The gateway decodes the datagram with `kernel_core::obs::record::decode` (a path
+  dependency on `kernel-core`, so the kernel and Kudzu share one decoder) and stores
+  it in the OpenObserve stream `hatos_events` through the `_json` ingest API, with
+  the host-side credentials.
+- Fields: `_timestamp` (receipt time), `host_name` (the sender's IP address),
+  `source` (`kernel`), `schema` (1), `kind`, `severity`, `cpu`, `pid`, `tid`,
+  `mono_ns` (kernel monotonic time), `comm`, `body` (the `msg=`, `loc=` and `bt=`
+  lines) and `truncated`. Control characters in `comm` and `body` are stored as
+  `\xNN` (the body keeps its newlines), so a task name cannot forge lines.
+- Dropped and counted, never stored: datagrams over 1500 bytes, without the `HATOS`
+  magic, of another schema version or malformed, and more than 20 per second from
+  one sender address. The gateway logs the 1st, 2nd, 4th, 8th, ... drop of each
+  kind to its journal, and one line per accepted record.
+- There is no retry or queue: if OpenObserve is down when the datagram arrives, the
+  record is lost from the stream (it is still on the guest's serial console and
+  panic screen) and the gateway logs `could not store panic record`.
+- Saved SQL for the stream is in
+  [config/openobserve/queries/hatos_events.json](../config/openobserve/queries/hatos_events.json)
+  (recent panics, panics per host, truncated records, counts by kind). Paste a query
+  into the OpenObserve Logs page in SQL mode; the installer does not import them.
+
+Tested: host tests in `crates/hatos-otel-gateway` (`cargo test -p hatos-otel-gateway`)
+cover decoding, each drop reason, the per-sender limit, control-character escaping,
+the UDP listener loop and the `_json` request. End to end, an x86-64 Rust kernel
+panic in QEMU (`hatos.test=panic`, `hatos.panic=10.0.2.2:6600`, VirtIO NIC) was
+stored as one `hatos_events` row by a gateway and a throwaway OpenObserve container
+on separate ports. The aarch64 kernel sends no panic datagram yet.
+
 ## Extending the sampler
 
 Keep sensor discovery and parsing in the library, not in Iced views.

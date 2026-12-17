@@ -52,6 +52,21 @@ elif [[ -f "$dropin_dir/listen.conf" ]]; then
     rm -f -- "$dropin_dir/listen.conf"
 fi
 
+# The gateway also receives kernel panic datagrams on UDP 6600 of the same address.
+# On a LAN address, open that port in firewalld when it is not open already.
+panic_host=${HATOS_OTEL_BIND:-127.0.0.1:4318}
+panic_host=${panic_host%:*}
+if [[ $panic_host != 127.* && $panic_host != localhost && $panic_host != "[::1]" ]] \
+    && command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1 \
+    && ! firewall-cmd --query-port=6600/udp >/dev/null 2>&1; then
+    if sudo -n firewall-cmd --permanent --add-port=6600/udp >/dev/null 2>&1 \
+        && sudo -n firewall-cmd --add-port=6600/udp >/dev/null 2>&1; then
+        echo "opened UDP 6600 in firewalld for kernel panic datagrams"
+    else
+        echo "UDP 6600 is closed in firewalld: run 'sudo firewall-cmd --permanent --add-port=6600/udp && sudo firewall-cmd --reload' so Pi and mini PC panic datagrams reach the gateway" >&2
+    fi
+fi
+
 if [[ $(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true) != yes ]]; then
     loginctl enable-linger "$USER" || echo "could not enable lingering: services stop when you log out" >&2
 fi
