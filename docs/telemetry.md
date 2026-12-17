@@ -355,7 +355,8 @@ the LAN. Point a guest at it with `hatos.panic=<Kudzu>:6600` or DHCP option 224.
   `mono_ns` (kernel monotonic time), `comm`, `body` (the `msg=`, `loc=`, `build=`
   and `bt=` lines; resolve the frames with
   [`hatos_symbolize.py`](observability.md#build-id-and-symbols)) and `truncated`. Control characters in `comm` are stored as `\xNN`, so a
-  task name cannot add lines. The body keeps its newlines (other control characters
+  task name cannot add lines; Unicode bidirectional controls (such as U+202E) in
+  `comm` and `body` are stored as `\xNN` too, so text cannot be shown reordered. The body keeps its newlines (other control characters
   become `\xNN`), so a hostile sender can put forged `msg=`, `loc=` or `bt=` lines in
   it; treat the body as untrusted text.
 - Dropped and counted, never stored: datagrams over 1500 bytes, without the `HATOS`

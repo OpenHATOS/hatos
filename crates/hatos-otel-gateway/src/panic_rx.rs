@@ -100,11 +100,18 @@ impl LogRecord {
     }
 }
 
-/// Write every control character (other than `\n` when `keep_newline`) as `\xNN`.
+/// Unicode bidirectional controls: they reorder how a viewer shows the text
+/// around them, so a stored record could display differently from its bytes.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Write every control character (other than `\n` when `keep_newline`) and
+/// every bidirectional control as `\xNN` (one per UTF-8 byte).
 fn sanitise(text: &str, keep_newline: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() && !(keep_newline && c == '\n') {
+        if (c.is_control() && !(keep_newline && c == '\n')) || is_bidi_control(c) {
             let mut bytes = [0u8; 4];
             for b in c.encode_utf8(&mut bytes).bytes() {
                 let _ = write!(out, "\\x{b:02x}");
@@ -388,6 +395,16 @@ mod tests {
             !body.chars().any(|c| c.is_control() && c != '\n'),
             "{body:?}"
         );
+    }
+
+    #[test]
+    fn bidi_controls_are_escaped() {
+        // U+202E RIGHT-TO-LEFT OVERRIDE and U+2066 LEFT-TO-RIGHT ISOLATE.
+        let buf = datagram("a\u{202e}b".as_bytes(), "msg=x\u{2066}y\u{e9}".as_bytes());
+        let event = handle_datagram(&buf, peer()).unwrap();
+        assert_eq!(event.record.comm, r"a\xe2\x80\xaeb");
+        // Other non-ASCII text is kept.
+        assert_eq!(event.record.body, "msg=x\\xe2\\x81\\xa6y\u{e9}");
     }
 
     #[test]
