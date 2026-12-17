@@ -180,10 +180,15 @@ error reports and panic capture. Implemented and tested with host unit tests
   `Display` text of the error and its sources (`a <- b <- c`). Wrap paths and
   other user content in `Private<T>`; it prints `<private>`.
 - The panic hook records `kind="panic"`, `msg`, `loc`, `thread` and a forced
-  backtrace as one `error` event, then runs the previous hook.
+  backtrace (cut to 4 KiB with a `...truncated` marker) as one `error` event, then
+  runs the previous hook. A one-line `HATOS panic in SERVICE` goes to stderr first,
+  and a failure inside the recorder cannot skip the previous hook. `msg` is the
+  panic text verbatim, so `unwrap`/`expect` messages may carry user content such as
+  paths; avoid putting such values in panic messages.
 - The OpenTelemetry layer does nothing unless `hatos.otel=` enables export. When
   it does, each `error` event adds a sample to histogram `hatos.error`
-  (`kind=panic|error`). It is a count only; it does not export the event text.
+  (`kind=panic|error`). `hatos-otel` has no counter API, so this is a zero-valued
+  histogram sample whose count is the signal; the event text is not exported.
 
 Limits: events are not yet encoded as HATOS1 records for the drainer, and
 `init` does not attach `hatos.session.id` to journal lines.

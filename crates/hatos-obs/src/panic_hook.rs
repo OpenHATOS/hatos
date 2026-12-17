@@ -1,7 +1,8 @@
 //! Panic hook that records panics as `error` events.
 
 use std::backtrace::Backtrace;
-use std::panic::{self, PanicHookInfo};
+use std::io::Write as _;
+use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
 use std::sync::Once;
 
 static INSTALLED: Once = Once::new();
@@ -17,6 +18,21 @@ fn payload_message(info: &PanicHookInfo<'_>) -> String {
     }
 }
 
+/// Longest backtrace kept in an event.
+const MAX_BACKTRACE: usize = 4096;
+
+/// Cut `text` to at most `max` bytes on a char boundary, adding `...truncated`.
+pub(crate) fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...truncated", &text[..end])
+}
+
 /// Emit the `panic` event for `info`.
 fn record(service: &'static str, info: &PanicHookInfo<'_>) {
     let msg = payload_message(info);
@@ -24,7 +40,7 @@ fn record(service: &'static str, info: &PanicHookInfo<'_>) {
         .location()
         .map_or_else(|| "unknown".to_owned(), ToString::to_string);
     let thread = std::thread::current();
-    let backtrace = Backtrace::force_capture().to_string();
+    let backtrace = truncate(&Backtrace::force_capture().to_string(), MAX_BACKTRACE);
     tracing::error!(
         kind = "panic",
         panic_service = service,
@@ -42,7 +58,11 @@ pub fn install_panic_hook(service: &'static str) {
     INSTALLED.call_once(|| {
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            record(service, info);
+            // Minimal line first, with no allocation and ignoring errors, so a
+            // failure while building the event still leaves a trace.
+            let _ = writeln!(std::io::stderr(), "HATOS panic in {service}");
+            // A panic inside the recorder must not skip the previous hook.
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| record(service, info)));
             previous(info);
         }));
     });

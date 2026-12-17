@@ -73,12 +73,6 @@ impl Standard {
         }
         standard
     }
-
-    fn from_proc(service: &'static str) -> Self {
-        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
-        Self::from_cmdline(service, &cmdline, &boot)
-    }
 }
 
 /// Collects event fields as `key=value` text.
@@ -152,16 +146,33 @@ where
 /// Counts `error` events into OpenTelemetry when export is enabled.
 ///
 /// Records a sample in histogram `hatos.error` with `kind` `panic` or `error`.
-/// Does nothing when telemetry is disabled.
+/// Does nothing when telemetry is disabled. `hatos-otel` has no counter API,
+/// so the sample is a zero-millisecond histogram entry; its count is the signal.
 pub struct OtelLayer {
-    telemetry: Telemetry,
+    enabled: bool,
+    record: Box<dyn Fn(&'static str) + Send + Sync>,
 }
 
 impl OtelLayer {
     /// Layer reporting through `telemetry`.
     #[must_use]
     pub fn new(telemetry: Telemetry) -> Self {
-        Self { telemetry }
+        let enabled = telemetry.is_enabled();
+        Self::with_recorder(enabled, move |kind| {
+            telemetry.latency_ms("hatos.error", kind, 0.0);
+        })
+    }
+
+    /// Layer calling `record(kind)` for each error event when `enabled`.
+    #[must_use]
+    pub fn with_recorder(
+        enabled: bool,
+        record: impl Fn(&'static str) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            enabled,
+            record: Box::new(record),
+        }
     }
 }
 
@@ -179,12 +190,12 @@ impl Visit for KindVisitor {
 
 impl<S: Subscriber> Layer<S> for OtelLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        if !self.telemetry.is_enabled() || *event.metadata().level() != Level::ERROR {
+        if !self.enabled || *event.metadata().level() != Level::ERROR {
             return;
         }
         let mut kind = KindVisitor("error");
         event.record(&mut kind);
-        self.telemetry.latency_ms("hatos.error", kind.0, 0.0);
+        (self.record)(kind.0);
     }
 }
 
@@ -211,23 +222,32 @@ fn build(service: &'static str, cmdline: &str) -> Telemetry {
     Telemetry::init(service, cmdline, None)
 }
 
-/// Set up journal and OpenTelemetry layers and the panic hook for `service`.
-///
-/// Safe to call when another subscriber is already installed: the existing
-/// one is kept. Hold the returned [`Guard`] until the program exits.
+/// Like [`init`] with an explicit kernel command line and boot id fallback,
+/// instead of reading `/proc`. `init` calls this; tests use it directly.
 #[must_use]
-pub fn init(service: &'static str) -> Guard {
-    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    let telemetry = build(service, &cmdline);
+pub fn init_with(service: &'static str, cmdline: &str, boot_fallback: &str) -> Guard {
+    let telemetry = build(service, cmdline);
     let _ = tracing_subscriber::registry()
         .with(JournalLayer::new(
-            Standard::from_proc(service),
+            Standard::from_cmdline(service, cmdline, boot_fallback),
             std::io::stderr,
         ))
         .with(OtelLayer::new(telemetry.clone()))
         .try_init();
     install_panic_hook(service);
     Guard { telemetry }
+}
+
+/// Set up journal and OpenTelemetry layers and the panic hook for `service`.
+///
+/// Reads `/proc/cmdline`. Safe to call when another subscriber is already
+/// installed: the existing one is kept. Hold the returned [`Guard`] until the
+/// program exits.
+#[must_use]
+pub fn init(service: &'static str) -> Guard {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    init_with(service, &cmdline, &boot)
 }
 
 #[cfg(test)]
@@ -292,7 +312,7 @@ mod tests {
         });
         assert!(out.contains("kind=\"panic\""), "{out}");
         assert!(out.contains("msg=\"boom here\""), "{out}");
-        assert!(out.contains("lib.rs"), "{out}");
+        assert!(out.contains("loc=\"crates/hatos-obs/src/lib.rs:"), "{out}");
         assert!(out.contains("thread="), "{out}");
         assert!(out.contains("backtrace="), "{out}");
         assert!(out.contains("service=\"test-svc\""), "{out}");
@@ -345,21 +365,45 @@ mod tests {
     }
 
     #[test]
-    fn init_without_endpoint_starts_no_exporter_thread() {
-        let telemetry = build("test-svc", "rdinit=/init");
-        assert!(!telemetry.is_enabled());
-        let guard = init("test-svc");
-        assert!(!guard.telemetry_enabled());
-        drop(guard);
+    fn otel_layer_records_error_kinds_only_when_enabled() {
+        let run = |enabled: bool| {
+            let seen = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let sink = seen.clone();
+            let layer = OtelLayer::with_recorder(enabled, move |k| sink.lock().unwrap().push(k));
+            tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+                tracing::error!(kind = "panic", "p");
+                tracing::error!(kind = "error", "e");
+                tracing::error!("no kind");
+                tracing::warn!(kind = "panic", "not an error event");
+                tracing::info!("y");
+            });
+            let guard = seen.lock().unwrap();
+            guard.to_vec()
+        };
+        assert_eq!(run(true), ["panic", "error", "error"]);
+        assert_eq!(run(false), Vec::<&str>::new());
     }
 
     #[test]
-    fn otel_layer_is_a_no_op_when_disabled() {
-        let subscriber = tracing_subscriber::registry().with(OtelLayer::new(Telemetry::disabled()));
-        tracing::subscriber::with_default(subscriber, || {
+    fn otel_layer_new_with_disabled_telemetry_is_quiet() {
+        let layer = OtelLayer::new(Telemetry::disabled());
+        assert!(!layer.enabled);
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
             tracing::error!(kind = "panic", "x");
-            tracing::info!("y");
         });
+    }
+
+    #[test]
+    fn disabled_startup_builds_disabled_telemetry() {
+        assert!(!build("test-svc", "rdinit=/init").is_enabled());
+    }
+
+    #[test]
+    fn truncate_marks_cut_text_at_char_boundary() {
+        assert_eq!(panic_hook::truncate("short", 10), "short");
+        let cut = panic_hook::truncate("aaaa\u{e9}bbbb", 5);
+        assert_eq!(cut, "aaaa...truncated");
+        assert!(panic_hook::truncate(&"x".repeat(9000), 4096).ends_with("...truncated"));
     }
 
     #[test]
