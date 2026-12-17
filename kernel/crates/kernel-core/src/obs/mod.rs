@@ -3,4 +3,7 @@ pub mod logo_data;
 pub mod panicpath;
 pub mod record;
 pub mod screen;
+pub mod sink;
 pub mod target;
+pub mod testopt;
+pub mod unwind;

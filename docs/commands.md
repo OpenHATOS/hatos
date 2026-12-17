@@ -49,6 +49,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just abi-reference` / `just abi-reference-check` | No | Regenerates or verifies [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/linux-7.3.7-arm64-abi.json) from `config/qemu-pi3.config` and `HATOS_LINUX_SRC` |
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
+| `just smoke-rust-panic` | Yes | Boots with `hatos.test=panic` and checks one `HATOS1 kind=panic sev=fatal` record (`msg=`, `loc=`, `bt=`) on serial and the hat-logo panic screen through a QMP `screendump` |
 | `just smoke-rust-pselect6` | Yes | Verifies `pselect6`/`select` validation, fd sets, timeout writeback, and atomic sigmask/`EINTR` in a disposable QEMU guest |
 | `just smoke-gui` | Yes | Verifies `graphical.target` + Iced rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
 | `just smoke-hid` | Yes | Verifies Rust kernel DWC2 USB HID keyboard -> evdev -> compositor in QEMU |

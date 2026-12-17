@@ -1044,8 +1044,9 @@ For a new interactive behavior, exercise it in `just gui` as well.
 
 ```sh
 just check-kernel
-just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys and smoke-rust-pselect6)
+just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys, smoke-rust-panic and smoke-rust-pselect6)
 just smoke-rust-enosys   # 1000x unimplemented syscall ENOSYS + zero UART spam
+just smoke-rust-panic    # forced kernel panic: one HATOS1 panic record on serial + panic screen
 just smoke-rust-pselect6 # AArch64 pselect6 / select validation, fd sets, timeout writeback, atomic sigmask/EINTR
 just smoke-gui           # or: just smoke-rust-gui
 just smoke-hid           # or: just smoke-rust-hid
@@ -1075,6 +1076,13 @@ into a 3-entry disposable `-initrd` and runs
 `build/rust-kernel/Image-slim`, verifying `pselect6`/`select` validation,
 high/closed FDs, timeout remaining writeback, and atomic temporary signal-mask
 `EINTR` delivery/restoration; its log is saved to `build/rust-pselect6-smoke.log`.
+`just smoke-rust-panic` runs [scripts/smoke-rust-panic.py](../scripts/smoke-rust-panic.py),
+which boots `build/rust-kernel/Image` with `hatos.test=panic` and a QMP socket.
+It requires exactly one `HATOS1 kind=panic sev=fatal` record on serial with
+`msg=hatos.test=panic`, a `loc=` line and at least one `bt=` line, then takes
+QMP `screendump`s until the hat-logo and "HATOS kernel panic" title regions
+hold foreground pixels. The log and the last screendump are saved to
+`build/rust-panic-smoke.log` and `build/rust-panic-smoke.ppm`.
 
 `just smoke-posix-utilities` compiles the static guest PID 1 fixture
 [tests/rust-posix-utilities-init.rs](../tests/rust-posix-utilities-init.rs),
@@ -1084,7 +1092,7 @@ against `build/rust-kernel/Image` to verify `diffutils` (`diff`, `cmp`,
 `diffutils.txt`), `coreutils --list`, and Brush builtins. The recipe saves its log to
 `build/posix-utilities-smoke.log`.
 
-`just smoke-rust-kernel` runs `just smoke-rust-enosys` and `just smoke-rust-pselect6` first and then runs
+`just smoke-rust-kernel` runs `just smoke-rust-enosys`, `just smoke-rust-panic` and `just smoke-rust-pselect6` first and then runs
 [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) with the full
 HATOS initramfs, verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init`
 (`hatos-init` PID 1) activating `console.target`, spawning `hatos-console` →

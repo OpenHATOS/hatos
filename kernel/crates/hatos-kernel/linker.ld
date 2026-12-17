@@ -11,6 +11,7 @@ SECTIONS
     .text : AT(ADDR(.text) - PHYS_OFFSET) ALIGN(4096) {
         KEEP(*(.text.boot))
         *(.text .text.*)
+        __text_end = .;
     }
 
     .rodata : AT(ADDR(.rodata) - PHYS_OFFSET) ALIGN(4096) {

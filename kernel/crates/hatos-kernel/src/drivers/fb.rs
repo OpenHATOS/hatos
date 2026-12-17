@@ -14,6 +14,7 @@ use crate::{
     kprintln, mm,
     sync::IrqSpinLock,
 };
+use kernel_core::obs::{screen, sink::Rgb565Sink};
 
 const TARGET_WIDTH: u32 = 1024;
 const TARGET_HEIGHT: u32 = 768;
@@ -89,4 +90,25 @@ pub fn write_at(offset: usize, src: &[u8]) -> usize {
     }
     arch::cache::clean_invalidate_dcache_poc(dst, n);
     n
+}
+
+/// Draw the panic screen with `record_text`, from the panic path only.
+///
+/// Uses `try_lock`, so a geometry lock held elsewhere skips the screen rather
+/// than waiting. Draws nothing when the framebuffer is uninitialised or not
+/// RGB565 (`Rgb565Sink::new` checks bpp, pitch and size); all writes are
+/// clipped to the reported width, height and pitch.
+pub fn draw_panic(record_text: &[u8]) {
+    let Some(info) = FB_INFO.try_lock().and_then(|guard| *guard) else {
+        return;
+    };
+    let va = mm::phys_to_virt(info.phys_addr);
+    // SAFETY: `info` describes the VideoCore framebuffer inside PhysMap. Other
+    // CPUs are parked and user tasks no longer run, so nothing else writes it.
+    let buf = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, info.size) };
+    let Some(mut sink) = Rgb565Sink::new(buf, info.width, info.height, info.pitch, info.bpp) else {
+        return;
+    };
+    screen::draw_panic(&mut sink, record_text);
+    arch::cache::clean_invalidate_dcache_poc(va, info.size);
 }

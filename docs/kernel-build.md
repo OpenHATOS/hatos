@@ -1809,7 +1809,8 @@ just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel      # boot the existing Rust SD image in headless QEMU
 just smoke-rust-enosys       # verify 1000x unimplemented syscall ENOSYS + zero UART spam
-just smoke-rust-kernel      # run smoke-rust-enosys + Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just smoke-rust-panic       # force a panic (hatos.test=panic); check the HATOS1 record and panic screen
+just smoke-rust-kernel      # run smoke-rust-enosys, smoke-rust-panic, smoke-rust-pselect6 + Milestone 1 checks
 just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
 just smoke-rust-update-nodes # verify /dev/watchdog, slot writes and /dev/hatos-bootenv in QEMU
 just smoke-rust-ext4-ro     # mount, read and execute from a HATOS ext4 image in QEMU
@@ -1848,6 +1849,31 @@ also writes `build/rust-kernel/rootfs.list` for the SD image builder. Set
 arguments (such as `hatos.clock_unix=<epoch> hatos.journal_forward=<IP>:6514`)
 to `/proc/cmdline`. Requires the `aarch64-unknown-none-softfloat` Rust target
 (`kernel/rust-toolchain.toml`).
+
+### Kernel panic record
+
+On AArch64 a kernel panic writes one structured record instead of a
+free-form line. The header starts `HATOS1 kind=panic sev=fatal`, followed by
+`cpu=`, `pid=`, `t=` (monotonic ns) and `comm=kernel`; the body lines are
+`msg=<message>`, `loc=<file>:<line>` and `bt=0x<address>` lines (the format is
+`kernel_core::obs::record`). The handler
+([kernel/crates/hatos-kernel/src/obs.rs](../kernel/crates/hatos-kernel/src/obs.rs))
+masks IRQs, lets only the first panicking CPU continue (a second entry prints
+`HATOS panic: re-entered` and halts), asks the other CPUs to park at their
+next IRQ (there is no IPI yet, so it waits at most 50 ms), then writes the
+record to the PL011 UART, pushes it to the kernel event ring, and draws the
+HATOS hat panic screen on the RGB565 framebuffer when one is initialised. It
+does not allocate, and it gives up waiting for the UART TX lock after a
+bounded spin. The first `bt=` line is the PC in the handler. The kernel is
+built without frame pointers, so the frame-pointer walk (at most 32 frames,
+stack-range and alignment checked, and each return address must be in
+kernel text right after a `BL`/`BLR`) starts from whatever `x29` holds: later
+`bt=` lines are real call sites but can be stale, so treat them as hints and
+rely on `loc=` for the panic site.
+Symbolise addresses against
+`kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel`. For
+tests, the `hatos.test=panic` command-line option panics on purpose after
+the drivers and secondary CPUs are up; `just smoke-rust-panic` uses it.
 
 ## Insecure HTTP netboot is opt-in (`HATOS_ALLOW_INSECURE_NETBOOT`)
 

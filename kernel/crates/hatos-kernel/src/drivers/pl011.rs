@@ -160,6 +160,20 @@ impl TxGuard {
         }
         Self
     }
+
+    /// Spin at most `spins` times for the TX lock; `None` if it stays busy.
+    fn lock_bounded(spins: u32) -> Option<Self> {
+        for _ in 0..spins {
+            if TX_LOCK
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(Self);
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
 }
 
 impl Drop for TxGuard {
@@ -253,6 +267,25 @@ pub fn has_rx_data() -> bool {
 pub fn read_rx(dst: &mut [u8]) -> usize {
     drain_rx();
     RX_QUEUE.lock().as_mut().map_or(0, |queue| queue.read(dst))
+}
+
+/// TX-lock attempts before panic output goes ahead without the lock.
+const PANIC_LOCK_SPINS: u32 = 1_000_000;
+
+/// Write raw bytes (translating `\n` -> `\r\n`) from the panic path.
+///
+/// Waits a bounded time for the TX lock, then writes without it, so a lock
+/// held by a parked CPU or by the panicking CPU itself (a panic inside
+/// `kprintln!`) cannot deadlock the panic handler. Output may then interleave.
+pub fn panic_write(src: &[u8]) {
+    let _tx = TxGuard::lock_bounded(PANIC_LOCK_SPINS);
+    let mut uart = current_uart();
+    for &byte in src {
+        if byte == b'\n' {
+            uart.write_byte(b'\r');
+        }
+        uart.write_byte(byte);
+    }
 }
 
 /// Formatted write helper invoked by `kprint!` / `kprintln!`.

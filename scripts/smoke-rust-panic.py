@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Force a kernel panic (`hatos.test=panic`) and check the structured panic record.
+
+Boots the default Rust kernel in headless QEMU raspi3b and asserts:
+
+* serial carries exactly one record whose header starts with
+  `HATOS1 kind=panic sev=fatal` and whose body has `msg=`, `loc=` and at least
+  one `bt=` line;
+* a QMP `screendump` of the framebuffer shows the panic screen: the hat logo
+  region and the "HATOS kernel panic" title region hold foreground pixels.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+from rust_smoke_common import ROOT, read_until, spawn_qemu_console
+
+HEADER = b"HATOS1 kind=panic sev=fatal"
+# Panic-screen background 0x101828 after the RGB565 round trip.
+BACKGROUND = (16, 24, 40)
+# Layout constants from kernel-core `obs::screen` (64x64 logo, 8x13 font).
+LOGO = 64
+CELL_W, CELL_H = 8, 13
+TITLE = "HATOS kernel panic"
+
+
+def panic_record(log: bytes) -> list[bytes]:
+    """Return the lines of the single panic record in `log` (header first)."""
+    count = log.count(HEADER)
+    if count != 1:
+        raise RuntimeError(f"expected exactly one panic record on serial, found {count}")
+    start = log.index(HEADER)
+    lines = [line.rstrip(b"\r") for line in log[start:].split(b"\n")]
+    record = [lines[0]]
+    for line in lines[1:]:
+        if not line.startswith((b"msg=", b"loc=", b"bt=", b"...truncated")):
+            break
+        record.append(line)
+    return record
+
+
+def check_record(record: list[bytes]) -> None:
+    """Require `msg=` naming the test option, `loc=` and at least one `bt=` line."""
+    body = record[1:]
+    msg = [line for line in body if line.startswith(b"msg=")]
+    if not msg or b"hatos.test=panic" not in msg[0]:
+        raise RuntimeError(f"panic record lacks msg=hatos.test=panic: {record!r}")
+    if not any(line.startswith(b"loc=") for line in body):
+        raise RuntimeError(f"panic record lacks loc=: {record!r}")
+    if not any(line.startswith(b"bt=0x") for line in body):
+        raise RuntimeError(f"panic record lacks bt=: {record!r}")
+
+
+def read_ppm(path: Path) -> tuple[int, int, bytes]:
+    """Parse a binary P6 PPM as written by QEMU `screendump`."""
+    data = path.read_bytes()
+    fields: list[bytes] = []
+    pos = 0
+    while len(fields) < 4:
+        while data[pos : pos + 1].isspace():
+            pos += 1
+        if data[pos : pos + 1] == b"#":
+            pos = data.index(b"\n", pos) + 1
+            continue
+        end = pos
+        while not data[end : end + 1].isspace():
+            end += 1
+        fields.append(data[pos:end])
+        pos = end
+    if fields[0] != b"P6" or fields[3] != b"255":
+        raise RuntimeError(f"unexpected PPM header {fields!r}")
+    width, height = int(fields[1]), int(fields[2])
+    return width, height, data[pos + 1 : pos + 1 + width * height * 3]
+
+
+def foreground(img: tuple[int, int, bytes], box: tuple[int, int, int, int]) -> int:
+    """Count pixels in `box` (x0, y0, x1, y1) that differ clearly from the background."""
+    width, _, rgb = img
+    x0, y0, x1, y1 = box
+    count = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            i = (y * width + x) * 3
+            if max(abs(rgb[i + c] - BACKGROUND[c]) for c in range(3)) > 24:
+                count += 1
+    return count
+
+
+def regions(width: int, height: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return the hat and title boxes as `obs::screen::draw_panic` lays them out."""
+    scale = max(height // 5 // LOGO, 1)
+    logo = LOGO * scale
+    hat = ((width - logo) // 2, 0, (width - logo) // 2 + logo, logo)
+    title_scale = 2 if width >= 800 else 1
+    title_w = len(TITLE) * CELL_W * title_scale
+    y = logo + CELL_H
+    title = ((width - title_w) // 2, y, (width - title_w) // 2 + title_w, y + CELL_H * title_scale)
+    return hat, title
+
+
+def drain(proc: subprocess.Popen[bytes], buf: bytearray, seconds: float) -> None:
+    """Append everything the guest prints in the next `seconds` to `buf`."""
+    assert proc.stdout is not None
+    deadline = time.monotonic() + seconds
+    while (left := deadline - time.monotonic()) > 0:
+        ready, _, _ = select.select([proc.stdout], [], [], left)
+        if ready:
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                return
+            buf.extend(chunk)
+
+
+def qmp_cmd(qfile, payload: dict) -> dict:
+    qfile.write(json.dumps(payload) + "\n")
+    qfile.flush()
+    while True:
+        line = qfile.readline()
+        if not line:
+            raise RuntimeError("QMP closed unexpectedly")
+        msg = json.loads(line)
+        if "error" in msg:
+            raise RuntimeError(f"QMP error: {msg}")
+        if "return" in msg:
+            return msg
+
+
+def check_screen(qmp: Path, ppm: Path) -> str:
+    """Screendump until the panic screen appears (it is drawn after serial)."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(str(qmp))
+    try:
+        qfile = sock.makefile("rw", buffering=1)
+        qfile.readline()  # greeting
+        qmp_cmd(qfile, {"execute": "qmp_capabilities"})
+        deadline = time.monotonic() + 15
+        while True:
+            qmp_cmd(qfile, {"execute": "screendump", "arguments": {"filename": str(ppm)}})
+            img = read_ppm(ppm)
+            hat, title = regions(img[0], img[1])
+            hat_px, title_px = foreground(img, hat), foreground(img, title)
+            if hat_px > 500 and title_px > 200:
+                return f"{img[0]}x{img[1]} hat={hat_px}px title={title_px}px"
+            if time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"panic screen not drawn: {img[0]}x{img[1]} hat={hat_px}px title={title_px}px"
+                )
+            time.sleep(0.5)
+    finally:
+        sock.close()
+
+
+def main() -> None:
+    build = ROOT / "build"
+    build.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="hatos-panic-") as directory:
+        qmp = Path(directory) / "qmp.sock"
+        ppm = Path(directory) / "panic.ppm"
+        guest, log = spawn_qemu_console(
+            extra_cmdline="hatos.test=panic",
+            qmp=qmp,
+        )
+        ok = False
+        try:
+            read_until(guest, log, HEADER, timeout=60)
+            read_until(guest, log, b"\nbt=", timeout=10, start=log.find(HEADER))
+            screen = check_screen(qmp, ppm)
+            # Give a duplicate record (re-entry, second CPU) time to show up.
+            drain(guest, log, 2.0)
+            record = panic_record(bytes(log))
+            check_record(record)
+            ok = True
+        finally:
+            guest.terminate()
+            try:
+                guest.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                guest.kill()
+                guest.wait()
+            log_bytes = bytes(log)
+            (build / "rust-panic-smoke.log").write_bytes(log_bytes)
+            if ppm.is_file():
+                (build / "rust-panic-smoke.ppm").write_bytes(ppm.read_bytes())
+            if not ok:
+                print(log_bytes.decode(errors="replace")[-6000:])
+    print(
+        f"PASS: forced kernel panic wrote one HATOS1 panic record "
+        f"({len(record) - 1} body lines) and drew the panic screen ({screen})"
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        sys.exit(1)

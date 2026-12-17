@@ -18,6 +18,8 @@ mod mm;
 #[cfg(target_arch = "aarch64")]
 mod net;
 #[cfg(target_arch = "aarch64")]
+mod obs;
+#[cfg(target_arch = "aarch64")]
 mod sched;
 #[cfg(target_arch = "aarch64")]
 mod sync;

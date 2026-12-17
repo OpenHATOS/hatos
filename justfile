@@ -571,13 +571,17 @@ boot-rust-kernel:
 smoke-rust-enosys: build-rust-kernel
     python3 scripts/smoke-rust-enosys.py
 
+# Force a kernel panic (hatos.test=panic) and verify the HATOS1 panic record on serial and the panic screen.
+smoke-rust-panic: build-rust-kernel
+    python3 scripts/smoke-rust-panic.py
+
 # Verify AArch64 Linux pselect6 (fd sets, validation, timeout writeback, atomic sigmask/EINTR) in QEMU.
 smoke-rust-pselect6: build-rust-kernel-slim
     dtc -I dts -O dtb -o build/rust-kernel/qemu-raspi3b.dtb kernel/dts/qemu-raspi3b.dts
     python3 scripts/smoke-rust-pselect6.py
 
 # Build and verify the Rust kernel in headless QEMU.
-smoke-rust-kernel: smoke-rust-enosys smoke-rust-pselect6
+smoke-rust-kernel: smoke-rust-enosys smoke-rust-panic smoke-rust-pselect6
     python3 scripts/smoke-rust-kernel.py
 
 # Exercise mount syscalls and pivot_root in a disposable, drive-less QEMU guest.

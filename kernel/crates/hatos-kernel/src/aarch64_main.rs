@@ -133,6 +133,12 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         arch::smp::cpu(2).timer_ticks.load(Ordering::Relaxed),
         arch::smp::cpu(3).timer_ticks.load(Ordering::Relaxed)
     );
+    // Test only: `hatos.test=panic` exercises the panic record (smoke-rust-panic).
+    assert!(
+        !kernel_core::obs::testopt::panic_requested(&full_cmdline),
+        "{}",
+        kernel_core::obs::testopt::TEST_PANIC
+    );
 
     let prepared = stage_verified_netboot_initramfs(&full_cmdline);
     let initramfs_bytes = if prepared.is_some() {
@@ -358,6 +364,5 @@ fn init_memory(board: &BoardInfo, dtb_pa: u64, dtb_size: u64) {
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    kprintln!("KERNEL PANIC: {info}");
-    arch::halt_forever()
+    crate::obs::panic(info)
 }
