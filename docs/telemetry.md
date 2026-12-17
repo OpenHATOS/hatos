@@ -210,8 +210,8 @@ data that is appropriate for the receiver.
 For ongoing development, run the relay as a user service. It publishes stable
 CA and header paths in the user runtime directory. Configure the service with
 `RuntimeMaxSec=1d` and `Restart=always` so it renews the two-day certificate.
-A guest running across a relay restart must be restarted to use the new CA and
-credential.
+After a relay restart, stop the smoke run and launch a fresh one so it
+repackages the new CA and guest credential.
 Put the following nonsecret
 settings in `$XDG_CONFIG_HOME/hatos/otel-qemu.conf` (or `~/.config/hatos/otel-qemu.conf`):
 
