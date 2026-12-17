@@ -1659,7 +1659,7 @@ impl Namespace {
             NodeKind::Symlink => return Err(-errno::ELOOP),
             _ => return Err(-errno::ENODEV),
         };
-        if matches!(file, File::Regular { .. }) {
+        if matches!(file, File::Regular { .. } | File::Directory { .. }) {
             self.volumes
                 .get_mut(filesystem)
                 .ok_or(-errno::ENOENT)?
@@ -2241,6 +2241,13 @@ impl Namespace {
             }
         }
         match &file {
+            File::Directory { location, .. } => {
+                let (filesystem, inode) = self.location_inode(location)?;
+                self.volumes
+                    .get_mut(filesystem)
+                    .ok_or(-errno::ENOENT)?
+                    .release(inode)?;
+            }
             File::Regular {
                 filesystem, inode, ..
             }

@@ -308,6 +308,9 @@ impl Volume {
         let cred = user::current_credentials();
         match self {
             Self::Memory(fs) => {
+                if fs.lookup_nofollow(path).is_ok() {
+                    return Err(-errno::EEXIST);
+                }
                 let id = fs.create_symlink(path, target)?;
                 fs.set_created_owner(id, cred.fsuid, cred.fsgid);
                 Ok(())

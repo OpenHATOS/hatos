@@ -607,8 +607,12 @@ impl MemFs {
         self.inodes.get_mut(&moved_id).ok_or(-errno::ENOENT)?.parent = new_parent_id;
         if let Some(old_id) = replaced {
             let should_drop = if let Some(inode) = self.inodes.get_mut(&old_id) {
-                inode.nlink = 0;
-                inode.open_count == 0
+                inode.nlink = if matches!(inode.kind, InodeKind::Dir(_)) {
+                    0
+                } else {
+                    inode.nlink.saturating_sub(1)
+                };
+                inode.nlink == 0 && inode.open_count == 0
             } else {
                 false
             };
@@ -1170,8 +1174,21 @@ impl MemFs {
             if !replace {
                 return Err(-errno::EEXIST);
             }
-            if let Some(old) = self.inodes.get_mut(&old_id) {
-                old.nlink = 0;
+            let remove = if let Some(old) = self.inodes.get_mut(&old_id) {
+                old.nlink = if matches!(old.kind, InodeKind::Dir(_)) {
+                    0
+                } else {
+                    old.nlink.saturating_sub(1)
+                };
+                old.nlink == 0 && old.open_count == 0
+            } else {
+                false
+            };
+            if remove
+                && let Some(removed) = self.inodes.remove(&old_id)
+                && let InodeKind::File(data) = removed.kind
+            {
+                self.used_bytes = self.used_bytes.saturating_sub(data.len() as u64);
             }
         }
         let id = self.next_ino;
@@ -1512,6 +1529,25 @@ mod status_flag_tests {
             fs.stat(fifo).unwrap().st_mode & file_mode::S_IFMT,
             file_mode::S_IFIFO
         );
+    }
+
+    #[test]
+    fn replacing_one_name_preserves_other_hard_links() {
+        let mut fs = MemFs::new(1, 0x0102_1994, None);
+        let id = fs.create_file("/original", 0o644, true).unwrap();
+        fs.write_at(id, 0, b"hello").unwrap();
+        fs.link("/original", "/alias", false).unwrap();
+        fs.create_file("/source", 0o644, true).unwrap();
+        fs.rename("/source", "/original").unwrap();
+        assert_eq!(fs.stat(id).unwrap().st_nlink, 1);
+        assert_eq!(fs.lookup("/alias"), Ok(id));
+        let mut buf = [0; 5];
+        assert_eq!(fs.read_at(id, 0, &mut buf), Ok(5));
+        assert_eq!(&buf, b"hello");
+        fs.link("/alias", "/other", false).unwrap();
+        fs.create_file("/other", 0o644, true).unwrap();
+        assert_eq!(fs.stat(id).unwrap().st_nlink, 1);
+        assert_eq!(fs.lookup("/alias"), Ok(id));
     }
 
     #[test]

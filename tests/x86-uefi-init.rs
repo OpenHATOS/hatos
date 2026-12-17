@@ -1311,6 +1311,8 @@ fn test_build_files(root: &core::ffi::CStr) -> bool {
         }
         if syscall(86, file.as_ptr(), alias.as_ptr()) != 0
             || syscall(88, file.as_ptr(), proxy.as_ptr()) != 0
+            || syscall(88, file.as_ptr(), alias.as_ptr()) != -1
+            || *__errno_location() != 17
             || syscall(80, c"/".as_ptr()) != 0
             || syscall(266, alias.as_ptr(), dir, second.as_ptr()) != 0
             || syscall(265, dir, second.as_ptr(), dir, copy.as_ptr(), 0x400_u64) != 0
@@ -1358,6 +1360,23 @@ fn test_build_files(root: &core::ffi::CStr) -> bool {
             || close(fd) != 0 || close(dir) != 0
         {
             return fail(207);
+        }
+        let dir = open(root.as_ptr(), 0);
+        if dir < 0 || syscall(258, dir, c"held-dir".as_ptr(), 0o755_u32) != 0 {
+            return fail(209);
+        }
+        let held = syscall(257, dir, c"held-dir".as_ptr(), 0x10000_u32, 0_u32);
+        if held < 0 || syscall(5, held, stat.as_mut_ptr()) != 0
+            || syscall(263, dir, c"held-dir".as_ptr(), 0x200_u64) != 0
+            || syscall(258, dir, c"held-dir".as_ptr(), 0o755_u32) != 0
+            || syscall(262, dir, c"held-dir".as_ptr(), other.as_mut_ptr(), 0_u64) != 0
+            || stat[1] == other[1]
+            || syscall(5, held, other.as_mut_ptr()) != 0 || stat[1] != other[1]
+            || close(held as i32) != 0
+            || syscall(263, dir, c"held-dir".as_ptr(), 0x200_u64) != 0
+            || close(dir) != 0
+        {
+            return fail(210);
         }
     }
     true
