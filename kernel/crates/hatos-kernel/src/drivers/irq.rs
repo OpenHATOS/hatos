@@ -75,6 +75,8 @@ pub fn enable_uart0_irq() {
 
 /// Dispatch pending IRQs for the calling CPU core; returns `true` if a timer tick fired.
 pub fn dispatch() -> bool {
+    // A panicking CPU asks the others to stop; they park here.
+    crate::obs::park_if_stopping();
     let base = LOCAL_INTC_VA.load(Ordering::Acquire);
     if base == 0 {
         return false;

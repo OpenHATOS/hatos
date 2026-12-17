@@ -1,0 +1,56 @@
+# Shared panic-target file cases. kernel_core::obs::target::from_file (kernel)
+# and hatos_obsd::parse_panic_target (drainer) must give the same result for
+# each; both test suites read this file. A case starts with "== IP:PORT" (the
+# expected target) or "== none"; the lines after it, up to the next "==", are
+# the file text. Lines starting with "#" before the first case are comments.
+== 10.0.0.1:6600
+ip=10.0.0.1
+port=6600
+== 10.0.0.1:6600
+ ip = 10.0.0.1  # collector
+port=6600
+unknown=key
+== 10.0.0.2:6600
+ip=10.0.0.1
+ip=10.0.0.2
+port=6600
+== 10.0.0.1:6600
+ip=10.0.0.1
+ip=garbage
+port=6600
+== 10.0.0.1:6600
+ip=10.0.0.1
+port=6600
+port=0x10
+== 10.0.0.1:6600
+ip=10.0.0.1
+port=6600
+port=+80
+== 10.0.0.1:80
+ip=10.0.0.1
+port=080
+== none
+ip=10.0.0.1
+== none
+port=6600
+== none
+ip=0.0.0.0
+port=6600
+== none
+ip=255.255.255.255
+port=6600
+== none
+ip=10.0.0.1
+port=0
+== none
+ip=10.0.0.1
+port=65536
+== none
+ip=10.0.0.01
+port=6600
+== none
+# ip=10.0.0.1
+port=6600
+== none
+ip=10.0.0
+port=6600

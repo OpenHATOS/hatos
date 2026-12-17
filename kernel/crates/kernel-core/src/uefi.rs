@@ -31,9 +31,69 @@ pub fn rsdp_address(tables: &[ConfigurationTable]) -> Option<NonZeroU64> {
     })
 }
 
+/// `SizeOfImage` from the PE32+ headers at the start of a loaded image.
+///
+/// The x86-64 panic handler uses it to bound kernel code addresses. Returns
+/// `None` unless `headers` holds an `MZ` stub, a `PE\0\0` signature and a
+/// PE32+ optional header (magic `0x20b`) that covers the field.
+#[must_use]
+pub fn pe_image_size(headers: &[u8]) -> Option<u32> {
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            headers.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
+    };
+    if headers.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = usize::try_from(word(0x3c)?).ok()?;
+    let optional = pe.checked_add(24)?;
+    if headers.get(pe..optional.checked_sub(20)?)? != b"PE\0\0"
+        || headers.get(optional..optional + 2)? != [0x0b, 0x02]
+    {
+        return None;
+    }
+    word(optional + 56)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pe_headers(e_lfanew: u32, magic: u16, size: u32) -> Vec<u8> {
+        let mut h = vec![0u8; 0x200];
+        h[..2].copy_from_slice(b"MZ");
+        h[0x3c..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        let pe = e_lfanew as usize;
+        h[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        h[pe + 24..pe + 26].copy_from_slice(&magic.to_le_bytes());
+        h[pe + 24 + 56..pe + 24 + 60].copy_from_slice(&size.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn pe_image_size_reads_pe32_plus_only() {
+        assert_eq!(
+            pe_image_size(&pe_headers(0x80, 0x20b, 0x12_3000)),
+            Some(0x12_3000)
+        );
+        assert_eq!(pe_image_size(&pe_headers(0x80, 0x10b, 0x1000)), None);
+        let mut bad_mz = pe_headers(0x80, 0x20b, 0x1000);
+        bad_mz[0] = b'X';
+        assert_eq!(pe_image_size(&bad_mz), None);
+        let mut bad_sig = pe_headers(0x80, 0x20b, 0x1000);
+        bad_sig[0x82] = b'X';
+        assert_eq!(pe_image_size(&bad_sig), None);
+        // e_lfanew past the end, or too close to it for the field.
+        assert_eq!(
+            pe_image_size(&pe_headers(0x80, 0x20b, 1)[..0x80 + 70]),
+            None
+        );
+        let mut far = pe_headers(0x80, 0x20b, 1);
+        far[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(pe_image_size(&far), None);
+        assert_eq!(pe_image_size(b"M"), None);
+    }
 
     const LEGACY: ConfigurationTable = ConfigurationTable {
         guid: ACPI_10,

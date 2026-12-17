@@ -101,6 +101,48 @@ pub(super) fn eoi() {
     Apic::local().write(0xb0, 0);
 }
 
+/// ICR: NMI delivery, level assert, to all processors excluding self.
+const NMI_OTHERS: u32 = (3 << 18) | (1 << 14) | (4 << 8);
+/// xAPIC delivery-status polls before the panic path gives up on the ICR.
+const ICR_SPINS: u32 = 1_000_000;
+
+/// Panic only: send an NMI to every other CPU. Never fails the boot and never
+/// waits without bound. Returns whether the NMI was sent.
+pub(super) fn nmi_others() -> bool {
+    if count() <= 1 {
+        return false;
+    }
+    let apic = Apic::local();
+    if apic.0 & EXTENDED != 0 {
+        // SAFETY: The x2APIC ICR is a single 64-bit MSR; the shorthand needs
+        // no destination.
+        unsafe { user::write_msr(0x830, u64::from(NMI_OTHERS)) };
+        return true;
+    }
+    for _ in 0..ICR_SPINS {
+        if apic.read(ICR) & (1 << 12) == 0 {
+            apic.write(ICR + 16, 0);
+            apic.write(ICR, NMI_OTHERS);
+            return true;
+        }
+        spin_loop();
+    }
+    false
+}
+
+/// Index of the calling CPU in the online set (0 for the boot CPU, before
+/// the APs start, and for an AP whose startup timed out).
+pub(super) fn current() -> usize {
+    let online = count();
+    if online <= 1 {
+        return 0;
+    }
+    let id = Apic::local().id();
+    // SAFETY: `start` writes each AP's APIC ID before it publishes the online
+    // count, and nothing changes them afterwards. The boot CPU has no entry.
+    (1..online).find(|&i| unsafe { IDS[i] } == id).unwrap_or(0)
+}
+
 pub(super) fn kick(index: usize) {
     // SAFETY: Only the boot CPU sends work, after publishing the online set.
     let id = unsafe { IDS[index] };

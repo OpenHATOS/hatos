@@ -65,6 +65,10 @@ try:
     wait_unit('graphical.target', 'active')
     ssh_pid, _ = wait_unit('sshd.service', 'active')
     compositor_pid, _ = wait_unit('compositor.service', 'active')
+    # Linux has no /proc/hatos/events: the drainer must still be ready and say why.
+    wait_unit('obsd.service', 'active')
+    if 'kernel event ring absent' not in ssh('/bin/hatosctl logs obsd.service').stdout:
+        raise RuntimeError('obsd.service did not report the absent kernel event ring')
     old_launcher = wait_launcher()
     trace = ssh('/bin/hatosctl logs').stdout
     if trace.index('NETWORK READY:') > trace.index('SSH READY:'):

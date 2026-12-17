@@ -19,7 +19,7 @@ if [[ ! -x "$guest_tools/bin/brush" || ! -x "$guest_tools/bin/coreutils" || ! -x
     install_guest_tools "$root" "$guest_tools" "$root/target/guest-tools"
 fi
 guest_packages=(
-    -p hatos-init -p hatos-clock -p hatos-mount -p hatos-console -p hatos-net -p hatos-otel-collector
+    -p hatos-init -p hatos-clock -p hatos-mount -p hatos-console -p hatos-net -p hatos-otel-collector -p hatos-obsd
     -p hatos-sshd -p hatos-shell -p hatos-ff -p hatos-git -p hatos-rg
 )
 if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
@@ -67,6 +67,7 @@ file /bin/hatos-mount $root/target/aarch64-unknown-linux-musl/release/hatos-moun
 file /bin/hatosctl $root/target/aarch64-unknown-linux-musl/release/hatosctl 755 0 0
 file /bin/hatos-net $root/target/aarch64-unknown-linux-musl/release/hatos-net 755 0 0
 file /bin/hatos-otel-collector $root/target/aarch64-unknown-linux-musl/release/hatos-otel-collector 755 0 0
+file /bin/hatos-obsd $root/target/aarch64-unknown-linux-musl/release/hatos-obsd 755 0 0
 file /bin/hatos-sshd $root/target/aarch64-unknown-linux-musl/release/hatos-sshd 755 0 0
 file /bin/hatos-shell $root/target/aarch64-unknown-linux-musl/release/hatos-shell 755 0 0
 dir /dev 755 0 0
@@ -161,8 +162,10 @@ if [[ -z "$objcopy" ]]; then
         objcopy=objcopy
     fi
 fi
-"$objcopy" -O binary \
-    "$root/kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel" \
-    "$out/Image"
+# Stamp the build ID into a copy of the ELF, keep that copy as the symbol file
+# for scripts/hatos_symbolize.py, and make the Image from it so both agree.
+cp "$root/kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel" "$out/Image.sym"
+python3 "$root/scripts/kernel_build_id.py" stamp "$out/Image.sym" --id-file "$out/Image.build-id" >/dev/null
+"$objcopy" -O binary "$out/Image.sym" "$out/Image"
 
 python3 -c 'import secrets; print(secrets.token_hex(16))' > "$out/generation"

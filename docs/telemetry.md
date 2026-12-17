@@ -162,6 +162,108 @@ Collector diagnostics are available locally through `hatosctl logs` and are
 excluded from journal export. Use a single journal export path per guest to
 avoid duplicate delivery alongside the legacy syslog forwarder.
 
+## hatos-obs userland library
+
+`crates/hatos-obs` is the one call a guest program makes to get journal logging,
+error reports and panic capture. Implemented and tested with host unit tests
+(`cargo test -p hatos-obs`):
+
+- `hatos_obs::init("service")` installs a `tracing` subscriber and the panic
+  hook, and returns a `Guard`. Hold it until exit; dropping it flushes
+  OpenTelemetry (2 s limit). If another subscriber is already installed, it is
+  kept (the journal and OpenTelemetry layers are then not added), and the panic
+  hook is still installed.
+- The journal layer writes one stderr line per event:
+  `LEVEL target: message service=.. commit=.. board=.. kernel=.. run=.. boot_id=.. key=value`.
+  `board`, `kernel` and `run` come from `hatos.board=`, `hatos.kernel=` and
+  `hatos.run=` in `/proc/cmdline`; `boot_id` from `hatos.boot_id=` or
+  `/proc/sys/kernel/random/boot_id`. Missing values read `unknown`.
+- `report_error(source, &err)` emits an `error` event (`kind="error"`) with the
+  `Display` text of the error and its sources (`a <- b <- c`). Wrap paths and
+  other user content in `Private<T>`; it prints `<private>`.
+- The panic hook records `kind="panic"`, `panic_service` (the service given to
+  `init`, so the event names its program even under a subscriber that another
+  library installed first), `msg`, `loc`, `thread` and a forced
+  backtrace (cut to 4 KiB with a `...truncated` marker) as one `error` event, then
+  runs the previous hook. A one-line `HATOS panic in SERVICE` goes to stderr first,
+  so a panic inside the recorder still leaves a trace; such a nested panic aborts
+  the process (Rust does not unwind out of a panic hook) and skips the previous
+  hook. `msg` is the
+  panic text verbatim, so `unwrap`/`expect` messages may carry user content such as
+  paths; avoid putting such values in panic messages.
+- The OpenTelemetry layer does nothing unless `hatos.otel=` enables export. When
+  it does, each `error` event adds a sample to histogram `hatos.error`
+  (`kind=panic|error`). `hatos-otel` has no counter API, so this is a zero-valued
+  histogram sample whose count is the signal; the event text is not exported.
+
+Limits: events are not yet encoded as HATOS1 records for the drainer, and
+`init` does not attach `hatos.session.id` to journal lines.
+
+## Kernel event drainer (hatos-obsd)
+
+`crates/hatos-obsd` runs as `obsd.service` (`kind = "notify"`). It is required
+by `multi-user.target` and by the x86 COSMIC `cosmic-probe.target` (and the
+Wi-Fi, update and Firefox variants that `scripts/stage-x86-cosmic.py`
+generates; the script fails if the target does not require it).
+`storage.service`, `network.service` and `otel-collector.service` are ordered
+after it, so they start once it is ready or has failed; `clock.service`,
+`sshd.service` and the COSMIC units are not ordered after it. A failed
+`obsd.service` cannot stop the boot: `hatos-init` keeps the target running
+degraded and starts units ordered after a failed unit. It does three things:
+
+- **Replay, then follow.** It opens `/proc/hatos/events` and reads until the
+  kernel returns 0, which replays every record the ring still holds (see
+  [kernel build](kernel-build.md#panic-target-and-prochatos) for the read
+  rules). Each `read` is decoded on its own as one record or one `# lost N`
+  line, so a record body line that looks like a header or a gap line stays in
+  the body. After reading the replay and checking the panic-target file it
+  signals readiness, then ships the replay, so a slow collector cannot hold up
+  startup. It then polls the same open file every 500 ms.
+  A `# lost N` line becomes a `kind=gap sev=warn` record with body `lost=N`.
+  The monotonic time of the newest record is kept in `/run/hatos-obsd.cursor`,
+  so after a service restart the replay skips records it already delivered.
+  Records whose time is at or before that cursor are skipped only during the
+  replay; two records with the same nanosecond time can lose the second one
+  on a restart.
+- **Ship.** New records go as one OTLP/HTTP protobuf `POST /v1/logs` to the
+  [guest collector](#guest-otlp-collector) socket `/run/hatos-otlp.sock`.
+  Resource `service.name=hatos-obsd` plus `hatos.board`, `hatos.kernel`,
+  `hatos.run`, `hatos.boot_id` and `service.version`; each log has
+  `hatos.event.source=kernel`, `hatos.event.kind`, `hatos.event.cpu`,
+  `hatos.event.mono_ns`, `hatos.event.truncated`, `process.pid`, `thread.id`,
+  `process.command`, the OTLP severity and the record body. When the socket is
+  absent (telemetry disabled, or the collector not yet started at replay time)
+  or answers with a non-2xx status, the records go to the journal instead as
+  `INFO hatos_obsd: kernel event kind=.. sev=.. comm=.. body=..` lines, which
+  the collector's journal export also forwards when telemetry is on.
+- **Panic target.** On every poll it reads the first existing file of
+  `/etc/local/hatos/panic-target` (the data volume, bound from
+  `/data/var/lib/hatos/etc-local` once `storage.service` mounts it) and
+  `/etc/hatos/panic-target` (the image). When the text changed and holds a
+  valid target in the kernel's `ip=`/`port=` format, it writes the text to
+  `/proc/hatos/panic-target` in one write and logs
+  `panic target applied target="IP:PORT"`. Invalid text is logged once as a
+  warning and not written. A failed write is logged once per file text and
+  retried on each poll. Without the control file (AArch64, Linux) it logs
+  that the file was not applied.
+
+On the Linux fallback kernel `/proc/hatos/events` does not exist. The drainer
+logs `kernel event ring absent (Linux fallback)`, signals readiness and keeps
+polling only the panic-target file. Any other error opening the ring is logged
+and the panic-target file is still handled. No error from the ring, the collector or
+the panic-target file stops the service.
+
+Tested by host unit tests (`cargo test -p hatos-obsd`) with a ring stub that
+returns one record per `read` like the kernel, file fixtures for the
+panic-target files, and a Unix-socket stub collector.
+
+Limits: drained records reach OpenObserve as ordinary OTLP logs (the default
+logs stream, `service_name=hatos-obsd`), not the `hatos_events` stream that the
+gateway fills from panic datagrams; see
+[observability](observability.md#where-records-land-in-openobserve) for how to
+query both. Deleting the panic-target file does not
+clear the kernel's file value until reboot. The poll interval is fixed.
+
 ## OpenTelemetry export to Kudzu
 
 Separate from the in-guest gauges above, development guests can export
@@ -233,6 +335,64 @@ Re-running `just telemetry-install` without `HATOS_OTEL_BIND` returns the gatewa
 The `hatos.run=smoke|bench` kinds exist but no smoke script sets them yet.
 Compositor key and focus hooks have unit tests for the tracker only; the wiring is
 verified by the QEMU end-to-end run.
+
+### Kernel panic records (`hatos_events`)
+
+For the whole path (record format, panic screen, target sources, drainer and
+queries) see [observability](observability.md).
+
+A panicking x86-64 Rust kernel sends its `HATOS1` record as one UDP datagram to
+the panic target (see [kernel build](kernel-build.md#panic-target-and-prochatos)).
+`hatos-otel-gateway` receives these on UDP port 6600 of the IP address it listens
+on for OTLP (`127.0.0.1` by default, the `HATOS_OTEL_BIND` address when set), so
+`HATOS_OTEL_BIND=0.0.0.0:4318 just telemetry-install` also opens the panic receiver to
+the LAN. Point a guest at it with `hatos.panic=<Kudzu>:6600` or DHCP option 224.
+
+- The gateway decodes the datagram with `hatos_obs_record::decode` from
+  [crates/hatos-obs-record](../crates/hatos-obs-record) (MIT OR Apache-2.0, `no_std`),
+  the same codec the kernels use as `kernel_core::obs::record`, and stores
+  it in the OpenObserve stream `hatos_events` through the `_json` ingest API, with
+  the host-side credentials.
+- Fields: `_timestamp` (receipt time), `host_name` (the datagram's source IP
+  address, which is not authenticated: any host that can reach the port can send a
+  record under any address it can spoof),
+  `source` (`kernel`), `schema` (1), `kind`, `severity`, `cpu`, `pid`, `tid`,
+  `mono_ns` (kernel monotonic time), `comm`, `body` (the `msg=`, `loc=`, `build=`
+  and `bt=` lines; resolve the frames with
+  [`hatos_symbolize.py`](observability.md#build-id-and-symbols)) and `truncated`. Control characters in `comm` are stored as `\xNN`, so a
+  task name cannot add lines; Unicode bidirectional controls (such as U+202E) in
+  `comm` and `body` are stored as `\xNN` too, so text cannot be shown reordered. The body keeps its newlines (other control characters
+  become `\xNN`), so a hostile sender can put forged `msg=`, `loc=` or `bt=` lines in
+  it; treat the body as untrusted text.
+- Dropped and counted, never stored: datagrams over 1500 bytes, without the `HATOS`
+  magic, of another schema version or malformed, and more than 20 per second from
+  one sender address. The gateway logs the 1st, 2nd, 4th, 8th, ... drop of each
+  kind to its journal, and one line per accepted record. The limit is keyed on
+  the unauthenticated source address and tracks at most 4096 senders per
+  second, so it limits load, not abuse: a host that spoofs a guest's address
+  can use up that guest's 20 per second, and one that spoofs 4096 or more
+  addresses fills the table, after which datagrams from senders not yet in it
+  are dropped until the one-second window ends. Expose the port only to a
+  trusted LAN.
+- If UDP port 6600 cannot be bound, the gateway logs `panic receiver disabled` and
+  keeps serving OTLP.
+- There is no retry or queue: if OpenObserve is down when the datagram arrives, the
+  record is lost from the stream (it is still on the guest's serial console and
+  panic screen) and the gateway logs `could not store panic record`. The store
+  runs on the receiver thread, so while one request to OpenObserve is slow, later
+  datagrams wait in the socket's receive buffer and can be dropped by the host
+  when it fills.
+- Saved SQL for the stream is in
+  [config/openobserve/queries/hatos_events.json](../config/openobserve/queries/hatos_events.json)
+  (recent panics, panics per host, truncated records, counts by kind). Paste a query
+  into the OpenObserve Logs page in SQL mode; the installer does not import them.
+
+Tested: host tests in `crates/hatos-otel-gateway` (`cargo test -p hatos-otel-gateway`)
+cover decoding, each drop reason, the per-sender limit, control-character escaping,
+the UDP listener loop and the `_json` request. End to end, an x86-64 Rust kernel
+panic in QEMU (`hatos.test=panic`, `hatos.panic=10.0.2.2:6600`, VirtIO NIC) was
+stored as one `hatos_events` row by a gateway and a throwaway OpenObserve container
+on separate ports. The aarch64 kernel sends no panic datagram yet.
 
 ## Extending the sampler
 

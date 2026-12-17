@@ -39,6 +39,8 @@ class CosmicManifestTests(unittest.TestCase):
             base.write_text(
                 "file /bin/hatos-net /fixture/net 755 0 0\n"
                 "file /etc/hatos/units/network.service /fixture/network.service 644 0 0\n"
+                "file /bin/hatos-obsd /fixture/obsd 755 0 0\n"
+                "file /etc/hatos/units/obsd.service /fixture/obsd.service 644 0 0\n"
             )
             for obj in ("Scrt1.o", "crti.o", "crtn.o"):
                 (stage / obj).touch()
@@ -115,6 +117,7 @@ class CosmicManifestTests(unittest.TestCase):
                     }
                     self.assertIn("/usr/share/cosmic/theme/v1/name", entries)
                     manifest = (stage / "guest.list").read_text()
+                    self.assertIn('"obsd.service"', (config / "cosmic-probe.target").read_text())
                     self.check_toolchain(manifest, entries, profile)
                     self.assertIn("/usr/bin/hatos-cosmic-session-service", entries)
                     self.assertIn("/etc/pam.d/cosmic-greeter", entries)
@@ -188,6 +191,24 @@ class CosmicManifestTests(unittest.TestCase):
                         "/usr/share/licenses/hatos-cosmic-store-probe/LICENSE",
                     ):
                         self.assertEqual(entry in entries, store)
+
+    def test_event_drainer_check(self):
+        with tempfile.TemporaryDirectory() as work:
+            target = Path(work) / "cosmic-probe.target"
+            target.write_text('requires = ["cosmic-probe.service", "obsd.service"]\n')
+            entries = {
+                "/bin/hatos-obsd": "file /bin/hatos-obsd /x 755 0 0",
+                "/etc/hatos/units/obsd.service": "file /etc/hatos/units/obsd.service /x 644 0 0",
+                "/etc/hatos/units/cosmic-probe.target":
+                    f"file /etc/hatos/units/cosmic-probe.target {target} 644 0 0",
+            }
+            STAGER.check_event_drainer(entries)
+            target.write_text('requires = ["cosmic-probe.service"]\n')
+            with self.assertRaisesRegex(ValueError, "does not require obsd"):
+                STAGER.check_event_drainer(entries)
+            del entries["/bin/hatos-obsd"]
+            with self.assertRaisesRegex(ValueError, "lacks /bin/hatos-obsd"):
+                STAGER.check_event_drainer(entries)
 
     def check_toolchain(self, manifest, entries, profile):
         for path in (

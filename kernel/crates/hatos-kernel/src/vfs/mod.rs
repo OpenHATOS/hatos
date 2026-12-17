@@ -411,6 +411,10 @@ pub enum FileObject {
         offset: usize,
         stat: Stat,
     },
+    /// HATOS: `/proc/hatos/events`; `cursor` is the next ring sequence to read.
+    KernelEvents {
+        cursor: u64,
+    },
     Dir {
         entries: Vec<DirEntry>,
         index: usize,
@@ -499,6 +503,7 @@ impl Drop for FileObject {
             | Self::Spi { .. }
             | Self::Evdev { .. }
             | Self::SyntheticFile { .. }
+            | Self::KernelEvents { .. }
             | Self::FatFile { .. }
             | Self::Dir { .. }
             | Self::InetSocket(_)
@@ -2061,6 +2066,7 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             ..
         } => volume.stat(*ino),
         FileObject::SyntheticFile { stat, .. } | FileObject::Dir { stat, .. } => Ok(*stat),
+        FileObject::KernelEvents { .. } => Ok(synthetic_stat(28, 3, file_mode::S_IFREG | 0o444, 0)),
         FileObject::PipeRead(_) | FileObject::PipeWrite(_) => {
             Ok(synthetic_stat(100, 6, file_mode::S_IFIFO | 0o600, 0))
         }
@@ -2152,6 +2158,11 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         | FileObject::SyntheticFile { .. }
         | FileObject::Dir { .. } => {
             revents |= events & (poll::POLLIN | poll::POLLOUT);
+        }
+        FileObject::KernelEvents { cursor } => {
+            if crate::obs::events_pending(*cursor) {
+                revents |= events & poll::POLLIN;
+            }
         }
         FileObject::PipeRead(pipe) => {
             let g = pipe.lock();
@@ -2364,6 +2375,7 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
                 *offset += n;
                 Ok(n)
             }
+            FileObject::KernelEvents { cursor } => crate::obs::read_events(cursor, dst),
             FileObject::Dir { .. } => Err(-errno::EISDIR),
             FileObject::PipeRead(pipe) => {
                 let mut g = pipe.lock();
@@ -2548,6 +2560,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 Ok(count)
             }
             FileObject::SyntheticFile { .. }
+            | FileObject::KernelEvents { .. }
             | FileObject::Dir { .. }
             | FileObject::PipeRead(_)
             | FileObject::Evdev { .. }

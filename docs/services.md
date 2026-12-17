@@ -30,7 +30,8 @@ no systemd, D-Bus, or shell-script service wrapper in the guest.
 | `compositor.service` | Ready-notifying Wayland session; conflicts with the text console |
 | `console.service` | Text-console session; conflicts with the compositor |
 | `otel-collector.service` | Ready-notifying [guest OTLP collector](telemetry.md#guest-otlp-collector), enabled by an HTTPS receiver URL |
-| `multi-user.target` | Storage, clock, network, SSH and the OTLP collector |
+| `obsd.service` | Ready-notifying [kernel event drainer](telemetry.md#kernel-event-drainer-hatos-obsd): replays and follows `/proc/hatos/events`, applies the panic-target file; storage, network and the collector start after it. Required by `multi-user.target` and the x86 COSMIC `cosmic-probe.target`; a failure leaves the target degraded |
+| `multi-user.target` | Storage, clock, network, SSH, the OTLP collector and the event drainer |
 | `graphical.target` | Multi-user services plus compositor |
 | `console.target` | Multi-user services plus text console |
 
@@ -411,6 +412,12 @@ just smoke-telemetry    # posts a span through the gateway and finds it in OpenO
   `127.0.0.1:5090` (see [telemetry](telemetry.md#mcp-endpoint-for-ai-agents)).
 - The gateway uses the collector's certificates from `~/.config/hatos-logd/tls`,
   so a guest needs the same client certificate as for journal forwarding.
+- The gateway also receives kernel panic datagrams on UDP port 6600 of the same
+  IP address (loopback by default) and stores them in the `hatos_events` stream
+  (see [telemetry](telemetry.md#kernel-panic-records-hatos_events) and, for queries,
+  [observability](observability.md#where-records-land-in-openobserve)). With a LAN
+  `HATOS_OTEL_BIND`, the installer opens UDP 6600 in firewalld when it is closed
+  and it can use `sudo -n`; otherwise it prints the `firewall-cmd` command to run.
 - Operate with `systemctl --user status hatos-openobserve.service hatos-otel-gateway.service`
   and `journalctl --user -u hatos-otel-gateway.service`. See
   [telemetry](telemetry.md#opentelemetry-export-to-kudzu) for what is recorded.
@@ -500,6 +507,9 @@ These can be added when an actual service needs them.
 check dependency readiness, graphics restart and old-launcher cleanup, target
 switches, SSH continuity across graphics changes, explicit SSH stop/start,
 unknown-unit rejection, and journal filtering and live follow across a restart.
+It also checks that `obsd.service` is active on Linux, where the kernel event
+ring is absent. `just smoke-rust-kernel` checks `obsd.service active` on the
+AArch64 Rust kernel.
 Logs are `build/services-smoke.log` and
 `build/services-smoke-session.txt`. Rust tests cover dependency validation,
 target selection, conflicts, readiness, restart policy, and start limits.

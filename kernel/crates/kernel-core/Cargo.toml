@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 hatos-fsprobe = { path = "../../../crates/hatos-fsprobe", default-features = false }
+hatos-obs-record = { path = "../../../crates/hatos-obs-record", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true

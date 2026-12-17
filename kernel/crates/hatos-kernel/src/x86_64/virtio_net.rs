@@ -7,7 +7,7 @@ use super::{
 };
 use core::{
     ptr::{addr_of_mut, read_volatile, write_volatile},
-    sync::atomic::{Ordering, fence},
+    sync::atomic::{AtomicU64, Ordering, fence},
 };
 
 const COUNT: usize = 8;
@@ -54,6 +54,13 @@ const EMPTY: Queue = Queue {
 static mut RX: Queue = EMPTY;
 static mut TX: Queue = EMPTY;
 static mut TABLES: Aperture = Aperture::new();
+/// TX notify address for [`panic_send`]; 0 until [`open`] succeeds.
+static PANIC_NOTIFY: AtomicU64 = AtomicU64::new(0);
+/// TX descriptor and buffer that only [`panic_send`] uses. The normal path
+/// always sends from descriptor 0, so a panic during a send cannot race it.
+const PANIC_SLOT: usize = 1;
+/// [`PANIC_SLOT`] as an available-ring entry.
+const PANIC_ENTRY: u16 = 1;
 
 /// # Safety
 /// The caller owns the boot page tables and reserves slot 507 for this device.
@@ -118,6 +125,7 @@ pub(super) fn open(registers: &Registers) -> Option<([u8; 6], NetDevice)> {
         fence(Ordering::SeqCst);
         write_volatile(receive as *mut u16, 0);
     }
+    PANIC_NOTIFY.store(transmit, Ordering::Release);
     Some((
         mac,
         NetDevice::Virtio(
@@ -200,6 +208,65 @@ impl Tx {
             fence(Ordering::SeqCst);
             write_volatile(self.notify as *mut u16, 1);
             result
+        }
+    }
+}
+
+/// Send one Ethernet frame from the panic path: no lock, no allocation.
+///
+/// Uses the preallocated [`PANIC_SLOT`] descriptor and buffer of the running
+/// TX queue, appends it to the available ring after whatever the normal path
+/// last published, rings the doorbell and polls the used index while `more`
+/// allows. A send that the normal path had half done when the panic hit is
+/// either already published (it completes first) or never published (it is
+/// dropped). The available ring is left naming the panic slot, so the normal
+/// path must not run again; the panic path halts afterwards.
+pub(super) fn panic_send(frame: &[u8], mut more: impl FnMut() -> bool) -> bool {
+    let notify = PANIC_NOTIFY.load(Ordering::Acquire);
+    if notify == 0 || frame.is_empty() || frame.len() > BYTES - HEADER {
+        return false;
+    }
+    let Ok(length) = u32::try_from(HEADER + frame.len()) else {
+        return false;
+    };
+    let q = addr_of_mut!(TX);
+    // SAFETY: `open` configured this queue and stored its notify address.
+    // The panic slot belongs to this function alone, and the panic path
+    // calls this only after every other CPU parked, so nothing else moves the
+    // available index. The device reads the buffer only after the index is
+    // published.
+    unsafe {
+        let buffer = &mut (*q).buffers[PANIC_SLOT];
+        buffer[..HEADER].fill(0);
+        buffer[HEADER..HEADER + frame.len()].copy_from_slice(frame);
+        write_volatile(
+            addr_of_mut!((*q).descriptors[PANIC_SLOT]),
+            Descriptor {
+                address: buffer.as_ptr() as u64,
+                length,
+                flags: 0,
+                next: 0,
+            },
+        );
+        let index = read_volatile(&raw const (*q).available);
+        write_volatile(
+            addr_of_mut!((*q).entries[usize::from(index) % COUNT]),
+            PANIC_ENTRY,
+        );
+        let posted = index.wrapping_add(1);
+        fence(Ordering::Release);
+        write_volatile(addr_of_mut!((*q).available), posted);
+        fence(Ordering::SeqCst);
+        write_volatile(notify as *mut u16, 1);
+        loop {
+            fence(Ordering::Acquire);
+            if read_volatile(&raw const (*q).used) == posted {
+                return true;
+            }
+            if !more() {
+                return false;
+            }
+            core::hint::spin_loop();
         }
     }
 }

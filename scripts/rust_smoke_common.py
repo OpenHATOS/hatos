@@ -24,8 +24,12 @@ def spawn_qemu_console(
     no_reboot: bool = False,
     target: str = "console.target",
     extra_cmdline: str = "",
+    qmp: Path | None = None,
 ) -> tuple[subprocess.Popen[bytes], bytearray]:
-    """Start headless QEMU raspi3b running the default Rust kernel to the selected target."""
+    """Start headless QEMU raspi3b running the default Rust kernel to the selected target.
+
+    With `qmp`, QEMU also listens for QMP on that Unix socket (for `screendump`).
+    """
     if image is None:
         image = ROOT / "build/rust-kernel/Image"
         initrd = initrd or image.with_name("initramfs.cpio")
@@ -43,6 +47,8 @@ def spawn_qemu_console(
         fixture_args.extend(["-drive", f"if=sd,format=raw,{storage},file={sdcard}"])
     if no_reboot:
         fixture_args.append("-no-reboot")
+    if qmp is not None:
+        fixture_args.extend(["-qmp", f"unix:{qmp},server,nowait"])
     proc = subprocess.Popen(
         [
             "qemu-system-aarch64",

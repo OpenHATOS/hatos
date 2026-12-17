@@ -12,8 +12,14 @@ mod entry;
 #[path = "../sync.rs"]
 mod sync;
 
+/// Panic handler for non-x86-64 builds of this binary, which only exist so
+/// workspace-wide builds with `x86-uefi` link. They never boot, so there is no
+/// device to report on; the x86-64 handler is `entry::obs::panic`
+/// (structured panic record, see `x86_64/obs.rs`).
 #[cfg(not(target_arch = "x86_64"))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    loop {}
+    loop {
+        core::hint::spin_loop();
+    }
 }

@@ -2,12 +2,15 @@
 //!
 //! Guests authenticate with a client certificate signed by the HATOS development
 //! CA; the gateway adds `OpenObserve` credentials so none ship in a guest image.
+//! It also receives kernel panic datagrams on UDP port [`panic_rx::PANIC_PORT`]
+//! of the same address and stores them in the `hatos_events` stream.
 mod http;
+mod panic_rx;
 
 use hatos_syslog::rustls::{ServerConfig, ServerConnection, StreamOwned};
 use http::{MAX_BODY, Reject, read_head, rewrite_head};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -208,6 +211,47 @@ fn serve(listener: &TcpListener, config: &Arc<ServerConfig>, settings: &Arc<Sett
     }
 }
 
+/// Store one panic record in the `hatos_events` stream; true when `OpenObserve` accepted it.
+fn export_event(settings: &Settings, record: &panic_rx::LogRecord) -> bool {
+    let body = format!("[{}]", record.to_json());
+    let head = format!(
+        "POST /api/{}/{}/_json HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        settings.org,
+        panic_rx::STREAM,
+        settings.upstream,
+        settings.basic_auth,
+        body.len()
+    );
+    matches!(forward(settings, head.as_bytes(), body.as_bytes()), Ok(code) if code < 300)
+}
+
+/// The panic receiver's address: the IP of `bind` with [`panic_rx::PANIC_PORT`].
+fn panic_bind(bind: &str) -> io::Result<SocketAddr> {
+    let ip = bind
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HATOS_OTEL_BIND has no address",
+            )
+        })?
+        .ip();
+    Ok(SocketAddr::new(ip, panic_rx::PANIC_PORT))
+}
+
+/// Bind the panic receiver to `addr` and serve it on its own thread; returns the bound address.
+fn start_panic_receiver(addr: SocketAddr, settings: Arc<Settings>) -> io::Result<SocketAddr> {
+    let udp = UdpSocket::bind(addr)?;
+    let bound = udp.local_addr()?;
+    std::thread::spawn(move || {
+        panic_rx::serve(&udp, &panic_rx::Stats::default(), |record| {
+            export_event(&settings, record)
+        });
+    });
+    Ok(bound)
+}
+
 fn env_path(name: &str, default_tail: &str) -> PathBuf {
     if let Some(value) = std::env::var_os(name) {
         return PathBuf::from(value);
@@ -243,15 +287,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Arc::new(hatos_syslog::server_config(&tls_dir)?);
     let listener = TcpListener::bind(&bind)?;
     eprintln!("hatos-otel-gateway: listening on {bind}, forwarding to {upstream}");
-    serve(
-        &listener,
-        &config,
-        &Arc::new(Settings {
-            upstream,
-            org,
-            basic_auth: basic_auth(&user, &password),
-        }),
-    );
+    let settings = Arc::new(Settings {
+        upstream,
+        org,
+        basic_auth: basic_auth(&user, &password),
+    });
+    // The OTLP gateway keeps running without the panic receiver if UDP cannot bind.
+    match panic_bind(&bind).and_then(|addr| start_panic_receiver(addr, Arc::clone(&settings))) {
+        Ok(addr) => eprintln!("hatos-otel-gateway: panic receiver on udp {addr}"),
+        Err(error) => eprintln!("hatos-otel-gateway: panic receiver disabled: {error}"),
+    }
+    serve(&listener, &config, &settings);
     Ok(())
 }
 
@@ -510,6 +556,78 @@ mod tests {
         assert!(counter.try_acquire().is_none());
         drop(a);
         assert!(counter.try_acquire().is_some());
+    }
+
+    #[test]
+    fn exports_panic_event_to_hatos_events_stream() {
+        let (upstream, seen) = fake_upstream();
+        let settings = Settings {
+            upstream,
+            org: "default".into(),
+            basic_auth: "dTpw".into(),
+        };
+        let record = panic_rx::handle_datagram(
+            b"HATOS1 kind=panic sev=fatal cpu=0 pid=1 tid=1 t=5 comm=init\nmsg=boom\n",
+            "192.0.2.9:1".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(export_event(&settings, &record));
+        let got = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        let split = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&got[..split]);
+        assert!(
+            head.starts_with("POST /api/default/hatos_events/_json HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("Authorization: Basic dTpw\r\n"));
+        let body: serde_json::Value = serde_json::from_slice(&got[split..]).unwrap();
+        assert_eq!(body[0]["host_name"], "192.0.2.9");
+        assert_eq!(body[0]["body"], "msg=boom\n");
+        // Nothing listening: the export fails instead of hanging.
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let down = Settings {
+            upstream: closed,
+            ..settings
+        };
+        assert!(!export_event(&down, &record));
+    }
+
+    #[test]
+    fn panic_receiver_bind_failure_is_reported_not_fatal() {
+        let (upstream, seen) = fake_upstream();
+        let settings = Arc::new(Settings {
+            upstream,
+            org: "default".into(),
+            basic_auth: "dTpw".into(),
+        });
+        let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let busy = taken.local_addr().unwrap();
+        assert!(start_panic_receiver(busy, Arc::clone(&settings)).is_err());
+        let addr = start_panic_receiver("127.0.0.1:0".parse().unwrap(), settings).unwrap();
+        taken
+            .send_to(
+                b"HATOS1 kind=panic sev=fatal cpu=0 pid=1 tid=1 t=5 comm=init\nmsg=boom\n",
+                addr,
+            )
+            .unwrap();
+        let got = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(got.starts_with(b"POST /api/default/hatos_events/_json "));
+    }
+
+    #[test]
+    fn panic_receiver_shares_the_gateway_address() {
+        assert_eq!(
+            panic_bind("127.0.0.1:4318").unwrap(),
+            "127.0.0.1:6600".parse().unwrap()
+        );
+        assert_eq!(
+            panic_bind("0.0.0.0:4318").unwrap(),
+            "0.0.0.0:6600".parse().unwrap()
+        );
+        assert!(panic_bind("not an address").is_err());
     }
 
     #[test]

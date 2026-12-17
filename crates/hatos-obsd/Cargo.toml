@@ -1,0 +1,25 @@
+[package]
+name = "hatos-obsd"
+description = "Guest drainer for the kernel event ring (/proc/hatos/events) and the panic-target file"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hatos-obs = { path = "../hatos-obs" }
+hatos-obs-record = { path = "../hatos-obs-record" }
+hatos-otel = { path = "../hatos-otel" }
+hatos-service = { path = "../hatos-service" }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs"] }
+prost = "0.14"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std", "fmt"] }
+
+[lints]
+workspace = true

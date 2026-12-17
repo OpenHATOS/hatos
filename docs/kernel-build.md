@@ -414,8 +414,10 @@ building the x86-64 signal frame. The kernel uses it in
   `arch/x86/kernel/traps.c` and `arch/x86/mm/fault.c` in `linux/`. Vectors `#DB` (1), `#NM`
   (7), `#MF` (16) and `#XM` (19) have no mapping: in user mode the kernel ends the process
   with SIGSEGV (`SI_KERNEL`, protection cause) instead of the Linux signal. This is an
-  approximation until those vectors get the FPU and debug-register details. NMI, `#DF` (8)
-  and `#MC` (18) have no IDT entry, so they remain machine-level faults.
+  approximation until those vectors get the FPU and debug-register details. The NMI gate
+  (vector 2) only parks a CPU when a kernel panic stops the others; any other NMI returns at
+  once (see [Kernel panic record](#kernel-panic-record)). `#DF` (8) and `#MC` (18) have no IDT
+  entry, so they remain machine-level faults.
 - The kernel makes the virtual-memory decision for `#PF`. An address outside the user window
   and its on-demand regions has no mapping for the process, so it is `SEGV_MAPERR` even when
   the hardware reports the page present; the kernel's own low mappings are present but
@@ -451,6 +453,9 @@ The UEFI smoke runs the contract fixtures on the Rust kernel after the base boot
 `tests/x86-k1-fault-survive.rs` (K1: default actions, failure records and `wait4`),
 `tests/x86-k2-signal-handler.rs` (K2: handlers, `SA_*` flags, nested faults, the alternate
 stack and `rt_sigaction` refusals), `tests/x86-k5-stack.rs` and `tests/x86-k7-probes.rs`.
+The same runner also has `tests/x86-hatos-proc.rs` (`hatos-proc`), which is not a
+kernel-abi.md contract: it checks `/proc/hatos/events` and `/proc/hatos/panic-target`
+(see [Panic target](#panic-target-and-prochatos)).
 `just smoke-x86-rust-uefi` runs them all. `HATOS_X86_SMOKE_CONTRACT=k1` (or `k2`, `k5`, `k7`)
 runs one of them. The kernel-core unit tests run in `just check-kernel`.
 
@@ -1809,7 +1814,8 @@ just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel      # boot the existing Rust SD image in headless QEMU
 just smoke-rust-enosys       # verify 1000x unimplemented syscall ENOSYS + zero UART spam
-just smoke-rust-kernel      # run smoke-rust-enosys + Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just smoke-rust-panic       # force a panic (hatos.test=panic); check the HATOS1 record and panic screen
+just smoke-rust-kernel      # run smoke-rust-enosys, smoke-rust-panic, smoke-rust-pselect6 + Milestone 1 checks
 just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
 just smoke-rust-update-nodes # verify /dev/watchdog, slot writes and /dev/hatos-bootenv in QEMU
 just smoke-rust-ext4-ro     # mount, read and execute from a HATOS ext4 image in QEMU
@@ -1848,6 +1854,182 @@ also writes `build/rust-kernel/rootfs.list` for the SD image builder. Set
 arguments (such as `hatos.clock_unix=<epoch> hatos.journal_forward=<IP>:6514`)
 to `/proc/cmdline`. Requires the `aarch64-unknown-none-softfloat` Rust target
 (`kernel/rust-toolchain.toml`).
+
+### Kernel panic record
+
+On AArch64 a kernel panic writes one structured record instead of a
+free-form line. The header starts `HATOS1 kind=panic sev=fatal`, followed by
+`cpu=`, `pid=`, `t=` (monotonic ns) and `comm=kernel`; the body lines are
+`msg=<message>`, `loc=<file>:<line>`, `build=<16 hex digits>` (the image's
+build ID, see [observability](observability.md#build-id-and-symbols)) and
+`bt=0x<address>` lines (the format is
+`kernel_core::obs::record`, a re-export of the MIT OR Apache-2.0
+[`hatos-obs-record`](../crates/hatos-obs-record) crate). The handler
+([kernel/crates/hatos-kernel/src/obs.rs](../kernel/crates/hatos-kernel/src/obs.rs))
+masks IRQs, lets only the first panicking CPU continue (a second entry prints
+`HATOS panic: re-entered` and halts), asks the other CPUs to park at their
+next IRQ (there is no IPI yet, so it waits at most 50 ms), then writes the
+record to the PL011 UART, pushes it to the kernel event ring (cut to one
+256-byte ring slot with the `...truncated` line, so most `bt=` lines are only
+on serial and the screen), and draws the
+HATOS hat panic screen on the RGB565 framebuffer when one is initialised. It
+does not allocate, and it gives up waiting for the UART TX lock after a
+bounded spin. The first `bt=` line is the PC in the handler. The kernel is
+built without frame pointers, so the frame-pointer walk (at most 32 frames,
+stack-range and alignment checked, and each return address must be in
+kernel text right after a `BL`/`BLR`) starts from whatever `x29` holds: later
+`bt=` lines are real call sites but can be stale, so treat them as hints and
+rely on `loc=` for the panic site.
+Symbolise addresses with
+`python3 scripts/hatos_symbolize.py RECORD build/rust-kernel/Image.sym`:
+`just build-rust-kernel` stamps the build ID into a copy of the kernel ELF,
+keeps it as `Image.sym` (with `Image.build-id`) and makes `Image` from it. For
+tests, the `hatos.test=panic` command-line option panics on purpose after
+the drivers and secondary CPUs are up; `just smoke-rust-panic` uses it.
+
+The x86-64 UEFI kernel writes the same record
+([kernel/crates/hatos-kernel/src/x86_64/obs.rs](../kernel/crates/hatos-kernel/src/x86_64/obs.rs)).
+It masks interrupts, takes the same once-only guard, and stops the other CPUs
+with an NMI to all but itself (each CPU halts in the vector 2 handler with
+interrupts masked; the handler waits at most 50 ms for them). It then writes
+the record to COM1, pushes it to the kernel event ring, and draws the panic
+screen on the UEFI GOP framebuffer (32-bit XRGB8888, any pitch). The COM1
+write gives up on a UART that does not drain, and is skipped when boot found
+no 16550, as on the mini PC: there the screen is the channel that always
+works. The x86-64 kernel is not built with frame pointers either, so `bt=`
+lines after the first come from whatever RBP holds; each return address must
+lie in the loaded PE image right after a `CALL`. Symbolise them against
+`hatos-kernel-x86.efi` and its PDB (for example with `llvm-symbolizer`, not yet
+tried on a HATOS PDB;
+`hatos_symbolize.py` reads ELF only) when the image ran at its preferred base 0x10000000
+(builds made from `kernel/`, which read `kernel/.cargo/config.toml`, as the
+mini PC builds do). Firmware relocates other builds, and the record does not
+carry the load base. `hatos.test=panic` panics after the devices and the network start,
+just before `/init`; `just smoke-x86-rust-panic` uses it.
+
+The x86-64 kernel also sends the record as one UDP datagram, without locks
+or allocation. While it runs it caches the target (see
+[Panic target](#panic-target-and-prochatos) below), the MAC, leased address and gateway from each
+DHCP lease, and the next-hop MAC learned from received frames (ARP and IPv4
+senders), because `smoltcp` keeps its neighbour cache private. At panic time
+it builds the Ethernet/IPv4/UDP frame (`kernel_core::obs::panicnet`, source
+port 6600, UDP checksum 0) when the target and a next hop are known, after
+the screen is drawn, and hands it to the boot NIC's polled `panic_send`:
+
+- VirtIO net (`x86_64/virtio_net.rs`) uses a TX descriptor and buffer that
+  only the panic path uses, appends it after the last published available
+  index, rings the doorbell and polls the used index.
+- igc (`x86_64/igc.rs`, `x86-hardware` builds) reads the tail from the TDT
+  register rather than the driver's state, waits for the slot after it to be
+  free, copies the frame into the tail slot's preallocated buffer, moves TDT
+  and polls that descriptor's DD bit.
+
+Each wait ends after 50 ms, or after a fixed number of polls when the clock
+is not calibrated (`kernel_core::obs::budget`; the CPU-stop wait uses the
+same rule). A hard poll cap (about a second of polls) also ends a wait whose
+clock reads but does not move. A send the driver had half done when the panic
+hit is either already published, so it goes first, or dropped. The frame is
+sent once; there is no retry and no acknowledgement. When a CPU did not park
+within the stop wait, the kernel sends no datagram (that CPU could be inside
+the driver's own send path) and writes `panic: a CPU did not stop; no panic
+datagram` to COM1; the serial record and the screen are still written. The VirtIO path and the igc path
+are tested in QEMU (`virtio-net-pci` and the emulated 82576 `igb`); the igc
+path is not yet verified on the mini PC's I225/I226.
+
+The next hop is the MAC learned from the target's own frames, else the
+gateway's. The kernel does not cache the subnet prefix, so an on-link target
+that has sent nothing yet gets the gateway's MAC; the datagram then arrives
+only if the gateway forwards it back onto the link.
+
+The header's `pid` is the process that ran on the panicking CPU (`pid=0`
+before `/init` starts or on a CPU with no current process), and `tid`
+repeats it. The panic screen draws on the UEFI GOP framebuffer: once a VirtIO
+GPU or other display driver has moved scanout to its own resource (desktop
+builds in QEMU), the drawn screen may not be shown; serial and the datagram
+still carry the record.
+
+The x86 NMI gate (vector 2) runs on its own 4 KiB per-CPU IST stack, so a
+stop NMI that lands between `SYSCALL` and the kernel stack switch does not
+push onto a user stack. The panic path issues `sfence` after drawing, in case
+the firmware maps the framebuffer write-combining. With a target set,
+`hatos.test=panic` polls the network for up to 60 s until DHCP and a next hop
+are known before it panics, so the smoke test can receive the datagram. With
+a NIC but no target yet it waits the same way until the first lease, because
+the target can arrive in DHCP option 224; if the lease has no target it
+panics at once. When the wait runs out it writes `hatos.test=panic: no route
+to the panic target in time; panicking anyway` to COM1 and panics.
+
+### Panic target and `/proc/hatos`
+
+The x86-64 kernel keeps the panic target from three sources, each in its own
+slot (`kernel_core::obs::target::TargetSources`), and uses the first one set
+in this order:
+
+1. `hatos.panic=IP:PORT` on the kernel command line (`/etc/hatos/x86-cmdline`).
+2. A panic-target file, which the kernel cannot read itself:
+   `/etc/local/hatos/panic-target` on the data volume, or else
+   `/etc/hatos/panic-target` in the image. `obsd.service`, which
+   `multi-user.target` and the x86 COSMIC `cosmic-probe.target` require,
+   ([hatos-obsd](telemetry.md#kernel-event-drainer-hatos-obsd)) checks it
+   every 500 ms and writes valid text to `/proc/hatos/panic-target`, so the
+   value takes effect only after storage mounts and the drainer runs.
+3. DHCP option 224 (private use) in the current lease: 6 bytes, the IPv4
+   address then the UDP port, big-endian. The kernel's DHCP client asks for
+   option 224 in its parameter request list and reads it from the raw
+   ACK. `smoltcp`'s `dhcpv4::Config` has no field for unknown options, but
+   with a receive buffer set it hands over the reply (`Config::packet`).
+   With that buffer set, every renewal reports a new configuration, so the
+   kernel reapplies the address and route only when the lease changes, and
+   logs the `dhcp ip=` line when the lease or its DNS server changes.
+   `smoltcp` copies each DHCP reply it processes into the buffer when it
+   fits and leaves the old bytes otherwise, so the kernel reads option 224
+   only from a `DHCPACK` (option 53 = 5) whose `yiaddr` is the leased
+   address; any other buffer content gives no DHCP value. A renewal without
+   option 224 forgets the DHCP value, and so does the end of the lease (link
+   down or `Deconfigured`).
+
+So a file value never overrides `hatos.panic=`, and DHCP fills in only when
+neither is set. Whenever the target in effect changes, COM1 gets a line such
+as `panic target 10.0.3.1:6600 source=dhcp` and the event ring gets a
+`kind=log sev=info` record with `msg=panic target IP:PORT source=SOURCE`.
+When the first lease arrives and no source has a target, COM1 gets
+`panic target: none ...` and the ring gets one `kind=log sev=warn` record,
+`msg=no panic target`, so a network that hands out no option is visible.
+
+`/proc/hatos/panic-target` (x86-64 only) is write-only (mode 0200) and opens
+only for euid 0 with `O_WRONLY` (otherwise `EACCES`). Each `write` must hold
+the whole target as `ip=a.b.c.d` and `port=N` lines (`#` comments and other
+keys are ignored, as in the file); text over 256 bytes, not UTF-8, without
+both keys, or with address `0.0.0.0`/`255.255.255.255` or port 0 fails with
+`EINVAL` and leaves the current target unchanged. A valid write returns the
+full length even when the command-line target stays in effect. A repeated key
+takes its last valid value (an invalid repeat does not erase an earlier valid
+one), and a port may have leading zeros (`port=080` is 80) but no sign. There
+is no way to clear the file value once set: a new valid write replaces it,
+and it lasts until the next boot. Deleting the panic-target file does not
+clear it either.
+
+`/proc/hatos/events` (both Rust kernels, mode 0444, read-only) is the kernel
+event ring (`kernel_core::obs::evring`, 256 slots of 256 bytes). Each open
+file starts at the oldest record still held, and each `read` returns one
+record ending in a newline. Records the reader missed, because newer ones
+overwrote them or the ring dropped them, come back first as one
+`# lost N` line. A read returns 0 when the reader has caught up; read again
+later to follow new records (there is no blocking wait or poll wakeup).
+`poll` reports `POLLIN` only when the reader has something to read, a record
+or a `# lost N` line (a record still being written counts, so a read right
+after can return 0 once). A
+buffer smaller than the next line fails with `EINVAL` and keeps the record,
+so use a buffer of at least 257 bytes (a 256-byte record plus its
+newline). Seeking is not supported (`ESPIPE`
+on x86-64). Records longer than a slot are stored cut, ending with the
+`...truncated` marker; the cut never splits a `\xNN` escape, so a cut record
+still decodes; the panic record in the ring is such a cut copy.
+`just smoke-x86-rust-uefi` checks both files through the `hatos-proc`
+fixture ([tests/x86-hatos-proc.rs](../tests/x86-hatos-proc.rs)). On AArch64
+nothing writes ordinary records to the ring yet, and the Pi has no panic
+datagram, so there is no `/proc/hatos/panic-target` there. The Linux
+fallback kernel has no `/proc/hatos`.
 
 ## Insecure HTTP netboot is opt-in (`HATOS_ALLOW_INSECURE_NETBOOT`)
 

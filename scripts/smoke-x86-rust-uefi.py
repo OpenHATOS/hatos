@@ -220,6 +220,8 @@ CONTRACT_FIXTURES = {
     "k18": ("tests/x86-k18-sigsuspend.rs", "HATOS K18 sigsuspend: PASS", []),
     "k19": ("tests/x86-k19-pwritev2.rs", "HATOS K19 pwritev2: PASS", []),
     "k20": ("tests/x86-k20-fork-zombies.rs", "HATOS K20 fork zombies: PASS", []),
+    # Not a kernel-abi.md contract: the HATOS observability files (kernel-build.md).
+    "hatos-proc": ("tests/x86-hatos-proc.rs", "HATOS hatos-proc: PASS", []),
 }
 # Contracts that map a file from the ext4 data volume. Such a run attaches the volume (as
 # HATOS_X86_SMOKE_NVME=1 does) and holds the file the fixture maps: `/data/shared/large.bin`.
@@ -510,7 +512,8 @@ def main():
                 while time.monotonic() < deadline and vm.poll() is None:
                     if serial.is_file():
                         log = serial.read_text(errors="replace")
-                        if "HATOS x86 probe failed:" in log or "HATOS x86 kernel: exception vector=" in log:
+                        if any(marker in log for marker in ("HATOS x86 probe failed:", "HATOS1 kind=panic",
+                                                            "HATOS x86 kernel: exception vector=")):
                             raise RuntimeError(f"Kernel stopped. See {serial}")
                         if any(line.startswith("HATOS x86 kernel: /init exit=")
                                and len(line.split("=")[-1]) == 16 and not line.endswith("0000000000000000")

@@ -5,6 +5,10 @@ extern crate alloc;
 use alloc::{format, string::String};
 use core::fmt::Write;
 
+use crate::abi::errno;
+use crate::obs::evring::{EventRing, ReadResult, SLOT};
+use crate::obs::target::{self, PanicTarget, Source, TargetSources};
+
 pub const MMC_MAJOR: u32 = 179;
 pub const MMC_NAMES: [&str; 5] = [
     "mmcblk0",
@@ -462,5 +466,282 @@ mod proc_path_tests {
         assert_eq!(task_id("/proc/self/task/4x/stat", 42), None);
         assert_eq!(task_id("/proc/9/task/9/stat", 42), None);
         assert_eq!(task_id("/proc/cpuinfo", 42), None);
+    }
+}
+
+/// Longest text accepted by one write to `/proc/hatos/panic-target`.
+pub const PANIC_TARGET_MAX: usize = 256;
+
+/// Apply one write to `/proc/hatos/panic-target`: `ip=a.b.c.d` and `port=N`
+/// lines in the [`crate::obs::target::from_file`] format.
+///
+/// The whole target must arrive in one write. A valid one becomes the
+/// [`Source::File`] value; the result is the target now in effect, which
+/// stays the command-line value when there is one. Invalid text changes
+/// nothing, and there is no way to clear the file value once set: write a
+/// new target to replace it (it lasts until the next boot).
+///
+/// # Errors
+/// `-EINVAL` for text that is longer than [`PANIC_TARGET_MAX`], is not UTF-8
+/// or does not hold a valid target.
+pub fn panic_target_write(
+    sources: &TargetSources,
+    data: &[u8],
+) -> Result<Option<PanicTarget>, i64> {
+    if data.len() > PANIC_TARGET_MAX {
+        return Err(-errno::EINVAL);
+    }
+    let text = core::str::from_utf8(data).map_err(|_| -errno::EINVAL)?;
+    let target = target::from_file(text).ok_or(-errno::EINVAL)?;
+    sources.set(Source::File, Some(target));
+    Ok(sources.effective())
+}
+
+/// The sequence a new reader of `/proc/hatos/events` starts at: the oldest
+/// record the ring can still hold.
+#[must_use]
+pub fn events_start<const N: usize>(ring: &EventRing<N>) -> u64 {
+    ring.head().saturating_sub(ring_len::<N>())
+}
+
+const fn ring_len<const N: usize>() -> u64 {
+    // `usize` is at most 64 bits on every supported target.
+    N as u64
+}
+
+/// Copy `bytes` into `out`, ending with a newline, or `-EINVAL` if it does
+/// not fit.
+fn put_line(out: &mut [u8], bytes: &[u8]) -> Result<usize, i64> {
+    let newline = usize::from(!bytes.ends_with(b"\n"));
+    let n = bytes.len() + newline;
+    let dst = out.get_mut(..n).ok_or(-errno::EINVAL)?;
+    dst[..bytes.len()].copy_from_slice(bytes);
+    if newline == 1 {
+        dst[bytes.len()] = b'\n';
+    }
+    Ok(n)
+}
+
+/// Whether a reader at `cursor` has something to read (`POLLIN`): a record
+/// or a `# lost N` line. A record still being written also counts, so a read
+/// right after can return 0 once; the next read gets it.
+#[must_use]
+pub fn events_pending<const N: usize>(ring: &EventRing<N>, cursor: u64) -> bool {
+    cursor < ring.head()
+}
+
+/// One read of `/proc/hatos/events` for a reader at `cursor`.
+///
+/// Returns one record, always ending in a newline, and moves `cursor` past
+/// it. Records the reader missed (overwritten by newer ones or dropped by
+/// the ring) come back first as a single `# lost N` line. Returns 0 when the
+/// reader has caught up (or the next record is still being written); a
+/// later read returns records pushed since, so a reader follows the ring by
+/// reading again.
+///
+/// # Errors
+/// `-EINVAL` when `out` cannot hold the next line; `cursor` does not move.
+pub fn read_event<const N: usize>(
+    ring: &EventRing<N>,
+    cursor: &mut u64,
+    out: &mut [u8],
+) -> Result<usize, i64> {
+    let oldest = events_start(ring);
+    let mut next = (*cursor).max(oldest);
+    let mut lost = next - *cursor;
+    let mut slot = [0u8; SLOT];
+    while next < ring.head() {
+        match ring.read(next, &mut slot) {
+            ReadResult::Ok(len) if lost == 0 => {
+                let n = put_line(out, &slot[..len])?;
+                *cursor = next + 1;
+                return Ok(n);
+            }
+            ReadResult::Ok(_) => break,
+            ReadResult::NotYet if ring.head() <= next + ring_len::<N>() => break,
+            // Lost, or a writer stuck long enough for the slot to be reused.
+            ReadResult::Lost | ReadResult::NotYet => {
+                lost += 1;
+                next += 1;
+            }
+        }
+    }
+    if lost == 0 {
+        return Ok(0);
+    }
+    let mut line = String::new();
+    let _ = writeln!(line, "# lost {lost}");
+    let n = put_line(out, line.as_bytes())?;
+    *cursor = next;
+    Ok(n)
+}
+
+#[cfg(test)]
+mod hatos_tests {
+    use super::*;
+    use crate::abi::errno;
+    use crate::obs::evring::EventRing;
+    use crate::obs::target::{PanicTarget, Source, TargetSources};
+    use alloc::vec::Vec;
+
+    const CMDLINE: PanicTarget = PanicTarget {
+        ip: [10, 0, 2, 2],
+        port: 6600,
+    };
+    const DHCP: PanicTarget = PanicTarget {
+        ip: [10, 0, 3, 1],
+        port: 6601,
+    };
+
+    #[test]
+    fn events_pending_only_with_something_to_read() {
+        let ring: EventRing<4> = EventRing::new();
+        let mut cursor = events_start(&ring);
+        assert!(!events_pending(&ring, cursor));
+        ring.push(b"HATOS1 kind=log sev=info\nmsg=a");
+        assert!(events_pending(&ring, cursor));
+        let mut out = [0u8; 300];
+        assert!(read_event(&ring, &mut cursor, &mut out).unwrap() > 0);
+        assert!(!events_pending(&ring, cursor));
+        // A reader that fell behind has a `# lost N` line to read.
+        for _ in 0..6 {
+            ring.push(b"HATOS1 kind=log sev=info\nmsg=b");
+        }
+        assert!(events_pending(&ring, cursor));
+    }
+
+    #[test]
+    fn procfs_write_applies_precedence() {
+        let sources = TargetSources::new();
+        sources.set(Source::Dhcp, Some(DHCP));
+        let file = PanicTarget {
+            ip: [192, 168, 1, 199],
+            port: 6602,
+        };
+        // The file beats DHCP.
+        assert_eq!(
+            panic_target_write(&sources, b"ip=192.168.1.199\nport=6602\n"),
+            Ok(Some(file))
+        );
+        assert_eq!(sources.get(Source::File), Some(file));
+        // A command-line value is not overridden by a later file write.
+        sources.set(Source::Cmdline, Some(CMDLINE));
+        assert_eq!(
+            panic_target_write(&sources, b"ip=192.168.1.200\nport=6603\n"),
+            Ok(Some(CMDLINE))
+        );
+        assert_eq!(sources.effective(), Some(CMDLINE));
+        assert_eq!(
+            sources.get(Source::File),
+            Some(PanicTarget {
+                ip: [192, 168, 1, 200],
+                port: 6603,
+            })
+        );
+    }
+
+    #[test]
+    fn procfs_write_rejects_garbage_and_keeps_old_target() {
+        let sources = TargetSources::new();
+        let good = b"ip=192.168.1.199\nport=6602\n";
+        let kept = panic_target_write(&sources, good).unwrap();
+        assert!(kept.is_some());
+        let long = [b'#'; PANIC_TARGET_MAX + 1];
+        for bad in [
+            &b""[..],
+            b"garbage",
+            b"ip=192.168.1.199\n",
+            b"ip=0.0.0.0\nport=6600\n",
+            b"ip=192.168.1.199\nport=0\n",
+            b"ip=192.168.1.199\nport=\xff\n",
+            &long[..],
+        ] {
+            assert_eq!(panic_target_write(&sources, bad), Err(-errno::EINVAL));
+            assert_eq!(sources.effective(), kept);
+        }
+    }
+
+    fn read_all<const N: usize>(ring: &EventRing<N>, cursor: &mut u64) -> Vec<Vec<u8>> {
+        let mut reads = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            let n = read_event(ring, cursor, &mut buf).unwrap();
+            if n == 0 {
+                return reads;
+            }
+            reads.push(buf[..n].to_vec());
+        }
+    }
+
+    #[test]
+    fn events_read_one_record_per_read_then_follow() {
+        let ring: EventRing<4> = EventRing::new();
+        ring.push(b"HATOS1 a\nmsg=one");
+        ring.push(b"HATOS1 b\nmsg=two\n");
+        let mut cursor = 0;
+        assert_eq!(
+            read_all(&ring, &mut cursor),
+            [
+                b"HATOS1 a\nmsg=one\n".to_vec(),
+                b"HATOS1 b\nmsg=two\n".to_vec()
+            ]
+        );
+        // At the head a read returns 0; a later record is read next.
+        ring.push(b"HATOS1 c\n");
+        assert_eq!(read_all(&ring, &mut cursor), [b"HATOS1 c\n".to_vec()]);
+        assert_eq!(cursor, 3);
+    }
+
+    #[test]
+    fn events_overwritten_records_read_as_one_lost_line() {
+        let ring: EventRing<2> = EventRing::new();
+        for i in 0..5u8 {
+            ring.push(&[b'A' + i, b'\n']);
+        }
+        let mut cursor = 0;
+        assert_eq!(
+            read_all(&ring, &mut cursor),
+            [b"# lost 3\n".to_vec(), b"D\n".to_vec(), b"E\n".to_vec()]
+        );
+    }
+
+    #[test]
+    fn events_start_at_the_oldest_record_kept() {
+        let ring: EventRing<2> = EventRing::new();
+        for i in 0..3u8 {
+            ring.push(&[b'A' + i]);
+        }
+        let mut cursor = events_start(&ring);
+        assert_eq!(
+            read_all(&ring, &mut cursor),
+            [b"B\n".to_vec(), b"C\n".to_vec()]
+        );
+    }
+
+    #[test]
+    fn events_short_buffer_is_einval_and_keeps_the_record() {
+        let ring: EventRing<2> = EventRing::new();
+        ring.push(b"HATOS1 long record");
+        let mut cursor = 0;
+        let mut small = [0u8; 4];
+        assert_eq!(
+            read_event(&ring, &mut cursor, &mut small),
+            Err(-errno::EINVAL)
+        );
+        assert_eq!(cursor, 0);
+        let mut big = [0u8; 64];
+        assert_eq!(read_event(&ring, &mut cursor, &mut big), Ok(19));
+        let ring: EventRing<1> = EventRing::new();
+        ring.push(b"x");
+        ring.push(b"y");
+        let mut cursor = 0;
+        assert_eq!(
+            read_event(&ring, &mut cursor, &mut small),
+            Err(-errno::EINVAL)
+        );
+        assert_eq!(
+            read_all(&ring, &mut cursor),
+            [b"# lost 1\n".to_vec(), b"y\n".to_vec()]
+        );
     }
 }

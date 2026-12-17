@@ -10,6 +10,9 @@ publish = false
 
 [dependencies]
 hatos-syslog = { path = "../hatos-syslog" }
+# The HATOS1 record decoder, shared with the kernel (kernel_core::obs::record re-exports it).
+hatos-obs-record = { path = "../hatos-obs-record" }
+serde_json = "1"
 
 [dev-dependencies]
 rustls-rustcrypto = "=0.1.0-pre.0"

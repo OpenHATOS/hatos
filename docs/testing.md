@@ -1044,8 +1044,10 @@ For a new interactive behavior, exercise it in `just gui` as well.
 
 ```sh
 just check-kernel
-just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys and smoke-rust-pselect6)
+just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys, smoke-rust-panic and smoke-rust-pselect6)
 just smoke-rust-enosys   # 1000x unimplemented syscall ENOSYS + zero UART spam
+just smoke-rust-panic    # forced kernel panic: one HATOS1 panic record on serial + panic screen
+just smoke-x86-rust-panic  # the same on the x86-64 UEFI kernel (COM1, GOP screen, CPUs stopped, UDP datagram)
 just smoke-rust-pselect6 # AArch64 pselect6 / select validation, fd sets, timeout writeback, atomic sigmask/EINTR
 just smoke-gui           # or: just smoke-rust-gui
 just smoke-hid           # or: just smoke-rust-hid
@@ -1075,6 +1077,56 @@ into a 3-entry disposable `-initrd` and runs
 `build/rust-kernel/Image-slim`, verifying `pselect6`/`select` validation,
 high/closed FDs, timeout remaining writeback, and atomic temporary signal-mask
 `EINTR` delivery/restoration; its log is saved to `build/rust-pselect6-smoke.log`.
+`just smoke-rust-panic` runs [scripts/smoke-rust-panic.py](../scripts/smoke-rust-panic.py),
+which boots `build/rust-kernel/Image` with `hatos.test=panic` and a QMP socket.
+It requires exactly one `HATOS1 kind=panic sev=fatal` record on serial with
+`msg=hatos.test=panic`, a `loc=` line, a `build=` line equal to
+`build/rust-kernel/Image.build-id` and at least one `bt=` line, and
+[scripts/hatos_symbolize.py](../scripts/hatos_symbolize.py) must resolve the
+first `bt=` frame against `build/rust-kernel/Image.sym` to the kernel panic
+handler (`obs::panic`). It then takes
+QMP `screendump`s until the hat-logo and "HATOS kernel panic" title regions
+hold foreground pixels. The log and the last screendump are saved to
+`build/rust-panic-smoke.log` and `build/rust-panic-smoke.ppm`.
+
+`just smoke-x86-rust-panic` runs
+[scripts/smoke-x86-rust-panic.py](../scripts/smoke-x86-rust-panic.py). It
+builds the x86-64 Rust UEFI kernel with an initramfs whose
+`/etc/hatos/x86-cmdline` has `hatos.test=panic`, and boots it four times
+in QEMU q35 (OVMF, TCG, 4 CPUs). Runs 1 and 2 bind a host UDP listener to a
+free port on 127.0.0.1, set `hatos.panic=10.0.2.2:PORT` (QEMU user
+networking forwards 10.0.2.2 to the host) and attach a NIC: a VirtIO NIC in
+run 1, and QEMU's `igb` (82576, driven by `igc`) with the `x86-hardware`
+(mini PC) build in run 2. Run 3 (`target-dhcp-option`) sets no
+`hatos.panic=`: it joins the VirtIO NIC through QEMU `-netdev dgram` to a
+small LAN inside the script (DHCP server, router and ARP replies on
+10.0.3.1). Its OFFER and ACK carry DHCP option 224 with 10.0.3.1 and port
+6600, and the run requires the serial line
+`panic target 10.0.3.1:6600 source=dhcp` and exactly one panic datagram to
+10.0.3.1:6600 on that LAN. Run 4 is the `x86-hardware` build with no target
+and no NIC. Each run stamps the build ID into its `.efi` with
+[scripts/kernel_build_id.py](../scripts/kernel_build_id.py) and requires exactly one
+`HATOS1 kind=panic sev=fatal` record on COM1 (parsed with
+[scripts/hatos_symbolize.py](../scripts/hatos_symbolize.py)) with
+`msg=hatos.test=panic`, `loc=`, `bt=` and a `build=` line equal to that ID, the
+hat-logo and title regions in a QMP `screendump` of the GOP framebuffer,
+QEMU still running with no `/init` output, and every vCPU halted with
+interrupts masked in `info registers -a` (idle CPUs wait with interrupts
+enabled, so this shows the stop NMI reached them). Runs 1 to 3 also require
+exactly one datagram whose payload, parsed as a record, matches the serial
+record line for line. Logs and screendumps are kept in
+`build/x86-rust-panic/<run>/`. `just smoke-x86-rust-uefi` and
+`just smoke-x86-installer` now also stop early on a `HATOS1 kind=panic` line.
+The emulated 82576 is not the mini PC's I225/I226, so the igc panic send is
+still unverified on hardware.
+
+`just check-python` includes [tests/test_symbolize.py](../tests/test_symbolize.py),
+which tests [scripts/hatos_symbolize.py](../scripts/hatos_symbolize.py) against a
+small ELF64 symbol file the test writes (a known address resolves to
+`function+offset`, gaps, data objects and addresses outside the image are
+marked `?? (unknown)`) and the build-ID stamp of
+[scripts/kernel_build_id.py](../scripts/kernel_build_id.py). See
+[observability](observability.md#build-id-and-symbols).
 
 `just smoke-posix-utilities` compiles the static guest PID 1 fixture
 [tests/rust-posix-utilities-init.rs](../tests/rust-posix-utilities-init.rs),
@@ -1084,13 +1136,14 @@ against `build/rust-kernel/Image` to verify `diffutils` (`diff`, `cmp`,
 `diffutils.txt`), `coreutils --list`, and Brush builtins. The recipe saves its log to
 `build/posix-utilities-smoke.log`.
 
-`just smoke-rust-kernel` runs `just smoke-rust-enosys` and `just smoke-rust-pselect6` first and then runs
+`just smoke-rust-kernel` runs `just smoke-rust-enosys`, `just smoke-rust-panic` and `just smoke-rust-pselect6` first and then runs
 [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) with the full
 HATOS initramfs, verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init`
 (`hatos-init` PID 1) activating `console.target`, spawning `hatos-console` →
 `hatos-shell`, interactive serial commands (`pid`, `uname`, `cpuinfo`, `meminfo`),
 four online CPUs (`processor\t: 0..3`), and `/bin/hatosctl status` communicating
-with PID 1 over `/run/hatos-init/control.sock`. Logs are saved to
+with PID 1 over `/run/hatos-init/control.sock`, including `obsd.service active`
+(the [kernel event drainer](telemetry.md#kernel-event-drainer-hatos-obsd)). Logs are saved to
 `build/rust-kernel-smoke.log`.
 
 `just smoke-uartboot` verifies the [hatos-uartboot](../kernel/crates/hatos-uartboot)
@@ -1355,6 +1408,8 @@ through real SSH and the serial shell. It proves network-before-SSH readiness,
 GUI restart with old-launcher cleanup, target switching, SSH continuity across GUI
 changes, persistent stop and explicit start of SSH, invalid-unit rejection,
 and filtered journal queries and live follow across a compositor restart.
+It also requires `obsd.service` to be active and to log
+`kernel event ring absent`, because the Linux kernel has no `/proc/hatos/events`.
 Artifacts: `build/services-smoke.log` and `build/services-smoke-session.txt`.
 Rust tests also cover unit parsing and validation, shipped service graph and executable
 consistency, readiness datagrams, control JSON, restart policy, and rate limits.

@@ -1,0 +1,22 @@
+{
+  "stream": "hatos_events",
+  "description": "Saved SQL for kernel panic records received by hatos-otel-gateway on UDP 6600. Paste into OpenObserve Logs (SQL mode) or send to /api/{org}/_search.",
+  "queries": [
+    {
+      "name": "Recent kernel panics",
+      "sql": "SELECT _timestamp, host_name, kind, severity, cpu, pid, comm, body, truncated FROM \"hatos_events\" WHERE kind = 'panic' ORDER BY _timestamp DESC"
+    },
+    {
+      "name": "Panics per host",
+      "sql": "SELECT host_name, count(*) AS panics, max(_timestamp) AS last_seen FROM \"hatos_events\" WHERE kind = 'panic' GROUP BY host_name ORDER BY panics DESC"
+    },
+    {
+      "name": "Truncated records",
+      "sql": "SELECT _timestamp, host_name, kind, comm FROM \"hatos_events\" WHERE truncated = true ORDER BY _timestamp DESC"
+    },
+    {
+      "name": "Events by kind and severity",
+      "sql": "SELECT kind, severity, count(*) AS events FROM \"hatos_events\" GROUP BY kind, severity ORDER BY events DESC"
+    }
+  ]
+}

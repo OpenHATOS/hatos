@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot the HATOS Rust kernel on QEMU raspi3b and verify Milestone 1 (PID 1, shell, 4 CPUs, hatosctl)."""
+"""Boot the HATOS Rust kernel on QEMU raspi3b and verify Milestone 1 (PID 1, shell, 4 CPUs, hatosctl, obsd)."""
 import os
 import selectors
 import subprocess
@@ -41,6 +41,7 @@ required = [
     b"processor\t: 3",
     b"HATOS PID 1 target=console.target",
     b"console.service active",
+    b"obsd.service active",
 ]
 
 try:
@@ -57,7 +58,7 @@ try:
                 sent = True
             if sent and all(token in log for token in required):
                 Path("build/rust-kernel-smoke.log").write_bytes(log)
-                print("PASS: Milestone 1 Rust kernel verified (PID 1, serial shell, 4 CPUs, memory, hatosctl)")
+                print("PASS: Milestone 1 Rust kernel verified (PID 1, serial shell, 4 CPUs, memory, hatosctl, obsd.service)")
                 raise SystemExit(0)
     raise RuntimeError("Milestone 1 Rust kernel boot timed out")
 finally:

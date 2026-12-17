@@ -1,4 +1,5 @@
 description = "Local OTLP receiver and telemetry forwarder"
+after = ["obsd.service"]
 [service]
 exec = ["/bin/hatos-otel-collector"]
 kind = "notify"

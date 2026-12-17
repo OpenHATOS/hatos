@@ -125,7 +125,7 @@ rack-catalog *args:
     python3 scripts/rack-catalog.py "$@"
 
 # Check userspace, kernel, and dependency licences.
-check: check-userspace check-kernel check-licenses check-python check-adr
+check: check-userspace check-kernel check-licenses check-python check-adr check-panic-logo
 
 # Verify the pinned CLI and both agent integrations.
 speckit-check:
@@ -173,6 +173,14 @@ speckit-upgrade version:
     specify init --here --force --non-interactive --integration claude
     specify integration upgrade codex --integration-options="--skills"
     just speckit-check
+
+# Regenerate the kernel panic-screen hat bitmap from assets/hatos-hat.svg (needs ImageMagick).
+gen-panic-logo:
+    python3 scripts/gen-panic-logo.py
+
+# Fail if the checked-in panic logo is stale against assets/hatos-hat.svg (no ImageMagick needed).
+check-panic-logo:
+    python3 scripts/gen-panic-logo.py --check
 
 # Check ADRs with adrs doctor and that docs/adr/README.md matches `just adr-toc` (requires adrs).
 check-adr:
@@ -254,7 +262,7 @@ check-userspace:
 
 # Verify the guest packages and crates.io guest tools still compile no C code.
 check-no-c:
-    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-fsprobe hatos-git hatos-graphics hatos-init hatos-mount hatos-net hatos-otel hatos-otel-collector hatos-release hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatos-xdg hatosctl
+    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-fsprobe hatos-git hatos-graphics hatos-init hatos-mount hatos-net hatos-obsd hatos-otel hatos-otel-collector hatos-release hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatos-xdg hatosctl
 
 # Regenerate the pinned Linux arm64 ABI reference artifact (override Linux source via HATOS_LINUX_SRC).
 abi-reference:
@@ -448,6 +456,10 @@ check-kernel:
 smoke-x86-rust-uefi:
     python3 scripts/smoke-x86-rust-uefi.py
 
+# Force an x86-64 kernel panic: one HATOS1 record on COM1, the panic screen on GOP, then halt.
+smoke-x86-rust-panic:
+    python3 scripts/smoke-x86-rust-panic.py
+
 # Exercise stereo userspace playback on QEMU intel-hda and hda-duplex.
 smoke-x86-rust-hda:
     HATOS_X86_SMOKE_HDA=1 python3 scripts/smoke-x86-rust-uefi.py
@@ -563,13 +575,17 @@ boot-rust-kernel:
 smoke-rust-enosys: build-rust-kernel
     python3 scripts/smoke-rust-enosys.py
 
+# Force a kernel panic (hatos.test=panic) and verify the HATOS1 panic record on serial and the panic screen.
+smoke-rust-panic: build-rust-kernel
+    python3 scripts/smoke-rust-panic.py
+
 # Verify AArch64 Linux pselect6 (fd sets, validation, timeout writeback, atomic sigmask/EINTR) in QEMU.
 smoke-rust-pselect6: build-rust-kernel-slim
     dtc -I dts -O dtb -o build/rust-kernel/qemu-raspi3b.dtb kernel/dts/qemu-raspi3b.dts
     python3 scripts/smoke-rust-pselect6.py
 
 # Build and verify the Rust kernel in headless QEMU.
-smoke-rust-kernel: smoke-rust-enosys smoke-rust-pselect6
+smoke-rust-kernel: smoke-rust-enosys smoke-rust-panic smoke-rust-pselect6
     python3 scripts/smoke-rust-kernel.py
 
 # Exercise mount syscalls and pivot_root in a disposable, drive-less QEMU guest.

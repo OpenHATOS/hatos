@@ -28,6 +28,7 @@ current limits.
 | Find or record an architecture decision | [Architecture decision records](adr/README.md) |
 | Change the GUI or Wayland protocol path | [GUI and Wayland development](gui-wayland.md) |
 | Add or interpret a system reading | [Telemetry](telemetry.md) |
+| Read kernel panic records, the panic screen and kernel events | [Observability](observability.md) |
 | Change the kernel or guest image | [Kernel and image build](kernel-build.md) |
 | Compare stock x86-64 binaries across kernels | [x86-64 Linux compatibility](x86-linux-abi.md) |
 | Check the pinned Linux 7.3.7 arm64 ABI matrix | [Linux ABI reference](linux-abi-reference.md) |

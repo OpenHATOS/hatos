@@ -46,6 +46,7 @@ file /bin/hatos-mount $guest_bins/hatos-mount 755 0 0
 file /bin/hatosctl $guest_bins/hatosctl 755 0 0
 file /bin/hatos-net $guest_bins/hatos-net 755 0 0
 file /bin/hatos-otel-collector $guest_bins/hatos-otel-collector 755 0 0
+file /bin/hatos-obsd $guest_bins/hatos-obsd 755 0 0
 file /bin/hatos-sshd $guest_bins/hatos-sshd 755 0 0
 file /bin/hatos-compositor $guest_bins/hatos-compositor 755 0 0
 file /bin/hatos-ui $guest_bins/hatos-ui 755 0 0
