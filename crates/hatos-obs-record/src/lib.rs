@@ -211,7 +211,7 @@ impl Writer<'_> {
     fn put_escaped(&mut self, bytes: &[u8], keep_newline: bool) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         for &b in bytes {
-            if (0x20..0x7f).contains(&b) && b != b'\\' || (keep_newline && b == b'\n') {
+            if ((0x20..0x7f).contains(&b) && b != b'\\') || (keep_newline && b == b'\n') {
                 self.put(&[b]);
             } else {
                 self.put(&[b'\\', b'x', HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
@@ -288,7 +288,9 @@ fn unescape(s: &str) -> Result<String, DecodeError> {
     while i < b.len() {
         if b[i] == b'\\' {
             let hex = b.get(i + 2..i + 4).ok_or(DecodeError::Malformed)?;
-            if b[i + 1] != b'x' {
+            // Exactly two hex digits: `from_str_radix` alone would also take
+            // a sign, as in `\x+f`.
+            if b[i + 1] != b'x' || !hex.iter().all(u8::is_ascii_hexdigit) {
                 return Err(DecodeError::Malformed);
             }
             let h = core::str::from_utf8(hex).map_err(|_| DecodeError::Malformed)?;
@@ -315,11 +317,15 @@ fn num<T: core::str::FromStr>(tok: Option<&str>, key: &str) -> Result<T, DecodeE
 }
 
 /// Decode a record produced by [`encode`].
-#[cfg(feature = "alloc")]
+///
+/// A body that itself ends in `\n...truncated\n` decodes as truncated: the
+/// encoder keeps raw newlines in the body, so the marker cannot be told apart
+/// from body text. Producers do not write that text.
 ///
 /// # Errors
 /// [`DecodeError::Schema`] for a `HATOSn` header with `n` other than
 /// [`SCHEMA_VERSION`]; [`DecodeError::Malformed`] for anything else invalid.
+#[cfg(feature = "alloc")]
 pub fn decode(buf: &[u8]) -> Result<DecodedRecord, DecodeError> {
     let text = core::str::from_utf8(buf).map_err(|_| DecodeError::Malformed)?;
     let (header, rest) = text.split_once('\n').ok_or(DecodeError::Malformed)?;
@@ -417,6 +423,145 @@ mod tests {
     }
 
     #[test]
+    fn kind_and_severity_names_round_trip() {
+        for kind in [
+            Kind::Panic,
+            Kind::Fault,
+            Kind::Stall,
+            Kind::Oom,
+            Kind::Gap,
+            Kind::Log,
+        ] {
+            assert_eq!(Kind::parse(kind.as_str()), Some(kind));
+        }
+        for sev in [
+            Severity::Debug,
+            Severity::Info,
+            Severity::Warn,
+            Severity::Error,
+            Severity::Fatal,
+        ] {
+            assert_eq!(Severity::parse(sev.as_str()), Some(sev));
+        }
+        assert_eq!(Kind::parse("Panic"), None);
+        assert_eq!(Severity::parse("warning"), None);
+        assert!(Severity::Debug < Severity::Fatal);
+    }
+
+    #[test]
+    fn every_kind_and_severity_decodes() {
+        let mut out = [0u8; MAX_RECORD];
+        for (kind, severity) in [
+            (Kind::Fault, Severity::Error),
+            (Kind::Stall, Severity::Warn),
+            (Kind::Oom, Severity::Fatal),
+            (Kind::Gap, Severity::Info),
+            (Kind::Log, Severity::Debug),
+        ] {
+            let r = Record {
+                kind,
+                severity,
+                ..rec(b"k", b"")
+            };
+            let n = encode(&r, &mut out);
+            let d = decode(&out[..n]).unwrap();
+            assert_eq!((d.kind, d.severity), (kind, severity));
+        }
+    }
+
+    #[test]
+    fn backslash_and_multibyte_utf8_round_trip() {
+        let mut out = [0u8; MAX_RECORD];
+        let body = "path C:\\x41\\n caf\u{e9} \u{1f3a9}\nnext";
+        let n = encode(&rec("t\u{e9}che\\".as_bytes(), body.as_bytes()), &mut out);
+        let text = core::str::from_utf8(&out[..n]).unwrap();
+        // Only printable ASCII and body newlines stay raw.
+        assert!(text.is_ascii());
+        assert!(text.contains(r"comm=t\xc3\xa9che\x5c"));
+        let d = decode(&out[..n]).unwrap();
+        assert_eq!(d.comm, "t\u{e9}che\\");
+        assert_eq!(d.body, body);
+    }
+
+    #[test]
+    fn invalid_utf8_keeps_the_escaped_text() {
+        let mut out = [0u8; MAX_RECORD];
+        let n = encode(&rec(b"\xff\xfe", b"ok \xc3"), &mut out);
+        let d = decode(&out[..n]).unwrap();
+        assert_eq!(d.comm, r"\xff\xfe");
+        assert_eq!(d.body, r"ok \xc3");
+    }
+
+    #[test]
+    fn unescape_rejects_bad_escapes() {
+        for bad in [
+            r"\y41", r"\x4", r"\x", r"\", r"\xZZ", r"\x+f", r"\x-1", r"\x 1",
+        ] {
+            let header = format!("HATOS1 kind=log sev=info cpu=0 pid=0 tid=0 t=0 comm={bad}\n");
+            assert_eq!(
+                decode(header.as_bytes()).unwrap_err(),
+                DecodeError::Malformed,
+                "{bad}"
+            );
+            let body = format!("HATOS1 kind=log sev=info cpu=0 pid=0 tid=0 t=0 comm=x\n{bad}");
+            assert_eq!(
+                decode(body.as_bytes()).unwrap_err(),
+                DecodeError::Malformed,
+                "{bad}"
+            );
+        }
+        let d =
+            decode(b"HATOS1 kind=log sev=info cpu=0 pid=0 tid=0 t=0 comm=\\x41\\x7A\n").unwrap();
+        assert_eq!(d.comm, "Az");
+    }
+
+    #[test]
+    fn small_buffers_truncate_or_write_nothing() {
+        let r = rec(b"init", b"a body that is long enough to need cutting");
+        let mut full = [0u8; MAX_RECORD];
+        let total = encode(&r, &mut full);
+        // Too small for even the marker: nothing.
+        let mut tiny = [0u8; 13];
+        assert_eq!(tiny.len() + 1, MARKER.len());
+        assert_eq!(encode(&r, &mut tiny), 0);
+        // Exactly the marker: only the marker.
+        let mut marker_only = [0u8; 14];
+        assert_eq!(encode(&r, &mut marker_only), MARKER.len());
+        assert_eq!(&marker_only[..], MARKER);
+        // A cut record keeps a prefix of the full one, then the marker.
+        let mut cut = [0u8; 40];
+        let n = encode(&r, &mut cut);
+        assert!(n <= cut.len());
+        assert!(cut[..n].ends_with(MARKER));
+        assert_eq!(&cut[..n - MARKER.len()], &full[..n - MARKER.len()]);
+        // An exact fit is not cut.
+        let mut exact = vec![0u8; total];
+        assert_eq!(encode(&r, &mut exact), total);
+        assert_eq!(&exact[..], &full[..total]);
+    }
+
+    #[test]
+    fn huge_comm_truncates_the_header() {
+        let comm = [b'\n'; 2000];
+        let mut out = [0u8; MAX_RECORD];
+        let n = encode(&rec(&comm, b"body"), &mut out);
+        assert!(n <= MAX_RECORD);
+        assert!(out[..n].ends_with(MARKER));
+        // The header never got its newline, so only the marker's is there.
+        assert_eq!(out[..n].split(|&b| b == b'\n').count(), 3);
+    }
+
+    #[test]
+    fn body_ending_in_the_marker_text_reads_as_truncated() {
+        // Accepted wire ambiguity (see `decode`).
+        let mut out = [0u8; MAX_RECORD];
+        let n = encode(&rec(b"c", b"x\n...truncated\n"), &mut out);
+        let d = decode(&out[..n]).unwrap();
+        assert!(d.truncated);
+        assert_eq!(d.body, "x");
+    }
+
+    #[test]
     fn decode_rejects_garbage() {
         assert_eq!(decode(b"hello world").unwrap_err(), DecodeError::Malformed);
         assert_eq!(decode(b"").unwrap_err(), DecodeError::Malformed);
@@ -424,5 +569,16 @@ mod tests {
             decode(b"HATOS1 kind=bogus sev=fatal cpu=0 pid=0 tid=0 t=0 comm=x\n").unwrap_err(),
             DecodeError::Malformed
         );
+        for bad in [
+            &b"HATOS1 kind=log sev=loud cpu=0 pid=0 tid=0 t=0 comm=x\n"[..],
+            b"HATOS1 kind=log sev=info cpu=300 pid=0 tid=0 t=0 comm=x\n",
+            b"HATOS1 kind=log sev=info cpu=0 pid=-1 tid=0 t=0 comm=x\n",
+            b"HATOS1 kind=log sev=info cpu=0 pid=0 tid=0 t=0\n",
+            b"HATOS1 kind=log sev=info cpu=0 tid=0 pid=0 t=0 comm=x\n",
+            b"HATOSx kind=log sev=info cpu=0 pid=0 tid=0 t=0 comm=x\n",
+            b"HATOS1 kind=log sev=info cpu=0 pid=0 tid=0 t=0 comm=x\n\xff",
+        ] {
+            assert_eq!(decode(bad).unwrap_err(), DecodeError::Malformed);
+        }
     }
 }

@@ -88,15 +88,21 @@ pub const CLAIM_ATTEMPTS: u32 = 4;
 pub enum ReadResult {
     /// The record was copied; the value is its length in bytes.
     Ok(usize),
-    /// The record was overwritten by a newer one or dropped.
+    /// The record was overwritten by a newer one or dropped. Read this as
+    /// "may be lost": the `dropped` mark is per slot, so a record that a
+    /// stalled writer still publishes later can also read as `Lost`.
     Lost,
-    /// The record has not been written yet or is being written.
+    /// The record has not been written yet or is being written. If
+    /// [`EventRing::head`] is already past `seq + N`, its writer stalled and
+    /// the slot has moved on: treat the record as lost, as
+    /// `procfs::read_event` does, or a reader waits forever.
     NotYet,
 }
 
 const fn published(seq: u64) -> u64 {
-    // Sequence numbers would need 2^63 pushes to overflow this.
-    (seq + 1) * 2
+    // Sequence numbers would need 2^63 pushes to wrap this; wrapping keeps
+    // the panic path free of an overflow check.
+    seq.wrapping_add(1).wrapping_mul(2)
 }
 
 const fn writing(seq: u64) -> u64 {
@@ -108,7 +114,7 @@ const fn stamp_seq(stamp: u64) -> Option<u64> {
     if stamp == 0 {
         None
     } else {
-        Some(stamp / 2 - 1)
+        Some((stamp / 2).wrapping_sub(1))
     }
 }
 
@@ -151,7 +157,8 @@ impl Slot {
                 Err(now) => cur = now,
             }
         }
-        self.dropped.fetch_max(seq + 1, Ordering::Release);
+        self.dropped
+            .fetch_max(seq.wrapping_add(1), Ordering::Release);
         false
     }
 
@@ -456,5 +463,65 @@ mod tests {
             }
         }
         assert!(ok > 0 && tail_ok > 0);
+    }
+
+    #[test]
+    fn two_slots_under_four_writers_never_tear() {
+        const THREADS: u8 = 4;
+        const PER: u16 = 2000;
+        const N: u64 = 2;
+        let ring = Arc::new(EventRing::<2>::new());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (ring, stop) = (Arc::clone(&ring), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut out = [0u8; SLOT];
+                let mut ok = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let head = ring.head();
+                    for seq in head.saturating_sub(N)..head {
+                        if let ReadResult::Ok(n) = ring.read(seq, &mut out) {
+                            assert!(check(&out[..n]), "corrupt record at {seq}");
+                            ok += 1;
+                        }
+                    }
+                }
+                ok
+            })
+        };
+        let writers: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let ring = Arc::clone(&ring);
+                std::thread::spawn(move || {
+                    for i in 0..PER {
+                        ring.push(&record(t, i));
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        let head = ring.head();
+        assert_eq!(head, u64::from(THREADS) * u64::from(PER));
+        // Quiescent: each of the last N is published intact or was dropped.
+        let mut out = [0u8; SLOT];
+        for seq in head - N..head {
+            match ring.read(seq, &mut out) {
+                ReadResult::Ok(n) => assert!(check(&out[..n]), "corrupt record at {seq}"),
+                ReadResult::Lost => {}
+                ReadResult::NotYet => panic!("seq {seq} still pending after quiescence"),
+            }
+        }
+    }
+
+    #[test]
+    fn stamps_wrap_instead_of_overflowing() {
+        assert_eq!(published(u64::MAX), 0);
+        assert_eq!(stamp_seq(published(5)), Some(5));
+        assert_eq!(stamp_seq(writing(5)), Some(5));
+        assert_eq!(stamp_seq(0), None);
     }
 }

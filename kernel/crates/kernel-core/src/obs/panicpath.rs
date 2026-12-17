@@ -142,6 +142,9 @@ fn put_build(w: &mut SliceWriter<'_>, build: u64) {
 
 /// Assemble a panic record into `out` and return its length. Never allocates.
 ///
+/// The header's `tid` is `pid`: the panic path has only the current process
+/// ID, not a thread ID.
+///
 /// Body lines: `msg=<message>`, `loc=<file>:<line>` when `location` is given,
 /// `build=<16 hex digits>` (the kernel build ID, see [`super::buildid`]),
 /// then one `bt=0x<hex>` line per frame in the given order. If it does not

@@ -35,7 +35,8 @@ bt=0xffffff800008f620
 - The header is `HATOS1` (the `1` is the schema version), then `kind`
   (`panic`, `fault`, `stall`, `oom`, `gap`, `log`), `sev` (`debug`, `info`,
   `warn`, `error`, `fatal`), `cpu`, `pid`, `tid`, `t` (kernel monotonic time
-  in nanoseconds) and `comm`.
+  in nanoseconds) and `comm`. In a panic record `tid` repeats `pid`: the
+  panic path knows the process, not the thread.
 - Body lines are `key=value`. A panic record has `msg=` (the panic message on
   one line; a newline in it shows as `\x0a`), `loc=` (file and line),
   `build=` (the [build ID](#build-id-and-symbols) of the image) and one
