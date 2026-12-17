@@ -61,7 +61,10 @@ unset when using the local selection. If an older worktree has untracked Spec Ki
 back them up outside the checkout before pulling and compare local edits afterward.
 
 Claude is the default integration. Keep its generated skills in `.claude/skills/`
-and Codex's in `.agents/skills/`. Their command syntax differs. For each new
+and Codex's in `.agents/skills/`. Oh My Pi (`omp`) installs its commands in
+`.omp/commands/` (invoke them with `speckit.<name>`). Their command syntax differs.
+Do not install Antigravity (`agy`): Spec Kit does not declare it multi-install safe,
+and it overwrites Codex's files in `.agents/skills/`. For each new
 `hatos-*` skill, add a relative link from `.claude/skills/<name>` to
 `../../.agents/skills/<name>`. Linking the entire directory would let the two
 installers overwrite each other's files.

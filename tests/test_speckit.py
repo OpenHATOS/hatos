@@ -17,9 +17,9 @@ class SpecKitTests(unittest.TestCase):
         config = ROOT / ".specify"
         pin = json.loads((config / "init-options.json").read_text())["speckit_version"]
         state = json.loads((config / "integration.json").read_text())
-        self.assertCountEqual(state["installed_integrations"], ["claude", "codex"])
+        self.assertCountEqual(state["installed_integrations"], ["claude", "codex", "omp"])
         seen = set()
-        for name in ("claude", "codex", "speckit"):
+        for name in ("claude", "codex", "omp", "speckit"):
             manifest = config / "integrations" / f"{name}.manifest.json"
             data = json.loads(manifest.read_text())
             self.assertEqual(data["version"], pin)
