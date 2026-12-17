@@ -30,6 +30,7 @@ Run 4 builds the `x86-hardware` drivers and sets no target and no NIC.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -376,7 +377,8 @@ def boot(name: str, features: str, source: str | None, nic: str | None) -> str:
     with (tempfile.TemporaryDirectory(dir=BUILD) as tmp,
           tempfile.TemporaryDirectory(prefix="hatos-x86-panic-") as qmp_dir,
           socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener,
-          Lan() as lan):
+          # Only the DHCP-option run needs the script's own LAN.
+          (Lan() if source == "dhcp" else contextlib.nullcontext()) as lan):
         listener.bind(("127.0.0.1", 0))
         cmdline_target = source == "cmdline"
         target = f"{GUEST_HOST}:{listener.getsockname()[1]}" if cmdline_target else None

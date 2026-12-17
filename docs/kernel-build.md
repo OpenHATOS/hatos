@@ -1936,6 +1936,18 @@ datagram` to COM1; the serial record and the screen are still written. The VirtI
 are tested in QEMU (`virtio-net-pci` and the emulated 82576 `igb`); the igc
 path is not yet verified on the mini PC's I225/I226.
 
+The next hop is the MAC learned from the target's own frames, else the
+gateway's. The kernel does not cache the subnet prefix, so an on-link target
+that has sent nothing yet gets the gateway's MAC; the datagram then arrives
+only if the gateway forwards it back onto the link.
+
+The header's `pid` is the process that ran on the panicking CPU (`pid=0`
+before `/init` starts or on a CPU with no current process), and `tid`
+repeats it. The panic screen draws on the UEFI GOP framebuffer: once a VirtIO
+GPU or other display driver has moved scanout to its own resource (desktop
+builds in QEMU), the drawn screen may not be shown; serial and the datagram
+still carry the record.
+
 The x86 NMI gate (vector 2) runs on its own 4 KiB per-CPU IST stack, so a
 stop NMI that lands between `SYSCALL` and the kernel stack switch does not
 push onto a user stack. The panic path issues `sfence` after drawing, in case

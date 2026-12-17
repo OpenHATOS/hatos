@@ -170,6 +170,10 @@ impl PanicNet {
 
     /// The MAC to send the datagram to: the one learned from the target's own
     /// traffic, else the gateway's.
+    ///
+    /// There is no subnet check (the prefix is not cached): an on-link target
+    /// that sent no traffic yet gets the gateway's MAC, which works only when
+    /// the gateway forwards the frame back onto the link.
     #[must_use]
     pub fn next_hop(&self) -> Option<[u8; 6]> {
         unpack_mac(self.target_mac.load(Ordering::Acquire))
