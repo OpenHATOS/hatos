@@ -157,8 +157,11 @@ pub async fn run(
         outputs = 2;
     }
     log_child(telemetry, serial, "spawned", 0);
-    let status = child.wait().await?;
+    let (status, retried) = wait_for_child(&mut child).await?;
     let exited = hatos_otel::monotonic_ns();
+    if retried {
+        log_child(telemetry, serial, "reaped_retry", 0);
+    }
     log_child(
         telemetry,
         serial,
@@ -183,6 +186,31 @@ pub async fn run(
         );
     }
     Ok(())
+}
+
+// A missed SIGCHLD can leave Tokio's process waiter asleep after the child is
+// already waitable. Periodically check the child as a bounded fallback while
+// retaining the normal notification-driven fast path.
+async fn wait_for_child(
+    child: &mut tokio::process::Child,
+) -> io::Result<(std::process::ExitStatus, bool)> {
+    wait_for_child_with_notifications(child, true).await
+}
+
+async fn wait_for_child_with_notifications(
+    child: &mut tokio::process::Child,
+    notifications: bool,
+) -> io::Result<(std::process::ExitStatus, bool)> {
+    loop {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            status = child.wait(), if notifications => return status.map(|status| (status, false)),
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, true));
+        }
+    }
 }
 
 fn record_channel(
@@ -253,6 +281,23 @@ pub async fn finish(handle: &Handle, id: ChannelId, status: u32) {
 mod tests {
     use super::shell_command;
     use std::path::Path;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_wait_recovers_without_notification() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 0.2; exit 42"])
+            .spawn()
+            .unwrap();
+        let (status, retried) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::wait_for_child_with_notifications(&mut child, false),
+        )
+        .await
+        .expect("child was not reaped without notification")
+        .unwrap();
+        assert_eq!(status.code(), Some(42));
+        assert!(retried);
+    }
 
     #[test]
     fn channel_telemetry_records_the_stages_and_metrics() {

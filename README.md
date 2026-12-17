@@ -568,7 +568,7 @@ The compositor owns display and input. It keeps one cached fullscreen surface
 per app and sends input only to the foreground app. See the
 [architecture guide](docs/architecture.md) for the boot chain.
 
-The [SSH VM diagnostics](docs/telemetry.md#ssh-vm-diagnostics) can export child lifecycle logs, traces and latency metrics to an OTLP receiver during QEMU tests.
+The [SSH VM diagnostics](docs/telemetry.md#ssh-vm-diagnostics) can export child lifecycle logs, traces and latency metrics to an OTLP receiver during QEMU tests. The SSH server periodically checks child exit status as a fallback when an exit notification is missed; the underlying notification behavior remains under investigation.
 
 ## ⚠️ Limits
 
