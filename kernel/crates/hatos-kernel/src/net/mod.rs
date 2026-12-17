@@ -170,6 +170,21 @@ impl NetStack {
         port
     }
 
+    /// Forget the DHCP lease (link down or deconfigured): addresses, default
+    /// route and, on x86-64, the panic path's cached link state.
+    fn drop_lease(&mut self) {
+        self.dhcp_active = false;
+        self.ipv4_cidr = None;
+        self.gateway = None;
+        self.dns_server = None;
+        self.iface.update_ip_addrs(|addrs| {
+            addrs.clear();
+        });
+        self.iface.routes_mut().remove_default_ipv4_route();
+        #[cfg(target_arch = "x86_64")]
+        super::obs::clear_link();
+    }
+
     fn poll_once(&mut self) {
         #[cfg(target_arch = "aarch64")]
         let carrier = matches!(self.device, NetDevice::Wlan).then(|| {
@@ -186,14 +201,7 @@ impl NetStack {
                 #[cfg(target_arch = "aarch64")]
                 kprintln!("net: wlan0 link up — starting DHCPv4");
             } else if !link_up && self.was_link_up {
-                self.dhcp_active = false;
-                self.ipv4_cidr = None;
-                self.gateway = None;
-                self.dns_server = None;
-                self.iface.update_ip_addrs(|addrs| {
-                    addrs.clear();
-                });
-                self.iface.routes_mut().remove_default_ipv4_route();
+                self.drop_lease();
                 #[cfg(target_arch = "aarch64")]
                 kprintln!("net: wlan0 link down");
             }
@@ -245,6 +253,12 @@ impl NetStack {
                         let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
                     }
                     #[cfg(target_arch = "x86_64")]
+                    super::obs::set_link(
+                        self.mac,
+                        cfg.address.address().octets(),
+                        cfg.router.map(|gw| gw.octets()),
+                    );
+                    #[cfg(target_arch = "x86_64")]
                     super::serial(&format!(
                         "{} dhcp ip={} gw={:?} dns={:?}\r\n",
                         self.ifname, cfg.address, cfg.router, self.dns_server
@@ -259,14 +273,7 @@ impl NetStack {
                     );
                 }
                 dhcpv4::Event::Deconfigured => {
-                    self.dhcp_active = false;
-                    self.ipv4_cidr = None;
-                    self.gateway = None;
-                    self.dns_server = None;
-                    self.iface.update_ip_addrs(|addrs| {
-                        addrs.clear();
-                    });
-                    self.iface.routes_mut().remove_default_ipv4_route();
+                    self.drop_lease();
                     #[cfg(target_arch = "x86_64")]
                     super::serial("eth0 dhcp deconfigured\r\n");
                     #[cfg(target_arch = "aarch64")]

@@ -86,6 +86,9 @@ pub(super) fn init_bsp() {
         AP_IDT[6] = gate(collect);
         AP_IDT[13] = gate(ap_fault);
         AP_IDT[14] = gate(ap_fault);
+        // The panic path stops the other CPUs with an NMI.
+        AP_IDT[2] = gate(super::super::obs::nmi_entry);
+        super::IDT[2] = gate(super::super::obs::nmi_entry);
         super::IDT[processors::TICK] = gate(super::timer_entry);
         super::IDT[255] = gate(spurious);
     }

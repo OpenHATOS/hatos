@@ -33,6 +33,8 @@ pub(super) struct Frame<'a>(&'a [u8]);
 
 impl phy::RxToken for Frame<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        // The panic path cannot read smoltcp's neighbour cache.
+        super::obs::learn_frame(self.0);
         f(self.0)
     }
 }

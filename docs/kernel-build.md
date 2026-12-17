@@ -1875,6 +1875,34 @@ Symbolise addresses against
 tests, the `hatos.test=panic` command-line option panics on purpose after
 the drivers and secondary CPUs are up; `just smoke-rust-panic` uses it.
 
+The x86-64 UEFI kernel writes the same record
+([kernel/crates/hatos-kernel/src/x86_64/obs.rs](../kernel/crates/hatos-kernel/src/x86_64/obs.rs)).
+It masks interrupts, takes the same once-only guard, and stops the other CPUs
+with an NMI to all but itself (each CPU halts in the vector 2 handler with
+interrupts masked; the handler waits at most 50 ms for them). It then writes
+the record to COM1, pushes it to the kernel event ring, and draws the panic
+screen on the UEFI GOP framebuffer (32-bit XRGB8888, any pitch). The COM1
+write gives up on a UART that does not drain, and is skipped when boot found
+no 16550, as on the mini PC: there the screen is the channel that always
+works. The x86-64 kernel is not built with frame pointers either, so `bt=`
+lines after the first come from whatever RBP holds; each return address must
+lie in the loaded PE image right after a `CALL`. Symbolise them against
+`hatos-kernel-x86.efi` when the image ran at its preferred base 0x10000000
+(builds made from `kernel/`, which read `kernel/.cargo/config.toml`, as the
+mini PC builds do). Firmware relocates other builds, and the record does not
+carry the load base. `hatos.test=panic` panics after the devices and the network start,
+just before `/init`; `just smoke-x86-rust-panic` uses it.
+
+The x86-64 kernel also caches what a later network transmitter needs,
+without locks or allocation: the target from `hatos.panic=IP:PORT` in
+`/etc/hatos/x86-cmdline`, the MAC, leased address and gateway from each DHCP
+lease, and the next-hop MAC learned from received frames (ARP and IPv4
+senders), because `smoltcp` keeps its neighbour cache private. At panic time
+it builds the UDP frame (`kernel_core::obs::panicnet`) when the target and a
+next hop are known. No NIC sends it yet: the polled `igc` and `virtio_net`
+transmit paths are still to come, so today the record reaches COM1, the
+ring and the screen only.
+
 ## Insecure HTTP netboot is opt-in (`HATOS_ALLOW_INSECURE_NETBOOT`)
 
 The `hatos.net_initrd=IP:PORT/PATH` HTTP/1.0 initramfs download has no authentication or

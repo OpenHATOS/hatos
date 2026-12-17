@@ -456,6 +456,10 @@ check-kernel:
 smoke-x86-rust-uefi:
     python3 scripts/smoke-x86-rust-uefi.py
 
+# Force an x86-64 kernel panic: one HATOS1 record on COM1, the panic screen on GOP, then halt.
+smoke-x86-rust-panic:
+    python3 scripts/smoke-x86-rust-panic.py
+
 # Exercise stereo userspace playback on QEMU intel-hda and hda-duplex.
 smoke-x86-rust-hda:
     HATOS_X86_SMOKE_HDA=1 python3 scripts/smoke-x86-rust-uefi.py

@@ -51,6 +51,8 @@ mod notify;
 #[cfg(feature = "x86-hardware")]
 #[path = "nvme.rs"]
 mod nvme;
+#[path = "obs.rs"]
+mod obs;
 #[path = "pci.rs"]
 mod pci;
 #[cfg(feature = "x86-hardware")]
@@ -241,6 +243,9 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
     };
     let policy = kernel_core::gop::parse_mode_policy(early_cmdline(), default_policy);
     let framebuffer = gop::discover(system_table, policy);
+    if let Some(fb) = framebuffer {
+        obs::set_framebuffer(fb);
+    }
     // SAFETY: OVMF supplies a valid system table whose BootServices pointer is at
     // byte 96. Boot services are still running.
     #[cfg(feature = "x86-hardware")]
@@ -469,6 +474,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     serial("HATOS x86 kernel: kernel CR3=");
     serial_hex(active as u64);
     serial("\r\n");
+    obs::test_panic_point();
     user::enter(program)
 }
 
@@ -552,6 +558,7 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool, bool,
     } else {
         command
     };
+    obs::configure(&command);
     let probe = |flag: &[u8]| {
         command
             .split(u8::is_ascii_whitespace)
@@ -728,6 +735,6 @@ fn halt() -> ! {
 }
 
 #[panic_handler]
-fn panic(_: &PanicInfo<'_>) -> ! {
-    fail("panic")
+fn panic(info: &PanicInfo<'_>) -> ! {
+    obs::panic(info)
 }

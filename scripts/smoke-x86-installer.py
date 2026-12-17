@@ -30,7 +30,7 @@ def wait_for(vm, log, marker, seconds=120):
             # QEMU can flush the prefix before it writes the rest of the line.
             end = text.rfind('\n') + 1
             failures = ('HATOS installer: ERROR:', 'HATOS x86 probe failed:',
-                        'Kernel panic', '/init exit=', 'hatosctl:',
+                        'Kernel panic', 'HATOS1 kind=panic', '/init exit=', 'hatosctl:',
                         'HATOS update: I/O error:', 'HATOS update: release is truncated')
             if any(text.find(s, 0, end) >= 0 for s in failures):
                 break

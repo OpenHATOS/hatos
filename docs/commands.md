@@ -50,6 +50,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
 | `just smoke-rust-panic` | Yes | Boots with `hatos.test=panic` and checks one `HATOS1 kind=panic sev=fatal` record (`msg=`, `loc=`, `bt=`) on serial and the hat-logo panic screen through a QMP `screendump` |
+| `just smoke-x86-rust-panic` | No (builds its own x86-64 EFI) | Boots the x86-64 Rust UEFI kernel in QEMU (OVMF, 4 CPUs) with `hatos.test=panic`, once with `hatos.panic=10.0.2.2:6600` and a VirtIO NIC and once as the `x86-hardware` build with no target. Checks one `HATOS1 kind=panic sev=fatal` record (`msg=`, `loc=`, `bt=`) on COM1, the hat-logo panic screen on the GOP framebuffer through a QMP `screendump`, and that every vCPU is halted with interrupts masked |
 | `just smoke-rust-pselect6` | Yes | Verifies `pselect6`/`select` validation, fd sets, timeout writeback, and atomic sigmask/`EINTR` in a disposable QEMU guest |
 | `just smoke-gui` | Yes | Verifies `graphical.target` + Iced rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
 | `just smoke-hid` | Yes | Verifies Rust kernel DWC2 USB HID keyboard -> evdev -> compositor in QEMU |

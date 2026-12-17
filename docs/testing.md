@@ -1047,6 +1047,7 @@ just check-kernel
 just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys, smoke-rust-panic and smoke-rust-pselect6)
 just smoke-rust-enosys   # 1000x unimplemented syscall ENOSYS + zero UART spam
 just smoke-rust-panic    # forced kernel panic: one HATOS1 panic record on serial + panic screen
+just smoke-x86-rust-panic  # the same on the x86-64 UEFI kernel (COM1 + GOP screen, CPUs stopped)
 just smoke-rust-pselect6 # AArch64 pselect6 / select validation, fd sets, timeout writeback, atomic sigmask/EINTR
 just smoke-gui           # or: just smoke-rust-gui
 just smoke-hid           # or: just smoke-rust-hid
@@ -1083,6 +1084,22 @@ It requires exactly one `HATOS1 kind=panic sev=fatal` record on serial with
 QMP `screendump`s until the hat-logo and "HATOS kernel panic" title regions
 hold foreground pixels. The log and the last screendump are saved to
 `build/rust-panic-smoke.log` and `build/rust-panic-smoke.ppm`.
+
+`just smoke-x86-rust-panic` runs
+[scripts/smoke-x86-rust-panic.py](../scripts/smoke-x86-rust-panic.py). It
+builds the x86-64 Rust UEFI kernel with an initramfs whose
+`/etc/hatos/x86-cmdline` has `hatos.test=panic`, and boots it twice in QEMU
+q35 (OVMF, TCG, 4 CPUs): once with `hatos.panic=10.0.2.2:6600` and a VirtIO
+NIC, and once as the `x86-hardware` (mini PC) build with no target and no
+NIC. Each run requires exactly one `HATOS1 kind=panic sev=fatal` record on
+COM1 with `msg=hatos.test=panic`, `loc=` and `bt=` lines, the hat-logo and
+title regions in a QMP `screendump` of the GOP framebuffer, QEMU still
+running with no `/init` output, and every vCPU halted with interrupts masked
+in `info registers -a` (idle CPUs wait with interrupts enabled, so this shows
+the stop NMI reached them). Logs and screendumps are kept in
+`build/x86-rust-panic/<run>/`. `just smoke-x86-rust-uefi` and
+`just smoke-x86-installer` now also stop early on a `HATOS1 kind=panic` line.
+No datagram is checked yet: no NIC transmits the panic frame.
 
 `just smoke-posix-utilities` compiles the static guest PID 1 fixture
 [tests/rust-posix-utilities-init.rs](../tests/rust-posix-utilities-init.rs),

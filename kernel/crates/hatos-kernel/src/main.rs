@@ -32,8 +32,14 @@ mod vfs;
 #[cfg(target_arch = "aarch64")]
 pub const KERNEL_VERSION: &str = "HATOS-kernel 0.1.0 (aarch64-rust)";
 
+/// Panic handler for non-`AArch64` builds of this binary, which only exist so
+/// workspace-wide host builds link. They never boot, so there is no device to
+/// report on; the `AArch64` handler is `obs::panic` (structured panic record)
+/// and the x86-64 kernel is the separate `hatos-kernel-x86` binary.
 #[cfg(not(target_arch = "aarch64"))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    loop {}
+    loop {
+        core::hint::spin_loop();
+    }
 }

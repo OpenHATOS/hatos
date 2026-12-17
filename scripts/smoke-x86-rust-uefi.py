@@ -510,7 +510,8 @@ def main():
                 while time.monotonic() < deadline and vm.poll() is None:
                     if serial.is_file():
                         log = serial.read_text(errors="replace")
-                        if "HATOS x86 probe failed:" in log or "HATOS x86 kernel: exception vector=" in log:
+                        if any(marker in log for marker in ("HATOS x86 probe failed:", "HATOS1 kind=panic",
+                                                            "HATOS x86 kernel: exception vector=")):
                             raise RuntimeError(f"Kernel stopped. See {serial}")
                         if any(line.startswith("HATOS x86 kernel: /init exit=")
                                and len(line.split("=")[-1]) == 16 and not line.endswith("0000000000000000")
