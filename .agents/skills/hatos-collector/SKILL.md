@@ -64,7 +64,9 @@ Kernel records reach OpenObserve by two routes, in two streams (a known limit; s
   `journalctl --user -u hatos-otel-gateway.service` for `panic receiver disabled` or drop lines,
   and that the guest had a panic target (`panic target ... source=` on serial).
 - Events drained by `hatos-obsd` in the guest are ordinary OTLP logs in the `default` stream:
-  `SELECT _timestamp, hatos_event_kind, body FROM "default" WHERE service_name = 'hatos-obsd'`.
+  `SELECT _timestamp, hatos_event_kind, body FROM "default" WHERE service_name = 'hatos-obsd'`
+  (an example: the field names were not yet checked against a live o2; adjust them to what the
+  stream shows).
   Without telemetry export they stay in the guest journal (`hatosctl logs obsd.service`).
 
 Resolve `bt=` frames with `python3 scripts/hatos_symbolize.py RECORD build/rust-kernel/Image.sym`

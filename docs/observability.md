@@ -206,7 +206,8 @@ SELECT _timestamp, host_name, body FROM "hatos_events"
 WHERE kind = 'panic' AND body LIKE '%build=3f2a9c01d4e5b678%'
 ```
 
-Query the drained events:
+Query the drained events (an example: the field names follow OpenObserve's
+attribute flattening and were not yet checked against a live o2):
 
 ```sql
 SELECT _timestamp, hatos_event_kind, severity_text, process_command, body
@@ -221,8 +222,10 @@ streams). Never print the credentials in `~/.config/hatos-openobserve/credential
 
 Each kernel image holds a 24-byte build-ID slot (`kernel_core::obs::buildid`).
 After linking, `scripts/kernel_build_id.py stamp` sets it to the first 8 bytes
-of the SHA-256 of the image, so every build (also from a dirty tree) has its
-own ID. Panic records carry it as `build=<16 hex digits>`; an image that was
+of the SHA-256 of the stamped file with the ID bytes zeroed: the kernel ELF on
+AArch64 (before `objcopy` makes `Image` from it, so `Image.sym` and `Image`
+carry the same ID) and the `.efi` on x86-64. Every build, also from a dirty
+tree, has its own ID. Panic records carry it as `build=<16 hex digits>`; an image that was
 not stamped reports `build=0000000000000000`.
 
 | Build | Image | Symbol file | Build ID |
@@ -250,7 +253,8 @@ Names are demangled with `c++filt` when it is installed. If the record's
 likely wrong.
 
 The symbolizer reads ELF symbol files only. For an x86-64 image use the PDB,
-for example `llvm-symbolizer --obj=boot.efi 0x10012345`; addresses match only
+for example `llvm-symbolizer --obj=boot.efi 0x10012345` (an example: this
+command was not run against a HATOS PDB here); addresses match only
 when the firmware loaded the image at its preferred base (0x10000000 for
 builds made from `kernel/`, as the mini PC builds are), because the record does
 not carry the load base.

@@ -12,7 +12,9 @@ Usage:
     kernel_build_id.py read FILE                     # print the ID in FILE
 
 Stamp the ELF before `objcopy -O binary` (AArch64) so the ELF symbol file and
-the Image agree; stamp the `.efi` itself on x86-64.
+the Image agree; stamp the `.efi` itself on x86-64. Stamp before any signing
+step (for example Secure Boot): stamping changes the file, so it would break
+a signature made earlier.
 """
 from __future__ import annotations
 

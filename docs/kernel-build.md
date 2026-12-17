@@ -1899,7 +1899,8 @@ no 16550, as on the mini PC: there the screen is the channel that always
 works. The x86-64 kernel is not built with frame pointers either, so `bt=`
 lines after the first come from whatever RBP holds; each return address must
 lie in the loaded PE image right after a `CALL`. Symbolise them against
-`hatos-kernel-x86.efi` and its PDB (for example with `llvm-symbolizer`;
+`hatos-kernel-x86.efi` and its PDB (for example with `llvm-symbolizer`, not yet
+tried on a HATOS PDB;
 `hatos_symbolize.py` reads ELF only) when the image ran at its preferred base 0x10000000
 (builds made from `kernel/`, which read `kernel/.cargo/config.toml`, as the
 mini PC builds do). Firmware relocates other builds, and the record does not

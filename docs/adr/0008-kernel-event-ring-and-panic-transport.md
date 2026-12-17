@@ -75,8 +75,10 @@ the panic may have broken. The parts are:
 
 ### Consequences
 
-* Good, because a panic on the mini PC is visible in the Flint HDMI capture and, with a target
-  and a working NIC, arrives on Kudzu, even when the network stack or another CPU holds a lock.
+* Good, because a panic on the mini PC is designed to be visible on its screen (and so in the
+  Flint HDMI capture) and, with a target and a working NIC, to arrive on Kudzu, even when the
+  network stack or another CPU holds a lock. This is tested in QEMU only; the mini PC screen and
+  its I225/I226 datagram are not yet verified on the hardware.
 * Good, because the record is plain text: smoke tests, the screen, the gateway and
   `scripts/hatos_symbolize.py` read the same bytes.
 * Good, because the gateway's licence stays permissive.
