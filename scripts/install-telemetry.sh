@@ -63,7 +63,7 @@ if [[ $panic_host != 127.* && $panic_host != localhost && $panic_host != "[::1]"
         && sudo -n firewall-cmd --add-port=6600/udp >/dev/null 2>&1; then
         echo "opened UDP 6600 in firewalld for kernel panic datagrams"
     else
-        echo "UDP 6600 is closed in firewalld: run 'sudo firewall-cmd --permanent --add-port=6600/udp && sudo firewall-cmd --reload' so Pi and mini PC panic datagrams reach the gateway" >&2
+        echo "UDP 6600 is closed in firewalld: run 'sudo firewall-cmd --permanent --add-port=6600/udp && sudo firewall-cmd --reload' so x86 HATOS panic datagrams reach the gateway" >&2
     fi
 fi
 

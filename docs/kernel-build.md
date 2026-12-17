@@ -1968,7 +1968,8 @@ in this order:
 1. `hatos.panic=IP:PORT` on the kernel command line (`/etc/hatos/x86-cmdline`).
 2. A panic-target file, which the kernel cannot read itself:
    `/etc/local/hatos/panic-target` on the data volume, or else
-   `/etc/hatos/panic-target` in the image. `obsd.service`
+   `/etc/hatos/panic-target` in the image. `obsd.service`, which
+   `multi-user.target` and the x86 COSMIC `cosmic-probe.target` require,
    ([hatos-obsd](telemetry.md#kernel-event-drainer-hatos-obsd)) checks it
    every 500 ms and writes valid text to `/proc/hatos/panic-target`, so the
    value takes effect only after storage mounts and the drainer runs.
@@ -2019,9 +2020,11 @@ later to follow new records (there is no blocking wait or poll wakeup).
 or a `# lost N` line (a record still being written counts, so a read right
 after can return 0 once). A
 buffer smaller than the next line fails with `EINVAL` and keeps the record,
-so use a buffer of at least 256 bytes. Seeking is not supported (`ESPIPE`
+so use a buffer of at least 257 bytes (a 256-byte record plus its
+newline). Seeking is not supported (`ESPIPE`
 on x86-64). Records longer than a slot are stored cut, ending with the
-`...truncated` marker; the panic record in the ring is such a cut copy.
+`...truncated` marker; the cut never splits a `\xNN` escape, so a cut record
+still decodes; the panic record in the ring is such a cut copy.
 `just smoke-x86-rust-uefi` checks both files through the `hatos-proc`
 fixture ([tests/x86-hatos-proc.rs](../tests/x86-hatos-proc.rs)). On AArch64
 nothing writes ordinary records to the ring yet, and the Pi has no panic

@@ -30,7 +30,7 @@ no systemd, D-Bus, or shell-script service wrapper in the guest.
 | `compositor.service` | Ready-notifying Wayland session; conflicts with the text console |
 | `console.service` | Text-console session; conflicts with the compositor |
 | `otel-collector.service` | Ready-notifying [guest OTLP collector](telemetry.md#guest-otlp-collector), enabled by an HTTPS receiver URL |
-| `obsd.service` | Ready-notifying [kernel event drainer](telemetry.md#kernel-event-drainer-hatos-obsd): replays and follows `/proc/hatos/events`, applies the panic-target file; storage, network and the collector start after it |
+| `obsd.service` | Ready-notifying [kernel event drainer](telemetry.md#kernel-event-drainer-hatos-obsd): replays and follows `/proc/hatos/events`, applies the panic-target file; storage, network and the collector start after it. Required by `multi-user.target` and the x86 COSMIC `cosmic-probe.target`; a failure leaves the target degraded |
 | `multi-user.target` | Storage, clock, network, SSH, the OTLP collector and the event drainer |
 | `graphical.target` | Multi-user services plus compositor |
 | `console.target` | Multi-user services plus text console |

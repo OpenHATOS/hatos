@@ -312,6 +312,23 @@ mod tests {
     }
 
     #[test]
+    fn from_file_agrees_with_the_shared_cases() {
+        // Shared with hatos-obsd's parser (`parse_panic_target`).
+        let cases = include_str!("../../../../../tests/fixtures/panic-target-cases.txt");
+        let mut checked = 0;
+        for case in cases.split("\n== ").skip(1) {
+            let (expected, text) = case.split_once('\n').unwrap_or((case, ""));
+            let want = (expected != "none").then(|| {
+                from_cmdline(&std::format!("hatos.panic={expected}"))
+                    .expect("valid expected target")
+            });
+            assert_eq!(from_file(text), want, "case {expected}:\n{text}");
+            checked += 1;
+        }
+        assert!(checked >= 10, "only {checked} cases");
+    }
+
+    #[test]
     fn ports_accept_leading_zeros_only_as_digits() {
         assert_eq!(
             from_cmdline("hatos.panic=1.2.3.4:080"),

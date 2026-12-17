@@ -217,7 +217,7 @@ def main():
         probe = stage / "cosmic-probe.service"
         probe.write_text('requires = ["wifi-unlock.service"]\n' + (config / probe.name).read_text())
         file(f"{units}/{probe.name}", probe)
-        required = ['"cosmic-probe.service"', '"network.service"']
+        required = ['"cosmic-probe.service"', '"network.service"', '"obsd.service"']
         marker = os.getenv("HATOS_WIFI_MARKER_URL")
         if marker:
             url = urlsplit(marker)
@@ -351,7 +351,26 @@ def main():
             parser.error("unexpected SSH material in the release image")
         (stage / "guest.list.seed").write_text("\n".join(seed) + "\n")
 
+    check_event_drainer(entries)
     (stage / "guest.list").write_text("\n".join(entries.values()) + "\n")
+
+
+def check_event_drainer(entries):
+    """The boot target must start obsd.service, and the image must carry it.
+
+    hatos-init starts only the `requires` closure of the boot target, so a
+    target without obsd.service never drains the kernel event ring or loads
+    the panic-target file. obsd.service failing cannot block the target: a
+    failed required unit leaves the target degraded, and units ordered after
+    it start anyway.
+    """
+    for path in ("/bin/hatos-obsd", "/etc/hatos/units/obsd.service",
+                 "/etc/hatos/units/cosmic-probe.target"):
+        if path not in entries:
+            raise ValueError(f"COSMIC image lacks {path}")
+    target = Path(entries["/etc/hatos/units/cosmic-probe.target"].split()[2])
+    if '"obsd.service"' not in target.read_text():
+        raise ValueError("cosmic-probe.target does not require obsd.service")
 
 
 if __name__ == "__main__":

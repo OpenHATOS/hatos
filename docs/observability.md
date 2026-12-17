@@ -157,7 +157,12 @@ The Linux fallback kernel has neither file.
 
 ## Event drainer (`hatos-obsd`)
 
-`obsd.service` starts first among the services. It replays every record the
+`obsd.service` runs on every boot target that requires it: `multi-user.target`
+(so also `graphical.target` and `console.target`) and the x86 COSMIC
+`cosmic-probe.target`, including its Wi-Fi, update and Firefox variants.
+`storage.service`, `network.service` and `otel-collector.service` are ordered
+after it; other services, such as `clock.service` and `sshd.service`, are not.
+If it fails, the target continues degraded. It replays every record the
 ring still holds, then polls for new ones every 500 ms, and ships them as
 OTLP logs to the guest collector socket (`/run/hatos-otlp.sock`). When the
 collector is absent or fails, it writes them to the journal instead. It also

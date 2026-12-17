@@ -69,9 +69,9 @@ the panic may have broken. The parts are:
   (MIT OR Apache-2.0, `no_std`, no dependencies). `kernel-core` re-exports it as
   `kernel_core::obs::record`, and the Kudzu gateway depends on it directly, so the gateway does not
   link GPL kernel code.
-* **Userland drainer.** `hatos-obsd` (`obsd.service`) replays and follows `/proc/hatos/events`
-  and ships records through the guest OTLP collector, falling back to the journal. Panic datagrams
-  go to a UDP receiver in `hatos-otel-gateway` on Kudzu, which writes the `hatos_events` stream.
+* **Userland drainer.** `hatos-obsd` (`obsd.service`, required by `multi-user.target` and the x86
+  COSMIC `cosmic-probe.target`) replays and follows `/proc/hatos/events` and ships records
+  through the guest OTLP collector, falling back to the journal. Panic datagrams go to a UDP receiver in `hatos-otel-gateway` on Kudzu, which writes the `hatos_events` stream.
 
 ### Consequences
 

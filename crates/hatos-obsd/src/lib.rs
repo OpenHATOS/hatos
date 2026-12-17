@@ -95,7 +95,10 @@ pub fn next_cursor(cursor: Option<u64>, record: &DecodedRecord) -> (bool, Option
     }
 }
 
-/// Parse panic-target text the way the kernel does.
+/// Parse panic-target text the way the kernel does
+/// (`kernel_core::obs::target::from_file`): a repeated key takes its last
+/// valid value. `tests/fixtures/panic-target-cases.txt` holds the cases both
+/// parsers are tested against.
 #[must_use]
 pub fn parse_panic_target(text: &str) -> Option<(Ipv4Addr, u16)> {
     if text.len() > PANIC_TARGET_MAX {
@@ -110,8 +113,8 @@ pub fn parse_panic_target(text: &str) -> Option<(Ipv4Addr, u16)> {
         };
         let value = value.trim();
         match key.trim() {
-            "ip" => ip = value.parse::<Ipv4Addr>().ok(),
-            "port" => port = parse_port(value),
+            "ip" => ip = value.parse::<Ipv4Addr>().ok().or(ip),
+            "port" => port = parse_port(value).or(port),
             _ => {}
         }
     }
@@ -749,6 +752,25 @@ mod tests {
         // Text that is not UTF-8 is invalid too and never crashes the service.
         std::fs::write(&fx.paths.target_files[1], [0xff, 0xfe]).unwrap();
         assert_eq!(drainer.check_panic_target(), TargetOutcome::Invalid);
+    }
+
+    #[test]
+    fn parse_panic_target_agrees_with_the_shared_cases() {
+        let cases = include_str!("../../../tests/fixtures/panic-target-cases.txt");
+        let mut checked = 0;
+        for case in cases.split("\n== ").skip(1) {
+            let (expected, text) = case.split_once('\n').unwrap_or((case, ""));
+            let want = (expected != "none").then(|| {
+                let (ip, port) = expected.split_once(':').unwrap();
+                (
+                    ip.parse::<Ipv4Addr>().unwrap(),
+                    port.parse::<u16>().unwrap(),
+                )
+            });
+            assert_eq!(parse_panic_target(text), want, "case {expected}:\n{text}");
+            checked += 1;
+        }
+        assert!(checked >= 10, "only {checked} cases");
     }
 
     #[test]

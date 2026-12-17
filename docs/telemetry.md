@@ -201,10 +201,15 @@ Limits: events are not yet encoded as HATOS1 records for the drainer, and
 
 ## Kernel event drainer (hatos-obsd)
 
-`crates/hatos-obsd` runs as `obsd.service` (`kind = "notify"`, part of
-`multi-user.target`). `storage.service`, `network.service` and
-`otel-collector.service` are ordered after it, so it starts first among the
-services. It does three things:
+`crates/hatos-obsd` runs as `obsd.service` (`kind = "notify"`). It is required
+by `multi-user.target` and by the x86 COSMIC `cosmic-probe.target` (and the
+Wi-Fi, update and Firefox variants that `scripts/stage-x86-cosmic.py`
+generates; the script fails if the target does not require it).
+`storage.service`, `network.service` and `otel-collector.service` are ordered
+after it, so they start once it is ready or has failed; `clock.service`,
+`sshd.service` and the COSMIC units are not ordered after it. A failed
+`obsd.service` cannot stop the boot: `hatos-init` keeps the target running
+degraded and starts units ordered after a failed unit. It does three things:
 
 - **Replay, then follow.** It opens `/proc/hatos/events` and reads until the
   kernel returns 0, which replays every record the ring still holds (see

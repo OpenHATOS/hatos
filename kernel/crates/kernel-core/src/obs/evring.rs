@@ -182,6 +182,17 @@ impl Slot {
     }
 }
 
+/// Where to cut an encoded record so that at most `max` bytes are kept and no
+/// `\xNN` escape is split (a split escape would make the record undecodable).
+/// The record encoder writes `\` only as the start of an escape.
+fn cut_point(bytes: &[u8], max: usize) -> usize {
+    let start = max.saturating_sub(3);
+    match bytes[start..max].iter().rposition(|&b| b == b'\\') {
+        Some(i) => start + i,
+        None => max,
+    }
+}
+
 /// Fixed-capacity, lock-free, drop-oldest ring of `N` records.
 pub struct EventRing<const N: usize> {
     head: AtomicU64,
@@ -236,10 +247,10 @@ impl<const N: usize> EventRing<N> {
                 slot.store_payload(bytes);
             } else {
                 let mut buf = [0u8; SLOT];
-                let keep = SLOT - MARKER.len();
+                let keep = cut_point(bytes, SLOT - MARKER.len());
                 buf[..keep].copy_from_slice(&bytes[..keep]);
-                buf[keep..].copy_from_slice(MARKER);
-                slot.store_payload(&buf);
+                buf[keep..keep + MARKER.len()].copy_from_slice(MARKER);
+                slot.store_payload(&buf[..keep + MARKER.len()]);
             }
             slot.stamp.store(published(seq), Ordering::Release);
         }
@@ -356,6 +367,32 @@ mod tests {
                 .iter()
                 .all(|&b| b == b'x')
         );
+    }
+
+    #[test]
+    fn cut_never_splits_an_escape() {
+        let ring = EventRing::<8>::new();
+        let mut out = [0u8; SLOT];
+        let header = b"HATOS1 kind=log sev=info cpu=0 pid=0 tid=0 t=0 comm=k\nmsg=";
+        // Shift the escapes across the cut point one byte at a time.
+        for pad in 0..4 {
+            let mut rec = header.to_vec();
+            rec.extend(core::iter::repeat_n(b'a', pad));
+            while rec.len() < SLOT + 40 {
+                rec.extend_from_slice(b"\\x01");
+            }
+            let seq = ring.push(&rec);
+            let ReadResult::Ok(n) = ring.read(seq, &mut out) else {
+                panic!("pad {pad}: not readable");
+            };
+            assert!(n <= SLOT && out[..n].ends_with(MARKER), "pad {pad}");
+            let d = crate::obs::record::decode(&out[..n]).expect("decodable");
+            assert!(d.truncated, "pad {pad}");
+            assert!(d.body.starts_with("msg="), "pad {pad}");
+        }
+        assert_eq!(cut_point(b"abcdef", 6), 6);
+        assert_eq!(cut_point(b"ab\\x01", 4), 2);
+        assert_eq!(cut_point(b"\\x", 2), 0);
     }
 
     #[test]
