@@ -63,11 +63,15 @@ def run_qemu_check(binary_round_trips: int = 1) -> int:
             raise RuntimeError("HATOS_TEST_OTEL_CA requires HATOS_OTEL_ENDPOINT")
         private_dir = Path(temporary.name)
         cert = private_dir / "ca.pem"
-        cert.write_bytes(Path(ca).read_bytes())
+        ca_source = Path(ca).resolve(strict=True)
+        header_source = Path(headers).resolve(strict=True) if headers else None
+        if header_source and Path(ca).is_symlink() and Path(headers).is_symlink() and header_source.parent != ca_source.parent:
+            raise RuntimeError("Relay CA and guest headers do not belong to the same relay instance")
+        cert.write_bytes(ca_source.read_bytes())
         extra = f"\ndir /etc/hatos/otlp 700 0 0\nfile /etc/hatos/otlp/ca.pem {cert} 644 0 0\n"
-        if headers:
+        if header_source:
             credentials = private_dir / "headers"
-            credentials.write_bytes(Path(headers).read_bytes())
+            credentials.write_bytes(header_source.read_bytes())
             credentials.chmod(0o600)
             extra += f"file /etc/hatos/otlp/headers {credentials} 600 0 0\n"
         manifest = private_dir / "initramfs.list"
