@@ -20,6 +20,8 @@ use super::record::{self, Kind, Record, Severity};
 pub const REENTRANT_LINE: &[u8] = b"HATOS panic: re-entered\n";
 
 const MSG_CAP: usize = 256;
+/// Most frames recorded; more are dropped and the record is marked truncated.
+const MAX_FRAMES: usize = 64;
 const BODY_CAP: usize = 1100;
 
 /// Result of [`PanicState::enter`].
@@ -68,12 +70,17 @@ impl Default for PanicState {
 pub struct SliceWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
+    overflow: bool,
 }
 
 impl<'a> SliceWriter<'a> {
     /// Write into `buf` from the start.
     pub fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            buf,
+            pos: 0,
+            overflow: false,
+        }
     }
 
     /// Bytes stored so far.
@@ -84,6 +91,9 @@ impl<'a> SliceWriter<'a> {
 
     fn put(&mut self, b: &[u8]) {
         let n = b.len().min(self.remaining());
+        if n < b.len() {
+            self.overflow = true;
+        }
         self.buf[self.pos..self.pos + n].copy_from_slice(&b[..n]);
         self.pos += n;
     }
@@ -116,6 +126,8 @@ fn put_frame(w: &mut SliceWriter<'_>, frame: u64) {
     let digits = ((64 - frame.leading_zeros() as usize).div_ceil(4)).max(1);
     if w.remaining() >= 6 + digits {
         let _ = write!(w, "\nbt=0x{frame:x}");
+    } else {
+        w.overflow = true;
     }
 }
 
@@ -123,8 +135,9 @@ fn put_frame(w: &mut SliceWriter<'_>, frame: u64) {
 ///
 /// Body lines: `msg=<message>`, `loc=<file>:<line>` when `location` is given,
 /// then one `bt=0x<hex>` line per frame in the given order. If it does not
-/// fit, trailing frames are dropped and the record encoder adds its
-/// truncation marker when the whole record exceeds `out` or `MAX_RECORD`.
+/// fit, or the message exceeds 256 bytes, or more than 64 frames are given,
+/// the record ends with the visible `\n...truncated\n` marker (the same one
+/// the encoder uses), so [`record::decode`] reports `truncated`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_panic_record(
     out: &mut [u8],
@@ -140,6 +153,7 @@ pub fn build_panic_record(
     let mut mw = SliceWriter::new(&mut msg_buf);
     let _ = mw.write_fmt(*message);
     let msg_len = mw.written();
+    let mut lost = mw.overflow;
 
     let mut body_buf = [0u8; BODY_CAP];
     let mut bw = SliceWriter::new(&mut body_buf);
@@ -150,9 +164,11 @@ pub fn build_panic_record(
         put_one_line(&mut bw, file.as_bytes());
         let _ = write!(bw, ":{line}");
     }
-    for &f in frames {
+    lost |= frames.len() > MAX_FRAMES;
+    for &f in frames.iter().take(MAX_FRAMES) {
         put_frame(&mut bw, f);
     }
+    lost |= bw.overflow;
     let body_len = bw.written();
 
     let rec = Record {
@@ -165,7 +181,20 @@ pub fn build_panic_record(
         comm,
         body: &body_buf[..body_len],
     };
-    record::encode(&rec, out)
+    let n = record::encode(&rec, out);
+    if lost && !out[..n].ends_with(record::MARKER) {
+        // Information was dropped before encoding: add the same visible
+        // marker the encoder uses, cutting the tail if there is no room.
+        let marker = record::MARKER;
+        let cap = out.len().min(record::MAX_RECORD);
+        if cap < marker.len() {
+            return n;
+        }
+        let at = n.min(cap - marker.len());
+        out[at..at + marker.len()].copy_from_slice(marker);
+        return at + marker.len();
+    }
+    n
 }
 
 #[cfg(test)]
@@ -216,8 +245,9 @@ mod tests {
         let (out, n) = build(&format_args!("one\ntwo\r"), None, &[1]);
         let s = core::str::from_utf8(&out[..n]).unwrap();
         let lines: Vec<&str> = s.lines().collect();
-        assert!(lines[1].starts_with("msg=one"));
-        assert!(lines[1].contains("x0a") && lines[1].contains("two"));
+        assert_eq!(lines[1], "msg=one\\x5cx0atwo\\x5cx0d");
+        let d = record::decode(&out[..n]).unwrap();
+        assert!(d.body.starts_with("msg=one\\x0atwo\\x0d\n"));
         assert_eq!(lines[2], "bt=0x1");
         assert!(!s.contains("loc="));
     }
@@ -229,6 +259,18 @@ mod tests {
         assert!(n > 0 && n <= record::MAX_RECORD);
         let s = core::str::from_utf8(&out[..n]).unwrap();
         assert!(s.contains("bt=0xffff000000000000\n"));
+        let d = record::decode(&out[..n]).unwrap();
+        assert!(d.truncated);
+        assert!(d.body.matches("bt=").count() < 64);
+    }
+
+    #[test]
+    fn exactly_fitting_frames_are_all_kept() {
+        let frames: Vec<u64> = (0..20).map(|i| 0x1000 + i).collect();
+        let (out, n) = build(&format_args!("m"), None, &frames);
+        let d = record::decode(&out[..n]).unwrap();
+        assert!(!d.truncated);
+        assert_eq!(d.body.matches("bt=").count(), 20);
     }
 
     #[test]
@@ -242,11 +284,74 @@ mod tests {
     }
 
     #[test]
+    fn body_overflow_is_marked_truncated() {
+        let frames: Vec<u64> = (0..64).map(|i| 0xffff_0000_0000_0000 + i).collect();
+        let (out, n) = build(&format_args!("many"), Some(("f.rs", 1)), &frames);
+        assert!(out[..n].ends_with(b"\n...truncated\n"));
+        let d = record::decode(&out[..n]).unwrap();
+        assert!(d.truncated);
+        assert!(n <= record::MAX_RECORD);
+    }
+
+    #[test]
+    fn long_message_is_marked_truncated() {
+        let long = "x".repeat(400);
+        let (out, n) = build(&format_args!("{long}"), Some(("f.rs", 1)), &[1, 2]);
+        assert!(out[..n].ends_with(b"\n...truncated\n"));
+        assert!(record::decode(&out[..n]).unwrap().truncated);
+    }
+
+    #[test]
+    fn long_message_without_location_is_marked_truncated() {
+        let long = "y".repeat(300);
+        let (out, n) = build(&format_args!("{long}"), None, &[]);
+        assert!(record::decode(&out[..n]).unwrap().truncated);
+    }
+
+    #[test]
+    fn small_record_is_not_truncated() {
+        let (out, n) = build(&format_args!("ok"), Some(("f.rs", 1)), &[1, 2, 3]);
+        let d = record::decode(&out[..n]).unwrap();
+        assert!(!d.truncated);
+        assert_eq!(d.body.matches("bt=").count(), 3);
+    }
+
+    #[test]
+    fn more_than_64_frames_is_marked_truncated() {
+        let frames = [1u64; 70];
+        let (out, n) = build(&format_args!("m"), None, &frames);
+        assert!(record::decode(&out[..n]).unwrap().truncated);
+    }
+
+    #[test]
+    fn enter_is_first_exactly_once_across_threads() {
+        use std::sync::atomic::AtomicUsize;
+        let state = PanicState::new();
+        let firsts = AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..8 {
+                sc.spawn(|| {
+                    for _ in 0..100 {
+                        if state.enter() == Entry::First {
+                            firsts.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(firsts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn record_decodes() {
         let (out, n) = build(&format_args!("hi"), Some(("x.rs", 3)), &[0xabc]);
         let d = record::decode(&out[..n]).unwrap();
         assert_eq!(d.kind, Kind::Panic);
         assert_eq!(d.severity, Severity::Fatal);
-        assert!(d.body.contains("msg=") && d.body.contains("bt="));
+        assert_eq!(d.cpu, 1);
+        assert_eq!(d.pid, 7);
+        assert_eq!(d.comm, "init");
+        assert!(!d.truncated);
+        assert_eq!(d.body, "msg=hi\nloc=x.rs:3\nbt=0xabc");
     }
 }
