@@ -435,6 +435,7 @@ extern "C" fn main(
         || !test_nested_epoll_edges()
         || !test_notifications()
         || !test_inotify()
+        || !test_inotify_hard_link_alias()
         || !test_uevent_monitor()
     {
         return 29;
@@ -3151,6 +3152,42 @@ fn test_inotify() -> bool {
             && syscall(3, watch_fd) == 0
             && syscall(3, epoll) == 0
             && syscall(87, c"/watch-next".as_ptr()) == 0
+    }
+}
+
+fn test_inotify_hard_link_alias() -> bool {
+    let mut bytes = [0_u8; 64];
+    // SAFETY: Paths are terminated and the event buffer is writable.
+    unsafe {
+        if syscall(83, c"/run/watch-a".as_ptr(), 0o755_u32) != 0
+            || syscall(83, c"/run/watch-b".as_ptr(), 0o755_u32) != 0
+        {
+            return false;
+        }
+        let original = open(c"/run/watch-a/file".as_ptr(), 0xc2, 0o600_u32);
+        if original < 0 || close(original) != 0
+            || syscall(86, c"/run/watch-a/file".as_ptr(), c"/run/watch-b/alias".as_ptr()) != 0
+            || syscall(87, c"/run/watch-a/file".as_ptr()) != 0
+        {
+            return false;
+        }
+        let watch_fd = syscall(294, 0x800_u64);
+        let watch = syscall(254, watch_fd, c"/run/watch-b".as_ptr(), 2_u64);
+        let alias = open(c"/run/watch-b/alias".as_ptr(), 2);
+        if watch < 0 || alias < 0 || write(alias, b"x".as_ptr(), 1) != 1
+            || syscall(0, watch_fd, bytes.as_mut_ptr(), bytes.len()) != 24
+            || bytes[4..8] != 2_u32.to_ne_bytes() || &bytes[16..22] != b"alias\0"
+            || syscall(82, c"/run/watch-b/alias".as_ptr(), c"/run/watch-b/renamed".as_ptr()) != 0
+            || write(alias, b"y".as_ptr(), 1) != 1
+            || syscall(0, watch_fd, bytes.as_mut_ptr(), bytes.len()) != 24
+            || bytes[4..8] != 2_u32.to_ne_bytes() || &bytes[16..24] != b"renamed\0"
+        {
+            return false;
+        }
+        close(alias) == 0 && syscall(3, watch_fd) == 0
+            && syscall(87, c"/run/watch-b/renamed".as_ptr()) == 0
+            && syscall(84, c"/run/watch-a".as_ptr()) == 0
+            && syscall(84, c"/run/watch-b".as_ptr()) == 0
     }
 }
 

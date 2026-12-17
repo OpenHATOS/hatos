@@ -470,6 +470,7 @@ struct Namespace {
     tree: MountTree,
     volumes: Volumes,
     files: BTreeMap<u64, File>,
+    opened_entries: BTreeMap<u64, (FsId, String)>,
     locks: LockTable,
     descriptors: BTreeMap<u64, Descriptor>,
     cwd: Loc,
@@ -606,6 +607,7 @@ pub(super) fn init(
                 ),
             ]),
             cwd,
+            opened_entries: BTreeMap::new(),
             umask: 0o022,
             executable: "/init".into(),
             cmdline,
@@ -1096,6 +1098,8 @@ impl Namespace {
             .get_mut(filesystem)
             .ok_or(-errno::ENOENT)?
             .unlink(&entry, directory)?;
+        self.opened_entries
+            .retain(|_, (fs, path)| *fs != filesystem || *path != entry);
         self.emit_entry_watch(filesystem, &entry, inotify::DELETE, 0);
         Ok(())
     }
@@ -1665,6 +1669,25 @@ impl Namespace {
                 .ok_or(-errno::ENOENT)?
                 .retain(inode)?;
         }
+        if matches!(file, File::Regular { .. }) {
+            let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
+            let entry = self
+                .lookup_at(dir, if parent.is_empty() { "/" } else { parent }, true)
+                .ok()
+                .and_then(|location| self.location_inode(&location).ok())
+                .filter(|(fs, _)| *fs == filesystem)
+                .and_then(|(_, parent)| {
+                    let volume = self.volumes.get(filesystem)?;
+                    let parent = volume.node_path(parent).ok()?;
+                    let entry = alloc::format!("{}/{name}", parent.trim_end_matches('/'));
+                    (volume.lookup_nofollow(&entry) == Ok(inode)).then_some(entry)
+                })
+                .or_else(|| self.volumes.get(filesystem)?.node_path(inode).ok());
+            if let Some(entry) = entry {
+                self.opened_entries
+                    .insert(self.next_file, (filesystem, entry));
+            }
+        }
         self.install(fd, file, flags & open_flags::O_CLOEXEC != 0);
         Ok(fd)
     }
@@ -2137,7 +2160,10 @@ impl Namespace {
             let count = volume.write_at(*inode, start, input)?;
             *offset = start + count;
             let node = (*filesystem, *inode);
-            let path = volume.node_path(*inode).ok();
+            let path = self.opened_entries.get(&id).and_then(|(fs, path)| {
+                (*fs == *filesystem && volume.lookup_nofollow(path) == Ok(*inode))
+                    .then(|| path.clone())
+            });
             if count != 0 {
                 self.emit_watch(node, inotify::MODIFY, "", 0);
                 if let Some(path) = path {
@@ -2234,6 +2260,7 @@ impl Namespace {
 
     fn release_file(&mut self, id: u64, pending: &mut Vec<(u64, bool)>) -> Result<(), i64> {
         let file = self.files.remove(&id).ok_or(-errno::EBADF)?;
+        self.opened_entries.remove(&id);
         self.locks.release_owner(LockOwner::Ofd(id));
         for open in self.files.values_mut() {
             if let File::Epoll(watches) = open {
@@ -2744,6 +2771,22 @@ pub(super) fn rename(old_dir: Option<u64>, old: &str, new_dir: Option<u64>, new:
             });
         volume.rename(&old, &new)?;
         if let Some(inode) = moved {
+            ns.opened_entries.retain(|_, (fs, path)| {
+                if *fs != old_fs {
+                    return true;
+                }
+                if path == &new {
+                    return false;
+                }
+                if path == &old {
+                    *path = new.clone();
+                } else if let Some(suffix) = path.strip_prefix(&old)
+                    && suffix.starts_with('/')
+                {
+                    *path = alloc::format!("{new}{suffix}");
+                }
+                true
+            });
             ns.move_cookie = ns.move_cookie.wrapping_add(1).max(1);
             let cookie = ns.move_cookie;
             ns.emit_entry_watch(old_fs, &old, inotify::MOVED_FROM | kind, cookie);
