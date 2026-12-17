@@ -373,7 +373,10 @@ the LAN. Point a guest at it with `hatos.panic=<Kudzu>:6600` or DHCP option 224.
   keeps serving OTLP.
 - There is no retry or queue: if OpenObserve is down when the datagram arrives, the
   record is lost from the stream (it is still on the guest's serial console and
-  panic screen) and the gateway logs `could not store panic record`.
+  panic screen) and the gateway logs `could not store panic record`. The store
+  runs on the receiver thread, so while one request to OpenObserve is slow, later
+  datagrams wait in the socket's receive buffer and can be dropped by the host
+  when it fills.
 - Saved SQL for the stream is in
   [config/openobserve/queries/hatos_events.json](../config/openobserve/queries/hatos_events.json)
   (recent panics, panics per host, truncated records, counts by kind). Paste a query
