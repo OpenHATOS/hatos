@@ -125,7 +125,7 @@ rack-catalog *args:
     python3 scripts/rack-catalog.py "$@"
 
 # Check userspace, kernel, and dependency licences.
-check: check-userspace check-kernel check-licenses check-python check-adr
+check: check-userspace check-kernel check-licenses check-python check-adr check-panic-logo
 
 # Verify the pinned CLI and both agent integrations.
 speckit-check:
@@ -173,6 +173,14 @@ speckit-upgrade version:
     specify init --here --force --non-interactive --integration claude
     specify integration upgrade codex --integration-options="--skills"
     just speckit-check
+
+# Regenerate the kernel panic-screen hat bitmap from assets/hatos-hat.svg (needs ImageMagick).
+gen-panic-logo:
+    python3 scripts/gen-panic-logo.py
+
+# Fail if the checked-in panic logo is stale against assets/hatos-hat.svg (no ImageMagick needed).
+check-panic-logo:
+    python3 scripts/gen-panic-logo.py --check
 
 # Check ADRs with adrs doctor and that docs/adr/README.md matches `just adr-toc` (requires adrs).
 check-adr:
