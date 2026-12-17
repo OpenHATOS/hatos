@@ -30,7 +30,8 @@ no systemd, D-Bus, or shell-script service wrapper in the guest.
 | `compositor.service` | Ready-notifying Wayland session; conflicts with the text console |
 | `console.service` | Text-console session; conflicts with the compositor |
 | `otel-collector.service` | Ready-notifying [guest OTLP collector](telemetry.md#guest-otlp-collector), enabled by an HTTPS receiver URL |
-| `multi-user.target` | Storage, clock, network, SSH and the OTLP collector |
+| `obsd.service` | Ready-notifying [kernel event drainer](telemetry.md#kernel-event-drainer-hatos-obsd): replays and follows `/proc/hatos/events`, applies the panic-target file; storage, network and the collector start after it |
+| `multi-user.target` | Storage, clock, network, SSH, the OTLP collector and the event drainer |
 | `graphical.target` | Multi-user services plus compositor |
 | `console.target` | Multi-user services plus text console |
 
@@ -505,6 +506,9 @@ These can be added when an actual service needs them.
 check dependency readiness, graphics restart and old-launcher cleanup, target
 switches, SSH continuity across graphics changes, explicit SSH stop/start,
 unknown-unit rejection, and journal filtering and live follow across a restart.
+It also checks that `obsd.service` is active on Linux, where the kernel event
+ring is absent. `just smoke-rust-kernel` checks `obsd.service active` on the
+AArch64 Rust kernel.
 Logs are `build/services-smoke.log` and
 `build/services-smoke-session.txt`. Rust tests cover dependency validation,
 target selection, conflicts, readiness, restart policy, and start limits.

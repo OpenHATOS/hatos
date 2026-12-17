@@ -1,4 +1,5 @@
 description = "Mount persistent storage and activate swap"
+after = ["obsd.service"]
 [service]
 exec = ["/bin/hatos-mount"]
 kind = "oneshot"

@@ -1,4 +1,5 @@
 description = "IPv4 configuration and DHCP readiness"
+after = ["obsd.service"]
 [service]
 exec = ["/bin/hatos-net"]
 kind = "oneshot"

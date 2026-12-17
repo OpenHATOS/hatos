@@ -193,6 +193,57 @@ error reports and panic capture. Implemented and tested with host unit tests
 Limits: events are not yet encoded as HATOS1 records for the drainer, and
 `init` does not attach `hatos.session.id` to journal lines.
 
+## Kernel event drainer (hatos-obsd)
+
+`crates/hatos-obsd` runs as `obsd.service` (`kind = "notify"`, part of
+`multi-user.target`). `storage.service`, `network.service` and
+`otel-collector.service` are ordered after it, so it starts first among the
+services. It does three things:
+
+- **Replay, then follow.** It opens `/proc/hatos/events` and reads until the
+  kernel returns 0, which replays every record the ring still holds (see
+  [kernel build](kernel-build.md#panic-target-and-prochatos) for the read
+  rules). It then signals readiness and polls the same open file every 500 ms.
+  A `# lost N` line becomes a `kind=gap sev=warn` record with body `lost=N`.
+  The monotonic time of the newest record is kept in `/run/hatos-obsd.cursor`,
+  so after a service restart the replay skips records it already delivered.
+  Records whose time is at or before that cursor are skipped only during the
+  replay; two records with the same nanosecond time can lose the second one
+  on a restart.
+- **Ship.** New records go as one OTLP/HTTP protobuf `POST /v1/logs` to the
+  [guest collector](#guest-otlp-collector) socket `/run/hatos-otlp.sock`.
+  Resource `service.name=hatos-obsd` plus `hatos.board`, `hatos.kernel`,
+  `hatos.run`, `hatos.boot_id` and `service.version`; each log has
+  `hatos.event.source=kernel`, `hatos.event.kind`, `hatos.event.cpu`,
+  `hatos.event.mono_ns`, `hatos.event.truncated`, `process.pid`, `thread.id`,
+  `process.command`, the OTLP severity and the record body. When the socket is
+  absent (telemetry disabled, or the collector not yet started at replay time)
+  or answers with a non-2xx status, the records go to the journal instead as
+  `INFO hatos_obsd: kernel event kind=.. sev=.. comm=.. body=..` lines, which
+  the collector's journal export also forwards when telemetry is on.
+- **Panic target.** On every poll it reads the first existing file of
+  `/etc/local/hatos/panic-target` (the data volume, bound from
+  `/data/var/lib/hatos/etc-local` once `storage.service` mounts it) and
+  `/etc/hatos/panic-target` (the image). When the text changed and holds a
+  valid target in the kernel's `ip=`/`port=` format, it writes the text to
+  `/proc/hatos/panic-target` in one write and logs
+  `panic target applied target="IP:PORT"`. Invalid text is logged once as a
+  warning and not written. Without the control file (AArch64, Linux) it logs
+  that the file was not applied.
+
+On the Linux fallback kernel `/proc/hatos/events` does not exist. The drainer
+logs `kernel event ring absent (Linux fallback)`, signals readiness and keeps
+polling only the panic-target file. No error from the ring, the collector or
+the panic-target file stops the service.
+
+Tested by host unit tests (`cargo test -p hatos-obsd`) with file fixtures for
+the ring and the control file, and a Unix-socket stub collector.
+
+Limits: drained records reach OpenObserve as ordinary OTLP logs (the default
+logs stream, `service_name=hatos-obsd`), not the `hatos_events` stream that the
+gateway fills from panic datagrams. Deleting the panic-target file does not
+clear the kernel's file value until reboot. The poll interval is fixed.
+
 ## OpenTelemetry export to Kudzu
 
 Separate from the in-guest gauges above, development guests can export

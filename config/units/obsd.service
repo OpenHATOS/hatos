@@ -1,0 +1,6 @@
+description = "Kernel event drainer and panic-target loader"
+[service]
+exec = ["/bin/hatos-obsd"]
+kind = "notify"
+restart = "on-failure"
+timeout_start_ms = 10000

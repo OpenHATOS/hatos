@@ -2954,6 +2954,21 @@ name = "hatos-obs-record"
 version = "0.1.0"
 
 [[package]]
+name = "hatos-obsd"
+version = "0.1.0"
+dependencies = [
+ "hatos-obs",
+ "hatos-obs-record",
+ "hatos-otel",
+ "hatos-service",
+ "opentelemetry-proto",
+ "prost",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "hatos-otel"
 version = "0.1.0"
 dependencies = [

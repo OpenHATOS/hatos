@@ -1127,7 +1127,8 @@ HATOS initramfs, verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init`
 (`hatos-init` PID 1) activating `console.target`, spawning `hatos-console` →
 `hatos-shell`, interactive serial commands (`pid`, `uname`, `cpuinfo`, `meminfo`),
 four online CPUs (`processor\t: 0..3`), and `/bin/hatosctl status` communicating
-with PID 1 over `/run/hatos-init/control.sock`. Logs are saved to
+with PID 1 over `/run/hatos-init/control.sock`, including `obsd.service active`
+(the [kernel event drainer](telemetry.md#kernel-event-drainer-hatos-obsd)). Logs are saved to
 `build/rust-kernel-smoke.log`.
 
 `just smoke-uartboot` verifies the [hatos-uartboot](../kernel/crates/hatos-uartboot)
@@ -1392,6 +1393,8 @@ through real SSH and the serial shell. It proves network-before-SSH readiness,
 GUI restart with old-launcher cleanup, target switching, SSH continuity across GUI
 changes, persistent stop and explicit start of SSH, invalid-unit rejection,
 and filtered journal queries and live follow across a compositor restart.
+It also requires `obsd.service` to be active and to log
+`kernel event ring absent`, because the Linux kernel has no `/proc/hatos/events`.
 Artifacts: `build/services-smoke.log` and `build/services-smoke-session.txt`.
 Rust tests also cover unit parsing and validation, shipped service graph and executable
 consistency, readiness datagrams, control JSON, restart policy, and rate limits.

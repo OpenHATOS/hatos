@@ -1939,8 +1939,12 @@ slot (`kernel_core::obs::target::TargetSources`), and uses the first one set
 in this order:
 
 1. `hatos.panic=IP:PORT` on the kernel command line (`/etc/hatos/x86-cmdline`).
-2. The persistent file `/etc/hatos/panic-target`, which the kernel cannot
-   read itself: userland writes its text to `/proc/hatos/panic-target`.
+2. A panic-target file, which the kernel cannot read itself:
+   `/etc/local/hatos/panic-target` on the data volume, or else
+   `/etc/hatos/panic-target` in the image. `obsd.service`
+   ([hatos-obsd](telemetry.md#kernel-event-drainer-hatos-obsd)) checks it
+   every 500 ms and writes valid text to `/proc/hatos/panic-target`, so the
+   value takes effect only after storage mounts and the drainer runs.
 3. DHCP option 224 (private use) in the current lease: 6 bytes, the IPv4
    address then the UDP port, big-endian. The kernel's DHCP client asks for
    option 224 in its parameter request list and reads it from the raw
