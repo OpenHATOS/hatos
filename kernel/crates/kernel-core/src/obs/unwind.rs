@@ -48,6 +48,50 @@ pub const fn is_call_insn(insn: u32) -> bool {
     insn & 0xFC00_0000 == 0x9400_0000 || insn & 0xFFFF_FC1F == 0xD63F_0000
 }
 
+/// Bytes before an x86-64 return address that [`is_x86_call_site`] inspects:
+/// the longest near `CALL` it recognises (`REX FF /2` with SIB and disp32).
+pub const X86_CALL_WINDOW: usize = 8;
+
+/// Length of a `ModRM` operand (`ModRM`, optional SIB, displacement), or `None`
+/// if the SIB byte is needed but missing.
+fn modrm_len(modrm: u8, sib: Option<u8>) -> Option<usize> {
+    let (md, rm) = (modrm >> 6, modrm & 7);
+    if md == 3 {
+        return Some(1);
+    }
+    let sib_len = usize::from(rm == 4);
+    let disp = match md {
+        1 => 1,
+        2 => 4,
+        // md == 0: RIP-relative, or SIB with no base register.
+        _ if rm == 5 => 4,
+        _ if rm == 4 && sib? & 7 == 5 => 4,
+        _ => 0,
+    };
+    Some(1 + sib_len + disp)
+}
+
+/// Whether the bytes just before an x86-64 return address end with a near
+/// `CALL`: `E8 rel32`, or `FF /2` (register or memory operand, with an
+/// optional REX prefix). `before` holds the [`X86_CALL_WINDOW`] bytes that
+/// precede the return address, oldest first. Like [`is_call_insn`] for
+/// `AArch64`, this rejects stack words that only look like code addresses.
+#[must_use]
+pub fn is_x86_call_site(before: &[u8; X86_CALL_WINDOW]) -> bool {
+    const N: usize = X86_CALL_WINDOW;
+    if before[N - 5] == 0xE8 {
+        return true;
+    }
+    (0..N - 1).any(|at| {
+        if before[at] != 0xFF {
+            return false;
+        }
+        let modrm = before[at + 1];
+        (modrm >> 3) & 7 == 2
+            && modrm_len(modrm, before.get(at + 2).copied()).is_some_and(|len| at + 1 + len == N)
+    })
+}
+
 /// Follow the frame-pointer chain from `fp`, writing return addresses to `out`.
 ///
 /// Stops at the first frame pointer that is not 16-byte aligned, lies outside
@@ -184,6 +228,48 @@ mod tests {
         assert!(!is_call_insn(0x1400_0000)); // b .
         assert!(!is_call_insn(0xD61F_0100)); // br x8
         assert!(!is_call_insn(0xD63F_0101)); // not a valid blr encoding
+    }
+
+    /// The window before a return address that follows `code`.
+    fn window(code: &[u8]) -> [u8; X86_CALL_WINDOW] {
+        let mut w = [0x90u8; X86_CALL_WINDOW]; // NOP padding
+        w[X86_CALL_WINDOW - code.len()..].copy_from_slice(code);
+        w
+    }
+
+    #[test]
+    fn x86_call_sites() {
+        // call rel32
+        assert!(is_x86_call_site(&window(&[0xE8, 1, 2, 3, 4])));
+        // call rax, call r11 (REX.B)
+        assert!(is_x86_call_site(&window(&[0xFF, 0xD0])));
+        assert!(is_x86_call_site(&window(&[0x41, 0xFF, 0xD3])));
+        // call [rip + disp32]
+        assert!(is_x86_call_site(&window(&[0xFF, 0x15, 1, 2, 3, 4])));
+        // call [rax + 8], call [rax + disp32], call [rsp + 8]
+        assert!(is_x86_call_site(&window(&[0xFF, 0x50, 0x08])));
+        assert!(is_x86_call_site(&window(&[0xFF, 0x90, 1, 2, 3, 4])));
+        assert!(is_x86_call_site(&window(&[0xFF, 0x54, 0x24, 0x08])));
+        // call [rax], call [rax*8 + disp32] (SIB, no base), REX + SIB + disp32
+        assert!(is_x86_call_site(&window(&[0xFF, 0x10])));
+        assert!(is_x86_call_site(&window(&[0xFF, 0x14, 0xC5, 1, 2, 3, 4])));
+        assert!(is_x86_call_site(&[0x42, 0xFF, 0x94, 0xC0, 1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn x86_non_calls() {
+        assert!(!is_x86_call_site(&window(&[])));
+        // jmp rax (FF /4), push [rax] (FF /6), jmp rel32 (E9)
+        assert!(!is_x86_call_site(&window(&[0xFF, 0xE0])));
+        assert!(!is_x86_call_site(&window(&[0xFF, 0x30])));
+        assert!(!is_x86_call_site(&window(&[0xE9, 1, 2, 3, 4])));
+        // FF /2 whose operand length does not end at the return address.
+        assert!(!is_x86_call_site(&window(&[0xFF, 0x50, 0x08, 0x90])));
+        assert!(!is_x86_call_site(&window(&[0xFF, 0x15, 1, 2, 3])));
+        // A trailing FF has no ModRM byte to read.
+        assert!(!is_x86_call_site(&window(&[0xFF])));
+        // FF 14 needs a SIB byte, which would lie past the window.
+        assert!(!is_x86_call_site(&window(&[0xFF, 0x14])));
     }
 
     #[test]

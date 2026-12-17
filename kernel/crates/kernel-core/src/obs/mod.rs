@@ -1,5 +1,7 @@
 pub mod evring;
+pub mod frame;
 pub mod logo_data;
+pub mod panicnet;
 pub mod panicpath;
 pub mod record;
 pub mod screen;
