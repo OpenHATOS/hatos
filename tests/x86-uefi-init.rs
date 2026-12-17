@@ -656,7 +656,20 @@ fn test_pty() -> bool {
         {
             return false;
         }
-        let master = open(c"/dev/ptmx".as_ptr(), 2);
+        if syscall(83, c"/dev/aliases".as_ptr(), 0o755_u32) != 0
+            || syscall(86, c"/dev/ptmx".as_ptr(), c"/dev/aliases/ptmx".as_ptr()) != 0
+            || syscall(87, c"/dev/ptmx".as_ptr()) != 0
+        {
+            return false;
+        }
+        let master = open(c"/dev/aliases/ptmx".as_ptr(), 2);
+        if master < 0
+            || syscall(86, c"/dev/aliases/ptmx".as_ptr(), c"/dev/ptmx".as_ptr()) != 0
+            || syscall(87, c"/dev/aliases/ptmx".as_ptr()) != 0
+            || syscall(84, c"/dev/aliases".as_ptr()) != 0
+        {
+            return false;
+        }
         let mut index = u32::MAX;
         if master < 0 || ioctl(master, TIOCGPTN, &raw mut index) != 0 || index != 0 {
             return false;
@@ -664,6 +677,20 @@ fn test_pty() -> bool {
         let unlocked = 0_u32;
         if open(c"/dev/pts/0".as_ptr(), 2) >= 0
             || ioctl(master, TIOCSPTLCK, &raw const unlocked) != 0
+        {
+            return false;
+        }
+        if syscall(83, c"/dev/pts/aliases".as_ptr(), 0o755_u32) != 0
+            || syscall(86, c"/dev/pts/0".as_ptr(), c"/dev/pts/aliases/slave".as_ptr()) != 0
+            || syscall(87, c"/dev/pts/0".as_ptr()) != 0
+        {
+            return false;
+        }
+        let alias = open(c"/dev/pts/aliases/slave".as_ptr(), 2);
+        if alias < 0 || close(alias) != 0
+            || syscall(86, c"/dev/pts/aliases/slave".as_ptr(), c"/dev/pts/0".as_ptr()) != 0
+            || syscall(87, c"/dev/pts/aliases/slave".as_ptr()) != 0
+            || syscall(84, c"/dev/pts/aliases".as_ptr()) != 0
         {
             return false;
         }
@@ -1766,6 +1793,21 @@ fn test_console_devices() -> bool {
     let mut byte = 0;
     // SAFETY: Paths are static C strings and the I/O buffers contain one byte.
     unsafe {
+        if syscall(83, c"/dev/aliases".as_ptr(), 0o755_u32) != 0
+            || syscall(86, c"/dev/null".as_ptr(), c"/dev/aliases/null".as_ptr()) != 0
+            || syscall(87, c"/dev/null".as_ptr()) != 0
+        {
+            return false;
+        }
+        let linked_null = open(c"/dev/aliases/null".as_ptr(), 2);
+        if linked_null < 0 || read(linked_null, &raw mut byte, 1) != 0
+            || close(linked_null) != 0
+            || syscall(86, c"/dev/aliases/null".as_ptr(), c"/dev/null".as_ptr()) != 0
+            || syscall(87, c"/dev/aliases/null".as_ptr()) != 0
+            || syscall(84, c"/dev/aliases".as_ptr()) != 0
+        {
+            return false;
+        }
         let console = open(c"/dev/tty1".as_ptr(), 2);
         let null = open(c"/dev/null".as_ptr(), 2);
         console >= 0
