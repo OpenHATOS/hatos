@@ -2,7 +2,7 @@
 
 use std::backtrace::Backtrace;
 use std::io::Write as _;
-use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
+use std::panic::{self, PanicHookInfo};
 use std::sync::Once;
 
 static INSTALLED: Once = Once::new();
@@ -59,10 +59,12 @@ pub fn install_panic_hook(service: &'static str) {
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
             // Minimal line first, with no allocation and ignoring errors, so a
-            // failure while building the event still leaves a trace.
+            // failure while building the event still leaves a trace. A panic
+            // inside `record` cannot be caught here: Rust aborts the process
+            // on a panic raised while a panic hook runs, and the previous hook
+            // is then skipped.
             let _ = writeln!(std::io::stderr(), "HATOS panic in {service}");
-            // A panic inside the recorder must not skip the previous hook.
-            let _ = panic::catch_unwind(AssertUnwindSafe(|| record(service, info)));
+            record(service, info);
             previous(info);
         }));
     });

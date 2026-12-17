@@ -182,7 +182,9 @@ error reports and panic capture. Implemented and tested with host unit tests
 - The panic hook records `kind="panic"`, `msg`, `loc`, `thread` and a forced
   backtrace (cut to 4 KiB with a `...truncated` marker) as one `error` event, then
   runs the previous hook. A one-line `HATOS panic in SERVICE` goes to stderr first,
-  and a failure inside the recorder cannot skip the previous hook. `msg` is the
+  so a panic inside the recorder still leaves a trace; such a nested panic aborts
+  the process (Rust does not unwind out of a panic hook) and skips the previous
+  hook. `msg` is the
   panic text verbatim, so `unwrap`/`expect` messages may carry user content such as
   paths; avoid putting such values in panic messages.
 - The OpenTelemetry layer does nothing unless `hatos.otel=` enables export. When
