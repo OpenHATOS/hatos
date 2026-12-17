@@ -2184,6 +2184,80 @@ fn read_path(address: u64) -> Result<alloc::string::String, i64> {
     Err(-36)
 }
 
+fn link_call(number: u64, [a, b, c, d, flags, ..]: [u64; 6]) -> Result<(), i64> {
+    use super::fs::{LinkSource, link};
+    let follow = u64::from(kernel_core::abi::open_flags::AT_SYMLINK_FOLLOW);
+    match number {
+        86 => link(
+            LinkSource::Hard(None, &read_path(a)?, false),
+            None,
+            &read_path(b)?,
+        ),
+        88 => link(LinkSource::Symbolic(&read_path(a)?), None, &read_path(b)?),
+        265 if flags & !follow == 0 => link(
+            LinkSource::Hard(dirfd(a), &read_path(b)?, flags != 0),
+            dirfd(c),
+            &read_path(d)?,
+        ),
+        266 => link(
+            LinkSource::Symbolic(&read_path(a)?),
+            dirfd(b),
+            &read_path(c)?,
+        ),
+        _ => Err(-errno::EINVAL),
+    }
+}
+
+fn utimensat([fd, path, times, flags, ..]: [u64; 6]) -> Result<(), i64> {
+    use kernel_core::abi::Timespec;
+    const NOFOLLOW: u64 = 0x100;
+    const EMPTY_PATH: u64 = 0x1000;
+    const NOW: i64 = (1 << 30) - 1;
+    const OMIT: i64 = NOW - 1;
+    if flags & !(NOFOLLOW | EMPTY_PATH) != 0 || (path == 0 && flags != 0) {
+        return Err(-errno::EINVAL);
+    }
+    let [tv_sec, tv_nsec] = super::clock::gettime(0)?;
+    let now = Timespec { tv_sec, tv_nsec };
+    let mut stamps = [Some(now); 2];
+    let mut current = true;
+    if times != 0 {
+        let input = user_buffer(times, size_of::<[Timespec; 2]>(), false).ok_or(-errno::EFAULT)?;
+        // SAFETY: Both consecutive timespecs were checked for readable user memory.
+        let raw = unsafe { input.cast::<[Timespec; 2]>().read_unaligned() };
+        for (stamp, t) in stamps.iter_mut().zip(raw) {
+            current &= t.tv_nsec == NOW;
+            *stamp = match t.tv_nsec {
+                NOW => Some(now),
+                OMIT => None,
+                0..=999_999_999 => Some(t),
+                _ => return Err(-errno::EINVAL),
+            };
+        }
+        if stamps == [None, None] {
+            return Ok(());
+        }
+    }
+    let name = if path == 0 {
+        // libc implements futimens with a null pathname and a real descriptor.
+        if dirfd(fd).is_none() {
+            return Err(-errno::EBADF);
+        }
+        None
+    } else {
+        let name = read_path(path)?;
+        (!name.is_empty() || flags & EMPTY_PATH == 0).then_some(name)
+    };
+    super::fs::set_times(
+        dirfd(fd),
+        name.as_deref(),
+        flags & NOFOLLOW == 0,
+        stamps,
+        now,
+        current,
+    )
+}
+
 fn rename_call(number: u64, args: [u64; 6]) -> i64 {
     let (old_dir, old, new_dir, new) = if number == 82 {
         (None, args[0], None, args[1])
@@ -5140,6 +5214,9 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         79 => getcwd(args[0], args[1]),
         80 => read_path(args[0]).map_or_else(|error| error, |path| super::fs::chdir(&path)),
         82 | 264 => rename_call(number, args),
+        86 | 88 | 265 | 266 => link_call(number, args).map_or_else(|e| e, |()| 0),
+        95 => super::fs::umask(args[0]),
+        280 => utimensat(args).map_or_else(|e| e, |()| 0),
         84 | 87 | 263 => unlink_call(number, args),
         90 => read_path(args[0]).map_or_else(
             |error| error,

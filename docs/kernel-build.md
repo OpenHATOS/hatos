@@ -61,6 +61,13 @@ directories and invalid flags. The x86 mapping smoke exercises private ELF
 segments with the legacy loader flags and anonymous mappings with the stack
 hint used by glibc. The native thread entry point accepts the Linux pthread
 flags used by musl and glibc, including the optional legacy detached flag.
+The x86-64 kernel starts with a creation mask of `0022`. New files, directories
+and pathname sockets use the process mask. A fork copies the current mask.
+Hard links share inode metadata, including explicit access and modification
+times. `utimensat` handles `UTIME_NOW`, `UTIME_OMIT`, `AT_SYMLINK_NOFOLLOW`,
+empty names with `AT_EMPTY_PATH` and null names for `futimens`. MemFs stores
+explicit timestamps in RAM and does not automatically timestamp every write.
+
 The native x86 kernel supports nonblocking POSIX byte-range locks on
 regular files through `F_GETLK` and `F_SETLK`. Its UEFI smoke checks
 cross-process visibility, contention, and release when the owner closes

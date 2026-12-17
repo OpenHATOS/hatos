@@ -301,7 +301,7 @@ extern "C" fn main(
     if command.is_some_and(|line| {
         line.split(u8::is_ascii_whitespace)
             .any(|arg| arg == b"hatos.nvme-data=1")
-    }) && !test_nvme_data()
+    }) && (!test_nvme_data() || !test_build_files(c"/data"))
     {
         return REPORTED.load(Ordering::Relaxed).max(60);
     }
@@ -388,6 +388,9 @@ extern "C" fn main(
     }
     if !test_sleep() || !test_sleep_schedules_child() {
         return 18;
+    }
+    if !test_build_files(c"/run") {
+        return REPORTED.load(Ordering::Relaxed);
     }
     if !test_file_write() {
         return 19;
@@ -889,7 +892,9 @@ fn test_fd_limits() -> bool {
     let reduced = [32_u64, limit];
     // SAFETY: The limit buffers match the Linux rlimit ABI.
     unsafe {
-        syscall(97, 7_u32, previous.as_mut_ptr()) == 0
+        syscall(302, 0_u32, 3_u32, 0_u64, previous.as_mut_ptr()) == 0
+            && previous == [8 * 1024 * 1024; 2]
+            && syscall(97, 7_u32, previous.as_mut_ptr()) == 0
             && previous == [limit; 2]
             && (!cfg!(hatos_cosmic_memory)
                 || (syscall(72, 1_i32, 1030_u64, 256_u64) == 256 && close(256) == 0))
@@ -910,9 +915,10 @@ fn test_blocking_pipe() -> bool {
             return false;
         }
         let [reader, writer] = descriptors;
+        let old_mask = syscall(95, 0o077_u32);
         let child = syscall(57);
         if child == 0 {
-            let sent = write(writer, b"b".as_ptr(), 1) == 1;
+            let sent = syscall(95, 0_u32) == 0o077 && write(writer, b"b".as_ptr(), 1) == 1;
             syscall(231, i32::from(!sent));
             return false;
         }
@@ -922,6 +928,7 @@ fn test_blocking_pipe() -> bool {
             && byte == b'b'
             && syscall(61, child, &raw mut status, 0_i32, 0_u64) == child
             && status == 0
+            && syscall(95, old_mask) == 0o077
             && close(reader) == 0
     }
 }
@@ -1273,6 +1280,106 @@ fn test_sleep_schedules_child() -> bool {
             && status == 0
             && close(fds[0]) == 0
     }
+}
+
+/// Exercise Cargo's object links, proxy symlinks and fingerprint timestamps
+/// through the Linux x86-64 syscall numbers on each writable backend.
+fn test_build_files(root: &core::ffi::CStr) -> bool {
+    let file = c"object";
+    let alias = c"alias";
+    let proxy = c"proxy";
+    let second = c"second";
+    let copy = c"copy";
+    let mut stat = [0_u64; 18];
+    let mut other = [0_u64; 18];
+    // SAFETY: Paths are live C strings, stat buffers hold 144 bytes, and each
+    // timestamp pair contains four consecutive signed 64-bit values.
+    unsafe {
+        let dir = open(root.as_ptr(), 0);
+        if dir < 0 || syscall(80, root.as_ptr()) != 0 {
+            return fail(201);
+        }
+        let mask = syscall(95, 0o7027_u32);
+        let fd = open(file.as_ptr(), 0xc2, 0o666_u32);
+        if fd < 0 || syscall(258, dir, c"objdir".as_ptr(), 0o777_u32) != 0
+            || syscall(95, mask) != 0o027
+            || syscall(4, c"objdir".as_ptr(), stat.as_mut_ptr()) != 0
+            || stat[3] & 0o777 != 0o750
+            || syscall(5, fd, stat.as_mut_ptr()) != 0 || stat[3] & 0o777 != 0o640
+        {
+            return fail(202);
+        }
+        if syscall(86, file.as_ptr(), alias.as_ptr()) != 0
+            || syscall(88, file.as_ptr(), proxy.as_ptr()) != 0
+            || syscall(88, file.as_ptr(), alias.as_ptr()) != -1
+            || *__errno_location() != 17
+            || syscall(80, c"/".as_ptr()) != 0
+            || syscall(266, alias.as_ptr(), dir, second.as_ptr()) != 0
+            || syscall(265, dir, second.as_ptr(), dir, copy.as_ptr(), 0x400_u64) != 0
+            || syscall(265, dir, file.as_ptr(), dir, alias.as_ptr(), 0_u64) != -1
+            || *__errno_location() != 17
+        {
+            return fail(203);
+        }
+        // sendfile, fallocate and copy_file_range must allow libc/std fallback.
+        for number in [40, 285, 326] {
+            if syscall(number, fd, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64) != -1
+                || *__errno_location() != 38
+            {
+                return fail(208);
+            }
+        }
+        let stamps = [101_i64, 123, 202, 456];
+        let update = [0_i64, (1 << 30) - 2, 303, 789];
+        if syscall(280, dir, proxy.as_ptr(), stamps.as_ptr(), 0_u64) != 0
+            || syscall(280, fd, 0_u64, update.as_ptr(), 0_u64) != 0
+            || syscall(262, dir, copy.as_ptr(), other.as_mut_ptr(), 0_u64) != 0
+            || other[..2] != stat[..2] || other[2] != 3
+            || other[9..13] != [101, 123, 303, 789]
+        {
+            return fail(204);
+        }
+        let invalid = [0_i64, 0, 1, 1_000_000_000];
+        if syscall(280, dir, proxy.as_ptr(), stamps.as_ptr(), 0x100_u64) != 0
+            || syscall(262, dir, proxy.as_ptr(), other.as_mut_ptr(), 0x100_u64) != 0
+            || other[1] == stat[1] || other[11..13] != [202, 456]
+            || syscall(280, fd, 0_u64, invalid.as_ptr(), 0_u64) != -1
+            || *__errno_location() != 22
+            || syscall(5, fd, other.as_mut_ptr()) != 0 || other[9..13] != [101, 123, 303, 789]
+            || syscall(280, fd, c"".as_ptr(), 0_u64, 0x1000_u64) != 0
+            || syscall(5, fd, other.as_mut_ptr()) != 0 || other[9..11] != other[11..13]
+        {
+            return fail(205);
+        }
+        for name in [proxy, second, copy, alias, file] {
+            if syscall(263, dir, name.as_ptr(), 0_u64) != 0 {
+                return fail(206);
+            }
+        }
+        if syscall(263, dir, c"objdir".as_ptr(), 0x200_u64) != 0
+            || close(fd) != 0 || close(dir) != 0
+        {
+            return fail(207);
+        }
+        let dir = open(root.as_ptr(), 0);
+        if dir < 0 || syscall(258, dir, c"held-dir".as_ptr(), 0o755_u32) != 0 {
+            return fail(209);
+        }
+        let held = syscall(257, dir, c"held-dir".as_ptr(), 0x10000_u32, 0_u32);
+        if held < 0 || syscall(5, held, stat.as_mut_ptr()) != 0
+            || syscall(263, dir, c"held-dir".as_ptr(), 0x200_u64) != 0
+            || syscall(258, dir, c"held-dir".as_ptr(), 0o755_u32) != 0
+            || syscall(262, dir, c"held-dir".as_ptr(), other.as_mut_ptr(), 0_u64) != 0
+            || stat[1] == other[1]
+            || syscall(5, held, other.as_mut_ptr()) != 0 || stat[1] != other[1]
+            || close(held as i32) != 0
+            || syscall(263, dir, c"held-dir".as_ptr(), 0x200_u64) != 0
+            || close(dir) != 0
+        {
+            return fail(210);
+        }
+    }
+    true
 }
 
 fn test_file_write() -> bool {

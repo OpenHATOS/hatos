@@ -313,6 +313,15 @@ fn timestamp_changes_preserve_nanoseconds_and_rollback_invalid_pairs() {
     };
     fs.set_times(file, Some(accessed), Some(modified), TIME)
         .unwrap();
+    fs.link(file, ROOT_INO, "alias", TIME).unwrap();
+    let linked_stat = fs.stat(file, 0).unwrap();
+    assert_eq!(
+        (linked_stat.st_mtime, linked_stat.st_mtime_nsec),
+        (modified.tv_sec, modified.tv_nsec)
+    );
+    let alias = fs.lookup(ROOT_INO, "alias").unwrap();
+    fs.set_times(file, Some(accessed), None, TIME).unwrap();
+    fs.set_times(alias, None, Some(modified), TIME).unwrap();
     let invalid = Timespec {
         tv_sec: 0,
         tv_nsec: 1_000_000_000,

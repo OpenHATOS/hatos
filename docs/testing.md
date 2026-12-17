@@ -156,6 +156,12 @@ page-flip events. QEMU checks the final scanout dimensions and both color
 bars, and reports three copy times. Use `HATOS_X86_SMOKE_VIRTIO_GPU=1`
 instead for the 640x480 VirtIO GPU path.
 
+The x86-64 UEFI smoke checks hard links, relative symlink targets, directory
+descriptors, file and directory masks, fork inheritance and nanosecond
+timestamp updates on MemFs. `just smoke-x86-rust-nvme` repeats the file
+operations on a disposable ext4 data volume in QEMU. Exit codes 201–208
+identify the filesystem step that failed in `tests/x86-uefi-init.rs`.
+
 `just smoke-x86-rust-uefi` uses a disposable EFI disk and an embedded
 static musl `/init`. After the page-table switch, the serial log must show
 a nonzero `HATOS x86 kernel: ACPI RSDP=` address from OVMF. This verifies

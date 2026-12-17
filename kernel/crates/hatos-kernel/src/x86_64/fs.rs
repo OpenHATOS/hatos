@@ -21,13 +21,14 @@ use core::{
 };
 use kernel_core::{
     abi::{
-        Flock, Stat, StatFs, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags,
-        open_flags, sock,
+        Flock, Stat, StatFs, Timespec, UCred, epoll, errno, fcntl as fd_cmd, file_mode,
+        mount_flags, open_flags, sock,
     },
     cred::Credentials,
     lock::{FileKey, LockKind, LockOwner, LockTable, resolve_byte_range},
     mount::{
-        FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk_with_search,
+        FsId, FsQuery, Loc, MountFlags, MountId, MountSpec, MountTree, NodeKind, VnodeKey,
+        walk_with_search,
     },
     pty::{PTY_COUNT_MAX, PtyPair},
     vfs::{DirEntry, MemFs, parse_tmpfs_size},
@@ -461,6 +462,7 @@ pub(super) const TIOCSPTLCK: u32 = 0x4004_5431;
 struct SuspendedFiles {
     descriptors: BTreeMap<u64, Descriptor>,
     cwd: Loc,
+    umask: u32,
     executable: String,
 }
 
@@ -471,6 +473,7 @@ struct Namespace {
     locks: LockTable,
     descriptors: BTreeMap<u64, Descriptor>,
     cwd: Loc,
+    umask: u32,
     executable: String,
     cmdline: Vec<u8>,
     framebuffer: Option<super::gop::Framebuffer>,
@@ -603,6 +606,7 @@ pub(super) fn init(
                 ),
             ]),
             cwd,
+            umask: 0o022,
             executable: "/init".into(),
             cmdline,
             framebuffer,
@@ -693,23 +697,40 @@ impl Namespace {
     }
 
     fn stat_location(&self, location: &Loc) -> Result<Stat, i64> {
-        let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
-        let VnodeKey::Ino(inode) = location.vnode else {
+        let (fs, id) = self.location_inode(location)?;
+        self.stat_inode(fs, id)
+    }
+
+    fn location_inode(&self, location: &Loc) -> Result<(FsId, u64), i64> {
+        let fs = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+        let VnodeKey::Ino(id) = location.vnode else {
             return Err(-errno::EINVAL);
         };
-        self.stat_inode(filesystem, inode)
+        Ok((fs, id))
+    }
+
+    fn fd_inode(&self, fd: u64) -> Result<(FsId, u64), i64> {
+        match self.file(fd)? {
+            File::Regular {
+                filesystem, inode, ..
+            } => Ok((*filesystem, *inode)),
+            File::Directory { location, .. } => self.location_inode(location),
+            _ => Err(-errno::EINVAL),
+        }
     }
 
     fn chmod(&mut self, path: &str, mode: u32) -> Result<(), i64> {
         let location = self.lookup(path)?;
-        let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
-        let VnodeKey::Ino(inode) = location.vnode else {
-            return Err(-errno::EINVAL);
-        };
+        let (filesystem, inode) = self.location_inode(&location)?;
         self.chmod_inode(filesystem, inode, mode)
     }
 
     fn chmod_inode(&mut self, filesystem: FsId, inode: u64, mode: u32) -> Result<(), i64> {
+        self.writable_volume(filesystem)?
+            .chmod(inode, mode, &super::user::current_credentials())
+    }
+
+    fn writable_volume(&mut self, filesystem: FsId) -> Result<&mut Volume, i64> {
         // Native mounts do not create read-only aliases for writable filesystems.
         if self.tree.mounts_of(filesystem).into_iter().any(|mount| {
             self.tree
@@ -718,10 +739,7 @@ impl Namespace {
         }) {
             return Err(-errno::EROFS);
         }
-        self.volumes
-            .get_mut(filesystem)
-            .ok_or(-errno::ENOENT)?
-            .chmod(inode, mode, &super::user::current_credentials())
+        self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)
     }
 
     fn stat_inode(&self, filesystem: FsId, inode: u64) -> Result<Stat, i64> {
@@ -964,6 +982,10 @@ impl Namespace {
     }
 
     fn writable_entry(&mut self, fd: Option<u64>, path: &str) -> Result<(FsId, String), i64> {
+        self.destination(fd, path).map(|(_, fs, entry)| (fs, entry))
+    }
+
+    fn destination(&mut self, fd: Option<u64>, path: &str) -> Result<(MountId, FsId, String), i64> {
         let path = path.trim_end_matches('/');
         let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
         if matches!(name, "" | "." | "..") {
@@ -985,6 +1007,7 @@ impl Namespace {
         check_access(stat, &super::user::current_credentials(), false, true, true)?;
         let parent = volume.node_path(inode)?;
         Ok((
+            location.mount,
             mounted.fs,
             alloc::format!("{}/{name}", parent.trim_end_matches('/')),
         ))
@@ -1089,7 +1112,7 @@ impl Namespace {
         }
         let (filesystem, path) = self.writable_entry(fd, path)?;
         let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
-        let inode = volume.mkdir(&path, mode & 0o777)?;
+        let inode = volume.mkdir(&path, mode & 0o777 & !self.umask)?;
         let cred = super::user::current_credentials();
         volume.set_created_owner(inode, cred.fsuid, cred.fsgid);
         self.emit_entry_watch(filesystem, &path, inotify::CREATE | inotify::ISDIR, 0);
@@ -1167,7 +1190,7 @@ impl Namespace {
         let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
         let inode = volume
             .memory_mut()?
-            .create_socket(&entry, 0o755)
+            .create_socket(&entry, 0o777 & !self.umask)
             .map_err(|error| {
                 if error == -errno::EEXIST {
                     -errno::EADDRINUSE
@@ -1534,7 +1557,7 @@ impl Namespace {
                     && flags & O_DIRECTORY == 0 =>
             {
                 let (filesystem, entry) = self.writable_entry(dir, path)?;
-                let inode = self.create_watched_file(filesystem, &entry, mode)?;
+                let inode = self.create_watched_file(filesystem, &entry, mode & !self.umask)?;
                 (filesystem, inode, false, "", None)
             }
             Err(error) => return Err(error),
@@ -1636,7 +1659,7 @@ impl Namespace {
             NodeKind::Symlink => return Err(-errno::ELOOP),
             _ => return Err(-errno::ENODEV),
         };
-        if matches!(file, File::Regular { .. }) {
+        if matches!(file, File::Regular { .. } | File::Directory { .. }) {
             self.volumes
                 .get_mut(filesystem)
                 .ok_or(-errno::ENOENT)?
@@ -2218,6 +2241,13 @@ impl Namespace {
             }
         }
         match &file {
+            File::Directory { location, .. } => {
+                let (filesystem, inode) = self.location_inode(location)?;
+                self.volumes
+                    .get_mut(filesystem)
+                    .ok_or(-errno::ENOENT)?
+                    .release(inode)?;
+            }
             File::Regular {
                 filesystem, inode, ..
             }
@@ -2409,6 +2439,7 @@ fn save_child_files(key: i32) -> Result<(), i64> {
             SuspendedFiles {
                 descriptors: ns.descriptors.clone(),
                 cwd: ns.cwd.clone(),
+                umask: ns.umask,
                 executable: ns.executable.clone(),
             },
         );
@@ -2436,6 +2467,7 @@ pub(super) fn switch_task(from: i32, to: i32, exiting: bool) {
         let previous = SuspendedFiles {
             descriptors: core::mem::replace(&mut ns.descriptors, next.descriptors),
             cwd: core::mem::replace(&mut ns.cwd, next.cwd),
+            umask: core::mem::replace(&mut ns.umask, next.umask),
             executable: core::mem::replace(&mut ns.executable, next.executable),
         };
         if !exiting {
@@ -2589,22 +2621,88 @@ pub(super) fn chmod(path: &str, mode: u32) -> i64 {
 
 pub(super) fn fchmod(fd: u64, mode: u32) -> i64 {
     with_root(|ns| {
-        let (fs, inode) = match ns.file(fd)? {
-            File::Regular {
-                filesystem, inode, ..
-            } => (*filesystem, *inode),
-            File::Directory { location, .. } => {
-                let fs = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
-                let VnodeKey::Ino(inode) = location.vnode else {
-                    return Err(-errno::EINVAL);
-                };
-                (fs, inode)
-            }
-            _ => return Err(-errno::EINVAL),
-        };
+        let (fs, inode) = ns.fd_inode(fd)?;
         ns.chmod_inode(fs, inode, mode)
     })
     .map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn umask(mask: u64) -> i64 {
+    let mask = u32::try_from(mask & 0o777).unwrap_or_default();
+    with_root(|ns| Ok(i64::from(core::mem::replace(&mut ns.umask, mask))))
+        .unwrap_or_else(|error| error)
+}
+
+pub(super) enum LinkSource<'a> {
+    Hard(Option<u64>, &'a str, bool),
+    Symbolic(&'a str),
+}
+
+pub(super) fn link(source: LinkSource<'_>, dir: Option<u64>, path: &str) -> Result<(), i64> {
+    with_root(|ns| {
+        if path.is_empty() {
+            return Err(-errno::ENOENT);
+        }
+        if path.ends_with('/') {
+            ns.lookup_at(dir, path, false)?;
+            return Err(-errno::EEXIST);
+        }
+        let (mount, fs, entry) = ns.destination(dir, path)?;
+        match source {
+            LinkSource::Hard(old_dir, old, follow) => {
+                let location = ns.lookup_at(old_dir, old, follow)?;
+                if location.mount != mount {
+                    return Err(-errno::EXDEV);
+                }
+                let (_, id) = ns.location_inode(&location)?;
+                ns.volumes
+                    .get_mut(fs)
+                    .ok_or(-errno::ENOENT)?
+                    .link(id, &entry)?;
+            }
+            LinkSource::Symbolic(target) => {
+                if target.is_empty() {
+                    return Err(-errno::ENOENT);
+                }
+                ns.volumes
+                    .get_mut(fs)
+                    .ok_or(-errno::ENOENT)?
+                    .symlink(target, &entry)?;
+            }
+        }
+        ns.emit_entry_watch(fs, &entry, inotify::CREATE, 0);
+        Ok(())
+    })
+}
+
+pub(super) fn set_times(
+    fd: Option<u64>,
+    path: Option<&str>,
+    follow: bool,
+    stamps: [Option<Timespec>; 2],
+    now: Timespec,
+    current: bool,
+) -> Result<(), i64> {
+    with_root(|ns| {
+        let (fs, id) = if let Some(path) = path {
+            let loc = ns.lookup_at(fd, path, follow)?;
+            ns.location_inode(&loc)?
+        } else if let Some(fd) = fd {
+            ns.fd_inode(fd)?
+        } else {
+            ns.location_inode(&ns.cwd)?
+        };
+        let volume = ns.writable_volume(fs)?;
+        let stat = volume.stat(id)?;
+        let cred = super::user::current_credentials();
+        if !cred.may_chmod(stat.st_uid) {
+            if !current {
+                return Err(-errno::EPERM);
+            }
+            check_access(stat, &cred, false, true, false)?;
+        }
+        volume.set_times(id, stamps, now)
+    })
 }
 
 pub(super) fn unlink(fd: Option<u64>, path: &str, directory: bool) -> i64 {

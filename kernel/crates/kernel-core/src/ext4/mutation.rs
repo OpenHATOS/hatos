@@ -265,7 +265,6 @@ impl<D: BlockDevice> Ext4Fs<D> {
         change.edit_inode(target, |raw| {
             put16(raw, 26, links_u16);
             set_time(raw, 12, 132, time.unix_seconds);
-            set_time(raw, 16, 136, time.unix_seconds);
             Ok(())
         })?;
         change.add_directory_entry(&parent_inode, slot, target, entry_type, name)?;
