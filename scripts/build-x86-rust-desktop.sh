@@ -44,4 +44,7 @@ export HATOS_INITRAMFS_CPIO=$work/root.cpio
 cargo build --locked --manifest-path kernel/Cargo.toml --release --target x86_64-unknown-uefi \
     -p hatos-kernel --features "$features" --bin hatos-kernel-x86
 cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/hatos-kernel-x86.efi" "$work/boot.efi"
+# Stamp the build ID (panic records carry it as build=) and keep the PDB beside the image.
+python3 scripts/kernel_build_id.py stamp "$work/boot.efi" --id-file "$out/${image%.efi}.build-id" >/dev/null
+cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/hatos_kernel_x86.pdb" "$out/${image%.efi}.pdb"
 mv -f -- "$work/boot.efi" "$out/$image"

@@ -52,6 +52,25 @@ no token; it reads the credentials itself): `claude mcp add --transport http hat
 http://127.0.0.1:5090/mcp`. Tools: `list_instances`, `latency_summary`, `search_traces`,
 `get_trace`, `query_metrics`, `search_logs`, `list_dashboards`. Check it with `just smoke-mcp`.
 
+## Kernel panic records and kernel events
+
+Kernel records reach OpenObserve by two routes, in two streams (a known limit; see
+[observability](../../../docs/observability.md#where-records-land-in-openobserve)):
+
+- Panic datagrams from the x86-64 Rust kernel arrive at the gateway on UDP 6600 and land
+  in `hatos_events`. Query with SQL such as
+  `SELECT _timestamp, host_name, kind, body FROM "hatos_events" WHERE kind = 'panic' ORDER BY _timestamp DESC`
+  (saved queries: `config/openobserve/queries/hatos_events.json`). If none arrive, check
+  `journalctl --user -u hatos-otel-gateway.service` for `panic receiver disabled` or drop lines,
+  and that the guest had a panic target (`panic target ... source=` on serial).
+- Events drained by `hatos-obsd` in the guest are ordinary OTLP logs in the `default` stream:
+  `SELECT _timestamp, hatos_event_kind, body FROM "default" WHERE service_name = 'hatos-obsd'`.
+  Without telemetry export they stay in the guest journal (`hatosctl logs obsd.service`).
+
+Resolve `bt=` frames with `python3 scripts/hatos_symbolize.py RECORD build/rust-kernel/Image.sym`
+(the `body` column can be the record). Match the record's `build=` to the build's
+`*.build-id` file. Never write test records into the real `hatos_events` stream.
+
 ## Search forwarded records
 
 Use `sqlite3 -readonly` on

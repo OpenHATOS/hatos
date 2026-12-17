@@ -34,12 +34,13 @@ class CommandLineTests(unittest.TestCase):
         self.assertTrue(all("x86-hardware" in features for features in igb))
 
 
-RECORD = b"HATOS1 kind=panic sev=fatal cpu=0\nmsg=hatos.test=panic\nloc=a.rs:1\nbt=0x10\n"
+RECORD = (b"HATOS1 kind=panic sev=fatal cpu=0\nmsg=hatos.test=panic\nloc=a.rs:1\n"
+          b"build=00112233aabbccdd\nbt=0x10\n")
 
 
 class DatagramTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.record = SMOKE.PANIC.panic_record(b"boot\r\n" + RECORD.replace(b"\n", b"\r\n"))
+        self.record = SMOKE.hatos_symbolize.panic_record(b"boot\r\n" + RECORD.replace(b"\n", b"\r\n"))
 
     def test_one_matching_datagram_passes(self) -> None:
         self.assertEqual(SMOKE.check_datagram([RECORD], self.record),
@@ -56,6 +57,11 @@ class DatagramTests(unittest.TestCase):
             SMOKE.check_datagram([b"hello"], self.record)
         with self.assertRaisesRegex(RuntimeError, "differs from serial"):
             SMOKE.check_datagram([RECORD.replace(b"bt=0x10", b"bt=0x20")], self.record)
+
+    def test_build_id_must_match_the_stamped_image(self) -> None:
+        SMOKE.check_build_id(self.record, "00112233aabbccdd")
+        with self.assertRaisesRegex(RuntimeError, "expected ffffffffffffffff"):
+            SMOKE.check_build_id(self.record, "ffffffffffffffff")
 
     def test_receive_collects_datagrams(self) -> None:
         with (SMOKE.socket.socket(SMOKE.socket.AF_INET, SMOKE.socket.SOCK_DGRAM) as listener,

@@ -414,7 +414,8 @@ just smoke-telemetry    # posts a span through the gateway and finds it in OpenO
   so a guest needs the same client certificate as for journal forwarding.
 - The gateway also receives kernel panic datagrams on UDP port 6600 of the same
   IP address (loopback by default) and stores them in the `hatos_events` stream
-  (see [telemetry](telemetry.md#kernel-panic-records-hatos_events)). With a LAN
+  (see [telemetry](telemetry.md#kernel-panic-records-hatos_events) and, for queries,
+  [observability](observability.md#where-records-land-in-openobserve)). With a LAN
   `HATOS_OTEL_BIND`, the installer opens UDP 6600 in firewalld when it is closed
   and it can use `sudo -n`; otherwise it prints the `firewall-cmd` command to run.
 - Operate with `systemctl --user status hatos-openobserve.service hatos-otel-gateway.service`

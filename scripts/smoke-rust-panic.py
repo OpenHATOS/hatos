@@ -4,8 +4,12 @@
 Boots the default Rust kernel in headless QEMU raspi3b and asserts:
 
 * serial carries exactly one record whose header starts with
-  `HATOS1 kind=panic sev=fatal` and whose body has `msg=`, `loc=` and at least
-  one `bt=` line;
+  `HATOS1 kind=panic sev=fatal` and whose body has `msg=`, `loc=`, `build=`
+  and at least one `bt=` line;
+* `build=` is the build ID that `just build-rust-kernel` stamped
+  (`build/rust-kernel/Image.build-id`), and `scripts/hatos_symbolize.py`
+  resolves the first `bt=` frame to the kernel panic handler in
+  `build/rust-kernel/Image.sym`;
 * a QMP `screendump` of the framebuffer shows the panic screen: the hat logo
   region and the "HATOS kernel panic" title region hold foreground pixels.
 """
@@ -13,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 import select
 import socket
@@ -21,6 +26,7 @@ import sys
 import tempfile
 import time
 
+import hatos_symbolize
 from rust_smoke_common import ROOT, read_until, spawn_qemu_console
 
 HEADER = b"HATOS1 kind=panic sev=fatal"
@@ -30,21 +36,12 @@ BACKGROUND = (16, 24, 40)
 LOGO = 64
 CELL_W, CELL_H = 8, 13
 TITLE = "HATOS kernel panic"
+BUILD_LINE = re.compile(rb"build=[0-9a-f]{16}")
 
 
 def panic_record(log: bytes) -> list[bytes]:
     """Return the lines of the single panic record in `log` (header first)."""
-    count = log.count(HEADER)
-    if count != 1:
-        raise RuntimeError(f"expected exactly one panic record on serial, found {count}")
-    start = log.index(HEADER)
-    lines = [line.rstrip(b"\r") for line in log[start:].split(b"\n")]
-    record = [lines[0]]
-    for line in lines[1:]:
-        if not line.startswith((b"msg=", b"loc=", b"bt=", b"...truncated")):
-            break
-        record.append(line)
-    return record
+    return hatos_symbolize.panic_record(log)
 
 
 def check_record(record: list[bytes]) -> None:
@@ -57,6 +54,22 @@ def check_record(record: list[bytes]) -> None:
         raise RuntimeError(f"panic record lacks loc=: {record!r}")
     if not any(line.startswith(b"bt=0x") for line in body):
         raise RuntimeError(f"panic record lacks bt=: {record!r}")
+    if not any(BUILD_LINE.fullmatch(line) for line in body):
+        raise RuntimeError(f"panic record lacks build=<16 hex digits>: {record!r}")
+
+
+def check_build(record: list[bytes], build_id_file: Path, symbols: Path) -> str:
+    """`build=` matches the stamped ID and the first frame is the panic handler."""
+    expected = build_id_file.read_text().strip()
+    build = next(line[6:].decode() for line in record if line.startswith(b"build="))
+    if build != expected:
+        raise RuntimeError(f"panic record build={build}, expected {expected} from {build_id_file}")
+    text = b"\n".join(record).decode(errors="replace")
+    frames = [line for line in hatos_symbolize.symbolize(text, hatos_symbolize.load_symbols(symbols))
+              if line.startswith("bt=")]
+    if not frames or "obs::panic+" not in frames[0]:
+        raise RuntimeError(f"first frame does not resolve to the panic handler: {frames[:1]!r}")
+    return frames[0].split(" ", 1)[1]
 
 
 def read_ppm(path: Path) -> tuple[int, int, bytes]:
@@ -177,6 +190,8 @@ def main() -> None:
             drain(guest, log, 2.0)
             record = panic_record(bytes(log))
             check_record(record)
+            kernel = ROOT / "build/rust-kernel"
+            frame = check_build(record, kernel / "Image.build-id", kernel / "Image.sym")
             ok = True
         finally:
             guest.terminate()
@@ -193,7 +208,7 @@ def main() -> None:
                 print(log_bytes.decode(errors="replace")[-6000:])
     print(
         f"PASS: forced kernel panic wrote one HATOS1 panic record "
-        f"({len(record) - 1} body lines) and drew the panic screen ({screen})"
+        f"({len(record) - 1} body lines, first frame {frame}) and drew the panic screen ({screen})"
     )
 
 

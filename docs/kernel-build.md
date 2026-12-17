@@ -414,8 +414,10 @@ building the x86-64 signal frame. The kernel uses it in
   `arch/x86/kernel/traps.c` and `arch/x86/mm/fault.c` in `linux/`. Vectors `#DB` (1), `#NM`
   (7), `#MF` (16) and `#XM` (19) have no mapping: in user mode the kernel ends the process
   with SIGSEGV (`SI_KERNEL`, protection cause) instead of the Linux signal. This is an
-  approximation until those vectors get the FPU and debug-register details. NMI, `#DF` (8)
-  and `#MC` (18) have no IDT entry, so they remain machine-level faults.
+  approximation until those vectors get the FPU and debug-register details. The NMI gate
+  (vector 2) only parks a CPU when a kernel panic stops the others; any other NMI returns at
+  once (see [Kernel panic record](#kernel-panic-record)). `#DF` (8) and `#MC` (18) have no IDT
+  entry, so they remain machine-level faults.
 - The kernel makes the virtual-memory decision for `#PF`. An address outside the user window
   and its on-demand regions has no mapping for the process, so it is `SEGV_MAPERR` even when
   the hardware reports the page present; the kernel's own low mappings are present but
@@ -1858,7 +1860,9 @@ to `/proc/cmdline`. Requires the `aarch64-unknown-none-softfloat` Rust target
 On AArch64 a kernel panic writes one structured record instead of a
 free-form line. The header starts `HATOS1 kind=panic sev=fatal`, followed by
 `cpu=`, `pid=`, `t=` (monotonic ns) and `comm=kernel`; the body lines are
-`msg=<message>`, `loc=<file>:<line>` and `bt=0x<address>` lines (the format is
+`msg=<message>`, `loc=<file>:<line>`, `build=<16 hex digits>` (the image's
+build ID, see [observability](observability.md#build-id-and-symbols)) and
+`bt=0x<address>` lines (the format is
 `kernel_core::obs::record`, a re-export of the MIT OR Apache-2.0
 [`hatos-obs-record`](../crates/hatos-obs-record) crate). The handler
 ([kernel/crates/hatos-kernel/src/obs.rs](../kernel/crates/hatos-kernel/src/obs.rs))
@@ -1874,8 +1878,10 @@ stack-range and alignment checked, and each return address must be in
 kernel text right after a `BL`/`BLR`) starts from whatever `x29` holds: later
 `bt=` lines are real call sites but can be stale, so treat them as hints and
 rely on `loc=` for the panic site.
-Symbolise addresses against
-`kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel`. For
+Symbolise addresses with
+`python3 scripts/hatos_symbolize.py RECORD build/rust-kernel/Image.sym`:
+`just build-rust-kernel` stamps the build ID into a copy of the kernel ELF,
+keeps it as `Image.sym` (with `Image.build-id`) and makes `Image` from it. For
 tests, the `hatos.test=panic` command-line option panics on purpose after
 the drivers and secondary CPUs are up; `just smoke-rust-panic` uses it.
 
@@ -1891,7 +1897,8 @@ no 16550, as on the mini PC: there the screen is the channel that always
 works. The x86-64 kernel is not built with frame pointers either, so `bt=`
 lines after the first come from whatever RBP holds; each return address must
 lie in the loaded PE image right after a `CALL`. Symbolise them against
-`hatos-kernel-x86.efi` when the image ran at its preferred base 0x10000000
+`hatos-kernel-x86.efi` and its PDB (for example with `llvm-symbolizer`;
+`hatos_symbolize.py` reads ELF only) when the image ran at its preferred base 0x10000000
 (builds made from `kernel/`, which read `kernel/.cargo/config.toml`, as the
 mini PC builds do). Firmware relocates other builds, and the record does not
 carry the load base. `hatos.test=panic` panics after the devices and the network start,

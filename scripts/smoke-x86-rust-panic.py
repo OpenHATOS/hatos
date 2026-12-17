@@ -6,7 +6,9 @@ four times and asserts each time that:
 
 * COM1 carries exactly one record whose header starts with
   `HATOS1 kind=panic sev=fatal` and whose body has `msg=hatos.test=panic`,
-  `loc=` and at least one `bt=` line;
+  `loc=`, `build=` and at least one `bt=` line (decoded with
+  `scripts/hatos_symbolize.py`);
+* `build=` is the ID `scripts/kernel_build_id.py` stamped into the `.efi`;
 * a QMP `screendump` of the UEFI GOP framebuffer shows the panic screen (hat
   logo and "HATOS kernel panic" title regions hold foreground pixels);
 * the kernel then halts: QEMU is still running, no second record appears,
@@ -55,6 +57,8 @@ PANIC = importlib.util.module_from_spec(_SPEC)
 sys.path.insert(0, str(SCRIPTS))
 _SPEC.loader.exec_module(PANIC)
 from hatos_launch import qmp_request  # noqa: E402  (needs SCRIPTS on sys.path)
+import hatos_symbolize  # noqa: E402
+import kernel_build_id  # noqa: E402
 
 # QEMU user networking's address for the host's loopback interface.
 GUEST_HOST = "10.0.2.2"
@@ -264,7 +268,7 @@ def check_datagram(datagrams: list[bytes], record: list[bytes]) -> str:
     payload = datagrams[0]
     if not payload.startswith(HEADER):
         raise RuntimeError(f"panic datagram does not start with {HEADER.decode()!r}: {payload[:64]!r}")
-    decoded = PANIC.panic_record(payload)
+    decoded = hatos_symbolize.panic_record(payload)
     if decoded != record:
         raise RuntimeError(f"panic datagram record {decoded!r} differs from serial {record!r}")
     return f"one {len(payload)}-byte datagram matching serial"
@@ -307,7 +311,15 @@ def stopped_summary(text: str, cpus: int) -> str:
     return f"{cpus} CPUs halted with IF=0"
 
 
-def build_kernel(work: Path, features: str, target: str | None) -> Path:
+def check_build_id(record: list[bytes], expected: str) -> None:
+    """The record's `build=` line is the ID stamped into the booted image."""
+    build = next((line[6:].decode() for line in record if line.startswith(b"build=")), None)
+    if build != expected:
+        raise RuntimeError(f"panic record build={build}, expected {expected} stamped into the image")
+
+
+def build_kernel(work: Path, features: str, target: str | None) -> tuple[Path, str]:
+    """Build and stamp the kernel; return the ESP disk image and the build ID."""
     init = work / "init"
     run("rustc", "--edition=2024", "--target=x86_64-unknown-linux-musl", "-C", "panic=abort",
         "-C", "opt-level=2", "-D", "warnings", "-o", init, "tests/x86-uefi-init.rs")
@@ -329,14 +341,16 @@ def build_kernel(work: Path, features: str, target: str | None) -> Path:
         env=os.environ | {"CARGO_TARGET_DIR": str(target_dir), "HATOS_INITRAMFS_CPIO": str(archive)},
         # Same as smoke-x86-rust-uefi: the mini PC build uses kernel/.cargo/config.toml.
         cwd=ROOT / ("kernel" if hardware else "."))
+    efi = work / "boot.efi"
+    shutil.copyfile(target_dir / "x86_64-unknown-uefi/release/hatos-kernel-x86.efi", efi)
+    build_id = kernel_build_id.stamp(efi)
     disk = work / "esp.raw"
     with disk.open("wb") as handle:
         handle.truncate(64 << 20)
     run("mkfs.fat", "-F", "32", disk)
     run("mmd", "-i", disk, "::/EFI", "::/EFI/BOOT")
-    run("mcopy", "-i", disk, target_dir / "x86_64-unknown-uefi/release/hatos-kernel-x86.efi",
-        "::/EFI/BOOT/BOOTX64.EFI")
-    return disk
+    run("mcopy", "-i", disk, efi, "::/EFI/BOOT/BOOTX64.EFI")
+    return disk, build_id
 
 
 def wait_for_record(vm: subprocess.Popen, serial: Path, timeout: float) -> bytes:
@@ -367,7 +381,7 @@ def boot(name: str, features: str, source: str | None, nic: str | None) -> str:
         cmdline_target = source == "cmdline"
         target = f"{GUEST_HOST}:{listener.getsockname()[1]}" if cmdline_target else None
         work = Path(tmp)
-        disk = build_kernel(work, features, target)
+        disk, build_id = build_kernel(work, features, target)
         variables = work / "vars.fd"
         shutil.copyfile(OVMF / "OVMF_VARS.fd", variables)
         serial = results / "serial.log"
@@ -397,8 +411,9 @@ def boot(name: str, features: str, source: str | None, nic: str | None) -> str:
                 if vm.poll() is not None:
                     raise RuntimeError(f"QEMU exited with {vm.returncode}: the kernel did not halt")
                 log = serial.read_bytes()
-                record = PANIC.panic_record(log)
+                record = hatos_symbolize.panic_record(log)
                 PANIC.check_record(record)
+                check_build_id(record, build_id)
                 check_halted(log)
                 cpus = check_cpus_stopped(qmp, 4)
                 if cmdline_target:
@@ -417,7 +432,7 @@ def boot(name: str, features: str, source: str | None, nic: str | None) -> str:
                     vm.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     vm.kill()
-    return (f"{name}: one record ({len(record) - 1} body lines), panic screen {screen}, "
+    return (f"{name}: one record ({len(record) - 1} body lines, build={build_id}), panic screen {screen}, "
             f"{cpus}, {sent}")
 
 

@@ -51,6 +51,7 @@ use core::{
 };
 use kernel_core::obs::{
     budget::Budget,
+    buildid,
     evring::{EventRing, SLOT},
     frame::MAX_FRAME,
     panicnet::{PanicNet, prepare_panic_datagram},
@@ -500,6 +501,7 @@ pub(super) fn panic(info: &PanicInfo<'_>) -> ! {
         pid,
         now,
         b"kernel",
+        buildid::build_id(),
         &format_args!("{}", info.message()),
         info.location().map(|l| (l.file(), l.line())),
         &scratch.frames[..=walked],

@@ -131,9 +131,19 @@ fn put_frame(w: &mut SliceWriter<'_>, frame: u64) {
     }
 }
 
+/// Write `\nbuild=<16 hex digits>` only if the whole line fits.
+fn put_build(w: &mut SliceWriter<'_>, build: u64) {
+    if w.remaining() >= 7 + 16 {
+        let _ = write!(w, "\nbuild={build:016x}");
+    } else {
+        w.overflow = true;
+    }
+}
+
 /// Assemble a panic record into `out` and return its length. Never allocates.
 ///
 /// Body lines: `msg=<message>`, `loc=<file>:<line>` when `location` is given,
+/// `build=<16 hex digits>` (the kernel build ID, see [`super::buildid`]),
 /// then one `bt=0x<hex>` line per frame in the given order. If it does not
 /// fit, or the message exceeds 256 bytes, or more than 64 frames are given,
 /// the record ends with the visible `\n...truncated\n` marker (the same one
@@ -145,6 +155,7 @@ pub fn build_panic_record(
     pid: u32,
     mono_ns: u64,
     comm: &[u8],
+    build: u64,
     message: &fmt::Arguments<'_>,
     location: Option<(&str, u32)>,
     frames: &[u64],
@@ -164,6 +175,7 @@ pub fn build_panic_record(
         put_one_line(&mut bw, file.as_bytes());
         let _ = write!(bw, ":{line}");
     }
+    put_build(&mut bw, build);
     lost |= frames.len() > MAX_FRAMES;
     for &f in frames.iter().take(MAX_FRAMES) {
         put_frame(&mut bw, f);
@@ -207,10 +219,11 @@ mod tests {
         frames: &[u64],
     ) -> (Vec<u8>, usize) {
         let mut out = vec![0u8; MAX_REC];
-        let n = build_panic_record(&mut out, 1, 7, 99, b"init", msg, loc, frames);
+        let n = build_panic_record(&mut out, 1, 7, 99, b"init", BUILD, msg, loc, frames);
         (out, n)
     }
     const MAX_REC: usize = record::MAX_RECORD;
+    const BUILD: u64 = 0x0011_2233_aabb_ccdd;
 
     #[test]
     fn second_enter_is_reentrant() {
@@ -236,7 +249,7 @@ mod tests {
         let s = core::str::from_utf8(&out[..n]).unwrap();
         assert!(s.starts_with("HATOS1 kind=panic sev=fatal"));
         assert!(s.contains("\nmsg=boom 5\n"));
-        assert!(s.contains("\nloc=a/b.rs:42\n"));
+        assert!(s.contains("\nloc=a/b.rs:42\nbuild=00112233aabbccdd\n"));
         assert!(s.contains("\nbt=0x1000\nbt=0xdeadbeef"));
     }
 
@@ -248,7 +261,8 @@ mod tests {
         assert_eq!(lines[1], "msg=one\\x5cx0atwo\\x5cx0d");
         let d = record::decode(&out[..n]).unwrap();
         assert!(d.body.starts_with("msg=one\\x0atwo\\x0d\n"));
-        assert_eq!(lines[2], "bt=0x1");
+        assert_eq!(lines[2], "build=00112233aabbccdd");
+        assert_eq!(lines[3], "bt=0x1");
         assert!(!s.contains("loc="));
     }
 
@@ -343,6 +357,20 @@ mod tests {
     }
 
     #[test]
+    fn build_line_is_whole_or_absent() {
+        let long = "z\n".repeat(200);
+        let file = "f".repeat(300);
+        let (out, n) = build(&format_args!("{long}"), Some((&file, 1)), &[1]);
+        let d = record::decode(&out[..n]).unwrap();
+        assert!(d.truncated);
+        let line = d.body.lines().find(|l| l.starts_with("build="));
+        assert!(
+            line.is_none_or(|l| l == "build=00112233aabbccdd"),
+            "{line:?}"
+        );
+    }
+
+    #[test]
     fn record_decodes() {
         let (out, n) = build(&format_args!("hi"), Some(("x.rs", 3)), &[0xabc]);
         let d = record::decode(&out[..n]).unwrap();
@@ -352,6 +380,9 @@ mod tests {
         assert_eq!(d.pid, 7);
         assert_eq!(d.comm, "init");
         assert!(!d.truncated);
-        assert_eq!(d.body, "msg=hi\nloc=x.rs:3\nbt=0xabc");
+        assert_eq!(
+            d.body,
+            "msg=hi\nloc=x.rs:3\nbuild=00112233aabbccdd\nbt=0xabc"
+        );
     }
 }

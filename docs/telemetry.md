@@ -250,7 +250,9 @@ panic-target files, and a Unix-socket stub collector.
 
 Limits: drained records reach OpenObserve as ordinary OTLP logs (the default
 logs stream, `service_name=hatos-obsd`), not the `hatos_events` stream that the
-gateway fills from panic datagrams. Deleting the panic-target file does not
+gateway fills from panic datagrams; see
+[observability](observability.md#where-records-land-in-openobserve) for how to
+query both. Deleting the panic-target file does not
 clear the kernel's file value until reboot. The poll interval is fixed.
 
 ## OpenTelemetry export to Kudzu
@@ -327,6 +329,9 @@ verified by the QEMU end-to-end run.
 
 ### Kernel panic records (`hatos_events`)
 
+For the whole path (record format, panic screen, target sources, drainer and
+queries) see [observability](observability.md).
+
 A panicking x86-64 Rust kernel sends its `HATOS1` record as one UDP datagram to
 the panic target (see [kernel build](kernel-build.md#panic-target-and-prochatos)).
 `hatos-otel-gateway` receives these on UDP port 6600 of the IP address it listens
@@ -343,8 +348,9 @@ the LAN. Point a guest at it with `hatos.panic=<Kudzu>:6600` or DHCP option 224.
   address, which is not authenticated: any host that can reach the port can send a
   record under any address it can spoof),
   `source` (`kernel`), `schema` (1), `kind`, `severity`, `cpu`, `pid`, `tid`,
-  `mono_ns` (kernel monotonic time), `comm`, `body` (the `msg=`, `loc=` and `bt=`
-  lines) and `truncated`. Control characters in `comm` are stored as `\xNN`, so a
+  `mono_ns` (kernel monotonic time), `comm`, `body` (the `msg=`, `loc=`, `build=`
+  and `bt=` lines; resolve the frames with
+  [`hatos_symbolize.py`](observability.md#build-id-and-symbols)) and `truncated`. Control characters in `comm` are stored as `\xNN`, so a
   task name cannot add lines. The body keeps its newlines (other control characters
   become `\xNN`), so a hostile sender can put forged `msg=`, `loc=` or `bt=` lines in
   it; treat the body as untrusted text.

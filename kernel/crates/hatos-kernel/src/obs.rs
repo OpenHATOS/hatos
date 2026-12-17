@@ -40,6 +40,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use kernel_core::obs::{
+    buildid,
     evring::{EventRing, SLOT},
     panicpath::{Entry, PanicState, REENTRANT_LINE, build_panic_record},
     record::{self, MAX_RECORD, Record},
@@ -229,6 +230,7 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
         sched::current_pid(),
         mono_ns(),
         b"kernel",
+        buildid::build_id(),
         &format_args!("{}", info.message()),
         info.location().map(|l| (l.file(), l.line())),
         &scratch.frames[..=walked],

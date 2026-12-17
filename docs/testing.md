@@ -1080,7 +1080,11 @@ high/closed FDs, timeout remaining writeback, and atomic temporary signal-mask
 `just smoke-rust-panic` runs [scripts/smoke-rust-panic.py](../scripts/smoke-rust-panic.py),
 which boots `build/rust-kernel/Image` with `hatos.test=panic` and a QMP socket.
 It requires exactly one `HATOS1 kind=panic sev=fatal` record on serial with
-`msg=hatos.test=panic`, a `loc=` line and at least one `bt=` line, then takes
+`msg=hatos.test=panic`, a `loc=` line, a `build=` line equal to
+`build/rust-kernel/Image.build-id` and at least one `bt=` line, and
+[scripts/hatos_symbolize.py](../scripts/hatos_symbolize.py) must resolve the
+first `bt=` frame against `build/rust-kernel/Image.sym` to the kernel panic
+handler (`obs::panic`). It then takes
 QMP `screendump`s until the hat-logo and "HATOS kernel panic" title regions
 hold foreground pixels. The log and the last screendump are saved to
 `build/rust-panic-smoke.log` and `build/rust-panic-smoke.ppm`.
@@ -1100,8 +1104,11 @@ small LAN inside the script (DHCP server, router and ARP replies on
 6600, and the run requires the serial line
 `panic target 10.0.3.1:6600 source=dhcp` and exactly one panic datagram to
 10.0.3.1:6600 on that LAN. Run 4 is the `x86-hardware` build with no target
-and no NIC. Each run requires exactly one `HATOS1 kind=panic sev=fatal`
-record on COM1 with `msg=hatos.test=panic`, `loc=` and `bt=` lines, the
+and no NIC. Each run stamps the build ID into its `.efi` with
+[scripts/kernel_build_id.py](../scripts/kernel_build_id.py) and requires exactly one
+`HATOS1 kind=panic sev=fatal` record on COM1 (parsed with
+[scripts/hatos_symbolize.py](../scripts/hatos_symbolize.py)) with
+`msg=hatos.test=panic`, `loc=`, `bt=` and a `build=` line equal to that ID, the
 hat-logo and title regions in a QMP `screendump` of the GOP framebuffer,
 QEMU still running with no `/init` output, and every vCPU halted with
 interrupts masked in `info registers -a` (idle CPUs wait with interrupts
@@ -1112,6 +1119,14 @@ record line for line. Logs and screendumps are kept in
 `just smoke-x86-installer` now also stop early on a `HATOS1 kind=panic` line.
 The emulated 82576 is not the mini PC's I225/I226, so the igc panic send is
 still unverified on hardware.
+
+`just check-python` includes [tests/test_symbolize.py](../tests/test_symbolize.py),
+which tests [scripts/hatos_symbolize.py](../scripts/hatos_symbolize.py) against a
+small ELF64 symbol file the test writes (a known address resolves to
+`function+offset`, gaps, data objects and addresses outside the image are
+marked `?? (unknown)`) and the build-ID stamp of
+[scripts/kernel_build_id.py](../scripts/kernel_build_id.py). See
+[observability](observability.md#build-id-and-symbols).
 
 `just smoke-posix-utilities` compiles the static guest PID 1 fixture
 [tests/rust-posix-utilities-init.rs](../tests/rust-posix-utilities-init.rs),

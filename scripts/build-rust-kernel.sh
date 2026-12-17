@@ -162,8 +162,10 @@ if [[ -z "$objcopy" ]]; then
         objcopy=objcopy
     fi
 fi
-"$objcopy" -O binary \
-    "$root/kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel" \
-    "$out/Image"
+# Stamp the build ID into a copy of the ELF, keep that copy as the symbol file
+# for scripts/hatos_symbolize.py, and make the Image from it so both agree.
+cp "$root/kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel" "$out/Image.sym"
+python3 "$root/scripts/kernel_build_id.py" stamp "$out/Image.sym" --id-file "$out/Image.build-id" >/dev/null
+"$objcopy" -O binary "$out/Image.sym" "$out/Image"
 
 python3 -c 'import secrets; print(secrets.token_hex(16))' > "$out/generation"

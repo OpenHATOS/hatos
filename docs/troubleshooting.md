@@ -106,6 +106,16 @@ remains up, the script sends SIGTERM and waits up to ten seconds for QEMU to
 exit. If the PID-file lock or SSH port still conflicts, check for another
 QEMU instance using the file or port.
 
+## Dark blue screen with the HATOS hat: kernel panic
+
+A screen titled `HATOS kernel panic` under the hat logo is a Rust kernel panic.
+The text below the title is the panic record (`msg=`, `loc=`, `build=`, `bt=`);
+the same record is on serial and, on x86-64 with a panic target, in the
+OpenObserve stream `hatos_events`. Copy the record into a file and run
+`python3 scripts/hatos_symbolize.py RECORD build/rust-kernel/Image.sym` (AArch64)
+to turn the `bt=` addresses into function names. See
+[observability](observability.md).
+
 ## Blank framebuffer or compositor restart loop
 
 Run `just smoke-wayland` and inspect `build/wayland-smoke.log`. Useful milestones:
