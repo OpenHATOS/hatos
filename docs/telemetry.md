@@ -162,6 +162,63 @@ Collector diagnostics are available locally through `hatosctl logs` and are
 excluded from journal export. Use a single journal export path per guest to
 avoid duplicate delivery alongside the legacy syslog forwarder.
 
+## SSH VM diagnostics
+
+When guest telemetry is enabled, `hatos-sshd` records a channel trace with
+`ssh.spawn`, `ssh.child` and `ssh.drain` spans and `hatos.ssh.spawn` and
+`hatos.ssh.channel` latency histograms. The `kind` metric attribute identifies
+PTY or non-PTY sessions. Journal records mark child start, spawn and exit
+using a per-process identifier. They omit the command, arguments and I/O.
+A missing completion record can help identify a stalled stage, but the log
+alone does not identify the root cause. Spans longer than 60 seconds and
+telemetry dropped during an outage are not retained.
+
+For an isolated QEMU SSH run, start the temporary host relay with an HTTPS OTLP
+receiver base URL and a sender authorization header in the environment. The
+example uses a SOPS-encrypted environment file whose
+`HATOS_OTEL_UPSTREAM_AUTHORIZATION` value is the complete header value.
+The relay listens on loopback, keeps its generated private keys in `/dev/shm`,
+and prints the public CA path. It forwards only OTLP logs, metrics and traces.
+
+```sh
+sops exec-env "$HOME/secrets/telemetry.env" \
+  'python3 scripts/otel-qemu-relay.py --upstream https://receiver.example.test/api/default'
+```
+
+Leave the relay running, then use the printed `CA` path in another terminal.
+The test repacks its disposable initramfs with that public certificate and
+passes a fresh clock seed and collector endpoint to the guest. Neither the
+upstream authorization header nor the relay private keys enter the guest.
+
+```sh
+HATOS_TEST_OTEL_CA=/path/printed/by/relay/ca.pem \
+HATOS_OTEL_ENDPOINT=https://10.0.2.2:18445 \
+HATOS_INSTANCE=qemu-ssh-observe \
+python3 scripts/smoke-rust-ssh.py --target qemu --binary-round-trips 15
+```
+
+The relay writes signal names, status codes and byte counts to its standard
+output. Stop a manually started relay after testing. Its certificates are
+temporary, and batches still in the guest when QEMU exits can be lost. The guest
+journal collector also forwards ordinary service logs, so use this only for test
+data that is appropriate for the receiver.
+
+For ongoing development, run the relay as a user service and pass `--ca-link`
+a stable path in the user runtime directory. Put the following two nonsecret
+settings in `$XDG_CONFIG_HOME/hatos/otel-qemu.conf` (or `~/.config/hatos/otel-qemu.conf`):
+
+```text
+ENDPOINT=https://10.0.2.2:18445
+CA=/run/user/1000/hatos-qemu-otel/ca.pem
+```
+
+Use the current user's actual runtime path for `CA`. The SSH QEMU smoke reads
+this configuration in every worktree. Environment variables override the file,
+and `HATOS_OTEL=off` disables it. If the configured relay CA is unavailable,
+the test reports an error. Keep the sender authorization in a secret manager and
+pass it to the relay process only. Other VM launchers use their documented
+collector provisioning; this SSH test configuration does not alter them.
+
 ## OpenTelemetry export to Kudzu
 
 Separate from the in-guest gauges above, development guests can export

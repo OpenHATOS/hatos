@@ -4,7 +4,16 @@ use hatos_russh::{
     Channel, ChannelId,
     server::{Handle, Msg},
 };
-use std::{io, path::Path, process::Stdio, time::Duration};
+use std::{
+    io,
+    path::Path,
+    process::Stdio,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     task::JoinSet,
@@ -37,6 +46,10 @@ fn shell_command(shell: &Path, command: Option<String>, has_pty: bool) -> tokio:
     child_command
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "PTY and pipe forwarding share one child lifecycle"
+)]
 pub async fn run(
     channel: Channel<Msg>,
     handle: Handle,
@@ -44,6 +57,15 @@ pub async fn run(
     terminal: Option<(pty::Master, std::fs::File, String)>,
     shell: &Path,
 ) -> io::Result<()> {
+    static TELEMETRY: OnceLock<hatos_otel::Telemetry> = OnceLock::new();
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let telemetry = TELEMETRY.get_or_init(|| hatos_otel::Telemetry::init_from_proc("hatos-sshd"));
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let start = hatos_otel::monotonic_ns();
+    let is_pty = terminal.is_some();
+    if telemetry.is_enabled() {
+        eprintln!("ssh child start id={serial} pty={is_pty}");
+    }
     let id = channel.id();
     let mut child_command = shell_command(shell, command, terminal.is_some());
     // Keep the channel open until finish sends the exit status after output drains.
@@ -51,6 +73,7 @@ pub async fn run(
     let mut ssh_write = ssh_output.make_writer();
     let mut tasks = JoinSet::new();
     let mut child;
+    let spawned;
     let outputs;
     if let Some((master, slave, term)) = terminal {
         child_command
@@ -60,6 +83,7 @@ pub async fn run(
             .stderr(Stdio::from(slave));
         pty::new_session(&mut child_command, true);
         child = child_command.spawn()?;
+        spawned = hatos_otel::monotonic_ns();
         drop(child_command);
         let mut input = master.clone();
         tasks.spawn(async move {
@@ -84,6 +108,7 @@ pub async fn run(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         child = child_command.spawn()?;
+        spawned = hatos_otel::monotonic_ns();
         let mut input = child
             .stdin
             .take()
@@ -133,7 +158,11 @@ pub async fn run(
         });
         outputs = 2;
     }
+    if telemetry.is_enabled() {
+        eprintln!("ssh child spawned id={serial}");
+    }
     let status = child.wait().await?;
+    let exited = hatos_otel::monotonic_ns();
     drain_outputs(&mut tasks, outputs).await;
     tasks.abort_all();
     finish(
@@ -142,8 +171,53 @@ pub async fn run(
         u32::try_from(status.code().unwrap_or(255)).unwrap_or(255),
     )
     .await;
+    if telemetry.is_enabled() {
+        record_channel(
+            telemetry,
+            serial,
+            is_pty,
+            status.code().unwrap_or(255),
+            [start, spawned, exited, hatos_otel::monotonic_ns()],
+        );
+    }
     Ok(())
 }
+
+fn record_channel(
+    telemetry: &hatos_otel::Telemetry,
+    serial: u32,
+    is_pty: bool,
+    status: i32,
+    times: [u64; 4],
+) {
+    let [start, spawned, exited, ended] = times;
+    let attrs = [
+        ("ssh.channel_id", i64::from(serial)),
+        ("ssh.pty", i64::from(is_pty)),
+        ("process.exit_code", i64::from(status)),
+    ];
+    for (name, root, from, to) in [
+        ("ssh.channel", true, start, ended),
+        ("ssh.spawn", false, start, spawned),
+        ("ssh.child", false, spawned, exited),
+        ("ssh.drain", false, exited, ended),
+    ] {
+        telemetry.span(name, hatos_otel::Flow::Key, serial, root, from, to, &attrs);
+    }
+    let kind = if is_pty { "pty" } else { "exec" };
+    telemetry.latency_ms(
+        "hatos.ssh.spawn",
+        kind,
+        Duration::from_nanos(spawned.saturating_sub(start)).as_secs_f64() * 1000.0,
+    );
+    telemetry.latency_ms(
+        "hatos.ssh.channel",
+        kind,
+        Duration::from_nanos(ended.saturating_sub(start)).as_secs_f64() * 1000.0,
+    );
+    eprintln!("ssh child exit id={serial} status={status}");
+}
+
 async fn drain_outputs(tasks: &mut JoinSet<(bool, io::Result<()>)>, outputs: usize) {
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         let mut remaining = outputs;
