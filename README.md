@@ -524,6 +524,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatos-release` | Signed release bundle format, boot-environment codec and slot-state transitions shared by `hatosctl update` and `hatos-image release` |
 | `crates/hatos-logd` | Host mutual-TLS syslog collector with SQLite FTS, gzip archives and OpenObserve log forwarding |
 | `crates/hatos-otel` | Guest OpenTelemetry instrumentation and OTLP transport |
+| `crates/hatos-obs` | Userland observability library: journal and OpenTelemetry tracing layers, `report_error`, panic hook, `Private<T>` redaction ([docs](docs/telemetry.md#hatos-obs-userland-library)) |
 | `crates/hatos-otel-collector` | Guest [OTLP collector](docs/telemetry.md#guest-otlp-collector) for logs, metrics, and traces |
 | `crates/hatos-mcp` | Host-only read-only MCP endpoint (loopback `127.0.0.1:5090`) over the OpenObserve telemetry, for AI agents |
 | `crates/hatos-obs-record` | `no_std` codec for `HATOS1` observability records (panic, fault, log), shared by the Rust kernels (`kernel_core::obs::record`) and the telemetry gateway |

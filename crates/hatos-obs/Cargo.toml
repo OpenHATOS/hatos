@@ -1,0 +1,17 @@
+[package]
+name = "hatos-obs"
+description = "HATOS userland observability: journal and OpenTelemetry tracing layers, error reports and a panic hook"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hatos-otel = { path = "../hatos-otel" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std", "fmt"] }
+
+[lints]
+workspace = true

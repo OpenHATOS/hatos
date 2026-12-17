@@ -2941,6 +2941,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-obs"
+version = "0.1.0"
+dependencies = [
+ "hatos-otel",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "hatos-obs-record"
 version = "0.1.0"
 

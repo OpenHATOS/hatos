@@ -162,6 +162,32 @@ Collector diagnostics are available locally through `hatosctl logs` and are
 excluded from journal export. Use a single journal export path per guest to
 avoid duplicate delivery alongside the legacy syslog forwarder.
 
+## hatos-obs userland library
+
+`crates/hatos-obs` is the one call a guest program makes to get journal logging,
+error reports and panic capture. Implemented and tested with host unit tests
+(`cargo test -p hatos-obs`):
+
+- `hatos_obs::init("service")` installs a `tracing` subscriber and the panic
+  hook, and returns a `Guard`. Hold it until exit; dropping it flushes
+  OpenTelemetry (2 s limit). If another subscriber is already installed, it is kept.
+- The journal layer writes one stderr line per event:
+  `LEVEL target: message service=.. commit=.. board=.. kernel=.. run=.. boot_id=.. key=value`.
+  `board`, `kernel` and `run` come from `hatos.board=`, `hatos.kernel=` and
+  `hatos.run=` in `/proc/cmdline`; `boot_id` from `hatos.boot_id=` or
+  `/proc/sys/kernel/random/boot_id`. Missing values read `unknown`.
+- `report_error(source, &err)` emits an `error` event (`kind="error"`) with the
+  `Display` text of the error and its sources (`a <- b <- c`). Wrap paths and
+  other user content in `Private<T>`; it prints `<private>`.
+- The panic hook records `kind="panic"`, `msg`, `loc`, `thread` and a forced
+  backtrace as one `error` event, then runs the previous hook.
+- The OpenTelemetry layer does nothing unless `hatos.otel=` enables export. When
+  it does, each `error` event adds a sample to histogram `hatos.error`
+  (`kind=panic|error`). It is a count only; it does not export the event text.
+
+Limits: events are not yet encoded as HATOS1 records for the drainer, and
+`init` does not attach `hatos.session.id` to journal lines.
+
 ## OpenTelemetry export to Kudzu
 
 Separate from the in-guest gauges above, development guests can export
