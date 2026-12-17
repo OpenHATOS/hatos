@@ -21,7 +21,7 @@ pub const SCHEMA_VERSION: u8 = 1;
 pub const MAX_RECORD: usize = 1200;
 
 const MAGIC: &str = "HATOS";
-const MARKER: &[u8] = b"\n...truncated\n";
+pub(crate) const MARKER: &[u8] = b"\n...truncated\n";
 
 /// What kind of event a record describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
