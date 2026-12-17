@@ -172,6 +172,11 @@ using a per-process identifier. They omit the command, arguments and I/O.
 A missing completion record can help identify a stalled stage, but the log
 alone does not identify the root cause. Spans longer than 60 seconds and
 telemetry dropped during an outage are not retained.
+The SSH server also checks child status every 100 ms while awaiting exit, so
+an already-exited child can be reaped if its exit notification is missed. This
+emits a `reaped_retry` journal record when telemetry is enabled. This is a
+fallback for the SSH server; the underlying notification behavior and
+other applications remain under investigation in #382.
 
 For an isolated QEMU SSH run, start the temporary host relay with an HTTPS OTLP
 receiver base URL and a sender authorization header in the environment. The
