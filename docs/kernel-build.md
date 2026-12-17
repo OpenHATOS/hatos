@@ -1965,9 +1965,14 @@ in this order:
    ACK. `smoltcp`'s `dhcpv4::Config` has no field for unknown options, but
    with a receive buffer set it hands over the reply (`Config::packet`).
    With that buffer set, every renewal reports a new configuration, so the
-   kernel reapplies the address and route and logs the `dhcp ip=` line only
-   when the lease changes. A renewal without option 224 forgets the DHCP
-   value.
+   kernel reapplies the address and route only when the lease changes, and
+   logs the `dhcp ip=` line when the lease or its DNS server changes.
+   `smoltcp` copies each DHCP reply it processes into the buffer when it
+   fits and leaves the old bytes otherwise, so the kernel reads option 224
+   only from a `DHCPACK` (option 53 = 5) whose `yiaddr` is the leased
+   address; any other buffer content gives no DHCP value. A renewal without
+   option 224 forgets the DHCP value, and so does the end of the lease (link
+   down or `Deconfigured`).
 
 So a file value never overrides `hatos.panic=`, and DHCP fills in only when
 neither is set. Whenever the target in effect changes, COM1 gets a line such
@@ -1983,7 +1988,12 @@ the whole target as `ip=a.b.c.d` and `port=N` lines (`#` comments and other
 keys are ignored, as in the file); text over 256 bytes, not UTF-8, without
 both keys, or with address `0.0.0.0`/`255.255.255.255` or port 0 fails with
 `EINVAL` and leaves the current target unchanged. A valid write returns the
-full length even when the command-line target stays in effect.
+full length even when the command-line target stays in effect. A repeated key
+takes its last valid value (an invalid repeat does not erase an earlier valid
+one), and a port may have leading zeros (`port=080` is 80) but no sign. There
+is no way to clear the file value once set: a new valid write replaces it,
+and it lasts until the next boot. Deleting the panic-target file does not
+clear it either.
 
 `/proc/hatos/events` (both Rust kernels, mode 0444, read-only) is the kernel
 event ring (`kernel_core::obs::evring`, 256 slots of 256 bytes). Each open
@@ -1991,7 +2001,10 @@ file starts at the oldest record still held, and each `read` returns one
 record ending in a newline. Records the reader missed, because newer ones
 overwrote them or the ring dropped them, come back first as one
 `# lost N` line. A read returns 0 when the reader has caught up; read again
-later to follow new records (there is no blocking wait or poll wakeup). A
+later to follow new records (there is no blocking wait or poll wakeup).
+`poll` reports `POLLIN` only when the reader has something to read, a record
+or a `# lost N` line (a record still being written counts, so a read right
+after can return 0 once). A
 buffer smaller than the next line fails with `EINVAL` and keeps the record,
 so use a buffer of at least 256 bytes. Seeking is not supported (`ESPIPE`
 on x86-64). Records longer than a slot are stored cut, ending with the

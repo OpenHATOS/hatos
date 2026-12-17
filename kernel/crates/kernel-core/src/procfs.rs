@@ -478,7 +478,8 @@ pub const PANIC_TARGET_MAX: usize = 256;
 /// The whole target must arrive in one write. A valid one becomes the
 /// [`Source::File`] value; the result is the target now in effect, which
 /// stays the command-line value when there is one. Invalid text changes
-/// nothing.
+/// nothing, and there is no way to clear the file value once set: write a
+/// new target to replace it (it lasts until the next boot).
 ///
 /// # Errors
 /// `-EINVAL` for text that is longer than [`PANIC_TARGET_MAX`], is not UTF-8
@@ -519,6 +520,14 @@ fn put_line(out: &mut [u8], bytes: &[u8]) -> Result<usize, i64> {
         dst[bytes.len()] = b'\n';
     }
     Ok(n)
+}
+
+/// Whether a reader at `cursor` has something to read (`POLLIN`): a record
+/// or a `# lost N` line. A record still being written also counts, so a read
+/// right after can return 0 once; the next read gets it.
+#[must_use]
+pub fn events_pending<const N: usize>(ring: &EventRing<N>, cursor: u64) -> bool {
+    cursor < ring.head()
 }
 
 /// One read of `/proc/hatos/events` for a reader at `cursor`.
@@ -583,6 +592,23 @@ mod hatos_tests {
         ip: [10, 0, 3, 1],
         port: 6601,
     };
+
+    #[test]
+    fn events_pending_only_with_something_to_read() {
+        let ring: EventRing<4> = EventRing::new();
+        let mut cursor = events_start(&ring);
+        assert!(!events_pending(&ring, cursor));
+        ring.push(b"HATOS1 kind=log sev=info\nmsg=a");
+        assert!(events_pending(&ring, cursor));
+        let mut out = [0u8; 300];
+        assert!(read_event(&ring, &mut cursor, &mut out).unwrap() > 0);
+        assert!(!events_pending(&ring, cursor));
+        // A reader that fell behind has a `# lost N` line to read.
+        for _ in 0..6 {
+            ring.push(b"HATOS1 kind=log sev=info\nmsg=b");
+        }
+        assert!(events_pending(&ring, cursor));
+    }
 
     #[test]
     fn procfs_write_applies_precedence() {

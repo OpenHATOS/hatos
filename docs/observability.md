@@ -123,8 +123,9 @@ per source and uses the first one set, in this order:
    address and then the port, both big-endian. For example, a dnsmasq server
    could send `dhcp-option=224,c0:a8:01:0a:19:c8` for `192.168.1.10:6600`
    (this dnsmasq line is an example and was not tested here; the QEMU smoke
-   test uses its own DHCP server). A renewal without the option clears the
-   DHCP value.
+   test uses its own DHCP server). The kernel reads the option only from the
+   `DHCPACK` for its leased address. A renewal without the option, or the end
+   of the lease, clears the DHCP value.
 
 Explicit settings beat discovered ones: a file value never overrides
 `hatos.panic=`, and DHCP fills in only when neither is set. The file value
@@ -134,6 +135,9 @@ uses the command line or DHCP. Each change of the target in effect writes
 ring. When the first lease arrives and no source has a target, COM1 gets
 `panic target: none ...` and the ring gets a `msg=no panic target` warning.
 
+Once a file value is set it cannot be cleared until the next boot: deleting
+the file does not remove it, and a new valid file text replaces it.
+
 The AArch64 kernel has no panic transmitter, so it reads no target and has no
 `/proc/hatos/panic-target`.
 
@@ -142,7 +146,8 @@ The AArch64 kernel has no panic transmitter, so it reads no target and has no
 - `/proc/hatos/events` (both Rust kernels, read-only): the event ring, 256
   slots of 256 bytes, drop-oldest. Each `read` returns one record; records the
   reader missed come back first as a `# lost N` line. A read returns 0 when the
-  reader has caught up. See [kernel build](kernel-build.md#panic-target-and-prochatos).
+  reader has caught up, and `poll` reports `POLLIN` only when there is
+  something to read. See [kernel build](kernel-build.md#panic-target-and-prochatos).
 - `/proc/hatos/panic-target` (x86-64 only, write-only, root): one write holds
   the whole `ip=`/`port=` text. Invalid text fails with `EINVAL` and leaves
   the target unchanged.

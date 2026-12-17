@@ -57,6 +57,9 @@ fn parse_ip(s: &str) -> Option<[u8; 4]> {
     parts.next().is_none().then_some(ip)
 }
 
+/// A decimal port, 1 to 65535 after [`PanicTarget::new`]. Only ASCII digits
+/// are accepted (no sign, no spaces); leading zeros are accepted, so `080`
+/// is port 80.
 fn parse_port(s: &str) -> Option<u16> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -91,7 +94,8 @@ pub fn from_cmdline(cmdline: &str) -> Option<PanicTarget> {
 ///
 /// `#` starts a comment, either on its own line or after a value. Whitespace
 /// around keys and values is trimmed, unknown keys are ignored, and a repeated
-/// key takes its last value. Both keys are required.
+/// key takes its last valid value (an invalid repeat does not erase an
+/// earlier valid one). Both keys are required.
 #[must_use]
 pub fn from_file(text: &str) -> Option<PanicTarget> {
     let mut ip = None;
@@ -103,8 +107,8 @@ pub fn from_file(text: &str) -> Option<PanicTarget> {
         };
         let value = value.trim();
         match key.trim() {
-            "ip" => ip = parse_ip(value),
-            "port" => port = parse_port(value),
+            "ip" => ip = parse_ip(value).or(ip),
+            "port" => port = parse_port(value).or(port),
             _ => {}
         }
     }
@@ -211,23 +215,31 @@ impl TargetSources {
         self.effective_source().map(|(target, _)| target)
     }
 
-    /// The target to use and the source it came from.
+    /// The target to use and the source it came from ([`PRECEDENCE`]).
     #[must_use]
     pub fn effective_source(&self) -> Option<(PanicTarget, Source)> {
-        [Source::Cmdline, Source::File, Source::Dhcp]
+        PRECEDENCE
             .into_iter()
             .find_map(|source| self.get(source).map(|target| (target, source)))
     }
 }
 
-/// Pick the first present target: command line, then file, then DHCP.
+/// The order in which sources are tried; the first present one is used.
+pub const PRECEDENCE: [Source; 3] = [Source::Cmdline, Source::File, Source::Dhcp];
+
+/// Pick the first present target in [`PRECEDENCE`] order: command line,
+/// then file, then DHCP.
 #[must_use]
 pub fn resolve(
     cmdline: Option<PanicTarget>,
     file: Option<PanicTarget>,
     dhcp: Option<PanicTarget>,
 ) -> Option<PanicTarget> {
-    cmdline.or(file).or(dhcp)
+    PRECEDENCE.into_iter().find_map(|source| match source {
+        Source::Cmdline => cmdline,
+        Source::File => file,
+        Source::Dhcp => dhcp,
+    })
 }
 
 #[cfg(test)]
@@ -270,6 +282,9 @@ mod tests {
             "hatos.panic=255.255.255.255:80",
             "hatos.panic=1.2.3.4",
             "hatos.panic=1.2.3.4:",
+            "hatos.panic=1.2.3.4:+80",
+            "hatos.panic=1.2.3.4:-80",
+            "hatos.panic=1.2.3.4: 80",
         ] {
             assert_eq!(from_cmdline(bad), None, "{bad}");
         }
@@ -283,6 +298,26 @@ mod tests {
         assert_eq!(from_file("port=80\n"), None);
         assert_eq!(from_file("ip=10.1.2.3\nport=0\n"), None);
         assert_eq!(from_file("# ip=10.1.2.3\nport=80\n"), None);
+    }
+
+    #[test]
+    fn file_invalid_repeat_keeps_the_earlier_valid_value() {
+        let text = "ip=10.1.2.3\nport=6600\nip=garbage\nport=0x10\n";
+        assert_eq!(from_file(text), Some(t([10, 1, 2, 3], 6600)));
+        // A later valid value still wins.
+        assert_eq!(
+            from_file("ip=10.1.2.3\nip=bad\nip=10.1.2.9\nport=1\n"),
+            Some(t([10, 1, 2, 9], 1))
+        );
+    }
+
+    #[test]
+    fn ports_accept_leading_zeros_only_as_digits() {
+        assert_eq!(
+            from_cmdline("hatos.panic=1.2.3.4:080"),
+            Some(t([1, 2, 3, 4], 80))
+        );
+        assert_eq!(from_file("ip=1.2.3.4\nport=+80\n"), None);
     }
 
     #[test]
@@ -303,6 +338,7 @@ mod tests {
         assert_eq!(resolve(Some(a), Some(b), Some(c)), Some(a));
         assert_eq!(resolve(None, Some(b), Some(c)), Some(b));
         assert_eq!(resolve(None, None, Some(c)), Some(c));
+        assert_eq!(resolve(Some(a), None, Some(c)), Some(a));
     }
 
     #[test]

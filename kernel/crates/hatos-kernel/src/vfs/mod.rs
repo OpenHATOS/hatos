@@ -2156,9 +2156,13 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         | FileObject::Ext4File { .. }
         | FileObject::FatFile { .. }
         | FileObject::SyntheticFile { .. }
-        | FileObject::KernelEvents { .. }
         | FileObject::Dir { .. } => {
             revents |= events & (poll::POLLIN | poll::POLLOUT);
+        }
+        FileObject::KernelEvents { cursor } => {
+            if crate::obs::events_pending(*cursor) {
+                revents |= events & poll::POLLIN;
+            }
         }
         FileObject::PipeRead(pipe) => {
             let g = pipe.lock();

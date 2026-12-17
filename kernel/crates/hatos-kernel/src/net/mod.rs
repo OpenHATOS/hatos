@@ -182,7 +182,11 @@ impl NetStack {
         });
         self.iface.routes_mut().remove_default_ipv4_route();
         #[cfg(target_arch = "x86_64")]
-        super::obs::clear_link();
+        {
+            super::obs::clear_link();
+            // The DHCP panic target belonged to the lease that just ended.
+            super::obs::set_target(kernel_core::obs::target::Source::Dhcp, None);
+        }
     }
 
     fn poll_once(&mut self) {
@@ -236,64 +240,86 @@ impl NetStack {
         let Some(dhcp_handle) = self.dhcp_handle else {
             return;
         };
-        let dhcp_event = self.sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll();
-        if let Some(event) = dhcp_event {
-            match event {
-                dhcpv4::Event::Configured(cfg) => {
-                    // HATOS: on x86-64 the socket keeps the raw reply (for
-                    // option 224), so every renewal reports `Configured`;
-                    // only a changed lease touches the interface and logs.
-                    let changed = !self.dhcp_active
-                        || self.ipv4_cidr != Some(cfg.address)
-                        || self.gateway != cfg.router;
-                    self.ipv4_cidr = Some(cfg.address);
-                    self.gateway = cfg.router;
-                    self.dns_server = cfg.dns_servers.first().copied();
-                    self.dhcp_active = true;
-                    if changed {
-                        self.iface.update_ip_addrs(|addrs| {
-                            addrs.clear();
-                            let _ = addrs.push(IpCidr::Ipv4(cfg.address));
-                        });
-                        self.iface.routes_mut().remove_default_ipv4_route();
-                        if let Some(gw) = cfg.router {
-                            let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
-                        }
-                    }
-                    #[cfg(target_arch = "x86_64")]
-                    super::obs::set_link(
-                        self.mac,
-                        cfg.address.address().octets(),
-                        cfg.router.map(|gw| gw.octets()),
-                    );
-                    #[cfg(target_arch = "x86_64")]
-                    if changed {
-                        super::serial(&format!(
-                            "{} dhcp ip={} gw={:?} dns={:?}\r\n",
-                            self.ifname, cfg.address, cfg.router, self.dns_server
-                        ));
-                    }
-                    #[cfg(target_arch = "x86_64")]
-                    super::obs::dhcp_configured(panic_target_option(cfg.packet.as_ref()));
-                    #[cfg(target_arch = "aarch64")]
-                    kprintln!(
-                        "net: {} dhcp ip={} gw={:?} dns={:?}",
-                        self.ifname,
-                        cfg.address,
-                        cfg.router,
-                        self.dns_server
-                    );
-                }
-                dhcpv4::Event::Deconfigured => {
-                    self.drop_lease();
-                    #[cfg(target_arch = "x86_64")]
-                    super::serial("eth0 dhcp deconfigured\r\n");
-                    #[cfg(target_arch = "aarch64")]
-                    kprintln!("net: {} dhcp deconfigured", self.ifname);
-                }
-            }
+        let lease = match self.sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll() {
+            None => return,
+            Some(dhcpv4::Event::Configured(cfg)) => Some(Lease {
+                address: cfg.address,
+                router: cfg.router,
+                dns: cfg.dns_servers.first().copied(),
+                #[cfg(target_arch = "x86_64")]
+                panic_target: panic_target_option(cfg.packet.as_ref(), cfg.address.address()),
+            }),
+            Some(dhcpv4::Event::Deconfigured) => None,
+        };
+        if let Some(lease) = lease {
+            self.apply_lease(&lease);
+        } else {
+            self.drop_lease();
+            #[cfg(target_arch = "x86_64")]
+            super::serial("eth0 dhcp deconfigured\r\n");
+            #[cfg(target_arch = "aarch64")]
+            kprintln!("net: {} dhcp deconfigured", self.ifname);
         }
     }
+
+    /// Apply a configured or renewed DHCP lease.
+    fn apply_lease(&mut self, lease: &Lease) {
+        // HATOS: on x86-64 the socket keeps the raw reply (for option 224),
+        // so every renewal reports `Configured`; only a changed lease touches
+        // the interface, and only a changed lease or DNS server logs.
+        let changed = !self.dhcp_active
+            || self.ipv4_cidr != Some(lease.address)
+            || self.gateway != lease.router;
+        #[cfg(target_arch = "x86_64")]
+        let log = changed || self.dns_server != lease.dns;
+        self.ipv4_cidr = Some(lease.address);
+        self.gateway = lease.router;
+        self.dns_server = lease.dns;
+        self.dhcp_active = true;
+        if changed {
+            self.iface.update_ip_addrs(|addrs| {
+                addrs.clear();
+                let _ = addrs.push(IpCidr::Ipv4(lease.address));
+            });
+            self.iface.routes_mut().remove_default_ipv4_route();
+            if let Some(gw) = lease.router {
+                let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            super::obs::set_link(
+                self.mac,
+                lease.address.address().octets(),
+                lease.router.map(|gw| gw.octets()),
+            );
+            if log {
+                super::serial(&format!(
+                    "{} dhcp ip={} gw={:?} dns={:?}\r\n",
+                    self.ifname, lease.address, lease.router, self.dns_server
+                ));
+            }
+            super::obs::dhcp_configured(lease.panic_target);
+        }
+        #[cfg(target_arch = "aarch64")]
+        kprintln!(
+            "net: {} dhcp ip={} gw={:?} dns={:?}",
+            self.ifname,
+            lease.address,
+            lease.router,
+            self.dns_server
+        );
+    }
+}
+
+/// The parts of a `DHCPv4` lease the stack keeps.
+struct Lease {
+    address: Ipv4Cidr,
+    router: Option<Ipv4Address>,
+    dns: Option<Ipv4Address>,
+    /// The panic target from option 224 of the reply.
+    #[cfg(target_arch = "x86_64")]
+    panic_target: Option<kernel_core::obs::target::PanicTarget>,
 }
 
 /// DHCP options the x86-64 client asks for: subnet mask, router, DNS server
@@ -301,7 +327,10 @@ impl NetStack {
 #[cfg(target_arch = "x86_64")]
 static DHCP_PARAMETERS: [u8; 4] = [1, 3, 6, kernel_core::obs::target::DHCP_OPTION];
 
-/// Bytes kept of the last DHCP reply; larger replies are not kept.
+/// Bytes kept of the last DHCP reply. `smoltcp` copies every DHCP payload
+/// it processes into this buffer when it fits and leaves the old bytes when
+/// it does not, so the buffer can hold a different reply than the one that
+/// configured the lease; [`panic_target_option`] checks that it matches.
 #[cfg(target_arch = "x86_64")]
 const DHCP_REPLY_BYTES: usize = 1500;
 
@@ -317,13 +346,27 @@ fn dhcp_socket() -> dhcpv4::Socket<'static> {
     socket
 }
 
-/// The panic target in option 224 of a DHCP reply, if present and valid.
+/// The panic target in option 224 of the DHCP reply, if present and valid.
+///
+/// The kept reply must be a `DHCPACK` (option 53 = 5) for `address`;
+/// anything else is a stale or unrelated reply left in the buffer (see
+/// [`DHCP_REPLY_BYTES`]) and gives no target.
 #[cfg(target_arch = "x86_64")]
 fn panic_target_option(
     packet: Option<&smoltcp::wire::DhcpPacket<&[u8]>>,
+    address: smoltcp::wire::Ipv4Address,
 ) -> Option<kernel_core::obs::target::PanicTarget> {
     use kernel_core::obs::target::{DHCP_OPTION, from_dhcp_option};
-    packet?
+    const MESSAGE_TYPE: u8 = 53;
+    const ACK: u8 = 5;
+    let packet = packet?;
+    let ack = packet
+        .options()
+        .any(|option| option.kind == MESSAGE_TYPE && option.data == [ACK]);
+    if !ack || packet.your_ip() != address {
+        return None;
+    }
+    packet
         .options()
         .find(|option| option.kind == DHCP_OPTION)
         .and_then(|option| from_dhcp_option(option.data))

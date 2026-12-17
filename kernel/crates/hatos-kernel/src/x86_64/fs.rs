@@ -2939,7 +2939,7 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
             }
         }
         File::Playback(_) | File::PanicTarget => POLLOUT,
-        File::KernelEvents { .. } => POLLIN,
+        File::KernelEvents { cursor } => i16::from(super::obs::events_pending(*cursor)) * POLLIN,
         #[cfg(feature = "x86-installed")]
         File::Update(_) => POLLIN | POLLOUT,
         File::Directory { .. }

@@ -224,6 +224,11 @@ pub(super) fn events_start() -> u64 {
     kernel_core::procfs::events_start(&RING)
 }
 
+/// Whether a reader at `cursor` of `/proc/hatos/events` has data (`POLLIN`).
+pub(super) fn events_pending(cursor: u64) -> bool {
+    kernel_core::procfs::events_pending(&RING, cursor)
+}
+
 /// One read of `/proc/hatos/events` (see `kernel_core::procfs::read_event`).
 pub(super) fn read_events(cursor: &mut u64, out: &mut [u8]) -> Result<usize, i64> {
     kernel_core::procfs::read_event(&RING, cursor, out)

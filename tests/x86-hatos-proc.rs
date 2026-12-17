@@ -2,12 +2,13 @@
 //! `/proc/hatos/panic-target` (docs/kernel-build.md, panic target).
 //!
 //! `scripts/smoke-x86-rust-uefi.py` runs this with `HATOS_X86_SMOKE_CONTRACT=hatos-proc`.
-//! The boot has no NIC and no `hatos.panic=`, so the kernel event ring starts empty. As root
-//! the fixture checks that:
+//! The boot has no NIC and no `hatos.panic=`, so the kernel event ring is normally empty, but
+//! the fixture does not rely on it: it first reads past any records already there. As root
+//! it checks that:
 //!
 //! - `/proc/hatos/events` opens only for reading and `/proc/hatos/panic-target` only for
 //!   writing;
-//! - reading the empty ring returns 0;
+//! - reading past the records already in the ring ends with a read of 0;
 //! - a write of invalid text fails with `EINVAL`, and a valid `ip=`/`port=` write is accepted;
 //! - the accepted target appears as one `log`/`info` record, `msg=panic target
 //!   10.9.8.7:6600 source=file`, and the next read returns 0;
@@ -128,7 +129,9 @@ fn run() -> bool {
         return false;
     }
     let mut buffer = [0_u8; 512];
-    if !check(b"empty ring reads 0", read_into(events, &mut buffer) == 0) {
+    // Older records (at most the 256 the ring holds, plus one `# lost` line) come first.
+    let caught_up = (0..=257).any(|_| read_into(events, &mut buffer) == 0);
+    if !check(b"caught up with the ring reads 0", caught_up) {
         return false;
     }
     let garbage = write_text(target, b"garbage\n");
