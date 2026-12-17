@@ -386,15 +386,12 @@ mod tests {
             let file = "f".repeat(len);
             let (out, n) = build(&format_args!("hi"), Some((&file, 1)), &[]);
             let d = record::decode(&out[..n]).unwrap();
-            match d.body.lines().find(|l| l.starts_with("build")) {
-                Some(line) => {
-                    assert_eq!(line, "build=00112233aabbccdd", "loc length {len}");
-                    whole = true;
-                }
-                None => {
-                    assert!(d.truncated, "loc length {len}");
-                    absent = true;
-                }
+            if let Some(line) = d.body.lines().find(|l| l.starts_with("build")) {
+                assert_eq!(line, "build=00112233aabbccdd", "loc length {len}");
+                whole = true;
+            } else {
+                assert!(d.truncated, "loc length {len}");
+                absent = true;
             }
         }
         assert!(whole && absent, "whole={whole} absent={absent}");
