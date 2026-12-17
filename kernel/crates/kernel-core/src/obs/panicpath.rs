@@ -377,6 +377,30 @@ mod tests {
     }
 
     #[test]
+    fn build_line_present_or_absent_never_cut() {
+        // Long `loc=` values move the end of the body across the point where
+        // `build=` stops fitting; both outcomes must occur and neither may
+        // leave a partial build line.
+        let (mut whole, mut absent) = (false, false);
+        for len in 1040..1100 {
+            let file = "f".repeat(len);
+            let (out, n) = build(&format_args!("hi"), Some((&file, 1)), &[]);
+            let d = record::decode(&out[..n]).unwrap();
+            match d.body.lines().find(|l| l.starts_with("build")) {
+                Some(line) => {
+                    assert_eq!(line, "build=00112233aabbccdd", "loc length {len}");
+                    whole = true;
+                }
+                None => {
+                    assert!(d.truncated, "loc length {len}");
+                    absent = true;
+                }
+            }
+        }
+        assert!(whole && absent, "whole={whole} absent={absent}");
+    }
+
+    #[test]
     fn record_decodes() {
         let (out, n) = build(&format_args!("hi"), Some(("x.rs", 3)), &[0xabc]);
         let d = record::decode(&out[..n]).unwrap();

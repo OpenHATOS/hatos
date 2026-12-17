@@ -162,6 +162,41 @@ class SymbolizeTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("not an ELF64", err.getvalue())
 
+    def test_malformed_elf_is_a_value_error_not_a_crash(self) -> None:
+        good = self.elf.read_bytes()
+        sh_off = struct.unpack_from("<Q", good, 0x28)[0]
+        symtab_header = sh_off + 2 * 64
+
+        def patched(offset: int, fmt: str, value: int) -> bytes:
+            data = bytearray(good)
+            struct.pack_into(fmt, data, offset, value)
+            return bytes(data)
+
+        cases = {
+            "huge shoff": patched(0x28, "<Q", 2**64 - 1),
+            "shoff past end": patched(0x28, "<Q", len(good)),
+            "small shentsize": patched(0x3A, "<H", 8),
+            "symtab past end": patched(symtab_header + 24, "<Q", 2**63),
+            "symtab size past end": patched(symtab_header + 32, "<Q", len(good)),
+            "bad link": patched(symtab_header + 40, "<I", 99),
+            "truncated": good[: sh_off + 100],
+        }
+        bad = self.dir / "bad.sym"
+        for name, data in cases.items():
+            with self.subTest(name=name):
+                bad.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    hatos_symbolize.load_symbols(bad)
+        # And the command line reports it with exit status 2.
+        bad.write_bytes(cases["huge shoff"])
+        record = self.dir / "record.txt"
+        record.write_text(RECORD)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = hatos_symbolize.main([str(record), str(bad)])
+        self.assertEqual(code, 2)
+        self.assertIn("malformed ELF", err.getvalue())
+
     def test_panic_record_requires_exactly_one_header(self) -> None:
         log = RECORD.encode()
         record = hatos_symbolize.panic_record(log)

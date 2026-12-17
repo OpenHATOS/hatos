@@ -181,7 +181,6 @@ impl Default for Paths {
 struct Failed {
     ship: bool,
     read: bool,
-    target: bool,
 }
 
 /// Reads the event ring and applies the panic-target file.
@@ -193,6 +192,9 @@ pub struct Drainer<S> {
     replaying: bool,
     failed: Failed,
     last_target: Option<Vec<u8>>,
+    /// File text whose write to the control file last failed: the failure
+    /// is logged once per text, and again when the text changes.
+    failed_target: Option<Vec<u8>>,
 }
 
 impl<S: Sink> Drainer<S> {
@@ -224,6 +226,7 @@ impl<S: Sink> Drainer<S> {
             cursor,
             replaying: true,
             failed: Failed::default(),
+            failed_target: None,
             last_target: None,
         }
     }
@@ -377,8 +380,7 @@ impl<S: Sink> Drainer<S> {
             .write(true)
             .open(&self.paths.panic_proc)
             .and_then(|mut proc| proc.write_all(&bytes));
-        let failed = self.failed.target;
-        self.failed.target = false;
+        let failed_before = self.failed_target.take();
         match written {
             Ok(()) => {
                 tracing::info!(path, target = %format!("{ip}:{port}"), "panic target applied");
@@ -392,11 +394,12 @@ impl<S: Sink> Drainer<S> {
                 TargetOutcome::Unsupported
             }
             Err(error) => {
-                if !failed {
+                if failed_before.as_deref() != Some(bytes.as_slice()) {
                     hatos_obs::report_error("panic-target", &error);
                 }
-                // Retry on the next poll (the failure may be transient); log once.
-                self.failed.target = true;
+                // Retry on the next poll (the failure may be transient); log
+                // once per file text.
+                self.failed_target = Some(bytes);
                 self.last_target = None;
                 TargetOutcome::Failed
             }
@@ -710,6 +713,13 @@ mod tests {
         assert_eq!((a, b), (TargetOutcome::Failed, TargetOutcome::Failed));
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(log.starts_with("ERROR "), "{log}");
+        // New file text that also fails: logged again, once.
+        std::fs::write(&fx.paths.target_files[1], "ip=10.0.2.3\nport=6600\n").unwrap();
+        let ((a, b), log) = logged(|| (drainer.check_panic_target(), drainer.check_panic_target()));
+        assert_eq!((a, b), (TargetOutcome::Failed, TargetOutcome::Failed));
+        assert_eq!(log.lines().count(), 1, "{log}");
+        std::fs::write(&fx.paths.target_files[1], "ip=10.0.2.2\nport=6600\n").unwrap();
+        let _ = logged(|| drainer.check_panic_target());
         // Same file text, but the control file now works: the retry applies it.
         std::fs::remove_dir(&fx.paths.panic_proc).unwrap();
         std::fs::write(&fx.paths.panic_proc, "").unwrap();

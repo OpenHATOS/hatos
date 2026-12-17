@@ -170,7 +170,9 @@ error reports and panic capture. Implemented and tested with host unit tests
 
 - `hatos_obs::init("service")` installs a `tracing` subscriber and the panic
   hook, and returns a `Guard`. Hold it until exit; dropping it flushes
-  OpenTelemetry (2 s limit). If another subscriber is already installed, it is kept.
+  OpenTelemetry (2 s limit). If another subscriber is already installed, it is
+  kept (the journal and OpenTelemetry layers are then not added), and the panic
+  hook is still installed.
 - The journal layer writes one stderr line per event:
   `LEVEL target: message service=.. commit=.. board=.. kernel=.. run=.. boot_id=.. key=value`.
   `board`, `kernel` and `run` come from `hatos.board=`, `hatos.kernel=` and
@@ -179,7 +181,9 @@ error reports and panic capture. Implemented and tested with host unit tests
 - `report_error(source, &err)` emits an `error` event (`kind="error"`) with the
   `Display` text of the error and its sources (`a <- b <- c`). Wrap paths and
   other user content in `Private<T>`; it prints `<private>`.
-- The panic hook records `kind="panic"`, `msg`, `loc`, `thread` and a forced
+- The panic hook records `kind="panic"`, `panic_service` (the service given to
+  `init`, so the event names its program even under a subscriber that another
+  library installed first), `msg`, `loc`, `thread` and a forced
   backtrace (cut to 4 KiB with a `...truncated` marker) as one `error` event, then
   runs the previous hook. A one-line `HATOS panic in SERVICE` goes to stderr first,
   so a panic inside the recorder still leaves a trace; such a nested panic aborts
@@ -234,8 +238,8 @@ services. It does three things:
   valid target in the kernel's `ip=`/`port=` format, it writes the text to
   `/proc/hatos/panic-target` in one write and logs
   `panic target applied target="IP:PORT"`. Invalid text is logged once as a
-  warning and not written. A failed write is logged once and retried on each
-  poll. Without the control file (AArch64, Linux) it logs
+  warning and not written. A failed write is logged once per file text and
+  retried on each poll. Without the control file (AArch64, Linux) it logs
   that the file was not applied.
 
 On the Linux fallback kernel `/proc/hatos/events` does not exist. The drainer
@@ -357,7 +361,13 @@ the LAN. Point a guest at it with `hatos.panic=<Kudzu>:6600` or DHCP option 224.
 - Dropped and counted, never stored: datagrams over 1500 bytes, without the `HATOS`
   magic, of another schema version or malformed, and more than 20 per second from
   one sender address. The gateway logs the 1st, 2nd, 4th, 8th, ... drop of each
-  kind to its journal, and one line per accepted record.
+  kind to its journal, and one line per accepted record. The limit is keyed on
+  the unauthenticated source address and tracks at most 4096 senders per
+  second, so it limits load, not abuse: a host that spoofs a guest's address
+  can use up that guest's 20 per second, and one that spoofs 4096 or more
+  addresses fills the table, after which datagrams from senders not yet in it
+  are dropped until the one-second window ends. Expose the port only to a
+  trusted LAN.
 - If UDP port 6600 cannot be bound, the gateway logs `panic receiver disabled` and
   keeps serving OTLP.
 - There is no retry or queue: if OpenObserve is down when the datagram arrives, the

@@ -81,20 +81,35 @@ class Symbols:
 
 
 def load_symbols(path: Path) -> Symbols:
-    """Read the function and label symbols in executable sections of an ELF64 file."""
+    """Read the function and label symbols in executable sections of an ELF64 file.
+
+    Raises ValueError for a file that is not ELF64 little-endian or whose
+    section or symbol tables point outside it.
+    """
     data = path.read_bytes()
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         raise ValueError(f"{path}: not an ELF64 little-endian file")
+    try:
+        return _parse_symbols(path, data)
+    except (struct.error, IndexError, OverflowError) as error:
+        raise ValueError(f"{path}: malformed ELF ({error})") from error
+
+
+def _parse_symbols(path: Path, data: bytes) -> Symbols:
     shoff, = struct.unpack_from("<Q", data, 0x28)
     shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+    if shentsize < 64 or shoff + shnum * shentsize > len(data):
+        raise ValueError(f"{path}: malformed ELF (section headers outside the file)")
     sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
     symbols: list[Symbol] = []
     for _, kind, _, _, offset, size, link, _, _, entsize in sections:
         if kind != SHT_SYMTAB or not entsize:
             continue
         str_off, str_size = sections[link][4], sections[link][5]
+        if offset + size > len(data) or str_off + str_size > len(data) or entsize < 24:
+            raise ValueError(f"{path}: malformed ELF (symbol table outside the file)")
         strtab = data[str_off:str_off + str_size]
-        for at in range(offset, offset + size, entsize):
+        for at in range(offset, offset + size - 23, entsize):
             name_off, info, _, shndx, value, sym_size = struct.unpack_from("<IBBHQQ", data, at)
             if info & 0xF not in (STT_NOTYPE, STT_FUNC) or shndx == 0 or shndx >= SHN_LORESERVE:
                 continue
@@ -209,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         text = sys.stdin.read() if record_path == "-" else Path(record_path).read_text(errors="replace")
         symbol_data = Path(elf_path).read_bytes()
         symbols = load_symbols(Path(elf_path))
-    except (OSError, ValueError, struct.error, IndexError) as error:
+    except (OSError, ValueError) as error:
         print(f"hatos_symbolize: {error}", file=sys.stderr)
         return 2
     lines = symbolize(text, symbols)

@@ -8,6 +8,11 @@
 //! `HATOS` magic, of another schema version, malformed, or beyond
 //! [`RATE_PER_SECOND`] per second from one peer address are dropped and
 //! counted in [`Stats`].
+//!
+//! The rate limit is keyed on the source address, which UDP does not
+//! authenticate. It bounds load, not abuse: a spoofed source can use up a
+//! real sender's budget, and spoofing at least `MAX_PEERS` addresses in one
+//! window fills the table so that new senders are dropped until it ends.
 
 use hatos_obs_record::{self as record, DecodeError, DecodedRecord, SCHEMA_VERSION};
 use std::collections::HashMap;
@@ -139,7 +144,8 @@ pub fn handle_datagram(buf: &[u8], peer: SocketAddr) -> Result<LogRecord, Reject
     })
 }
 
-/// Fixed one-second window per peer address.
+/// Fixed one-second window per peer address, for at most `MAX_PEERS` peers
+/// (see the module docs on spoofed sources).
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     peers: HashMap<IpAddr, (Instant, u32)>,

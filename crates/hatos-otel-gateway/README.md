@@ -21,7 +21,9 @@ It also receives kernel panic datagrams (`HATOS1` records) on UDP port 6600 of t
 `hatos-obs-record` (the permissively licensed codec the kernel re-exports as
 `kernel_core::obs::record`; the gateway does not link `kernel-core`). Datagrams
 over 1500 bytes, without the `HATOS` magic, of another schema, malformed, or over 20
-per second from one sender are dropped and counted; control characters in `comm` and
+per second from one sender are dropped and counted (the limit is keyed on the
+spoofable source address and tracks at most 4096 senders a second, so it bounds load,
+not abuse); control characters in `comm` and
 `body` are stored as `\xNN` (the body keeps newlines, so its lines are untrusted;
 `host_name` is the unauthenticated source IP). If UDP 6600 cannot be bound the gateway
 logs it and serves OTLP without the receiver. See `docs/telemetry.md` (Kernel panic records).
