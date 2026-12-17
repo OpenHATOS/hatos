@@ -882,6 +882,10 @@ provides a `cargo musl-dynamic` alias for a single executable.
   `fallocate` return `ENOSYS`. Callers need a conventional I/O fallback.
   The stack and descriptor limits can be queried with `prlimit64`.
   Other resource classes return `EINVAL`.
+  Hard-link aliases can miss parent-directory modification notifications
+  ([#498](https://github.com/OpenHATOS/hatos/issues/498)), and a device alias
+  in another directory can fail to open after its original name is removed
+  ([#499](https://github.com/OpenHATOS/hatos/issues/499)).
 - The original single-CPU test ran one build job at a time. The new scheduler
   can run sibling threads concurrently, but still serializes separate processes.
 
