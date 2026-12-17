@@ -71,13 +71,21 @@ tests use it.
 ### Panic screen
 
 The panic screen fills the framebuffer with a dark blue background (`#101828`),
-draws the HATOS hat (from `assets/hatos-hat.svg`, converted at build time into
-a palette bitmap by `just gen-panic-logo`), the title `HATOS kernel panic`, and
-then the record text in the kernel's 8x13 font, wrapped and clipped to the
+draws the HATOS hat, the title `HATOS kernel panic`, and then the record text in the kernel's 8x13 font, wrapped and clipped to the
 screen. The text is the same record as on serial, so a photo or capture of the
 screen holds the message, location, build ID and frames. The screen stays until
 power-off.
- Without a framebuffer, the record still goes to serial and the
+
+The hat is an 88x56 palette bitmap in
+`kernel/crates/kernel-core/src/obs/logo_data.rs`, which `just gen-panic-logo`
+makes from `assets/hatos-hat.svg` (cropped to the hat's bounding box) and which
+is checked in. The screen centres it one text row below the top edge and scales
+it by a whole number so that it takes at most a quarter of the screen height
+and never more than its width (3x, 264x168 pixels, at 1024x768; 4x at
+1920x1080). To look at the layout on the host, run
+`cd kernel && cargo test -p kernel-core render_panic_screens -- --ignored`,
+which writes 1024x768 and 1920x1080 PPM images to `$HATOS_PANIC_SCREEN_DIR`
+(default: the temporary directory). Without a framebuffer, the record still goes to serial and the
 network.
 
 ### Panic datagram (x86-64)

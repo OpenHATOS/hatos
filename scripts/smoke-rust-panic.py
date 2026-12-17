@@ -32,11 +32,24 @@ from rust_smoke_common import ROOT, read_until, spawn_qemu_console
 HEADER = b"HATOS1 kind=panic sev=fatal"
 # Panic-screen background 0x101828 after the RGB565 round trip.
 BACKGROUND = (16, 24, 40)
-# Layout constants from kernel-core `obs::screen` (64x64 logo, 8x13 font).
-LOGO = 64
+# Layout as kernel-core `obs::screen::draw_panic` computes it (keep in step
+# with `logo_scale` and `LOGO_TOP` there). The logo size is read from the
+# generated bitmap so a regenerated logo needs no change here.
+LOGO_DATA = ROOT / "kernel/crates/kernel-core/src/obs/logo_data.rs"
 CELL_W, CELL_H = 8, 13
+LOGO_TOP = CELL_H
 TITLE = "HATOS kernel panic"
 BUILD_LINE = re.compile(rb"build=[0-9a-f]{16}")
+TEST_MSG = b"msg=hatos.test=panic"
+
+
+def logo_size(path: Path = LOGO_DATA) -> tuple[int, int]:
+    """`LOGO_W` and `LOGO_H` from the generated logo bitmap."""
+    text = path.read_text()
+    size = [re.search(rf"^pub const {name}: usize = (\d+);$", text, re.M) for name in ("LOGO_W", "LOGO_H")]
+    if not all(size):
+        raise RuntimeError(f"no LOGO_W/LOGO_H in {path}")
+    return int(size[0].group(1)), int(size[1].group(1))
 
 
 def panic_record(log: bytes) -> list[bytes]:
@@ -48,7 +61,7 @@ def check_record(record: list[bytes]) -> None:
     """Require `msg=` naming the test option, `loc=` and at least one `bt=` line."""
     body = record[1:]
     msg = [line for line in body if line.startswith(b"msg=")]
-    if not msg or b"hatos.test=panic" not in msg[0]:
+    if msg != [TEST_MSG]:
         raise RuntimeError(f"panic record lacks msg=hatos.test=panic: {record!r}")
     if not any(line.startswith(b"loc=") for line in body):
         raise RuntimeError(f"panic record lacks loc=: {record!r}")
@@ -109,12 +122,14 @@ def foreground(img: tuple[int, int, bytes], box: tuple[int, int, int, int]) -> i
 
 def regions(width: int, height: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Return the hat and title boxes as `obs::screen::draw_panic` lays them out."""
-    scale = max(height // 5 // LOGO, 1)
-    logo = LOGO * scale
-    hat = ((width - logo) // 2, 0, (width - logo) // 2 + logo, logo)
+    logo_w, logo_h = logo_size()
+    scale = max(min(height // 4 // logo_h, width // logo_w), 1)
+    hat_w, hat_h = logo_w * scale, logo_h * scale
+    hat_x = max(width - hat_w, 0) // 2
+    hat = (hat_x, LOGO_TOP, hat_x + hat_w, LOGO_TOP + hat_h)
     title_scale = 2 if width >= 800 else 1
     title_w = len(TITLE) * CELL_W * title_scale
-    y = logo + CELL_H
+    y = LOGO_TOP + hat_h + CELL_H
     title = ((width - title_w) // 2, y, (width - title_w) // 2 + title_w, y + CELL_H * title_scale)
     return hat, title
 

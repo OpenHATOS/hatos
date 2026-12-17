@@ -36,6 +36,13 @@ class PanicRecordTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "found 0"):
             SMOKE.panic_record(b"KERNEL PANIC: old format\r\n")
 
+    def test_msg_must_match_exactly(self) -> None:
+        build = b"build=00112233aabbccdd"
+        for msg in (b"msg=hatos.test=panic!", b"msg=xhatos.test=panic", b"msg=hatos.test=panic extra"):
+            with self.subTest(msg=msg):
+                with self.assertRaisesRegex(RuntimeError, "lacks msg="):
+                    SMOKE.check_record([b"HATOS1 kind=panic sev=fatal", msg, b"loc=a.rs:1", build, b"bt=0x1"])
+
     def test_missing_fields_fail(self) -> None:
         header = b"HATOS1 kind=panic sev=fatal cpu=0"
         build = b"build=00112233aabbccdd"
@@ -73,8 +80,22 @@ class BuildIdTests(unittest.TestCase):
 class PanicScreenTests(unittest.TestCase):
     def test_regions_match_1024x768_layout(self) -> None:
         hat, title = SMOKE.regions(1024, 768)
-        self.assertEqual(hat, (448, 0, 576, 128))
-        self.assertEqual(title, (368, 141, 656, 167))
+        # 88x56 logo at scale 3, one text row below the top edge.
+        self.assertEqual(SMOKE.logo_size(), (88, 56))
+        self.assertEqual(hat, (380, 13, 644, 181))
+        self.assertEqual(title, (368, 194, 656, 220))
+
+    def test_regions_keep_hat_inside_a_narrow_screen(self) -> None:
+        hat, _ = SMOKE.regions(200, 4000)
+        self.assertLessEqual(hat[2], 200)
+        self.assertGreaterEqual(hat[0], 0)
+
+    def test_logo_size_needs_both_constants(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "logo_data.rs"
+            path.write_text("pub const LOGO_W: usize = 88;\n")
+            with self.assertRaisesRegex(RuntimeError, "no LOGO_W/LOGO_H"):
+                SMOKE.logo_size(path)
 
     def test_ppm_parse_and_foreground_count(self) -> None:
         width, height = 4, 2
