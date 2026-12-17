@@ -4,7 +4,16 @@ use hatos_russh::{
     Channel, ChannelId,
     server::{Handle, Msg},
 };
-use std::{io, path::Path, process::Stdio, time::Duration};
+use std::{
+    io,
+    path::Path,
+    process::Stdio,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     task::JoinSet,
@@ -37,6 +46,10 @@ fn shell_command(shell: &Path, command: Option<String>, has_pty: bool) -> tokio:
     child_command
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "PTY and pipe forwarding share one child lifecycle"
+)]
 pub async fn run(
     channel: Channel<Msg>,
     handle: Handle,
@@ -44,6 +57,13 @@ pub async fn run(
     terminal: Option<(pty::Master, std::fs::File, String)>,
     shell: &Path,
 ) -> io::Result<()> {
+    static TELEMETRY: OnceLock<hatos_otel::Telemetry> = OnceLock::new();
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let telemetry = TELEMETRY.get_or_init(|| hatos_otel::Telemetry::init_from_proc("hatos-sshd"));
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let start = hatos_otel::monotonic_ns();
+    let is_pty = terminal.is_some();
+    log_child(telemetry, serial, "start", i64::from(is_pty));
     let id = channel.id();
     let mut child_command = shell_command(shell, command, terminal.is_some());
     // Keep the channel open until finish sends the exit status after output drains.
@@ -51,6 +71,7 @@ pub async fn run(
     let mut ssh_write = ssh_output.make_writer();
     let mut tasks = JoinSet::new();
     let mut child;
+    let spawned;
     let outputs;
     if let Some((master, slave, term)) = terminal {
         child_command
@@ -60,6 +81,7 @@ pub async fn run(
             .stderr(Stdio::from(slave));
         pty::new_session(&mut child_command, true);
         child = child_command.spawn()?;
+        spawned = hatos_otel::monotonic_ns();
         drop(child_command);
         let mut input = master.clone();
         tasks.spawn(async move {
@@ -84,6 +106,7 @@ pub async fn run(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         child = child_command.spawn()?;
+        spawned = hatos_otel::monotonic_ns();
         let mut input = child
             .stdin
             .take()
@@ -133,7 +156,15 @@ pub async fn run(
         });
         outputs = 2;
     }
+    log_child(telemetry, serial, "spawned", 0);
     let status = child.wait().await?;
+    let exited = hatos_otel::monotonic_ns();
+    log_child(
+        telemetry,
+        serial,
+        "exit",
+        i64::from(status.code().unwrap_or(255)),
+    );
     drain_outputs(&mut tasks, outputs).await;
     tasks.abort_all();
     finish(
@@ -142,8 +173,58 @@ pub async fn run(
         u32::try_from(status.code().unwrap_or(255)).unwrap_or(255),
     )
     .await;
+    if telemetry.is_enabled() {
+        record_channel(
+            telemetry,
+            serial,
+            is_pty,
+            status.code().unwrap_or(255),
+            [start, spawned, exited, hatos_otel::monotonic_ns()],
+        );
+    }
     Ok(())
 }
+
+fn record_channel(
+    telemetry: &hatos_otel::Telemetry,
+    serial: u32,
+    is_pty: bool,
+    status: i32,
+    times: [u64; 4],
+) {
+    let [start, spawned, exited, ended] = times;
+    let attrs = [
+        ("ssh.channel_id", i64::from(serial)),
+        ("ssh.pty", i64::from(is_pty)),
+        ("process.exit_code", i64::from(status)),
+    ];
+    for (name, root, from, to) in [
+        ("ssh.channel", true, start, ended),
+        ("ssh.spawn", false, start, spawned),
+        ("ssh.child", false, spawned, exited),
+        ("ssh.drain", false, exited, ended),
+    ] {
+        telemetry.span(name, hatos_otel::Flow::Key, serial, root, from, to, &attrs);
+    }
+    let kind = if is_pty { "pty" } else { "exec" };
+    telemetry.latency_ms(
+        "hatos.ssh.spawn",
+        kind,
+        Duration::from_nanos(spawned.saturating_sub(start)).as_secs_f64() * 1000.0,
+    );
+    telemetry.latency_ms(
+        "hatos.ssh.channel",
+        kind,
+        Duration::from_nanos(ended.saturating_sub(start)).as_secs_f64() * 1000.0,
+    );
+}
+
+fn log_child(telemetry: &hatos_otel::Telemetry, serial: u32, stage: &str, value: i64) {
+    if telemetry.is_enabled() {
+        eprintln!("ssh child {stage} id={serial} value={value}");
+    }
+}
+
 async fn drain_outputs(tasks: &mut JoinSet<(bool, io::Result<()>)>, outputs: usize) {
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         let mut remaining = outputs;
@@ -172,6 +253,68 @@ pub async fn finish(handle: &Handle, id: ChannelId, status: u32) {
 mod tests {
     use super::shell_command;
     use std::path::Path;
+
+    #[test]
+    fn channel_telemetry_records_the_stages_and_metrics() {
+        use opentelemetry_sdk::{
+            metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider},
+            trace::{InMemorySpanExporter, SdkTracerProvider},
+        };
+        let spans = InMemorySpanExporter::default();
+        let metrics = InMemoryMetricExporter::default();
+        let tracer = SdkTracerProvider::builder()
+            .with_id_generator(hatos_otel::Telemetry::id_generator())
+            .with_simple_exporter(spans.clone())
+            .build();
+        let meter = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(metrics.clone()).build())
+            .build();
+        let telemetry = hatos_otel::Telemetry::from_providers(tracer, meter.clone(), [3; 16]);
+        super::log_child(&telemetry, 7, "start", 0);
+        super::log_child(&telemetry, 7, "spawned", 0);
+        super::log_child(&telemetry, 7, "exit", 0);
+        super::log_child(&hatos_otel::Telemetry::disabled(), 9, "start", 0);
+        let start = hatos_otel::monotonic_ns();
+        super::record_channel(
+            &telemetry,
+            7,
+            false,
+            0,
+            [
+                start,
+                start + 1_000_000,
+                start + 3_000_000,
+                start + 4_000_000,
+            ],
+        );
+        super::record_channel(
+            &telemetry,
+            8,
+            true,
+            1,
+            [
+                start,
+                start + 2_000_000,
+                start + 5_000_000,
+                start + 7_000_000,
+            ],
+        );
+        let finished = spans.get_finished_spans().unwrap();
+        assert_eq!(finished.len(), 8);
+        for name in ["ssh.channel", "ssh.spawn", "ssh.child", "ssh.drain"] {
+            assert_eq!(finished.iter().filter(|span| span.name == name).count(), 2);
+        }
+        meter.force_flush().unwrap();
+        let finished = metrics.get_finished_metrics().unwrap();
+        let names: Vec<_> = finished
+            .iter()
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .map(opentelemetry_sdk::metrics::data::Metric::name)
+            .collect();
+        assert!(names.contains(&"hatos.ssh.spawn"));
+        assert!(names.contains(&"hatos.ssh.channel"));
+    }
 
     mod positive {
         use super::*;

@@ -3135,10 +3135,12 @@ dependencies = [
 name = "hatos-sshd"
 version = "0.1.0"
 dependencies = [
+ "hatos-otel",
  "hatos-russh",
  "hatos-service",
  "hatos-xdg",
  "libc",
+ "opentelemetry_sdk",
  "proptest",
  "rand 0.10.4",
  "tempfile",

@@ -1124,6 +1124,10 @@ just build-rust-kernel
 python3 scripts/smoke-rust-ssh.py --target qemu --binary-round-trips 15
 ```
 
+For SSH lifecycle spans, latency metrics and journal export during this test, see
+[SSH VM diagnostics](telemetry.md#ssh-vm-diagnostics).
+
+
 `just smoke-rust-gui` runs [scripts/smoke-rust-gui.py](../scripts/smoke-rust-gui.py)
 against QEMU (`--target qemu`), booting `graphical.target`, asserting `/dev/fb0`
 and Wayland compositor/launcher readiness markers, and verifying a QEMU

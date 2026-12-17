@@ -26,6 +26,25 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _telemetry_settings() -> tuple[str | None, str | None, str | None]:
+    if os.environ.get("HATOS_OTEL") == "off":
+        return None, None, None
+    config_dir = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    path = config_dir / "hatos/otel-qemu.conf"
+    settings = {}
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            if line and not line.startswith("#"):
+                key, separator, value = line.partition("=")
+                if not separator or key not in ("ENDPOINT", "CA", "HEADERS"):
+                    raise RuntimeError(f"Invalid telemetry setting in {path}")
+                settings[key] = value
+    endpoint = os.environ.get("HATOS_OTEL_ENDPOINT", settings.get("ENDPOINT"))
+    default_ca = settings.get("CA") if endpoint == settings.get("ENDPOINT") else None
+    default_headers = settings.get("HEADERS") if endpoint == settings.get("ENDPOINT") else None
+    return endpoint, os.environ.get("HATOS_TEST_OTEL_CA", default_ca), os.environ.get("HATOS_TEST_OTEL_HEADERS", default_headers)
+
+
 def run_qemu_check(binary_round_trips: int = 1) -> int:
     image = ROOT / "build/rust-kernel/Image"
     dtb = ROOT / "build/rust-kernel/qemu-raspi3b.dtb"
@@ -34,6 +53,39 @@ def run_qemu_check(binary_round_trips: int = 1) -> int:
             "Missing build/rust-kernel/Image or dtb; run just build-rust-kernel first"
         )
     port = _free_port()
+    temporary = tempfile.TemporaryDirectory(prefix="ssh-otel-", dir="/dev/shm")
+    initrd = image.with_name("initramfs.cpio")
+    endpoint, ca, headers = _telemetry_settings()
+    if headers and not ca:
+        raise RuntimeError("HATOS_TEST_OTEL_HEADERS requires HATOS_TEST_OTEL_CA")
+    if ca:
+        if not endpoint:
+            raise RuntimeError("HATOS_TEST_OTEL_CA requires HATOS_OTEL_ENDPOINT")
+        private_dir = Path(temporary.name)
+        cert = private_dir / "ca.pem"
+        ca_source = Path(ca).resolve(strict=True)
+        header_source = Path(headers).resolve(strict=True) if headers else None
+        if header_source and Path(ca).is_symlink() and Path(headers).is_symlink() and header_source.parent != ca_source.parent:
+            raise RuntimeError("Relay CA and guest headers do not belong to the same relay instance")
+        cert.write_bytes(ca_source.read_bytes())
+        extra = f"\ndir /etc/hatos/otlp 700 0 0\nfile /etc/hatos/otlp/ca.pem {cert} 644 0 0\n"
+        if header_source:
+            credentials = private_dir / "headers"
+            credentials.write_bytes(header_source.read_bytes())
+            credentials.chmod(0o600)
+            extra += f"file /etc/hatos/otlp/headers {credentials} 600 0 0\n"
+        manifest = private_dir / "initramfs.list"
+        manifest.write_text((ROOT / "build/initramfs.list").read_text() + extra)
+        initrd = private_dir / "initramfs.cpio"
+        subprocess.run([sys.executable, str(ROOT / "scripts/pack-initramfs.py"), str(manifest), str(initrd)], check=True)
+    otel = ""
+    if endpoint:
+        environment = os.environ.copy()
+        environment["HATOS_OTEL_ENDPOINT"] = endpoint
+        otel = subprocess.check_output(["bash", str(ROOT / "scripts/otel-env.sh"), "qemu", str(port)], text=True, env=environment).strip()
+    cmdline = "console=ttyAMA0,115200 rdinit=/init hatos.target=multi-user.target"
+    if otel:
+        cmdline += f" {otel} hatos.run=smoke"
     proc = subprocess.Popen(
         [
             "qemu-system-aarch64",
@@ -49,11 +101,11 @@ def run_qemu_check(binary_round_trips: int = 1) -> int:
             f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22",
             "-kernel",
             str(image),
-            "-initrd", str(image.with_name("initramfs.cpio")),
+            "-initrd", str(initrd),
             "-dtb",
             str(dtb),
             "-append",
-            "console=ttyAMA0,115200 rdinit=/init hatos.target=multi-user.target",
+            cmdline,
             "-display",
             "none",
             "-serial",
@@ -82,6 +134,7 @@ def run_qemu_check(binary_round_trips: int = 1) -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+        temporary.cleanup()
 
 
 def _run_ssh_cmd(
