@@ -91,6 +91,19 @@ pub fn emit(rec: &Record<'_>) {
     }
 }
 
+/// Where a new reader of `/proc/hatos/events` starts.
+pub fn events_start() -> u64 {
+    kernel_core::procfs::events_start(&RING)
+}
+
+/// One read of `/proc/hatos/events` (see `kernel_core::procfs::read_event`).
+///
+/// # Errors
+/// `-EINVAL` when `out` cannot hold the next record.
+pub fn read_events(cursor: &mut u64, out: &mut [u8]) -> Result<usize, i64> {
+    kernel_core::procfs::read_event(&RING, cursor, out)
+}
+
 /// Park this CPU if another CPU is panicking. Called on every IRQ.
 pub fn park_if_stopping() {
     if STOP.load(Ordering::Acquire) {

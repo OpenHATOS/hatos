@@ -24,11 +24,12 @@ class CommandLineTests(unittest.TestCase):
             "hatos.target=console.target hatos.test=panic hatos.panic=10.0.2.2:6600\n",
         )
 
-    def test_runs_cover_both_nics_and_no_target(self) -> None:
-        listening = {nic for _, _, listen, nic in SMOKE.RUNS if listen}
+    def test_runs_cover_both_nics_dhcp_and_no_target(self) -> None:
+        listening = {nic for _, _, source, nic in SMOKE.RUNS if source == "cmdline"}
         self.assertIn("igb", listening)
         self.assertTrue(any(nic.startswith("virtio-net") for nic in listening))
-        self.assertTrue(any(not listen and nic is None for _, _, listen, nic in SMOKE.RUNS))
+        self.assertTrue(any(source == "dhcp" and nic for _, _, source, nic in SMOKE.RUNS))
+        self.assertTrue(any(source is None and nic is None for _, _, source, nic in SMOKE.RUNS))
         igb = [features for _, features, _, nic in SMOKE.RUNS if nic == "igb"]
         self.assertTrue(all("x86-hardware" in features for features in igb))
 
@@ -62,6 +63,86 @@ class DatagramTests(unittest.TestCase):
             listener.bind(("127.0.0.1", 0))
             sender.sendto(RECORD, listener.getsockname())
             self.assertEqual(SMOKE.receive_datagrams(listener, 0.3), [RECORD])
+
+
+CLIENT_MAC = bytes.fromhex("525400123456")
+
+
+def dhcp_request(kind: int) -> bytes:
+    """A client DISCOVER (1) or REQUEST (3) frame, as the guest sends it."""
+    bootp = bytearray(240)
+    bootp[0:4] = bytes([1, 1, 6, 0])
+    bootp[4:8] = b"\x12\x34\x56\x78"
+    bootp[28:34] = CLIENT_MAC
+    bootp[236:240] = SMOKE.BOOTP_COOKIE
+    bootp += bytes([53, 1, kind, 55, 4, 1, 3, 6, 224, 255])
+    packet = SMOKE.ipv4_udp(b"\0" * 4, b"\xff" * 4, 68, 67, bytes(bootp))
+    return b"\xff" * 6 + CLIENT_MAC + b"\x08\x00" + packet
+
+
+class LanTests(unittest.TestCase):
+    def test_checksum_of_a_valid_header_is_zero(self) -> None:
+        packet = SMOKE.ipv4_udp(b"\x0a\0\x03\x01", b"\xff" * 4, 67, 68, b"abc")
+        self.assertEqual(SMOKE.checksum(packet[:20]), 0)
+        self.assertEqual(SMOKE.checksum(b"\x01"), 0xFEFF)
+
+    def test_offer_and_ack_carry_option_224(self) -> None:
+        for kind, reply_kind in ((1, 2), (3, 5)):
+            with self.subTest(kind=kind):
+                frame = SMOKE.dhcp_reply(SMOKE.udp_to(dhcp_request(kind), b"\xff" * 4, 67), 6600)
+                self.assertEqual(frame[:6], b"\xff" * 6)
+                bootp = SMOKE.udp_to(frame, b"\xff" * 4, 68)
+                self.assertEqual(bootp[4:8], b"\x12\x34\x56\x78")
+                self.assertEqual(bootp[16:20], SMOKE.LAN_CLIENT_IP)
+                self.assertEqual(bootp[28:34], CLIENT_MAC)
+                options = SMOKE.dhcp_options(bootp)
+                self.assertEqual(options[53], bytes([reply_kind]))
+                self.assertEqual(options[3], SMOKE.LAN_SERVER_IP)
+                self.assertEqual(options[224], SMOKE.LAN_SERVER_IP + b"\x19\xc8")
+
+    def test_other_messages_get_no_reply(self) -> None:
+        self.assertIsNone(SMOKE.dhcp_reply(b"short", 6600))
+        release = SMOKE.udp_to(dhcp_request(7), b"\xff" * 4, 67)
+        self.assertIsNone(SMOKE.dhcp_reply(release, 6600))
+
+    def test_options_skip_padding_and_stop_at_truncation(self) -> None:
+        head = bytes(240)
+        self.assertEqual(SMOKE.dhcp_options(head + bytes([0, 53, 1, 2, 255])), {53: b"\x02"})
+        self.assertEqual(SMOKE.dhcp_options(head + bytes([53])), {})
+
+    def test_arp_for_the_server_is_answered(self) -> None:
+        request = (b"\xff" * 6 + CLIENT_MAC + b"\x08\x06" + b"\x00\x01\x08\x00\x06\x04\x00\x01"
+                   + CLIENT_MAC + SMOKE.LAN_CLIENT_IP + b"\0" * 6 + SMOKE.LAN_SERVER_IP)
+        reply = SMOKE.arp_reply(request)
+        self.assertEqual(reply[:6], CLIENT_MAC)
+        self.assertEqual(reply[22:28], SMOKE.LAN_SERVER_MAC)
+        self.assertIsNone(SMOKE.arp_reply(request[:-4] + b"\x0a\0\x03\x09"))
+
+    def test_lan_keeps_only_panic_datagrams(self) -> None:
+        def frame_to(ip: bytes, port: int, payload: bytes) -> bytes:
+            packet = SMOKE.ipv4_udp(SMOKE.LAN_CLIENT_IP, ip, 6600, port, payload)
+            return SMOKE.LAN_SERVER_MAC + CLIENT_MAC + b"\x08\x00" + packet
+
+        with SMOKE.Lan() as lan:
+            self.assertIn(f"local.port={lan.qemu_port}", lan.netdev())
+            self.assertIsNone(lan.handle(frame_to(SMOKE.LAN_SERVER_IP, 9, b"other")))
+            self.assertIsNone(lan.handle(frame_to(SMOKE.LAN_SERVER_IP, SMOKE.LAN_TARGET_PORT, RECORD)))
+            self.assertIsNotNone(lan.handle(dhcp_request(1)))
+            self.assertIsNone(lan.handle(b"\0" * 12 + b"\x86\xdd" + b"\0" * 40))
+            self.assertEqual(lan.datagrams, [RECORD])
+
+    def test_lan_answers_over_its_socket(self) -> None:
+        with SMOKE.Lan() as lan, SMOKE.socket.socket(SMOKE.socket.AF_INET, SMOKE.socket.SOCK_DGRAM) as guest:
+            guest.bind(("127.0.0.1", 0))
+            guest.settimeout(5)
+            guest.sendto(dhcp_request(1), lan.socket.getsockname())
+            reply = guest.recv(2048)
+        self.assertEqual(SMOKE.dhcp_options(SMOKE.udp_to(reply, b"\xff" * 4, 68))[53], b"\x02")
+
+    def test_serial_must_name_the_dhcp_target(self) -> None:
+        SMOKE.check_dhcp_target(b"x\npanic target 10.0.3.1:6600 source=dhcp\r\n")
+        with self.assertRaisesRegex(RuntimeError, "source=dhcp"):
+            SMOKE.check_dhcp_target(b"panic target 10.0.2.2:6600 source=cmdline\r\n")
 
 
 class HaltTests(unittest.TestCase):

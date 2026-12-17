@@ -269,6 +269,31 @@ enum File {
         status: u32,
         stat: Stat,
     },
+    // HATOS: `/proc/hatos/events`, one kernel event record per read; `cursor` is the next
+    // ring sequence this description reads.
+    KernelEvents {
+        cursor: u64,
+    },
+    // HATOS: `/proc/hatos/panic-target`, write-only and root only.
+    PanicTarget,
+}
+
+/// HATOS: the file for an open of `/proc/hatos/events` or `/proc/hatos/panic-target`, or
+/// `None` for another proc node.
+fn hatos_proc_file(node: &str, flags: u32) -> Result<Option<File>, i64> {
+    let access = flags & open_flags::O_ACCMODE;
+    match node {
+        "/hatos/events" if access == open_flags::O_RDONLY => Ok(Some(File::KernelEvents {
+            cursor: super::obs::events_start(),
+        })),
+        "/hatos/panic-target"
+            if access == open_flags::O_WRONLY && super::user::current_credentials().euid == 0 =>
+        {
+            Ok(Some(File::PanicTarget))
+        }
+        "/hatos/events" | "/hatos/panic-target" => Err(-errno::EACCES),
+        _ => Ok(None),
+    }
 }
 
 fn populate_input_sysfs(volume: &mut MemFs) -> Result<(), i64> {
@@ -774,6 +799,16 @@ impl Namespace {
                 st_size: file.size() as i64,
                 ..Stat::default()
             }),
+            File::KernelEvents { .. } => Ok(Stat {
+                st_mode: file_mode::S_IFREG | 0o444,
+                st_nlink: 1,
+                ..Stat::default()
+            }),
+            File::PanicTarget => Ok(Stat {
+                st_mode: file_mode::S_IFREG | 0o200,
+                st_nlink: 1,
+                ..Stat::default()
+            }),
             File::Playback(_) => Ok(Stat {
                 st_mode: file_mode::S_IFCHR | 0o222,
                 st_nlink: 1,
@@ -897,6 +932,9 @@ impl Namespace {
                 volume.create_file("/meminfo", 0o444, false)?;
                 volume.mkdir_all("/net", 0o555)?;
                 volume.create_file("/net/ip", 0o444, false)?;
+                volume.mkdir_all("/hatos", 0o555)?;
+                volume.create_file("/hatos/events", 0o444, false)?;
+                volume.create_file("/hatos/panic-target", 0o200, false)?;
                 let cmdline = volume.create_file("/cmdline", 0o444, false)?;
                 volume.write_at(cmdline, 0, &self.cmdline)?;
             }
@@ -1573,7 +1611,13 @@ impl Namespace {
         if flags & O_DIRECTORY != 0 && kind != NodeKind::Directory {
             return Err(-errno::ENOTDIR);
         }
+        let hatos = if fstype == "proc" && kind == NodeKind::Regular {
+            hatos_proc_file(&volume.node_path(inode)?, flags)?
+        } else {
+            None
+        };
         let file = match kind {
+            NodeKind::Regular if let Some(file) = hatos => file,
             NodeKind::Regular => {
                 let truncate = flags & open_flags::O_TRUNC != 0;
                 if read_only && (access != open_flags::O_RDONLY || truncate) {
@@ -1803,6 +1847,8 @@ impl Namespace {
                 .receive_packet(fd, output, 0, false)
                 .map(|packet| packet.count),
             File::Listener { .. } => Err(-errno::ENOTCONN),
+            File::KernelEvents { cursor } => super::obs::read_events(cursor, output),
+            File::PanicTarget => Err(-errno::EBADF),
             File::Terminal { access, .. } if *access == open_flags::O_WRONLY => Err(-errno::EBADF),
             File::Terminal { .. } if output.is_empty() => Ok(0),
             File::Terminal { index, master, .. } => {
@@ -2111,6 +2157,11 @@ impl Namespace {
         }
         if let Some(File::Playback(playback)) = self.files.get_mut(&id) {
             return playback.write(input);
+        }
+        match self.files.get(&id) {
+            Some(File::PanicTarget) => return super::obs::write_panic_target(input),
+            Some(File::KernelEvents { .. }) => return Err(-errno::EBADF),
+            _ => {}
         }
         if let Some(File::Memfd(file)) = self.files.get_mut(&id) {
             return file.write(input);
@@ -2887,7 +2938,8 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
                 pair.poll_slave(events)
             }
         }
-        File::Playback(_) => POLLOUT,
+        File::Playback(_) | File::PanicTarget => POLLOUT,
+        File::KernelEvents { .. } => POLLIN,
         #[cfg(feature = "x86-installed")]
         File::Update(_) => POLLIN | POLLOUT,
         File::Directory { .. }
@@ -3601,7 +3653,10 @@ pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> i64 {
                 seek_offset(&mut file.offset, size, displacement, whence)
             }
             File::Memfd(file) => file.seek(displacement, whence),
-            File::Terminal { .. } | File::Playback(_) => Err(-errno::ESPIPE),
+            File::Terminal { .. }
+            | File::Playback(_)
+            | File::KernelEvents { .. }
+            | File::PanicTarget => Err(-errno::ESPIPE),
             _ => Err(-errno::ENODEV),
         }
     })
@@ -4419,8 +4474,11 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
             File::Update(file) if command == fd_cmd::F_GETFL => {
                 return Ok(i64::from(file.flags));
             }
-            File::Playback(_) if command == fd_cmd::F_GETFL => {
+            File::Playback(_) | File::PanicTarget if command == fd_cmd::F_GETFL => {
                 return Ok(i64::from(open_flags::O_WRONLY));
+            }
+            File::KernelEvents { .. } if command == fd_cmd::F_GETFL => {
+                return Ok(i64::from(open_flags::O_RDONLY));
             }
             File::Directory { .. } if command == fd_cmd::F_GETFL => return Ok(0),
             _ => return Err(-errno::EINVAL),

@@ -451,6 +451,9 @@ The UEFI smoke runs the contract fixtures on the Rust kernel after the base boot
 `tests/x86-k1-fault-survive.rs` (K1: default actions, failure records and `wait4`),
 `tests/x86-k2-signal-handler.rs` (K2: handlers, `SA_*` flags, nested faults, the alternate
 stack and `rt_sigaction` refusals), `tests/x86-k5-stack.rs` and `tests/x86-k7-probes.rs`.
+The same runner also has `tests/x86-hatos-proc.rs` (`hatos-proc`), which is not a
+kernel-abi.md contract: it checks `/proc/hatos/events` and `/proc/hatos/panic-target`
+(see [Panic target](#panic-target-and-prochatos)).
 `just smoke-x86-rust-uefi` runs them all. `HATOS_X86_SMOKE_CONTRACT=k1` (or `k2`, `k5`, `k7`)
 runs one of them. The kernel-core unit tests run in `just check-kernel`.
 
@@ -1894,8 +1897,8 @@ carry the load base. `hatos.test=panic` panics after the devices and the network
 just before `/init`; `just smoke-x86-rust-panic` uses it.
 
 The x86-64 kernel also sends the record as one UDP datagram, without locks
-or allocation. While it runs it caches the target from `hatos.panic=IP:PORT`
-in `/etc/hatos/x86-cmdline`, the MAC, leased address and gateway from each
+or allocation. While it runs it caches the target (see
+[Panic target](#panic-target-and-prochatos) below), the MAC, leased address and gateway from each
 DHCP lease, and the next-hop MAC learned from received frames (ARP and IPv4
 senders), because `smoltcp` keeps its neighbour cache private. At panic time
 it builds the Ethernet/IPv4/UDP frame (`kernel_core::obs::panicnet`, source
@@ -1923,7 +1926,62 @@ stop NMI that lands between `SYSCALL` and the kernel stack switch does not
 push onto a user stack. The panic path issues `sfence` after drawing, in case
 the firmware maps the framebuffer write-combining. With a target set,
 `hatos.test=panic` polls the network for up to 60 s until DHCP and a next hop
-are known before it panics, so the smoke test can receive the datagram.
+are known before it panics, so the smoke test can receive the datagram. With
+a NIC but no target yet it waits the same way until the first lease, because
+the target can arrive in DHCP option 224; if the lease has no target it
+panics at once.
+
+### Panic target and `/proc/hatos`
+
+The x86-64 kernel keeps the panic target from three sources, each in its own
+slot (`kernel_core::obs::target::TargetSources`), and uses the first one set
+in this order:
+
+1. `hatos.panic=IP:PORT` on the kernel command line (`/etc/hatos/x86-cmdline`).
+2. The persistent file `/etc/hatos/panic-target`, which the kernel cannot
+   read itself: userland writes its text to `/proc/hatos/panic-target`.
+3. DHCP option 224 (private use) in the current lease: 6 bytes, the IPv4
+   address then the UDP port, big-endian. The kernel's DHCP client asks for
+   option 224 in its parameter request list and reads it from the raw
+   ACK. `smoltcp`'s `dhcpv4::Config` has no field for unknown options, but
+   with a receive buffer set it hands over the reply (`Config::packet`).
+   With that buffer set, every renewal reports a new configuration, so the
+   kernel reapplies the address and route and logs the `dhcp ip=` line only
+   when the lease changes. A renewal without option 224 forgets the DHCP
+   value.
+
+So a file value never overrides `hatos.panic=`, and DHCP fills in only when
+neither is set. Whenever the target in effect changes, COM1 gets a line such
+as `panic target 10.0.3.1:6600 source=dhcp` and the event ring gets a
+`kind=log sev=info` record with `msg=panic target IP:PORT source=SOURCE`.
+When the first lease arrives and no source has a target, COM1 gets
+`panic target: none ...` and the ring gets one `kind=log sev=warn` record,
+`msg=no panic target`, so a network that hands out no option is visible.
+
+`/proc/hatos/panic-target` (x86-64 only) is write-only (mode 0200) and opens
+only for euid 0 with `O_WRONLY` (otherwise `EACCES`). Each `write` must hold
+the whole target as `ip=a.b.c.d` and `port=N` lines (`#` comments and other
+keys are ignored, as in the file); text over 256 bytes, not UTF-8, without
+both keys, or with address `0.0.0.0`/`255.255.255.255` or port 0 fails with
+`EINVAL` and leaves the current target unchanged. A valid write returns the
+full length even when the command-line target stays in effect.
+
+`/proc/hatos/events` (both Rust kernels, mode 0444, read-only) is the kernel
+event ring (`kernel_core::obs::evring`, 256 slots of 256 bytes). Each open
+file starts at the oldest record still held, and each `read` returns one
+record ending in a newline. Records the reader missed, because newer ones
+overwrote them or the ring dropped them, come back first as one
+`# lost N` line. A read returns 0 when the reader has caught up; read again
+later to follow new records (there is no blocking wait or poll wakeup). A
+buffer smaller than the next line fails with `EINVAL` and keeps the record,
+so use a buffer of at least 256 bytes. Seeking is not supported (`ESPIPE`
+on x86-64). Records longer than a slot are stored cut, ending with the
+`...truncated` marker; the panic record in the ring is such a cut copy.
+`just smoke-x86-rust-uefi` checks both files through the `hatos-proc`
+fixture ([tests/x86-hatos-proc.rs](../tests/x86-hatos-proc.rs)). On AArch64
+nothing writes ordinary records to the ring yet, and the Pi has no panic
+datagram, so there is no `/proc/hatos/panic-target` there. The Linux
+fallback kernel has no `/proc/hatos`.
 
 ## Insecure HTTP netboot is opt-in (`HATOS_ALLOW_INSECURE_NETBOOT`)
 

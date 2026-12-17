@@ -1,6 +1,18 @@
 //! Kernel observability glue for x86-64: the event ring, the panic handler and
 //! the cached panic target.
 //!
+//! # Panic target
+//!
+//! [`SOURCES`] keeps the target from each source: `hatos.panic=` on the
+//! command line ([`configure`]), `/proc/hatos/panic-target`
+//! ([`write_panic_target`], fed from `/etc/hatos/panic-target` by userland)
+//! and DHCP option 224 ([`dhcp_configured`]). After every change the target
+//! in effect (command line, then file, then DHCP) is copied to [`NET`] for
+//! the panic path. A change of the target in effect writes a serial line and
+//! a `log`/`info` record `msg=panic target IP:PORT source=SOURCE` to [`RING`].
+//! When the first lease arrives with no target from any source, one
+//! `log`/`warn` record `msg=no panic target` goes to [`RING`].
+//!
 //! The pure parts (record encoding, ring, panic-record assembly, frame walk,
 //! x86 call-site check, screen layout, XRGB8888 pixels, UDP frame and the
 //! cached link state) live in `kernel_core::obs` and are host tested. This
@@ -39,14 +51,14 @@ use core::{
 };
 use kernel_core::obs::{
     budget::Budget,
-    evring::EventRing,
+    evring::{EventRing, SLOT},
     frame::MAX_FRAME,
     panicnet::{PanicNet, prepare_panic_datagram},
     panicpath::{Entry, PanicState, REENTRANT_LINE, build_panic_record},
-    record::MAX_RECORD,
+    record::{self, Kind, MAX_RECORD, Record, Severity},
     screen,
     sink::Xrgb8888Sink,
-    target::PanicTarget,
+    target::{PanicTarget, Source, TargetSources},
     testopt,
     unwind::{self, AddrRange, X86_CALL_WINDOW},
 };
@@ -57,6 +69,12 @@ pub(super) static RING: EventRing<256> = EventRing::new();
 static PANIC: PanicState = PanicState::new();
 /// Link state and target for the panic datagram (see `kernel_core::obs::panicnet`).
 static NET: PanicNet = PanicNet::new();
+/// The panic target from each source; the one in effect is copied to [`NET`].
+static SOURCES: TargetSources = TargetSources::new();
+/// A DHCP lease has been configured at least once.
+static DHCP_DONE: AtomicBool = AtomicBool::new(false);
+/// The "no panic target" record has been written.
+static NO_TARGET_WARNED: AtomicBool = AtomicBool::new(false);
 /// Set by the panicking CPU before it sends the stop NMI.
 static STOP: AtomicBool = AtomicBool::new(false);
 /// Number of CPUs parked by the stop NMI.
@@ -118,15 +136,96 @@ pub(super) fn set_framebuffer(fb: gop::Framebuffer) {
 /// `hatos.panic=IP:PORT` and the `hatos.test=panic` test switch.
 pub(super) fn configure(cmdline: &[u8]) {
     let text = core::str::from_utf8(cmdline).unwrap_or("");
-    if let Some(target) = kernel_core::obs::target::from_cmdline(text) {
-        set_target(target);
-    }
+    set_target(
+        Source::Cmdline,
+        kernel_core::obs::target::from_cmdline(text),
+    );
     TEST_PANIC.store(testopt::panic_requested(text), Ordering::Relaxed);
 }
 
-/// Set where panic records are sent.
-pub(super) fn set_target(target: PanicTarget) {
-    NET.set_target(target);
+/// Set (or forget) the panic target from one source, then apply the one in
+/// effect. Logs a serial line and an `info` record when the target in effect
+/// changes.
+pub(super) fn set_target(source: Source, target: Option<PanicTarget>) {
+    SOURCES.set(source, target);
+    apply_target();
+}
+
+/// Copy the target in effect to [`NET`].
+fn apply_target() {
+    let before = NET.target();
+    match SOURCES.effective_source() {
+        Some((target, source)) => {
+            NET.set_target(target);
+            if before != Some(target) {
+                let [a, b, c, d] = target.ip;
+                let line = alloc::format!(
+                    "panic target {a}.{b}.{c}.{d}:{} source={}",
+                    target.port,
+                    source.as_str()
+                );
+                super::serial(&alloc::format!("{line}\r\n"));
+                emit(Severity::Info, alloc::format!("msg={line}").as_bytes());
+            }
+        }
+        None => {
+            NET.clear_target();
+            if before.is_some() {
+                super::serial("panic target: none\r\n");
+            }
+        }
+    }
+}
+
+/// A DHCP lease was configured or renewed; `option` is the panic target from
+/// its option 224. The first lease with no target from any source writes
+/// one `msg=no panic target` warning record.
+pub(super) fn dhcp_configured(option: Option<PanicTarget>) {
+    set_target(Source::Dhcp, option);
+    DHCP_DONE.store(true, Ordering::Release);
+    if SOURCES.effective().is_none() && !NO_TARGET_WARNED.swap(true, Ordering::AcqRel) {
+        super::serial("panic target: none (no hatos.panic=, file or DHCP option 224)\r\n");
+        emit(Severity::Warn, b"msg=no panic target");
+    }
+}
+
+/// Apply one write to `/proc/hatos/panic-target` (see
+/// `kernel_core::procfs::panic_target_write`). Returns the bytes accepted.
+pub(super) fn write_panic_target(data: &[u8]) -> Result<usize, i64> {
+    kernel_core::procfs::panic_target_write(&SOURCES, data)?;
+    apply_target();
+    Ok(data.len())
+}
+
+/// Encode a kernel `log` record and push it to [`RING`]. Never blocks.
+fn emit(severity: Severity, body: &[u8]) {
+    let mut buf = [0u8; SLOT];
+    let n = record::encode(
+        &Record {
+            kind: Kind::Log,
+            severity,
+            cpu: u8::try_from(processors::current()).unwrap_or(u8::MAX),
+            pid: 0,
+            tid: 0,
+            mono_ns: mono_ns().and_then(|ns| u64::try_from(ns).ok()).unwrap_or(0),
+            comm: b"kernel",
+            body,
+        },
+        &mut buf,
+    );
+    if n > 0 {
+        RING.push(&buf[..n]);
+    }
+}
+
+/// Where a new reader of `/proc/hatos/events` starts.
+pub(super) fn events_start() -> u64 {
+    kernel_core::procfs::events_start(&RING)
+}
+
+/// One read of `/proc/hatos/events` (see `kernel_core::procfs::read_event`).
+pub(super) fn read_events(cursor: &mut u64, out: &mut [u8]) -> Result<usize, i64> {
+    kernel_core::procfs::read_event(&RING, cursor, out)
 }
 
 /// Record the interface MAC, the leased IPv4 address and the default gateway
@@ -148,25 +247,31 @@ pub(super) fn learn_frame(frame: &[u8]) {
 /// Test only: panic here when the command line has `hatos.test=panic`
 /// (`just smoke-x86-rust-panic`). The record's `loc=` names the caller.
 ///
-/// With a `hatos.panic=` target it first polls the network stack (at most
-/// [`TEST_ROUTE_WAIT_NS`]) until DHCP has given a lease and a next hop is
-/// known, so the smoke test can receive the datagram.
+/// With a target or a NIC it first polls the network stack (at most
+/// [`TEST_ROUTE_WAIT_NS`]) until DHCP has given a lease and, when a target
+/// is known (from any source, DHCP option 224 included), a next hop, so the
+/// smoke test can receive the datagram.
 #[track_caller]
 pub(super) fn test_panic_point() {
     if !TEST_PANIC.load(Ordering::Relaxed) {
         return;
     }
-    if NET.target().is_some() {
+    if NET.target().is_some() || super::net::has_eth0() {
         wait_for_route();
     }
     panic!("{}", testopt::TEST_PANIC);
 }
 
-/// Poll the network until a panic datagram could be built, or time runs out.
+/// Poll the network until a panic datagram could be built, or DHCP finished
+/// without a target, or time runs out.
 fn wait_for_route() {
     let mut probe = [0u8; 64];
     let mut budget = Budget::new(mono_ns(), TEST_ROUTE_WAIT_NS, 0);
-    while prepare_panic_datagram(&NET, b"x", &mut probe).is_none() && budget.more(mono_ns()) {
+    let ready = |probe: &mut [u8]| {
+        prepare_panic_datagram(&NET, b"x", probe).is_some()
+            || (DHCP_DONE.load(Ordering::Acquire) && NET.target().is_none())
+    };
+    while !ready(&mut probe) && budget.more(mono_ns()) {
         super::net::poll_now();
         core::hint::spin_loop();
     }

@@ -4,7 +4,9 @@
 //! hold its lock, and `smoltcp` keeps its neighbour cache private. So the
 //! kernel copies what it needs into a [`PanicNet`] while it runs normally:
 //!
-//! - the target from `hatos.panic=IP:PORT` ([`PanicNet::set_target`]);
+//! - the target picked by [`super::target::TargetSources`] from the command
+//!   line, `/proc/hatos/panic-target` and DHCP option 224
+//!   ([`PanicNet::set_target`], [`PanicNet::clear_target`]);
 //! - the local MAC, the leased IPv4 address and the gateway address when DHCP
 //!   configures the interface or renews the lease ([`PanicNet::set_link`]);
 //! - next-hop MAC addresses learned from received frames
@@ -19,7 +21,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::frame::{self, build_udp_frame};
-use super::target::PanicTarget;
+use super::target::{PanicTarget, pack_target, unpack_target};
 
 /// UDP source port of the panic datagram.
 pub const SOURCE_PORT: u16 = 6600;
@@ -45,18 +47,6 @@ fn pack_ip(ip: [u8; 4]) -> u64 {
 fn unpack_ip(word: u64) -> Option<[u8; 4]> {
     let b = word.to_be_bytes();
     (word & VALID != 0).then(|| [b[4], b[5], b[6], b[7]])
-}
-
-fn pack_target(t: PanicTarget) -> u64 {
-    VALID | (u64::from(u32::from_be_bytes(t.ip)) << 16) | u64::from(t.port)
-}
-
-fn unpack_target(word: u64) -> Option<PanicTarget> {
-    let b = word.to_be_bytes();
-    (word & VALID != 0).then(|| PanicTarget {
-        ip: [b[2], b[3], b[4], b[5]],
-        port: u16::from_be_bytes([b[6], b[7]]),
-    })
 }
 
 /// A usable unicast next hop: not multicast or broadcast, not all zero.
@@ -110,6 +100,12 @@ impl PanicNet {
         if self.target.swap(word, Ordering::AcqRel) != word {
             self.target_mac.store(0, Ordering::Release);
         }
+    }
+
+    /// Forget the target: no panic datagram is sent until a new one is set.
+    pub fn clear_target(&self) {
+        self.target.store(0, Ordering::Release);
+        self.target_mac.store(0, Ordering::Release);
     }
 
     /// The configured target, if any.
@@ -348,6 +344,21 @@ mod tests {
         assert_eq!(net.next_hop(), None);
         assert_eq!(prepared(&net, b"r"), None);
         assert_eq!(net.target(), Some(TARGET));
+    }
+
+    #[test]
+    fn clear_target_stops_the_datagram_and_forgets_its_next_hop() {
+        let net = PanicNet::new();
+        net.set_target(TARGET);
+        net.set_link(LOCAL_MAC, LOCAL_IP, Some(GW_IP));
+        net.learn(&from(KUDZU_IP, KUDZU_MAC));
+        assert!(prepared(&net, b"r").is_some());
+        net.clear_target();
+        assert_eq!(net.target(), None);
+        assert_eq!(prepared(&net, b"r"), None);
+        // The target's own MAC is gone; only the gateway's could be used.
+        net.set_target(TARGET);
+        assert_eq!(net.next_hop(), None);
     }
 
     #[test]

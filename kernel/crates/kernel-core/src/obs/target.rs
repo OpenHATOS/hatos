@@ -6,6 +6,13 @@
 //! and a DHCP option ([`from_dhcp_option`], option [`DHCP_OPTION`]).
 //! Parsing never allocates. `0.0.0.0`, `255.255.255.255` and port 0 are
 //! rejected because they are not valid destinations.
+//!
+//! [`TargetSources`] keeps the latest value of each source in its own atomic
+//! word, so one source can change (a DHCP renewal, a write to
+//! `/proc/hatos/panic-target`) without losing the others, and
+//! [`TargetSources::effective`] always applies [`resolve`]'s precedence.
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Private-use DHCP option that carries the panic target as 4 bytes of IPv4
 /// address followed by a big-endian 2-byte port.
@@ -114,6 +121,105 @@ pub fn from_dhcp_option(data: &[u8]) -> Option<PanicTarget> {
     PanicTarget::new([a, b, c, d], u16::from_be_bytes([hi, lo]))
 }
 
+/// Marks a packed word as holding a target (no target uses bit 63).
+const VALID: u64 = 1 << 63;
+
+/// Pack a target into one atomic word: valid bit, IPv4 address, port.
+pub(crate) fn pack_target(t: PanicTarget) -> u64 {
+    VALID | (u64::from(u32::from_be_bytes(t.ip)) << 16) | u64::from(t.port)
+}
+
+/// Unpack a word from [`pack_target`]; `None` if it holds no target.
+pub(crate) fn unpack_target(word: u64) -> Option<PanicTarget> {
+    let b = word.to_be_bytes();
+    (word & VALID != 0).then(|| PanicTarget {
+        ip: [b[2], b[3], b[4], b[5]],
+        port: u16::from_be_bytes([b[6], b[7]]),
+    })
+}
+
+/// Where a panic target came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// `hatos.panic=IP:PORT` on the kernel command line.
+    Cmdline,
+    /// `/etc/hatos/panic-target`, written to `/proc/hatos/panic-target`.
+    File,
+    /// DHCP option [`DHCP_OPTION`] in the last lease.
+    Dhcp,
+}
+
+impl Source {
+    /// Lower-case name, as written in log lines.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cmdline => "cmdline",
+            Self::File => "file",
+            Self::Dhcp => "dhcp",
+        }
+    }
+}
+
+/// The latest target from each [`Source`], one lock-free word each.
+pub struct TargetSources {
+    cmdline: AtomicU64,
+    file: AtomicU64,
+    dhcp: AtomicU64,
+}
+
+impl Default for TargetSources {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TargetSources {
+    /// No target from any source.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            cmdline: AtomicU64::new(0),
+            file: AtomicU64::new(0),
+            dhcp: AtomicU64::new(0),
+        }
+    }
+
+    fn word(&self, source: Source) -> &AtomicU64 {
+        match source {
+            Source::Cmdline => &self.cmdline,
+            Source::File => &self.file,
+            Source::Dhcp => &self.dhcp,
+        }
+    }
+
+    /// Replace the value of one source (`None` forgets it).
+    pub fn set(&self, source: Source, target: Option<PanicTarget>) {
+        self.word(source)
+            .store(target.map_or(0, pack_target), Ordering::Release);
+    }
+
+    /// The current value of one source.
+    #[must_use]
+    pub fn get(&self, source: Source) -> Option<PanicTarget> {
+        unpack_target(self.word(source).load(Ordering::Acquire))
+    }
+
+    /// The target to use: [`resolve`] over the three sources.
+    #[must_use]
+    pub fn effective(&self) -> Option<PanicTarget> {
+        self.effective_source().map(|(target, _)| target)
+    }
+
+    /// The target to use and the source it came from.
+    #[must_use]
+    pub fn effective_source(&self) -> Option<(PanicTarget, Source)> {
+        [Source::Cmdline, Source::File, Source::Dhcp]
+            .into_iter()
+            .find_map(|source| self.get(source).map(|target| (target, source)))
+    }
+}
+
 /// Pick the first present target: command line, then file, then DHCP.
 #[must_use]
 pub fn resolve(
@@ -202,5 +308,32 @@ mod tests {
     #[test]
     fn resolve_none_when_all_absent() {
         assert_eq!(resolve(None, None, None), None);
+    }
+
+    #[test]
+    fn sources_keep_each_value_and_apply_precedence() {
+        let (a, b, c) = (t([1, 1, 1, 1], 1), t([2, 2, 2, 2], 2), t([3, 3, 3, 3], 3));
+        let sources = TargetSources::default();
+        assert_eq!(sources.effective(), None);
+        sources.set(Source::Dhcp, Some(c));
+        assert_eq!(sources.effective_source(), Some((c, Source::Dhcp)));
+        sources.set(Source::Cmdline, Some(a));
+        sources.set(Source::File, Some(b));
+        assert_eq!(sources.effective_source(), Some((a, Source::Cmdline)));
+        sources.set(Source::Cmdline, None);
+        assert_eq!(sources.effective_source(), Some((b, Source::File)));
+        assert_eq!(sources.get(Source::Dhcp), Some(c));
+        sources.set(Source::File, None);
+        sources.set(Source::Dhcp, None);
+        assert_eq!(sources.effective(), None);
+        let names = [Source::Cmdline, Source::File, Source::Dhcp].map(Source::as_str);
+        assert_eq!(names, ["cmdline", "file", "dhcp"]);
+    }
+
+    #[test]
+    fn target_words_round_trip() {
+        let target = t([255, 0, 1, 254], 65535);
+        assert_eq!(unpack_target(pack_target(target)), Some(target));
+        assert_eq!(unpack_target(0), None);
     }
 }

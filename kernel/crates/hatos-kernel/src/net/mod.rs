@@ -240,17 +240,25 @@ impl NetStack {
         if let Some(event) = dhcp_event {
             match event {
                 dhcpv4::Event::Configured(cfg) => {
+                    // HATOS: on x86-64 the socket keeps the raw reply (for
+                    // option 224), so every renewal reports `Configured`;
+                    // only a changed lease touches the interface and logs.
+                    let changed = !self.dhcp_active
+                        || self.ipv4_cidr != Some(cfg.address)
+                        || self.gateway != cfg.router;
                     self.ipv4_cidr = Some(cfg.address);
                     self.gateway = cfg.router;
                     self.dns_server = cfg.dns_servers.first().copied();
                     self.dhcp_active = true;
-                    self.iface.update_ip_addrs(|addrs| {
-                        addrs.clear();
-                        let _ = addrs.push(IpCidr::Ipv4(cfg.address));
-                    });
-                    self.iface.routes_mut().remove_default_ipv4_route();
-                    if let Some(gw) = cfg.router {
-                        let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+                    if changed {
+                        self.iface.update_ip_addrs(|addrs| {
+                            addrs.clear();
+                            let _ = addrs.push(IpCidr::Ipv4(cfg.address));
+                        });
+                        self.iface.routes_mut().remove_default_ipv4_route();
+                        if let Some(gw) = cfg.router {
+                            let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+                        }
                     }
                     #[cfg(target_arch = "x86_64")]
                     super::obs::set_link(
@@ -259,10 +267,14 @@ impl NetStack {
                         cfg.router.map(|gw| gw.octets()),
                     );
                     #[cfg(target_arch = "x86_64")]
-                    super::serial(&format!(
-                        "{} dhcp ip={} gw={:?} dns={:?}\r\n",
-                        self.ifname, cfg.address, cfg.router, self.dns_server
-                    ));
+                    if changed {
+                        super::serial(&format!(
+                            "{} dhcp ip={} gw={:?} dns={:?}\r\n",
+                            self.ifname, cfg.address, cfg.router, self.dns_server
+                        ));
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    super::obs::dhcp_configured(panic_target_option(cfg.packet.as_ref()));
                     #[cfg(target_arch = "aarch64")]
                     kprintln!(
                         "net: {} dhcp ip={} gw={:?} dns={:?}",
@@ -282,6 +294,39 @@ impl NetStack {
             }
         }
     }
+}
+
+/// DHCP options the x86-64 client asks for: subnet mask, router, DNS server
+/// and the panic target (`kernel_core::obs::target::DHCP_OPTION`, 224).
+#[cfg(target_arch = "x86_64")]
+static DHCP_PARAMETERS: [u8; 4] = [1, 3, 6, kernel_core::obs::target::DHCP_OPTION];
+
+/// Bytes kept of the last DHCP reply; larger replies are not kept.
+#[cfg(target_arch = "x86_64")]
+const DHCP_REPLY_BYTES: usize = 1500;
+
+/// A `DHCPv4` socket that requests option 224 and keeps the raw reply, so
+/// the panic target can be read from it (`smoltcp`'s `Config` exposes the
+/// reply as `packet`, not unknown options).
+#[cfg(target_arch = "x86_64")]
+fn dhcp_socket() -> dhcpv4::Socket<'static> {
+    let mut socket = dhcpv4::Socket::new();
+    socket.set_parameter_request_list(&DHCP_PARAMETERS);
+    // One buffer per interface for the life of the kernel.
+    socket.set_receive_packet_buffer(vec![0u8; DHCP_REPLY_BYTES].leak());
+    socket
+}
+
+/// The panic target in option 224 of a DHCP reply, if present and valid.
+#[cfg(target_arch = "x86_64")]
+fn panic_target_option(
+    packet: Option<&smoltcp::wire::DhcpPacket<&[u8]>>,
+) -> Option<kernel_core::obs::target::PanicTarget> {
+    use kernel_core::obs::target::{DHCP_OPTION, from_dhcp_option};
+    packet?
+        .options()
+        .find(|option| option.kind == DHCP_OPTION)
+        .and_then(|option| from_dhcp_option(option.data))
 }
 
 /// Initialize the `smoltcp` IPv4 stack (`eth0` + `DHCPv4` on Pi 3 B, or `127.0.0.1/8` loopback fallback).
@@ -420,7 +465,7 @@ pub(super) fn start(mac: [u8; 6], mut device: NetDevice) {
     config.random_seed = u64::from_ne_bytes(seed);
     let iface = Interface::new(config, &mut device, now_instant());
     let mut sockets = SocketSet::new(Vec::new());
-    let dhcp_handle = Some(sockets.add(dhcpv4::Socket::new()));
+    let dhcp_handle = Some(sockets.add(dhcp_socket()));
     let mut stack = NetStack {
         device,
         iface,

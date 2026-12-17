@@ -1088,18 +1088,24 @@ hold foreground pixels. The log and the last screendump are saved to
 `just smoke-x86-rust-panic` runs
 [scripts/smoke-x86-rust-panic.py](../scripts/smoke-x86-rust-panic.py). It
 builds the x86-64 Rust UEFI kernel with an initramfs whose
-`/etc/hatos/x86-cmdline` has `hatos.test=panic`, and boots it three times
+`/etc/hatos/x86-cmdline` has `hatos.test=panic`, and boots it four times
 in QEMU q35 (OVMF, TCG, 4 CPUs). Runs 1 and 2 bind a host UDP listener to a
 free port on 127.0.0.1, set `hatos.panic=10.0.2.2:PORT` (QEMU user
 networking forwards 10.0.2.2 to the host) and attach a NIC: a VirtIO NIC in
 run 1, and QEMU's `igb` (82576, driven by `igc`) with the `x86-hardware`
-(mini PC) build in run 2. Run 3 is the `x86-hardware` build with no target
+(mini PC) build in run 2. Run 3 (`target-dhcp-option`) sets no
+`hatos.panic=`: it joins the VirtIO NIC through QEMU `-netdev dgram` to a
+small LAN inside the script (DHCP server, router and ARP replies on
+10.0.3.1). Its OFFER and ACK carry DHCP option 224 with 10.0.3.1 and port
+6600, and the run requires the serial line
+`panic target 10.0.3.1:6600 source=dhcp` and exactly one panic datagram to
+10.0.3.1:6600 on that LAN. Run 4 is the `x86-hardware` build with no target
 and no NIC. Each run requires exactly one `HATOS1 kind=panic sev=fatal`
 record on COM1 with `msg=hatos.test=panic`, `loc=` and `bt=` lines, the
 hat-logo and title regions in a QMP `screendump` of the GOP framebuffer,
 QEMU still running with no `/init` output, and every vCPU halted with
 interrupts masked in `info registers -a` (idle CPUs wait with interrupts
-enabled, so this shows the stop NMI reached them). Runs 1 and 2 also require
+enabled, so this shows the stop NMI reached them). Runs 1 to 3 also require
 exactly one datagram whose payload, parsed as a record, matches the serial
 record line for line. Logs and screendumps are kept in
 `build/x86-rust-panic/<run>/`. `just smoke-x86-rust-uefi` and

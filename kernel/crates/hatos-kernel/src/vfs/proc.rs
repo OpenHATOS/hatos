@@ -7,7 +7,7 @@ use alloc::{format, string::String, sync::Arc};
 use core::{fmt::Write, sync::atomic::Ordering};
 use kernel_core::mount::Loc;
 use kernel_core::{
-    abi::{Stat, d_type, errno, file_mode},
+    abi::{Stat, d_type, errno, file_mode, open_flags},
     vfs::DirEntry,
 };
 
@@ -181,6 +181,11 @@ pub(super) fn open(
                 name: "vmstat".into(),
                 kind: d_type::DT_REG,
             },
+            DirEntry {
+                ino: 27,
+                name: "hatos".into(),
+                kind: d_type::DT_DIR,
+            },
         ]);
         return Ok(OpenFile::new(
             FileObject::Dir {
@@ -218,6 +223,47 @@ pub(super) fn open(
                 stat: synthetic_stat(8, 3, file_mode::S_IFDIR | 0o555, 0),
                 location: location.clone(),
                 backing: DirBacking::Synthetic,
+            },
+            flags,
+        ));
+    }
+    // HATOS: `/proc/hatos/events`, the kernel event ring, one record per read.
+    if sub == "/hatos" {
+        let entries = Vec::from([
+            DirEntry {
+                ino: 27,
+                name: ".".into(),
+                kind: d_type::DT_DIR,
+            },
+            DirEntry {
+                ino: 1,
+                name: "..".into(),
+                kind: d_type::DT_DIR,
+            },
+            DirEntry {
+                ino: 28,
+                name: "events".into(),
+                kind: d_type::DT_REG,
+            },
+        ]);
+        return Ok(OpenFile::new(
+            FileObject::Dir {
+                entries,
+                index: 0,
+                stat: synthetic_stat(27, 3, file_mode::S_IFDIR | 0o555, 0),
+                location: location.clone(),
+                backing: DirBacking::Synthetic,
+            },
+            flags,
+        ));
+    }
+    if sub == "/hatos/events" {
+        if flags & open_flags::O_ACCMODE != open_flags::O_RDONLY {
+            return Err(-errno::EACCES);
+        }
+        return Ok(OpenFile::new(
+            FileObject::KernelEvents {
+                cursor: crate::obs::events_start(),
             },
             flags,
         ));
@@ -435,6 +481,10 @@ fn pid_directory(sub: &str) -> bool {
 pub(super) fn stat(bootargs: &str, sub: &str) -> Result<Stat, i64> {
     if sub == "/" || sub == "/net" || sub == "/self" || pid_directory(sub) {
         Ok(synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0))
+    } else if sub == "/hatos" {
+        Ok(synthetic_stat(27, 3, file_mode::S_IFDIR | 0o555, 0))
+    } else if sub == "/hatos/events" {
+        Ok(synthetic_stat(28, 3, file_mode::S_IFREG | 0o444, 0))
     } else if sub == "/self/exe" || root_link_pid(sub).and_then(sched::task_root).is_some() {
         Ok(synthetic_stat(8, 3, file_mode::S_IFLNK | 0o777, 16))
     } else if sub == "/net/ip" {
