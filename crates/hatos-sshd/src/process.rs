@@ -163,6 +163,12 @@ pub async fn run(
     }
     let status = child.wait().await?;
     let exited = hatos_otel::monotonic_ns();
+    if telemetry.is_enabled() {
+        eprintln!(
+            "ssh child exit id={serial} status={}",
+            status.code().unwrap_or(255)
+        );
+    }
     drain_outputs(&mut tasks, outputs).await;
     tasks.abort_all();
     finish(
@@ -215,7 +221,6 @@ fn record_channel(
         kind,
         Duration::from_nanos(ended.saturating_sub(start)).as_secs_f64() * 1000.0,
     );
-    eprintln!("ssh child exit id={serial} status={status}");
 }
 
 async fn drain_outputs(tasks: &mut JoinSet<(bool, io::Result<()>)>, outputs: usize) {

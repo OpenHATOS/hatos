@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import http.server
+import hmac
 import os
 from pathlib import Path
+import secrets
 import signal
 import ssl
 import subprocess
@@ -21,12 +23,16 @@ def stop_on_term(_signum: int, _frame: object) -> None:
     raise KeyboardInterrupt
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: object, fp: object, code: int, msg: str, headers: object, newurl: str) -> None:
+        return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", required=True, help="HTTPS OTLP base URL")
     parser.add_argument("--port", type=int, default=18445)
     parser.add_argument("--stream", default="hatos_qemu")
-    parser.add_argument("--ca-link", type=Path, help="publish a stable symlink to the relay CA")
     args = parser.parse_args()
     parsed = urllib.parse.urlsplit(args.upstream)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.query or parsed.fragment:
@@ -35,11 +41,22 @@ def main() -> None:
     if not authorization or "\n" in authorization or "\r" in authorization:
         parser.error("set HATOS_OTEL_UPSTREAM_AUTHORIZATION to an HTTP authorization header value")
     upstream = args.upstream.rstrip("/")
+    targets = {name: upstream + name for name in ("/v1/logs", "/v1/metrics", "/v1/traces")}
+    opener = urllib.request.build_opener(NoRedirect())
+    guest_auth = "Bearer " + secrets.token_urlsafe(32)
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            self.connection.settimeout(5)
+
         def do_POST(self) -> None:
-            if self.path not in ("/v1/logs", "/v1/metrics", "/v1/traces"):
+            target = targets.get(self.path)
+            if target is None:
                 self.send_error(404)
+                return
+            if not hmac.compare_digest(self.headers.get("Authorization", ""), guest_auth):
+                self.send_error(401)
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -53,12 +70,12 @@ def main() -> None:
             headers = {"Authorization": authorization, "Content-Type": self.headers.get("Content-Type", "application/x-protobuf"), "stream-name": args.stream}
             if self.headers.get("Content-Encoding"):
                 headers["Content-Encoding"] = self.headers["Content-Encoding"]
-            request = urllib.request.Request(upstream + self.path, body, headers)
+            request = urllib.request.Request(target, body, headers)
             try:
-                with urllib.request.urlopen(request, timeout=10) as response:
+                with opener.open(request, timeout=10) as response:
                     code, output = response.status, response.read()
             except urllib.error.HTTPError as error:
-                code, output = error.code, b""
+                code, output = (503 if 300 <= error.code < 400 else error.code), b""
             except (OSError, ValueError):
                 code, output = 503, b""
             print(f"{self.path} status={code} bytes={length}", flush=True)
@@ -75,6 +92,8 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="hatos-otel-", dir="/dev/shm") as directory:
         path = Path(directory)
+        (path / "headers").write_text("Authorization: " + guest_auth + "\n")
+        (path / "headers").chmod(0o600)
         def openssl(*argv: str) -> None:
             subprocess.run(["openssl", *argv], cwd=path, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=HATOS QEMU telemetry CA", "-addext", "basicConstraints=critical,CA:TRUE")
@@ -83,15 +102,22 @@ def main() -> None:
         openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "server.pem", "-days", "2", "-extfile", "server.ext")
         server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(path / "server.pem", path / "server.key")
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        if args.ca_link:
-            args.ca_link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            temporary_link = args.ca_link.with_name(args.ca_link.name + ".new")
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        stable = Path(runtime) / "hatos-qemu-otel" if runtime else None
+        links = ((stable / "ca.pem" if stable else None, path / "ca.pem"),
+                 (stable / "headers" if stable else None, path / "headers"))
+        for link, target in links:
+            if not link:
+                continue
+            link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            temporary_link = link.with_name(link.name + ".new")
             temporary_link.unlink(missing_ok=True)
-            temporary_link.symlink_to(path / "ca.pem")
-            temporary_link.replace(args.ca_link)
-        print(f"CA={path / 'ca.pem'} PORT={server.server_port}", flush=True)
+            temporary_link.symlink_to(target)
+            temporary_link.replace(link)
+        print(f"CA={path / 'ca.pem'} HEADERS={path / 'headers'} PORT={server.server_port}", flush=True)
         signal.signal(signal.SIGTERM, stop_on_term)
         try:
             server.serve_forever()
@@ -99,8 +125,9 @@ def main() -> None:
             pass
         finally:
             server.server_close()
-            if args.ca_link and args.ca_link.is_symlink() and args.ca_link.resolve() == path / "ca.pem":
-                args.ca_link.unlink()
+            for link, target in links:
+                if link and link.is_symlink() and link.resolve() == target:
+                    link.unlink()
 
 
 if __name__ == "__main__":

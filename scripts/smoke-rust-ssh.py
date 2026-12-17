@@ -26,9 +26,9 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _telemetry_settings() -> tuple[str | None, str | None]:
+def _telemetry_settings() -> tuple[str | None, str | None, str | None]:
     if os.environ.get("HATOS_OTEL") == "off":
-        return None, None
+        return None, None, None
     config_dir = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     path = config_dir / "hatos/otel-qemu.conf"
     settings = {}
@@ -36,12 +36,13 @@ def _telemetry_settings() -> tuple[str | None, str | None]:
         for line in path.read_text().splitlines():
             if line and not line.startswith("#"):
                 key, separator, value = line.partition("=")
-                if not separator or key not in ("ENDPOINT", "CA"):
+                if not separator or key not in ("ENDPOINT", "CA", "HEADERS"):
                     raise RuntimeError(f"Invalid telemetry setting in {path}")
                 settings[key] = value
     endpoint = os.environ.get("HATOS_OTEL_ENDPOINT", settings.get("ENDPOINT"))
     default_ca = settings.get("CA") if endpoint == settings.get("ENDPOINT") else None
-    return endpoint, os.environ.get("HATOS_TEST_OTEL_CA", default_ca)
+    default_headers = settings.get("HEADERS") if endpoint == settings.get("ENDPOINT") else None
+    return endpoint, os.environ.get("HATOS_TEST_OTEL_CA", default_ca), os.environ.get("HATOS_TEST_OTEL_HEADERS", default_headers)
 
 
 def run_qemu_check(binary_round_trips: int = 1) -> int:
@@ -52,20 +53,25 @@ def run_qemu_check(binary_round_trips: int = 1) -> int:
             "Missing build/rust-kernel/Image or dtb; run just build-rust-kernel first"
         )
     port = _free_port()
-    temporary = tempfile.TemporaryDirectory(prefix="ssh-otel-", dir=ROOT / "build")
+    temporary = tempfile.TemporaryDirectory(prefix="ssh-otel-", dir="/dev/shm")
     initrd = image.with_name("initramfs.cpio")
-    endpoint, ca = _telemetry_settings()
+    endpoint, ca, headers = _telemetry_settings()
+    if headers and not ca:
+        raise RuntimeError("HATOS_TEST_OTEL_HEADERS requires HATOS_TEST_OTEL_CA")
     if ca:
         if not endpoint:
             raise RuntimeError("HATOS_TEST_OTEL_CA requires HATOS_OTEL_ENDPOINT")
         private_dir = Path(temporary.name)
         cert = private_dir / "ca.pem"
         cert.write_bytes(Path(ca).read_bytes())
+        extra = f"\ndir /etc/hatos/otlp 700 0 0\nfile /etc/hatos/otlp/ca.pem {cert} 644 0 0\n"
+        if headers:
+            credentials = private_dir / "headers"
+            credentials.write_bytes(Path(headers).read_bytes())
+            credentials.chmod(0o600)
+            extra += f"file /etc/hatos/otlp/headers {credentials} 600 0 0\n"
         manifest = private_dir / "initramfs.list"
-        manifest.write_text(
-            (ROOT / "build/initramfs.list").read_text()
-            + f"\ndir /etc/hatos/otlp 700 0 0\nfile /etc/hatos/otlp/ca.pem {cert} 644 0 0\n"
-        )
+        manifest.write_text((ROOT / "build/initramfs.list").read_text() + extra)
         initrd = private_dir / "initramfs.cpio"
         subprocess.run([sys.executable, str(ROOT / "scripts/pack-initramfs.py"), str(manifest), str(initrd)], check=True)
     otel = ""

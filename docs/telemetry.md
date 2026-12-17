@@ -178,7 +178,9 @@ receiver base URL and a sender authorization header in the environment. The
 example uses a SOPS-encrypted environment file whose
 `HATOS_OTEL_UPSTREAM_AUTHORIZATION` value is the complete header value.
 The relay listens on loopback, keeps its generated private keys in `/dev/shm`,
-and prints the public CA path. It forwards only OTLP logs, metrics and traces.
+and prints the public CA and temporary guest header paths. It forwards only OTLP
+logs, metrics and traces. The relay requires the temporary guest header and does
+not follow upstream redirects.
 
 ```sh
 sops exec-env "$HOME/secrets/telemetry.env" \
@@ -187,11 +189,13 @@ sops exec-env "$HOME/secrets/telemetry.env" \
 
 Leave the relay running, then use the printed `CA` path in another terminal.
 The test repacks its disposable initramfs with that public certificate and
-passes a fresh clock seed and collector endpoint to the guest. Neither the
-upstream authorization header nor the relay private keys enter the guest.
+passes a fresh clock seed and collector endpoint to the guest. The temporary
+relay credential is included in a private memory-backed initramfs. The upstream
+authorization header and relay private keys stay on the host.
 
 ```sh
 HATOS_TEST_OTEL_CA=/path/printed/by/relay/ca.pem \
+HATOS_TEST_OTEL_HEADERS=/path/printed/by/relay/headers \
 HATOS_OTEL_ENDPOINT=https://10.0.2.2:18445 \
 HATOS_INSTANCE=qemu-ssh-observe \
 python3 scripts/smoke-rust-ssh.py --target qemu --binary-round-trips 15
@@ -203,18 +207,20 @@ temporary, and batches still in the guest when QEMU exits can be lost. The guest
 journal collector also forwards ordinary service logs, so use this only for test
 data that is appropriate for the receiver.
 
-For ongoing development, run the relay as a user service and pass `--ca-link`
-a stable path in the user runtime directory. Put the following two nonsecret
+For ongoing development, run the relay as a user service. It publishes stable
+CA and header paths in the user runtime directory.
+Put the following nonsecret
 settings in `$XDG_CONFIG_HOME/hatos/otel-qemu.conf` (or `~/.config/hatos/otel-qemu.conf`):
 
 ```text
 ENDPOINT=https://10.0.2.2:18445
 CA=/run/user/1000/hatos-qemu-otel/ca.pem
+HEADERS=/run/user/1000/hatos-qemu-otel/headers
 ```
 
-Use the current user's actual runtime path for `CA`. The SSH QEMU smoke reads
+Use the current user's actual runtime paths for `CA` and `HEADERS`. The SSH QEMU smoke reads
 this configuration in every worktree. Environment variables override the file,
-and `HATOS_OTEL=off` disables it. If the configured relay CA is unavailable,
+and `HATOS_OTEL=off` disables it. If the configured relay CA or headers are unavailable,
 the test reports an error. Keep the sender authorization in a secret manager and
 pass it to the relay process only. Other VM launchers use their documented
 collector provisioning; this SSH test configuration does not alter them.
