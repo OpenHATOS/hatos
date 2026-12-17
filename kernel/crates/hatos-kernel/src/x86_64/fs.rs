@@ -1601,7 +1601,7 @@ impl Namespace {
                     flags,
                 }
             }
-            NodeKind::Device if fstype == "devtmpfs" && volume.node_path(inode)? == "/ptmx" => {
+            NodeKind::Device if fstype == "devtmpfs" && volume.stat(inode)?.st_rdev == 0x0502 => {
                 let stat = self.stat_inode(filesystem, inode)?;
                 self.open_master(flags, stat)?
             }
@@ -1635,9 +1635,10 @@ impl Namespace {
                 }
             }
             NodeKind::Device if fstype == "devpts" => {
-                let path = volume.node_path(inode)?;
-                let index = path[1..].parse::<u32>().map_err(|_| -errno::ENODEV)?;
                 let stat = self.stat_inode(filesystem, inode)?;
+                let major = u32::try_from(stat.st_rdev >> 8).map_err(|_| -errno::ENODEV)?;
+                let minor = u32::try_from(stat.st_rdev & 0xff).map_err(|_| -errno::ENODEV)?;
+                let index = major.checked_sub(136).ok_or(-errno::ENODEV)? * 256 + minor;
                 self.open_slave(index, flags, stat)?
             }
             NodeKind::Directory if access == open_flags::O_RDONLY => {
