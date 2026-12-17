@@ -243,19 +243,26 @@ on for OTLP (`127.0.0.1` by default, the `HATOS_OTEL_BIND` address when set), so
 `HATOS_OTEL_BIND=0.0.0.0:4318 just telemetry-install` also opens the panic receiver to
 the LAN. Point a guest at it with `hatos.panic=<Kudzu>:6600` or DHCP option 224.
 
-- The gateway decodes the datagram with `kernel_core::obs::record::decode` (a path
-  dependency on `kernel-core`, so the kernel and Kudzu share one decoder) and stores
+- The gateway decodes the datagram with `hatos_obs_record::decode` from
+  [crates/hatos-obs-record](../crates/hatos-obs-record) (MIT OR Apache-2.0, `no_std`),
+  the same codec the kernels use as `kernel_core::obs::record`, and stores
   it in the OpenObserve stream `hatos_events` through the `_json` ingest API, with
   the host-side credentials.
-- Fields: `_timestamp` (receipt time), `host_name` (the sender's IP address),
+- Fields: `_timestamp` (receipt time), `host_name` (the datagram's source IP
+  address, which is not authenticated: any host that can reach the port can send a
+  record under any address it can spoof),
   `source` (`kernel`), `schema` (1), `kind`, `severity`, `cpu`, `pid`, `tid`,
   `mono_ns` (kernel monotonic time), `comm`, `body` (the `msg=`, `loc=` and `bt=`
-  lines) and `truncated`. Control characters in `comm` and `body` are stored as
-  `\xNN` (the body keeps its newlines), so a task name cannot forge lines.
+  lines) and `truncated`. Control characters in `comm` are stored as `\xNN`, so a
+  task name cannot add lines. The body keeps its newlines (other control characters
+  become `\xNN`), so a hostile sender can put forged `msg=`, `loc=` or `bt=` lines in
+  it; treat the body as untrusted text.
 - Dropped and counted, never stored: datagrams over 1500 bytes, without the `HATOS`
   magic, of another schema version or malformed, and more than 20 per second from
   one sender address. The gateway logs the 1st, 2nd, 4th, 8th, ... drop of each
   kind to its journal, and one line per accepted record.
+- If UDP port 6600 cannot be bound, the gateway logs `panic receiver disabled` and
+  keeps serving OTLP.
 - There is no retry or queue: if OpenObserve is down when the datagram arrives, the
   record is lost from the stream (it is still on the guest's serial console and
   panic screen) and the gateway logs `could not store panic record`.

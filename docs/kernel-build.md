@@ -1859,7 +1859,8 @@ On AArch64 a kernel panic writes one structured record instead of a
 free-form line. The header starts `HATOS1 kind=panic sev=fatal`, followed by
 `cpu=`, `pid=`, `t=` (monotonic ns) and `comm=kernel`; the body lines are
 `msg=<message>`, `loc=<file>:<line>` and `bt=0x<address>` lines (the format is
-`kernel_core::obs::record`). The handler
+`kernel_core::obs::record`, a re-export of the MIT OR Apache-2.0
+[`hatos-obs-record`](../crates/hatos-obs-record) crate). The handler
 ([kernel/crates/hatos-kernel/src/obs.rs](../kernel/crates/hatos-kernel/src/obs.rs))
 masks IRQs, lets only the first panicking CPU continue (a second entry prints
 `HATOS panic: re-entered` and halts), asks the other CPUs to park at their

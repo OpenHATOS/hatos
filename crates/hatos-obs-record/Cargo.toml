@@ -1,0 +1,16 @@
+[package]
+name = "hatos-obs-record"
+description = "Dependency-free HATOS1 observability record codec (no_std), shared by the Rust kernels and the host telemetry gateway."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["alloc"]
+# `decode` and `DecodedRecord` allocate; `encode` never does.
+alloc = []
+
+[lints]
+workspace = true

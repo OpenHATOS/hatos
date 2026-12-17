@@ -99,6 +99,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-obs-record"
+version = "0.1.0"
+
+[[package]]
 name = "hatos-uartboot"
 version = "0.1.0"
 
@@ -117,6 +121,7 @@ name = "kernel-core"
 version = "0.1.0"
 dependencies = [
  "hatos-fsprobe",
+ "hatos-obs-record",
 ]
 
 [[package]]

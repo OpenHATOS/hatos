@@ -1,7 +1,7 @@
 //! UDP receiver for HATOS kernel panic datagrams.
 //!
 //! A panicking HATOS kernel sends each `HATOS1` record (see
-//! `kernel_core::obs::record`) as one UDP datagram to `hatos.panic=IP:PORT`
+//! `hatos_obs_record`) as one UDP datagram to `hatos.panic=IP:PORT`
 //! (port [`PANIC_PORT`] by convention). This module checks and decodes the
 //! datagram and turns it into a [`LogRecord`] for the `OpenObserve`
 //! [`STREAM`] stream. Datagrams over [`MAX_DATAGRAM`] bytes, without the
@@ -9,7 +9,7 @@
 //! [`RATE_PER_SECOND`] per second from one peer address are dropped and
 //! counted in [`Stats`].
 
-use kernel_core::obs::record::{self, DecodeError, DecodedRecord, SCHEMA_VERSION};
+use hatos_obs_record::{self as record, DecodeError, DecodedRecord, SCHEMA_VERSION};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -258,7 +258,7 @@ pub fn serve(socket: &UdpSocket, stats: &Stats, mut export: impl FnMut(&LogRecor
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernel_core::obs::record::{Kind, Record, Severity, encode};
+    use hatos_obs_record::{Kind, Record, Severity, encode};
     use std::sync::{Arc, mpsc};
 
     fn peer() -> SocketAddr {

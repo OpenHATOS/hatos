@@ -2941,6 +2941,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-obs-record"
+version = "0.1.0"
+
+[[package]]
 name = "hatos-otel"
 version = "0.1.0"
 dependencies = [
@@ -2986,8 +2990,8 @@ dependencies = [
 name = "hatos-otel-gateway"
 version = "0.1.0"
 dependencies = [
+ "hatos-obs-record",
  "hatos-syslog",
- "kernel-core",
  "rustls-rustcrypto",
  "serde_json",
  "tempfile",
@@ -3739,13 +3743,6 @@ checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
 dependencies = [
  "crypto-common",
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "kernel-core"
-version = "0.1.0"
-dependencies = [
- "hatos-fsprobe",
 ]
 
 [[package]]

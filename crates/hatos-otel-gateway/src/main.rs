@@ -240,6 +240,18 @@ fn panic_bind(bind: &str) -> io::Result<SocketAddr> {
     Ok(SocketAddr::new(ip, panic_rx::PANIC_PORT))
 }
 
+/// Bind the panic receiver to `addr` and serve it on its own thread; returns the bound address.
+fn start_panic_receiver(addr: SocketAddr, settings: Arc<Settings>) -> io::Result<SocketAddr> {
+    let udp = UdpSocket::bind(addr)?;
+    let bound = udp.local_addr()?;
+    std::thread::spawn(move || {
+        panic_rx::serve(&udp, &panic_rx::Stats::default(), |record| {
+            export_event(&settings, record)
+        });
+    });
+    Ok(bound)
+}
+
 fn env_path(name: &str, default_tail: &str) -> PathBuf {
     if let Some(value) = std::env::var_os(name) {
         return PathBuf::from(value);
@@ -274,22 +286,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (user, password) = read_credentials(&credentials)?;
     let config = Arc::new(hatos_syslog::server_config(&tls_dir)?);
     let listener = TcpListener::bind(&bind)?;
-    let udp_bind = panic_bind(&bind)?;
-    let udp = UdpSocket::bind(udp_bind)?;
-    eprintln!(
-        "hatos-otel-gateway: listening on {bind} and udp {udp_bind}, forwarding to {upstream}"
-    );
+    eprintln!("hatos-otel-gateway: listening on {bind}, forwarding to {upstream}");
     let settings = Arc::new(Settings {
         upstream,
         org,
         basic_auth: basic_auth(&user, &password),
     });
-    let panic_settings = Arc::clone(&settings);
-    std::thread::spawn(move || {
-        panic_rx::serve(&udp, &panic_rx::Stats::default(), |record| {
-            export_event(&panic_settings, record)
-        });
-    });
+    // The OTLP gateway keeps running without the panic receiver if UDP cannot bind.
+    match panic_bind(&bind).and_then(|addr| start_panic_receiver(addr, Arc::clone(&settings))) {
+        Ok(addr) => eprintln!("hatos-otel-gateway: panic receiver on udp {addr}"),
+        Err(error) => eprintln!("hatos-otel-gateway: panic receiver disabled: {error}"),
+    }
     serve(&listener, &config, &settings);
     Ok(())
 }
@@ -586,6 +593,28 @@ mod tests {
             ..settings
         };
         assert!(!export_event(&down, &record));
+    }
+
+    #[test]
+    fn panic_receiver_bind_failure_is_reported_not_fatal() {
+        let (upstream, seen) = fake_upstream();
+        let settings = Arc::new(Settings {
+            upstream,
+            org: "default".into(),
+            basic_auth: "dTpw".into(),
+        });
+        let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let busy = taken.local_addr().unwrap();
+        assert!(start_panic_receiver(busy, Arc::clone(&settings)).is_err());
+        let addr = start_panic_receiver("127.0.0.1:0".parse().unwrap(), settings).unwrap();
+        taken
+            .send_to(
+                b"HATOS1 kind=panic sev=fatal cpu=0 pid=1 tid=1 t=5 comm=init\nmsg=boom\n",
+                addr,
+            )
+            .unwrap();
+        let got = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(got.starts_with(b"POST /api/default/hatos_events/_json "));
     }
 
     #[test]
