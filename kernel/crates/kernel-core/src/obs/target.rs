@@ -72,6 +72,7 @@ fn parse_ip_port(s: &str) -> Option<PanicTarget> {
 /// let t = from_cmdline("console=ttyAMA0 hatos.panic=192.168.1.199:6600");
 /// assert_eq!(t, Some(PanicTarget { ip: [192, 168, 1, 199], port: 6600 }));
 /// ```
+#[must_use]
 pub fn from_cmdline(cmdline: &str) -> Option<PanicTarget> {
     cmdline
         .split_whitespace()
@@ -84,6 +85,7 @@ pub fn from_cmdline(cmdline: &str) -> Option<PanicTarget> {
 /// `#` starts a comment, either on its own line or after a value. Whitespace
 /// around keys and values is trimmed, unknown keys are ignored, and a repeated
 /// key takes its last value. Both keys are required.
+#[must_use]
 pub fn from_file(text: &str) -> Option<PanicTarget> {
     let mut ip = None;
     let mut port = None;
@@ -104,6 +106,7 @@ pub fn from_file(text: &str) -> Option<PanicTarget> {
 
 /// Read a target from the value of DHCP option [`DHCP_OPTION`]: exactly 6
 /// bytes, IPv4 address then big-endian port.
+#[must_use]
 pub fn from_dhcp_option(data: &[u8]) -> Option<PanicTarget> {
     let &[a, b, c, d, hi, lo] = data else {
         return None;
@@ -112,6 +115,7 @@ pub fn from_dhcp_option(data: &[u8]) -> Option<PanicTarget> {
 }
 
 /// Pick the first present target: command line, then file, then DHCP.
+#[must_use]
 pub fn resolve(
     cmdline: Option<PanicTarget>,
     file: Option<PanicTarget>,
