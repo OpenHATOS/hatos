@@ -39,8 +39,7 @@ Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-
 
 - The guest smoke harness (T061): `just smoke-x86-firefox`, and the smoke image that it boots,
   `just build-firefox-smoke-image`. In the COSMIC VM on the Rust kernel, rack imports, installs and
-  verifies the package on the data volume, and the launcher starts Firefox. The smoke does not pass
-  yet. Its SIGSEGV at address 0 ([#487](https://github.com/OpenHATOS/hatos/issues/487)) is fixed:
+  verifies the package on the data volume, and the launcher starts Firefox. The smoke passes (2026-12-18, run `vm-4010164`). Its SIGSEGV at address 0 ([#487](https://github.com/OpenHATOS/hatos/issues/487)) is fixed:
   the launcher sets `ICU_DATA`, and Firefox stays alive for 60 seconds. Its content processes now
   start ([#491](https://github.com/OpenHATOS/hatos/issues/491)): the kernel finds the package's
   loader beside the binary (ADR 0008, contract K24), and the launcher runs the binary directly. The IPC
@@ -52,7 +51,7 @@ Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-
   in the 60 s window, because Firefox's start-up requests queue on the cache path
   ([#512](https://github.com/OpenHATOS/hatos/issues/512)). See [Guest smoke (T061)](#guest-smoke-t061).
 
-Not done: a passing `just smoke-x86-firefox` on the re-pinned package (the build no longer blocks it, #513; the smoke has not been re-run), on the COSMIC session or headless. The `just` recipes
+Done (2026-12-18): `just smoke-x86-firefox` passes in full on the re-pinned package (base has no Firefox file, rack install and verify, start, alive 60 s, page and script each requested, probe status 0, no kernel exception). Not done: a run on the COSMIC session (not headless) and on the mini PC. The `just` recipes
 `smoke-x86-firefox-crash` and `smoke-x86-firefox-lifecycle` are still stubs that fail with
 "not implemented" (T062 and T063, and Story 5). Nothing has run on the mini PC (T065). T015 and
 T016 are not checked off in
@@ -474,9 +473,7 @@ What the runs show, in the order measured:
 - Hypothesis (e), a commit limit or `mmap` failures, is not measured. The gap log (K8) records neither
   `mmap` refusals nor `connect` or `socket` errors, so the absence of a line is not evidence.
 
-Status: T061 stays unchecked. The harness passes on the rebased tree. `just smoke-x86-firefox` stopped
-at the package build, which the 2026-12-18 re-pin fixed ([#513](https://github.com/OpenHATOS/hatos/issues/513));
-the smoke has not been re-run on the re-pinned package. The start-up queue is
+Status: T061 is done. `just smoke-x86-firefox` passes in full on the re-pinned package (2026-12-18; the re-pin fixed [#513](https://github.com/OpenHATOS/hatos/issues/513)). The start-up queue is
 [#512](https://github.com/OpenHATOS/hatos/issues/512). #493 is commented on, not closed. No kernel change
 was made by this work, so there is no K26.
 
