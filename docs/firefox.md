@@ -604,8 +604,10 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 
 ## Crash and tab scenarios (T062, T063)
 
-Status 2026-12-19. `just smoke-x86-firefox-crash` runs the normal smoke and then forces a failure of one content process and of the browser. Measured once (load 16): browser kill (SIGKILL), the second application (`rack list`) answering afterwards, and a restart (alive after 20 s) pass. Not passing: killing a content process (the guest cannot tell which pid is a content process, [#517](https://github.com/OpenHATOS/hatos/issues/517)) and the failure records (the kernel logs none for a process ended by a signal, [#516](https://github.com/OpenHATOS/hatos/issues/516)). T062 stays open.
+Status 2026-12-18, host load under 1. Both scenarios pass in the COSMIC VM on the Rust kernel.
 
-`config/firefox/smoke/tabs.js` adds a JavaScript test, two WebAssembly modules (one adds, one traps), two tabs and a popup window with one forced page-level failure. It is unit tested (`tests/test_smoke_x86_firefox.py`) but has no completed QEMU run, so T063 stays open. The JIT mode of each process is not measured. A content process is not killed by it, only the page fails.
+`just smoke-x86-firefox-crash` runs the normal smoke, sends SIGSEGV to one content process (found through `/proc/<pid>/cmdline` of other processes, K27, [#517](https://github.com/OpenHATOS/hatos/issues/517)), and checks that the browser keeps running, a second application (`rack list`) answers, and the kernel wrote a failure record (K26, [#516](https://github.com/OpenHATOS/hatos/issues/516)). It then sends SIGKILL to the browser, checks the second application and the failure record again, and starts Firefox once more (alive after 20 s). T062 is done.
+
+`just smoke-x86-firefox-tabs` serves `config/firefox/smoke/tabs.js`: a JavaScript test and two WebAssembly modules (one adds, one traps) in the main page, two tabs and a popup window; one tab fails (a WebAssembly trap, then an uncaught error) and the other documents still send a heartbeat 6 s later. T063 is done. Limits: the failure is at page level, a content process is not killed in this scenario (the crash scenario does that), and the JIT mode of each process is not measured, so no JIT limitation is recorded.
 
 T064 is done: the launcher prints one line and exits non-zero when a payload library or the binary is missing (`LauncherStartFailureTests` removes each in turn).

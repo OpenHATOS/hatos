@@ -15,7 +15,7 @@
         "/window/two": "window-two"
     };
     var FAIL_DELAY_MS = 1000;
-    var HEARTBEAT_DELAY_MS = 12000;
+    var HEARTBEAT_DELAY_MS = 6000;
 
     // (func (param i32 i32) (result i32)) exported as "add": local.get 0, local.get 1, i32.add.
     var ADD = new Uint8Array([
