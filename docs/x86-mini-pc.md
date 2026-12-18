@@ -62,6 +62,32 @@ Alpine's BusyBox, so use `/proc`, `/sys` and `ip -4 a`.
    open). It serves `boot.ipxe` and the images. Swap the active image by editing
    `boot.ipxe`.
 
+**Bench attempt, 2026-12-18 (blocked, no netboot reached).** Relay power-on
+alone did not netboot the mini PC. The default NVMe-first order booted the
+installed system to the COSMIC greeter (Flint mean Y 72.3), not PXE and not the
+Alpine script in `boot.ipxe`. Nothing was typed at the greeter, and no login was
+made.
+
+Boot-menu findings, verified on the Flint:
+
+- `F7` pressed repeatedly after a relay power cycle opens the AMI boot menu
+  (`Entering Boot Menu...`). Entries, top to bottom: `HATOS (512GB SSD)`,
+  `UEFI: PXE IPv4 Realtek PCIe GBE`, `UEFI: PXE IPv6 Realtek PCIe GBE`,
+  `UEFI: PXE IPv4 Intel(R) Ethernet Controller I225-V`, the matching IPv6
+  entry, and `Enter Setup`. The highlight starts on HATOS.
+- Single `KEY down` presses moved the highlight. Enter on the Intel IPv4 entry
+  once left the menu with HATOS highlighted again. The screen went black for a
+  moment, so the PXE attempt probably failed quickly. The cause is Not verified:
+  `dnsmasq` on Kudzu logs nothing, and the Flint's capture rate was too low to
+  read any PXE message.
+- A later Enter, with HATOS highlighted, was followed by the NVMe boot and the
+  COSMIC greeter (probably Enter on HATOS; Not verified). Two keys were dropped
+  (`ERR usb not configured`, `ERR usb write timeout`), so key delivery through
+  the injector is not reliable for a multi-step menu.
+
+The mini PC was left powered off, as found (Flint `No signal found!`). The
+`boot.ipxe` script was restored to its previous content.
+
 ## What has booted
 
 | Image | Result |
