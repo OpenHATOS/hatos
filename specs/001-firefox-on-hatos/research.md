@@ -742,6 +742,23 @@ thread's saved result. The check now compares thread ids. The third run has no s
 
 T061 stays open. `smoke-x86-firefox` does not pass.
 
+### Diagnosis of the missing script request (#493, 2026-12-18)
+
+Full table and method in [docs/firefox.md](../../docs/firefox.md#guest-smoke-t061).
+
+- The four `Exiting due to channel error.` lines come after the probe's SIGTERM, so they are shutdown
+  artefacts, not a content-process death during the page load.
+- The page's script is requested once the page loads. With a 150 s window the server logs `/`, then
+  `/app.js`, then `/favicon.ico`. The script request is not blocked by IPC, memory or a kernel refusal.
+- In a 60 s window on the K25 tree, Firefox's start-up requests queue on the cache path (`AwaitingCacheCallbacks`,
+  20 s wait timer), and the test page is the sixth in that queue. Its cache callback arrived at the kill. The
+  cause in the cache I/O path is not measured ([#512](https://github.com/OpenHATOS/hatos/issues/512)).
+- On the rebased tree (`link` and `symlink` implemented in `2ba96a1`), the default 60 s smoke passes in
+  two runs (`…044439Z`, `…045146Z`). The K25 tree logged `link` as ENOSYS ten times from the content
+  processes. The correlation is recorded, not a proven mechanism.
+- The package recipe is blocked by five Alpine archives that return 404 ([#513](https://github.com/OpenHATOS/hatos/issues/513)).
+  T061 stays unchecked until `just smoke-x86-firefox` passes.
+
 ## R15. Acceptance is on the physical mini PC
 
 - **Decision** (maintainer, 2026-12-15): every success criterion of Increment 1 is
