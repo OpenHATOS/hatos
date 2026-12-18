@@ -353,7 +353,10 @@ pub fn sys_accept4(fd: u64, addr_va: u64, addrlen_va: u64, flags: u64) -> i64 {
             let peer = loop {
                 sched::check_pending_signals();
                 match u.lock().try_accept() {
-                    Ok(s) => break s,
+                    Ok(s) => {
+                        file.bump_io_seq();
+                        break s;
+                    }
                     Err(e) if e == -errno::EAGAIN => {
                         file.bump_io_seq();
                         if file.is_nonblocking() {
@@ -377,7 +380,10 @@ pub fn sys_accept4(fd: u64, addr_va: u64, addrlen_va: u64, flags: u64) -> i64 {
             let (peer, peer_ip, peer_port) = loop {
                 sched::check_pending_signals();
                 match inet.lock().try_accept() {
-                    Ok(v) => break v,
+                    Ok(v) => {
+                        file.bump_io_seq();
+                        break v;
+                    }
                     Err(e) if e == -errno::EAGAIN => {
                         file.bump_io_seq();
                         if file.is_nonblocking() {
@@ -425,7 +431,7 @@ pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, flags: u64, addr_va: u64, addr
             loop {
                 sched::check_pending_signals();
                 let result = u.lock().send(&kbuf, dest.as_deref());
-                match file.record_write_result(kbuf.len(), result) {
+                match file.record_write_result(result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         sched::sleep_ns(2_000_000);
@@ -449,16 +455,8 @@ pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, flags: u64, addr_va: u64, addr
                 .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
             loop {
                 sched::check_pending_signals();
-                let (result, more) = {
-                    let mut s = inet.lock();
-                    let r = s.try_send(&kbuf, dest);
-                    let more = r.is_ok() && (s.poll_events(poll::POLLOUT) & poll::POLLOUT) != 0;
-                    (r, more)
-                };
-                if more {
-                    file.bump_io_seq();
-                }
-                match file.record_write_result(kbuf.len(), result) {
+                let result = inet.lock().try_send(&kbuf, dest);
+                match file.record_write_result(result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         if let Some(end) = deadline
@@ -501,9 +499,7 @@ pub fn sys_recvfrom(
                 sched::check_pending_signals();
                 match u.lock().try_recv(&mut kbuf) {
                     Ok((n, sender)) => {
-                        if n < kbuf.len() {
-                            file.bump_io_seq();
-                        }
+                        file.bump_io_seq();
                         if let Err(err) = uaccess::copy_to_user(buf_va, &kbuf[..n]) {
                             return err;
                         }
@@ -538,9 +534,7 @@ pub fn sys_recvfrom(
                 sched::check_pending_signals();
                 match inet.lock().try_recv(&mut kbuf) {
                     Ok((n, peer)) => {
-                        if n < kbuf.len() {
-                            file.bump_io_seq();
-                        }
+                        file.bump_io_seq();
                         if let Err(err) = uaccess::copy_to_user(buf_va, &kbuf[..n]) {
                             return err;
                         }
@@ -683,7 +677,7 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
             loop {
                 sched::check_pending_signals();
                 let result = u.lock().send_with_fds(&kbuf, dest.as_deref(), &passed_fds);
-                match file.record_write_result(kbuf.len(), result) {
+                match file.record_write_result(result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         if sched::has_deliverable_signal() {
@@ -710,16 +704,8 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                 .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
             loop {
                 sched::check_pending_signals();
-                let (result, more) = {
-                    let mut s = inet.lock();
-                    let r = s.try_send(&kbuf, dest);
-                    let more = r.is_ok() && (s.poll_events(poll::POLLOUT) & poll::POLLOUT) != 0;
-                    (r, more)
-                };
-                if more {
-                    file.bump_io_seq();
-                }
-                match file.record_write_result(kbuf.len(), result) {
+                let result = inet.lock().try_send(&kbuf, dest);
+                match file.record_write_result(result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         if let Some(end) = deadline
@@ -786,9 +772,7 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                 sched::check_pending_signals();
                 match u.lock().try_recv_with_fds(&mut kbuf, max_fds) {
                     Ok(res) => {
-                        if res.bytes < kbuf.len() {
-                            file.bump_io_seq();
-                        }
+                        file.bump_io_seq();
                         break (res.bytes, res.fds, None);
                     }
                     Err(e) if e == -errno::EAGAIN => {
@@ -820,9 +804,7 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                 match inet.lock().try_recv_msg(&mut kbuf) {
                     Ok((n, peer, output_flags)) => {
                         msg.msg_flags = output_flags;
-                        if n < kbuf.len() {
-                            file.bump_io_seq();
-                        }
+                        file.bump_io_seq();
                         break (n, Vec::new(), peer);
                     }
                     Err(e) if e == -errno::EAGAIN => {
