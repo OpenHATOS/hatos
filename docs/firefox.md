@@ -601,3 +601,11 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Package build from the re-pinned lock (#513) | `just build-firefox-package` | Pass (2026-12-18): payload gate (166 files needed at run time), Alpine verification and catalog import; package 219,105,434 bytes |
 | Python suite after the re-pin (#513) | `just check-python` | Pass (2026-12-18): 306 tests |
 | Guest smoke harness, 60 s, rebased tree, existing catalog (#493) | `just build-firefox-smoke-image && python3 scripts/smoke-x86-firefox.py` (runs `…044439Z`, `…045146Z`) | Pass in both runs: alive 60 s, page 1, script 1, `/app.js` in the server log |
+
+## Crash and tab scenarios (T062, T063)
+
+Status 2026-12-19. `just smoke-x86-firefox-crash` runs the normal smoke and then forces a failure of one content process and of the browser. Measured once (load 16): browser kill (SIGKILL), the second application (`rack list`) answering afterwards, and a restart (alive after 20 s) pass. Not passing: killing a content process (the guest cannot tell which pid is a content process, [#517](https://github.com/OpenHATOS/hatos/issues/517)) and the failure records (the kernel logs none for a process ended by a signal, [#516](https://github.com/OpenHATOS/hatos/issues/516)). T062 stays open.
+
+`config/firefox/smoke/tabs.js` adds a JavaScript test, two WebAssembly modules (one adds, one traps), two tabs and a popup window with one forced page-level failure. It is unit tested (`tests/test_smoke_x86_firefox.py`) but has no completed QEMU run, so T063 stays open. The JIT mode of each process is not measured. A content process is not killed by it, only the page fails.
+
+T064 is done: the launcher prints one line and exits non-zero when a payload library or the binary is missing (`LauncherStartFailureTests` removes each in turn).

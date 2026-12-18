@@ -817,10 +817,13 @@ build-firefox-smoke-image:
 smoke-x86-firefox: build-firefox-package build-firefox-smoke-image
     python3 scripts/smoke-x86-firefox.py
 
-# In QEMU, force a content-process failure and a whole-browser failure (not implemented).
-smoke-x86-firefox-crash:
-    @echo "smoke-x86-firefox-crash: not implemented (specs/001-firefox-on-hatos, T003)" >&2
-    @exit 1
+# In QEMU (T062), install and start Firefox on the test page, then SIGSEGV one content process and SIGKILL the browser. After each failure a second application (rack list) must answer; the kernel must write a failure record for each; Firefox must start again and stay up 20 s. Writes build/firefox/smoke/<run>/. Needs KVM and OVMF. Not yet passing: see docs/firefox.md.
+smoke-x86-firefox-crash: build-firefox-package build-firefox-smoke-image
+    python3 scripts/smoke-x86-firefox.py --scenario crash --timeout 900
+
+# In QEMU (T063), install and start Firefox on the tabs page: its script runs JavaScript and WebAssembly, opens two tabs and a second window, and one tab is forced to fail while the others stay open. Writes build/firefox/smoke/<run>/. Needs KVM and OVMF. Not yet passing: see docs/firefox.md.
+smoke-x86-firefox-tabs: build-firefox-package build-firefox-smoke-image
+    python3 scripts/smoke-x86-firefox.py --scenario tabs --timeout 900
 
 # In QEMU, install, update, roll back, apply a base update and remove Firefox (not implemented).
 smoke-x86-firefox-lifecycle:

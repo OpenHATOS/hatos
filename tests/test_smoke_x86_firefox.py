@@ -8,8 +8,11 @@ checks and the HTTP test page itself, which is served on the loopback interface.
 import contextlib
 import importlib.util
 import io
+import json
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -317,6 +320,325 @@ class CommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch, self.assertRaises(ValueError):
             smoke.debugfs_writes(Path("/repo x/hatos-firefox.tar"), Path("/repo/trust.json"),
                                  "http://10.0.2.2:1/", 60, Path(scratch))
+
+
+# Scenarios (T062 crash, T063 tabs).
+
+KERNEL_RECORD = ('HATOS failure: time=123 pid={pid} tid={pid} command=firefox-esr signal={signal} {name} '
+                 'cause="{cause}" address=0000000000000000 pc=00000001000013f4')
+
+
+def crash_serial(*, content_record=True, browser_record=True, survived=True, content_gone=True,
+                 second_browser="0", restart_alive=20, restart_pid=5000, content_pid=101,
+                 content_unknown=False):
+    """A serial log of a healthy crash run, with the variations the tests need."""
+    lines = [
+        "HATOS x86 kernel: UEFI entry",
+        "FIREFOX SMOKE START",
+        "FIREFOX SMOKE BASE PASS",
+        "FIREFOX SMOKE IMPORT PASS",
+        "FIREFOX SMOKE INSTALL PASS",
+        "FIREFOX SMOKE FIREFOX START pid=4242 url=http://10.0.2.2:9/",
+        "FIREFOX SMOKE ALIVE after=60s pid=4242",
+    ]
+    if content_unknown:
+        lines.append("FIREFOX SMOKE CONTENT UNKNOWN browser=4242")
+    else:
+        lines.append(f"FIREFOX SMOKE CONTENT KILL pid={content_pid} signal=SEGV browser=4242")
+        if content_gone:
+            lines.append(f"FIREFOX SMOKE CONTENT GONE pid={content_pid}")
+        else:
+            lines.append(f"FIREFOX SMOKE CONTENT STILL pid={content_pid}")
+        if survived:
+            lines.append("FIREFOX SMOKE BROWSER SURVIVED pid=4242")
+        else:
+            lines.append("FIREFOX SMOKE BROWSER LOST pid=4242")
+        lines.append("FIREFOX SMOKE SECOND APP after=content status=0")
+    lines += [
+        "FIREFOX SMOKE BROWSER KILL pid=4242 signal=KILL",
+        "FIREFOX SMOKE BROWSER GONE pid=4242 status=137",
+        f"FIREFOX SMOKE SECOND APP after=browser status={second_browser}",
+        f"FIREFOX SMOKE RESTART pid={restart_pid} url=http://10.0.2.2:9/",
+        f"FIREFOX SMOKE RESTART ALIVE after={restart_alive}s pid={restart_pid}",
+        "FIREFOX SMOKE STOP status=143",
+        "FIREFOX SMOKE END status=0",
+    ]
+    if content_record:
+        lines.append(KERNEL_RECORD.format(pid=content_pid, signal=11, name="SIGSEGV", cause="bad address"))
+    if browser_record:
+        lines.append(KERNEL_RECORD.format(pid=4242, signal=9, name="SIGKILL", cause="killed"))
+    return "\n".join(lines) + "\n"
+
+
+CRASH_REQUESTS = ["/", "/app.js"]
+
+
+def failed(checks):
+    return {check.name for check in checks if not check.passed}
+
+
+class FailureRecordTests(unittest.TestCase):
+    def test_failure_records_are_read_with_their_fields(self):
+        records = smoke.failure_records(crash_serial())
+        self.assertEqual([record["pid"] for record in records], [101, 4242])
+        self.assertEqual(records[0]["signal"], 11)
+        self.assertEqual(records[0]["signal_name"], "SIGSEGV")
+        self.assertEqual(records[0]["cause"], "bad address")
+        self.assertEqual(records[0]["pc"], "00000001000013f4")
+
+    def test_a_record_is_found_by_its_process_id(self):
+        serial = crash_serial()
+        self.assertEqual(smoke.failure_record_for(serial, 101)["signal_name"], "SIGSEGV")
+        self.assertIsNone(smoke.failure_record_for(crash_serial(content_record=False), 101))
+
+    def test_other_lines_are_not_failure_records(self):
+        text = "HATOS failure record was printed by a helper\nHATOS fault map: pid=4 pc=0 region=none\n"
+        self.assertEqual(smoke.failure_records(text), [])
+
+    def test_last_match_returns_the_last_groups_or_none(self):
+        self.assertIsNone(smoke.last_match(smoke.RESTART_RE, "FIREFOX SMOKE START\n"))
+        text = "FIREFOX SMOKE RESTART pid=1\nFIREFOX SMOKE RESTART pid=2\n"
+        self.assertEqual(smoke.last_match(smoke.RESTART_RE, text), ("2",))
+
+
+class CrashEvaluationTests(unittest.TestCase):
+    def evaluate(self, serial=None, requests=CRASH_REQUESTS):
+        return smoke.evaluate_crash(crash_serial() if serial is None else serial, list(requests), [],
+                                    expected_alive=60)
+
+    def test_a_healthy_crash_run_passes_every_check(self):
+        checks = self.evaluate()
+        self.assertEqual(failed(checks), set(), [c for c in checks if not c.passed])
+        self.assertTrue(smoke.overall(checks))
+
+    def test_a_missing_failure_record_for_the_content_process_fails_only_that_check(self):
+        checks = self.evaluate(serial=crash_serial(content_record=False))
+        self.assertEqual(failed(checks), {"failure-record-content"})
+
+    def test_a_missing_failure_record_for_the_browser_fails_only_that_check(self):
+        checks = self.evaluate(serial=crash_serial(browser_record=False))
+        self.assertEqual(failed(checks), {"failure-record-browser"})
+
+    def test_a_browser_that_does_not_survive_the_content_failure_fails(self):
+        self.assertIn("browser-survives-content", failed(self.evaluate(serial=crash_serial(survived=False))))
+
+    def test_a_content_process_still_running_after_the_signal_fails(self):
+        self.assertIn("content-gone", failed(self.evaluate(serial=crash_serial(content_gone=False))))
+
+    def test_a_second_application_that_does_not_answer_after_the_browser_failure_fails(self):
+        self.assertIn("second-app-after-browser",
+                      failed(self.evaluate(serial=crash_serial(second_browser="1"))))
+
+    def test_firefox_must_start_again_and_stay_alive_for_the_restart_time(self):
+        self.assertIn("restart", failed(self.evaluate(serial=crash_serial(restart_alive=5))))
+        self.assertIn("restart", failed(self.evaluate(serial=crash_serial(restart_pid=4242))))
+
+    def test_a_run_without_the_crash_markers_fails_the_crash_checks(self):
+        checks = self.evaluate(serial=healthy_serial())
+        self.assertFalse(smoke.overall(checks))
+        self.assertIn("content-kill", failed(checks))
+
+    def test_an_unidentified_content_process_fails_the_content_checks_and_the_browser_part_still_counts(self):
+        checks = self.evaluate(serial=crash_serial(content_unknown=True))
+        self.assertEqual(failed(checks), {"content-kill", "content-gone", "browser-survives-content",
+                                          "second-app-after-content", "failure-record-content"})
+        kill = next(check for check in checks if check.name == "content-kill")
+        self.assertIn("cannot read another process", kill.detail)
+
+    def test_the_page_requests_must_still_appear(self):
+        self.assertIn("page-request", failed(self.evaluate(requests=["/app.js"])))
+
+
+def tab_reports():
+    """The reports of a healthy tabs run, in the order the page sends them."""
+    return [
+        {"role": "main", "event": "load", "js": "pass", "wasm": "pass", "toolbar": True},
+        {"role": "tab-one", "event": "load", "js": "pass", "wasm": "pass", "toolbar": True},
+        {"role": "tab-fail", "event": "load", "js": "pass", "wasm": "pass", "toolbar": True},
+        {"role": "window-two", "event": "load", "js": "pass", "wasm": "pass", "toolbar": False},
+        {"role": "tab-fail", "event": "failing", "toolbar": True},
+        {"role": "main", "event": "heartbeat", "toolbar": True},
+        {"role": "tab-one", "event": "heartbeat", "toolbar": True},
+        {"role": "window-two", "event": "heartbeat", "toolbar": False},
+    ]
+
+
+TAB_REQUESTS = ["/tabs", "/tabs.js", "/tab/one", "/tab/fail", "/window/two"]
+
+
+class TabEvaluationTests(unittest.TestCase):
+    def evaluate(self, reports=None, requests=TAB_REQUESTS, serial=None):
+        return smoke.evaluate_tabs(healthy_serial() if serial is None else serial, list(requests),
+                                   tab_reports() if reports is None else reports, [], expected_alive=60)
+
+    def test_a_healthy_tabs_run_passes_every_check(self):
+        checks = self.evaluate()
+        self.assertEqual(failed(checks), set(), [c for c in checks if not c.passed])
+
+    def test_a_window_that_is_a_tab_fails_the_window_check(self):
+        reports = tab_reports()
+        reports[3] = dict(reports[3], toolbar=True)
+        self.assertEqual(failed(self.evaluate(reports=reports)), {"window-kind"})
+
+    def test_a_document_without_javascript_or_webassembly_fails(self):
+        reports = tab_reports()
+        reports[1] = dict(reports[1], js="fail")
+        self.assertEqual(failed(self.evaluate(reports=reports)), {"js-and-wasm"})
+        reports = tab_reports()
+        reports[0] = dict(reports[0], wasm="fail: CompileError")
+        self.assertEqual(failed(self.evaluate(reports=reports)), {"js-and-wasm"})
+
+    def test_a_tab_that_stops_sending_after_the_failure_fails_the_open_check(self):
+        reports = [r for r in tab_reports() if not (r["role"] == "tab-one" and r["event"] == "heartbeat")]
+        self.assertEqual(failed(self.evaluate(reports=reports)), {"others-open-after-failure"})
+
+    def test_a_heartbeat_before_the_failure_does_not_count(self):
+        reports = tab_reports()
+        heartbeats = [r for r in reports if r["event"] == "heartbeat"]
+        reports = [r for r in reports if r["event"] != "heartbeat"]
+        reports = heartbeats + reports
+        self.assertIn("others-open-after-failure", failed(self.evaluate(reports=reports)))
+
+    def test_a_run_without_the_forced_failure_fails(self):
+        reports = [r for r in tab_reports() if r["event"] != "failing"]
+        self.assertIn("forced-failure", failed(self.evaluate(reports=reports)))
+
+    def test_every_tab_and_the_window_must_be_requested(self):
+        self.assertEqual(failed(self.evaluate(requests=["/tabs", "/tabs.js", "/tab/one", "/tab/fail"])),
+                         {"tabs-requested"})
+
+
+class ScenarioArgumentTests(unittest.TestCase):
+    def parse(self, argv):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return smoke.parse_args(argv)
+
+    def test_the_scenario_defaults_to_the_page_and_each_scenario_is_accepted(self):
+        self.assertEqual(self.parse([]).scenario, "page")
+        for name in ("page", "tabs", "crash"):
+            self.assertEqual(self.parse(["--scenario", name]).scenario, name)
+
+    def test_an_unknown_scenario_is_refused(self):
+        with self.assertRaises(SystemExit):
+            self.parse(["--scenario", "gpu"])
+
+    def test_the_url_diagnostic_is_for_the_page_scenario_only(self):
+        with self.assertRaises(SystemExit):
+            self.parse(["--scenario", "tabs", "--url", "about:blank"])
+
+    def test_the_scenario_is_written_to_the_data_volume(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            commands = smoke.debugfs_writes(Path("/r/c.tar"), Path("/r/t.json"), "http://10.0.2.2:1/tabs",
+                                            60, Path(scratch), "tabs")
+            line = next(line for line in commands if line.endswith(" /smoke-scenario.txt"))
+            self.assertEqual(Path(line.split()[1]).read_text(), "tabs\n")
+
+    def test_the_default_scenario_is_written_as_page(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            commands = smoke.debugfs_writes(Path("/r/c.tar"), Path("/r/t.json"), "http://10.0.2.2:1/",
+                                            60, Path(scratch))
+            line = next(line for line in commands if line.endswith(" /smoke-scenario.txt"))
+            self.assertEqual(Path(line.split()[1]).read_text(), "page\n")
+
+    def test_run_names_say_which_scenario_ran_and_the_page_keeps_its_name(self):
+        self.assertIn("-cosmic-crash-smoke-", smoke.run_name(0, "crash"))
+        self.assertIn("-cosmic-tabs-smoke-", smoke.run_name(0, "tabs"))
+        self.assertIn("-cosmic-smoke-", smoke.run_name(0))
+        self.assertEqual(set(smoke.SUCCESS), set(smoke.SCENARIOS))
+
+
+class ReportServerTests(unittest.TestCase):
+    def test_the_tabs_pages_and_script_are_served(self):
+        with smoke.PageServer() as server:
+            with urllib.request.urlopen(server.url + "tabs", timeout=5) as page:
+                self.assertIn(b"/tabs.js", page.read())
+            with urllib.request.urlopen(server.url + "tab/one", timeout=5) as tab:
+                self.assertEqual(tab.status, 200)
+            with urllib.request.urlopen(server.url + "tabs.js", timeout=5) as script:
+                self.assertIn(b"WebAssembly", script.read())
+
+    def test_a_report_is_kept_with_its_body_and_logged(self):
+        with smoke.PageServer() as server:
+            request = urllib.request.Request(
+                server.url + "report", data=b'{"role": "main", "event": "load", "js": "pass"}',
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 204)
+            self.assertEqual(server.reports(), [{"role": "main", "event": "load", "js": "pass"}])
+            self.assertEqual(server.entries()[-1]["report"]["role"], "main")
+            self.assertEqual(server.paths()[-1], "/report")
+
+    def test_a_malformed_report_is_kept_as_text_and_a_post_elsewhere_is_refused(self):
+        with smoke.PageServer() as server:
+            request = urllib.request.Request(server.url + "report", data=b"not json", method="POST")
+            with urllib.request.urlopen(request, timeout=5):
+                pass
+            self.assertIn("unparsed", server.reports()[0])
+            other = urllib.request.Request(server.url + "elsewhere", data=b"{}", method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(other, timeout=5)
+            self.assertEqual(refused.exception.code, 404)
+            refused.exception.close()
+
+
+def wasm_sections(data: bytes) -> list[tuple[int, bytes]]:
+    """The sections of a WebAssembly binary: (id, contents). The sizes here are one byte of LEB128."""
+    assert data[:8] == b"\x00asm\x01\x00\x00\x00", data[:8]
+    position, sections = 8, []
+    while position < len(data):
+        section_id, size = data[position], data[position + 1]
+        assert size < 0x80, "this reader takes one-byte section sizes"
+        sections.append((section_id, data[position + 2:position + 2 + size]))
+        position += 2 + size
+    assert position == len(data), "the sections do not fill the module"
+    return sections
+
+
+def page_modules() -> dict[str, bytes]:
+    """The WebAssembly bytes that config/firefox/smoke/tabs.js declares, by name."""
+    import re as regex
+    text = smoke.TABS_SCRIPT.decode()
+    modules = {}
+    for name, body in regex.findall(r"var (ADD|BOOM) = new Uint8Array\(\[(.*?)\]\);", text, regex.S):
+        modules[name] = bytes(int(value) for value in body.replace("\n", " ").split(",") if value.strip())
+    return modules
+
+
+class TabsPageTests(unittest.TestCase):
+    def test_the_page_declares_two_valid_webassembly_modules(self):
+        modules = page_modules()
+        self.assertEqual(set(modules), {"ADD", "BOOM"})
+        for name, data in modules.items():
+            sections = wasm_sections(data)
+            self.assertEqual([section_id for section_id, _ in sections], [1, 3, 7, 10], name)
+        self.assertIn(b"add", wasm_sections(modules["ADD"])[2][1])
+        self.assertIn(b"boom", wasm_sections(modules["BOOM"])[2][1])
+
+    @unittest.skipUnless(shutil.which("node"), "node runs the page's WebAssembly check")
+    def test_node_runs_the_add_module_and_traps_in_the_boom_module(self):
+        modules = page_modules()
+        program = (
+            "const add = new Uint8Array(" + json.dumps(list(modules["ADD"])) + ");"
+            "const boom = new Uint8Array(" + json.dumps(list(modules['BOOM'])) + ");"
+            "WebAssembly.instantiate(add).then(r => {"
+            "  console.log('add=' + r.instance.exports.add(2, 3));"
+            "  return WebAssembly.instantiate(boom);"
+            "}).then(r => { try { r.instance.exports.boom(); console.log('boom=none'); }"
+            "  catch (e) { console.log('boom=' + e.constructor.name); } });"
+        )
+        result = subprocess.run(["node", "-e", program], capture_output=True, text=True, check=True, timeout=180)
+        self.assertEqual(result.stdout.split(), ["add=5", "boom=RuntimeError"])
+
+    @unittest.skipUnless(shutil.which("node"), "node checks the page's script syntax")
+    def test_the_tabs_script_is_valid_javascript(self):
+        result = subprocess.run(["node", "--check", str(smoke.TABS_SCRIPT_FILE)], capture_output=True,
+                                text=True, check=False, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_guest_probe_is_valid_posix_shell(self):
+        probe = REPO / "config/firefox/smoke/hatos-firefox-smoke.sh"
+        result = subprocess.run(["sh", "-n", str(probe)], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

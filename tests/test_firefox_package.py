@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 BUILD_SCRIPT = SCRIPTS / "build-firefox-package.sh"
 LOCK = ROOT / "config" / "firefox" / "packages.lock"
+LAUNCHER = ROOT / "config" / "firefox" / "launcher.rs"
 sys.path.insert(0, str(SCRIPTS))
 
 import firefox_payload_check as check  # noqa: E402
@@ -170,6 +171,69 @@ class PayloadCheckTests(unittest.TestCase):
             check.check_payload(payload, LOCK, self.licences)
 
         self.assertIn("firefox-esr/firefox-esr", str(raised.exception))
+
+
+class LauncherStartFailureTests(unittest.TestCase):
+    """The launcher refuses to start, with one clear line, when the payload lost a file (T064).
+
+    The gate lists the files at run time while the payload is whole. The test then removes one
+    file and runs the compiled launcher from `bin/firefox`. The fixture binary is never executed:
+    the launcher stops at its own check.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.build = tempfile.TemporaryDirectory()
+        cls.launcher = Path(cls.build.name) / "firefox"
+        compiled = subprocess.run(
+            ["rustc", "--edition", "2024", str(LAUNCHER), "-o", str(cls.launcher)],
+            capture_output=True, text=True, check=False)
+        if compiled.returncode != 0:
+            cls.build.cleanup()
+            raise RuntimeError(f"cannot compile the launcher: {compiled.stderr}")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.build.cleanup()
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.licences = self.root / "licences.spdx"
+        self.licences.write_text(complete_licence_records())
+
+    def start_after_removing(self, relative):
+        """Gate a whole payload, remove `relative`, then run the launcher as bin/firefox."""
+        payload = make_payload(self.root / "payload", provide_missing_library=True)
+        required = check.check_payload(payload, LOCK, self.licences)
+        (payload / "share" / "hatos").mkdir(parents=True, exist_ok=True)
+        (payload / "share" / "hatos" / "required-files.txt").write_text("\n".join(required) + "\n")
+        (payload / relative).unlink()
+        (payload / "bin").mkdir(exist_ok=True)
+        installed = payload / "bin" / "firefox"
+        installed.write_bytes(self.launcher.read_bytes())
+        installed.chmod(0o755)
+        return subprocess.run([str(installed), "--headless"], capture_output=True, text=True,
+                              check=False, timeout=60)
+
+    def test_a_removed_library_refuses_the_start_with_one_line_and_a_failure_status(self):
+        result = self.start_after_removing("lib/libmissing.so.1")
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        lines = result.stderr.strip().splitlines()
+        self.assertEqual(len(lines), 1, result.stderr)
+        self.assertIn("Firefox cannot start", lines[0])
+        self.assertIn("1 file(s)", lines[0])
+        self.assertIn("lib/libmissing.so.1", lines[0])
+        self.assertIn("profile is kept", lines[0])
+
+    def test_a_removed_binary_is_named_and_refuses_the_start(self):
+        result = self.start_after_removing("firefox-esr/firefox-esr")
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("firefox-esr/firefox-esr", result.stderr)
+        self.assertIn("Firefox cannot start", result.stderr)
 
 
 class PackageBuildGateTests(unittest.TestCase):

@@ -1,24 +1,33 @@
 #!/usr/bin/env python3
-"""Install Firefox with Hat Rack in the COSMIC VM and load a local test page (specs/001-firefox-on-hatos, T061).
+"""Install Firefox with Hat Rack in the COSMIC VM and check it in one of three scenarios (specs/001-firefox-on-hatos, T061 to T063).
 
 The steps, in QEMU on the Rust kernel (KVM and OVMF are needed):
 
 1. Read the base archive of build/x86-cosmic/boot-data-firefox-smoke.efi and check that it holds
    no Firefox file (FR-028). The probe checks the guest file system again.
 2. Build a data volume with the signed offline catalog (build/firefox/catalog/hatos-firefox.tar),
-   its trust file, the page URL and the alive time. The guest sees it at /data.
-3. Serve the test page from this host, on the loopback interface. The guest reaches it at
-   10.0.2.2 through QEMU's user network. The page has one script, /app.js, so a load makes two
-   server requests: the page and the script.
+   its trust file, the page URL, the alive time and the scenario. The guest sees it at /data.
+3. Serve the test pages from this host, on the loopback interface. The guest reaches it at
+   10.0.2.2 through QEMU's user network.
 4. Boot the VM. The guest probe (config/firefox/smoke/hatos-firefox-smoke.sh) imports the catalog,
    installs Firefox with rack (the package goes to /var/lib/hatos/rack, which is /data/var on the
-   data volume), starts it headless from rack and checks that it is still running after the alive
-   time.
-5. Read the serial log and the server log. Pass only when every check in evaluate() passes.
+   data volume), and runs the scenario.
+5. Read the serial log, the server log and the reports. Pass only when every check of the
+   scenario passes.
+
+Scenarios (`--scenario`, default `page`):
+
+- `page` (T061): Firefox loads the test page; its script is requested too. Firefox stays alive.
+- `tabs` (T063): the page's script runs a JavaScript test and a WebAssembly module and reports each
+  result. It then opens two more tabs and a second window. The tab at /tab/fail is forced to fail (a
+  WebAssembly trap and an uncaught error). This is a page-level failure: its content process is not
+  killed. The other documents must still send a heartbeat after it fails.
+- `crash` (T062): the probe sends SIGSEGV to one content process, then SIGKILL to the browser. After
+  each failure a second application (`rack list`) answers, and Firefox starts again.
 
 Outputs, all under build/firefox/smoke/:
     <run>/serial.log       the serial console of the run
-    <run>/server.log       one JSON line per request the test page received
+    <run>/server.log       one JSON line per request the test server received, and one per report
     <run>/summary.json     every check, its result and the reason; the run's inputs
     vm-<pid>/              VM artifacts (ESP, firmware variables, QMP socket); the short name keeps the
                            QMP socket path under the 108-byte limit. The data volume is removed after a
@@ -59,8 +68,17 @@ LOCK = ROOT / "config/firefox/packages.lock"
 DATA_LAYOUT = ROOT / "config/data-layout"
 OUTPUT = ROOT / "build/firefox/smoke"
 MAX_ALIVE = 300  # seconds. The guest run must stay well inside the 15-minute budget.
+SCENARIOS = ("page", "tabs", "crash")
 PAGE_PATH = "/"
 SCRIPT_PATH = "/app.js"
+TABS_PATH = "/tabs"
+TABS_SCRIPT_PATH = "/tabs.js"
+TAB_PATHS = ("/tab/one", "/tab/fail", "/window/two")
+REPORT_PATH = "/report"
+TAB_ROLES = ("main", "tab-one", "tab-fail", "window-two")
+# The documents that must still be open after the failing tab fails (their heartbeats).
+STAYED_OPEN = ("main", "tab-one", "window-two")
+RESTART_ALIVE = 20  # seconds the restarted browser must stay up; the probe's restart_alive
 PAGE = (
     b"<!DOCTYPE html>\n"
     b"<html lang=\"en\"><head><meta charset=\"utf-8\"><title>HATOS Firefox smoke</title></head>\n"
@@ -68,6 +86,13 @@ PAGE = (
     b"<script src=\"/app.js\"></script></body></html>\n"
 )
 SCRIPT = b'document.getElementById("status").textContent = "Script ran on HATOS.";\n'
+TABS_PAGE = (
+    b"<!DOCTYPE html>\n"
+    b"<html lang=\"en\"><head><meta charset=\"utf-8\"><title>HATOS Firefox tabs smoke</title></head>\n"
+    b"<body><h1>HATOS Firefox tabs smoke test</h1><p id=\"status\">Waiting for the script.</p>\n"
+    b"<script src=\"/tabs.js\"></script></body></html>\n"
+)
+TABS_SCRIPT_FILE = ROOT / "config/firefox/smoke/tabs.js"
 # Files of the test harness. They are staged only into the smoke image, so they are not Firefox files.
 HARNESS_FILES = frozenset({
     "usr/bin/hatos-firefox-smoke",
@@ -78,6 +103,24 @@ MARKER_LINE = re.compile(r"^FIREFOX SMOKE .*$", re.MULTILINE)
 END_RE = re.compile(r"^FIREFOX SMOKE END status=([0-9]+)\s*$", re.MULTILINE)
 ALIVE_RE = re.compile(r"^FIREFOX SMOKE ALIVE after=([0-9]+)s pid=[0-9]+\s*$", re.MULTILINE)
 PID_RE = re.compile(r"^FIREFOX SMOKE FIREFOX START pid=([0-9]+)", re.MULTILINE)
+# Crash scenario markers (the probe's crash_run).
+CONTENT_KILL_RE = re.compile(
+    r"^FIREFOX SMOKE CONTENT KILL pid=([0-9]+) signal=SEGV browser=([0-9]+)\s*$", re.MULTILINE)
+CONTENT_GONE_RE = re.compile(r"^FIREFOX SMOKE CONTENT GONE pid=([0-9]+)\s*$", re.MULTILINE)
+CONTENT_UNKNOWN_RE = re.compile(r"^FIREFOX SMOKE CONTENT UNKNOWN browser=([0-9]+)\s*$", re.MULTILINE)
+BROWSER_SURVIVED_RE = re.compile(r"^FIREFOX SMOKE BROWSER SURVIVED pid=([0-9]+)\s*$", re.MULTILINE)
+SECOND_APP_RE = re.compile(
+    r"^FIREFOX SMOKE SECOND APP after=(content|browser) status=([0-9]+)\s*$", re.MULTILINE)
+BROWSER_KILL_RE = re.compile(r"^FIREFOX SMOKE BROWSER KILL pid=([0-9]+) signal=KILL\s*$", re.MULTILINE)
+BROWSER_GONE_RE = re.compile(r"^FIREFOX SMOKE BROWSER GONE pid=([0-9]+) status=[0-9]+\s*$", re.MULTILINE)
+RESTART_RE = re.compile(r"^FIREFOX SMOKE RESTART pid=([0-9]+)(?: url=\S*)?\s*$", re.MULTILINE)
+RESTART_ALIVE_RE = re.compile(r"^FIREFOX SMOKE RESTART ALIVE after=([0-9]+)s pid=([0-9]+)\s*$", re.MULTILINE)
+# The kernel's failure record (kernel-abi K1, data-model.md Failure record).
+FAILURE_RE = re.compile(
+    r"^HATOS failure: time=[0-9]+ pid=([0-9]+) tid=[0-9]+ command=(\S*) signal=([0-9]+) (\S+) "
+    r"cause=\"([^\"]*)\" address=(\S+) pc=([0-9a-f]{16})\s*$",
+    re.MULTILINE,
+)
 NEWC_MAGIC = b"070701"
 TRAILER = "TRAILER!!!"
 
@@ -118,46 +161,104 @@ def has(text: str, line: str) -> bool:
     return any(found == line or found.startswith(line + " ") for found in markers(text))
 
 
-# The local test page: request counts and the server.
+def failure_records(text: str) -> list[dict]:
+    """The kernel's failure records in the serial log, each as a dict of its fields (FR-012)."""
+    return [
+        {"pid": int(match.group(1)), "command": match.group(2), "signal": int(match.group(3)),
+         "signal_name": match.group(4), "cause": match.group(5), "address": match.group(6),
+         "pc": match.group(7)}
+        for match in FAILURE_RE.finditer(text)
+    ]
 
-def check_requests(paths: list[str]) -> dict:
+
+def failure_record_for(text: str, pid: int) -> Optional[dict]:
+    """The first failure record that names `pid`, or None."""
+    return next((record for record in failure_records(text) if record["pid"] == pid), None)
+
+
+def last_match(pattern: re.Pattern, text: str) -> Optional[tuple]:
+    """The groups of the last line that matches `pattern`, or None."""
+    matches = pattern.findall(text)
+    if not matches:
+        return None
+    found = matches[-1]
+    return found if isinstance(found, tuple) else (found,)
+
+
+# The local test pages: request counts and the server.
+
+def check_requests(paths: list[str], page: str = PAGE_PATH, script: str = SCRIPT_PATH) -> dict:
     """Count the requests by path (the query string does not count). Both paths must appear."""
     counts: dict[str, int] = {}
     for raw in paths:
         path = urlsplit(raw).path or "/"
         counts[path] = counts.get(path, 0) + 1
     return {
-        "page": counts.get(PAGE_PATH, 0) >= 1,
-        "subresource": counts.get(SCRIPT_PATH, 0) >= 1,
+        "page": counts.get(page, 0) >= 1,
+        "subresource": counts.get(script, 0) >= 1,
         "counts": counts,
     }
 
 
 class PageServer:
-    """Serves the test page and its script on the loopback interface, and logs each request."""
+    """Serves the test pages and their scripts on the loopback interface.
+
+    Every request is logged. A POST to /report keeps its JSON body: the tabs pages send their results
+    there, and the host checks them.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._paths: list[str] = []
-        paths, lock = self._paths, self._lock
+        self._log: list[dict] = []
+        self._reports: list[dict] = []
+        log, reports, lock = self._log, self._reports, self._lock
+        html = "text/html; charset=utf-8"
+        javascript = "text/javascript; charset=utf-8"
+        routes = {
+            PAGE_PATH: (PAGE, html),
+            SCRIPT_PATH: (SCRIPT, javascript),
+            TABS_PATH: (TABS_PAGE, html),
+            TABS_SCRIPT_PATH: (TABS_SCRIPT, javascript),
+        }
+        for tab in TAB_PATHS:
+            routes[tab] = (TABS_PAGE, html)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 with lock:
-                    paths.append(self.path)
-                if self.path == PAGE_PATH:
-                    body, kind = PAGE, "text/html; charset=utf-8"
-                elif self.path == SCRIPT_PATH:
-                    body, kind = SCRIPT, "text/javascript; charset=utf-8"
-                else:
+                    log.append({"path": self.path})
+                route = routes.get(urlsplit(self.path).path)
+                if route is None:
                     self.send_error(404)
                     return
+                body, kind = route
                 self.send_response(200)
                 self.send_header("Content-Type", kind)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length > 0 else b""
+                if urlsplit(self.path).path != REPORT_PATH:
+                    with lock:
+                        log.append({"path": self.path})
+                    self.send_error(404)
+                    return
+                try:
+                    report = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    report = {"unparsed": raw[:200].decode("utf-8", "replace")}
+                if not isinstance(report, dict):
+                    report = {"unparsed": str(report)[:200]}
+                with lock:
+                    log.append({"path": self.path, "report": report})
+                    reports.append(report)
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
             def log_message(self, format, *args) -> None:  # Keep the console quiet.
                 return
@@ -171,7 +272,15 @@ class PageServer:
 
     def paths(self) -> list[str]:
         with self._lock:
-            return list(self._paths)
+            return [entry["path"] for entry in self._log]
+
+    def entries(self) -> list[dict]:
+        with self._lock:
+            return list(self._log)
+
+    def reports(self) -> list[dict]:
+        with self._lock:
+            return list(self._reports)
 
     def __enter__(self) -> "PageServer":
         self._thread.start()
@@ -181,6 +290,9 @@ class PageServer:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)
+
+
+TABS_SCRIPT = TABS_SCRIPT_FILE.read_bytes()
 
 
 # The base archive (FR-028).
@@ -240,13 +352,10 @@ def base_archive_firefox_files(image: Path) -> list[str]:
 
 # Checks, from the serial log, the requests and the base.
 
-def evaluate(serial: str, requests: list[str], base_firefox: list[str], *, expected_alive: int) -> list[Check]:
-    """Every check of the run, in the order a reader should look at them."""
-    counts = check_requests(requests)
+def common_checks(serial: str, base_firefox: list[str], expected_alive: int) -> list[Check]:
+    """The checks every scenario shares: the base, the install, the start and the alive time."""
     alive = alive_seconds(serial)
-    faults = kernel_faults(serial)
     pid = firefox_pid(serial)
-    status = end_status(serial)
     return [
         Check("base-image", not base_firefox,
               "no Firefox file in the base archive" if not base_firefox
@@ -259,9 +368,127 @@ def evaluate(serial: str, requests: list[str], base_firefox: list[str], *, expec
               else "Firefox did not start"),
         Check("alive", alive == expected_alive,
               f"Firefox alive after {alive}s" if alive is not None else "Firefox was not alive at the check"),
+    ]
+
+
+def evaluate(serial: str, requests: list[str], base_firefox: list[str], *, expected_alive: int) -> list[Check]:
+    """The checks of the page scenario (T061), in the order a reader should look at them."""
+    counts = check_requests(requests)
+    faults = kernel_faults(serial)
+    status = end_status(serial)
+    return common_checks(serial, base_firefox, expected_alive) + [
         Check("page-request", counts["page"], f"page requests: {counts['counts'].get(PAGE_PATH, 0)}"),
         Check("subresource-request", counts["subresource"],
               f"script requests: {counts['counts'].get(SCRIPT_PATH, 0)}"),
+        Check("end", status == 0, f"probe end status {status}"),
+        Check("kernel", not faults, "no kernel exception line" if not faults
+              else f"kernel exception lines: {len(faults)}"),
+    ]
+
+
+def evaluate_crash(serial: str, requests: list[str], base_firefox: list[str], *,
+                   expected_alive: int) -> list[Check]:
+    """The checks of the crash scenario (T062): a content failure, then a browser failure (FR-012, FR-028).
+
+    A check that depends on a kernel record names the record it needs, so a missing record shows as
+    a failed check and not as a missing marker.
+    """
+    counts = check_requests(requests)
+    faults = kernel_faults(serial)
+    status = end_status(serial)
+    unknown = last_match(CONTENT_UNKNOWN_RE, serial)
+    kill = last_match(CONTENT_KILL_RE, serial)
+    content_pid = int(kill[0]) if kill else None
+    browser_pid = int(kill[1]) if kill else None
+    gone = last_match(CONTENT_GONE_RE, serial)
+    survived = last_match(BROWSER_SURVIVED_RE, serial)
+    second = {scope: status_code for scope, status_code in SECOND_APP_RE.findall(serial)}
+    browser_kill = last_match(BROWSER_KILL_RE, serial)
+    browser_killed_pid = int(browser_kill[0]) if browser_kill else None
+    gone_browser = last_match(BROWSER_GONE_RE, serial)
+    browser_gone = (gone_browser is not None and browser_killed_pid is not None
+                    and int(gone_browser[0]) == browser_killed_pid)
+    restart = last_match(RESTART_RE, serial)
+    restart_pid = int(restart[0]) if restart else None
+    restart_alive = last_match(RESTART_ALIVE_RE, serial)
+    content_record = failure_record_for(serial, content_pid) if content_pid is not None else None
+    browser_record = failure_record_for(serial, browser_killed_pid) if browser_killed_pid is not None else None
+    return common_checks(serial, base_firefox, expected_alive) + [
+        Check("page-request", counts["page"], f"page requests: {counts['counts'].get(PAGE_PATH, 0)}"),
+        Check("subresource-request", counts["subresource"],
+              f"script requests: {counts['counts'].get(SCRIPT_PATH, 0)}"),
+        Check("content-kill", content_pid is not None and browser_pid is not None,
+              f"SIGSEGV to content process {content_pid} of browser {browser_pid}"
+              if content_pid is not None else
+              "no content process was identified: the guest cannot read another process's command line"
+              if unknown is not None else "the content step did not run"),
+        Check("content-gone", gone is not None and content_pid is not None and int(gone[0]) == content_pid,
+              f"content process {content_pid} exited" if gone else "content process still running"),
+        Check("browser-survives-content", survived is not None and browser_pid is not None
+              and int(survived[0]) == browser_pid,
+              f"browser {browser_pid} still running after the content failure" if survived
+              else "browser did not survive the content failure"),
+        Check("second-app-after-content", second.get("content") == "0",
+              f"second application status after the content failure: {second.get('content')}"),
+        Check("failure-record-content", content_record is not None,
+              f"kernel failure record for content process {content_pid}" if content_record
+              else f"no kernel failure record for content process {content_pid}"),
+        Check("browser-killed", browser_killed_pid is not None and browser_gone,
+              f"SIGKILL to browser {browser_killed_pid}" if browser_killed_pid is not None
+              else "the browser was not killed"),
+        Check("second-app-after-browser", second.get("browser") == "0",
+              f"second application status after the browser failure: {second.get('browser')}"),
+        Check("failure-record-browser", browser_record is not None,
+              f"kernel failure record for browser {browser_killed_pid}" if browser_record
+              else f"no kernel failure record for browser {browser_killed_pid}"),
+        Check("restart", restart_pid is not None and restart_pid != browser_pid and restart_alive is not None
+              and int(restart_alive[0]) == RESTART_ALIVE and int(restart_alive[1]) == restart_pid,
+              f"Firefox started again (pid {restart_pid}) and was alive after {RESTART_ALIVE}s"
+              if restart_alive else "Firefox did not start again"),
+        Check("end", status == 0, f"probe end status {status}"),
+        Check("kernel", not faults, "no kernel exception line" if not faults
+              else f"kernel exception lines: {len(faults)}"),
+    ]
+
+
+def evaluate_tabs(serial: str, requests: list[str], reports: list[dict], base_firefox: list[str], *,
+                  expected_alive: int) -> list[Check]:
+    """The checks of the tabs scenario (T063): three tabs and a second window, one tab forced to fail."""
+    counts = check_requests(requests, page=TABS_PATH, script=TABS_SCRIPT_PATH)
+    requested = {path: counts["counts"].get(path, 0) for path in TAB_PATHS}
+    faults = kernel_faults(serial)
+    status = end_status(serial)
+    load: dict[str, dict] = {}
+    for report in reports:
+        if report.get("event") == "load" and report.get("role") in TAB_ROLES:
+            load.setdefault(report["role"], report)
+    failing = next((index for index, report in enumerate(reports)
+                    if report.get("role") == "tab-fail" and report.get("event") == "failing"), None)
+    after = reports[failing + 1:] if failing is not None else []
+    stayed = [role for role in STAYED_OPEN
+              if any(report.get("role") == role and report.get("event") == "heartbeat" for report in after)]
+    js_wasm = {role: (load[role].get("js"), load[role].get("wasm")) for role in load}
+    js_wasm_ok = all(js_wasm.get(role) == ("pass", "pass") for role in TAB_ROLES)
+    toolbars = {role: load[role].get("toolbar") for role in load}
+    window_ok = toolbars.get("window-two") is False and toolbars.get("main") is True
+    return common_checks(serial, base_firefox, expected_alive) + [
+        Check("page-request", counts["page"], f"tabs page requests: {counts['counts'].get(TABS_PATH, 0)}"),
+        Check("subresource-request", counts["subresource"],
+              f"tabs script requests: {counts['counts'].get(TABS_SCRIPT_PATH, 0)}"),
+        Check("tabs-requested", all(requested.values()),
+              "the tabs and the window were requested: " + ", ".join(
+                  f"{path} {count}" for path, count in requested.items())),
+        Check("js-and-wasm", js_wasm_ok,
+              "each document ran JavaScript and WebAssembly: " + ", ".join(
+                  f"{role} js={js_wasm.get(role, (None, None))[0]} wasm={js_wasm.get(role, (None, None))[1]}"
+                  for role in TAB_ROLES)),
+        Check("window-kind", window_ok,
+              f"toolbar visible: main {toolbars.get('main')}, window-two {toolbars.get('window-two')}"),
+        Check("forced-failure", failing is not None,
+              "tab-fail reported its failure before its WebAssembly trap" if failing is not None
+              else "tab-fail never reported its failure"),
+        Check("others-open-after-failure", set(stayed) == set(STAYED_OPEN),
+              "after the failing tab: heartbeats from " + ", ".join(stayed)),
         Check("end", status == 0, f"probe end status {status}"),
         Check("kernel", not faults, "no kernel exception line" if not faults
               else f"kernel exception lines: {len(faults)}"),
@@ -300,6 +527,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--image", type=Path, default=IMAGE, help="smoke COSMIC image to boot")
     parser.add_argument("--catalog", type=Path, default=CATALOG, help="signed offline catalog to import")
     parser.add_argument("--trust", type=Path, default=TRUST, help="trust file that verifies the catalog")
+    parser.add_argument("--scenario", choices=SCENARIOS, default="page",
+                        help="page (T061), tabs (T063) or crash (T062); see the module documentation")
     parser.add_argument("--alive", type=int, default=60, help="seconds Firefox must still run (1 to %d)" % MAX_ALIVE)
     parser.add_argument("--timeout", type=float, default=600.0, help="seconds to wait for the probe to end")
     # Diagnostic only: load this URL instead of the host's test page, to see whether a crash
@@ -310,6 +539,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         parser.error(f"--alive must be between 1 and {MAX_ALIVE} seconds")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.url is not None and args.scenario != "page":
+        parser.error("--url is a diagnostic for the page scenario only")
     return args
 
 
@@ -321,24 +552,28 @@ def build_volume_command(disk: Path) -> list[str]:
     ]
 
 
-def debugfs_writes(catalog: Path, trust: Path, url: str, alive: int, scratch: Path) -> list[str]:
+def debugfs_writes(catalog: Path, trust: Path, url: str, alive: int, scratch: Path,
+                   scenario: str = "page") -> list[str]:
     """debugfs commands that put the inputs at the guest paths the probe reads.
 
-    The URL and the alive time are small files written into `scratch`. A path with a space is refused,
-    because debugfs splits its command lines on spaces.
+    The URL, the alive time and the scenario are small files written into `scratch`. A path with a
+    space is refused, because debugfs splits its command lines on spaces.
     """
     for path in (catalog, trust):
         if any(char.isspace() for char in str(path)):
             raise ValueError(f"path with a space cannot be given to debugfs: {path}")
     url_file = scratch / "smoke-url.txt"
     alive_file = scratch / "smoke-alive.txt"
+    scenario_file = scratch / "smoke-scenario.txt"
     url_file.write_text(url + "\n")
     alive_file.write_text(f"{alive}\n")
+    scenario_file.write_text(f"{scenario}\n")
     return [
         f"write {catalog} /hatos-firefox.tar",
         f"write {trust} /trust.json",
         f"write {url_file} /smoke-url.txt",
         f"write {alive_file} /smoke-alive.txt",
+        f"write {scenario_file} /smoke-scenario.txt",
     ]
 
 
@@ -355,9 +590,11 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def run_name(when: float) -> str:
+def run_name(when: float, scenario: str = "page") -> str:
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(when))
-    return f"firefox-esr-{firefox_version()}-cosmic-smoke-{stamp}"
+    if scenario == "page":
+        return f"firefox-esr-{firefox_version()}-cosmic-smoke-{stamp}"
+    return f"firefox-esr-{firefox_version()}-cosmic-{scenario}-smoke-{stamp}"
 
 
 def relative(path: Path) -> str:
@@ -386,12 +623,20 @@ def load_desktop_boot():
     return module.boot
 
 
-def make_data_volume(disk: Path, catalog: Path, trust: Path, url: str, alive: int, scratch: Path) -> None:
+def make_data_volume(disk: Path, catalog: Path, trust: Path, url: str, alive: int, scratch: Path,
+                     scenario: str = "page") -> None:
     subprocess.run(build_volume_command(disk), cwd=ROOT, check=True)
     script = scratch / "debugfs.txt"
-    script.write_text("\n".join(debugfs_writes(catalog, trust, url, alive, scratch)) + "\n")
+    script.write_text("\n".join(debugfs_writes(catalog, trust, url, alive, scratch, scenario)) + "\n")
     subprocess.run(["debugfs", "-w", "-f", str(script), str(disk)], check=True,
                    stdout=subprocess.DEVNULL)
+
+
+SUCCESS = {
+    "page": "Firefox installed with rack, started in the COSMIC VM and loaded the test page",
+    "tabs": "Firefox in the COSMIC VM ran JavaScript and WebAssembly in three tabs and a second window, and one tab failed without closing the others",
+    "crash": "Firefox in the COSMIC VM survived a content-process failure, a browser failure answered by a second application, and started again",
+}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -404,7 +649,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 2
     os.chdir(ROOT)  # QEMU's QMP socket path must stay short and relative (see firefox_gaps_run.py).
     started = time.time()
-    run = run_name(started)
+    scenario = args.scenario
+    run = run_name(started, scenario)
     run_dir = OUTPUT / run
     run_dir.mkdir(parents=True, exist_ok=False)
     base_firefox = base_archive_firefox_files(image)
@@ -414,8 +660,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     disk = directory / "data.ext4"
     outcome = "not-run"
     with PageServer() as server, tempfile.TemporaryDirectory(dir=scratch) as inputs:
-        url = args.url or server.guest_url
-        make_data_volume(disk, catalog, trust, url, args.alive, Path(inputs))
+        if scenario == "tabs":
+            url = server.guest_url + TABS_PATH.lstrip("/")
+        else:
+            url = args.url or server.guest_url
+        make_data_volume(disk, catalog, trust, url, args.alive, Path(inputs), scenario)
         boot = load_desktop_boot()
         vm = boot(directory, scratch, graphical=False, kernel=image, cosmic=True,
                   data_disk=disk, network=True)
@@ -427,12 +676,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     serial_text = (directory / "serial.log").read_text(errors="replace") if (directory / "serial.log").is_file() else ""
     (run_dir / "serial.log").write_text(serial_text, encoding="utf-8")
     requests = server.paths()
+    reports = server.reports()
     (run_dir / "server.log").write_text(
-        "".join(json.dumps({"path": path}) + "\n" for path in requests), encoding="utf-8")
-    checks = evaluate(serial_text, requests, base_firefox, expected_alive=args.alive)
+        "".join(json.dumps(entry) + "\n" for entry in server.entries()), encoding="utf-8")
+    if scenario == "page":
+        checks = evaluate(serial_text, requests, base_firefox, expected_alive=args.alive)
+    elif scenario == "crash":
+        checks = evaluate_crash(serial_text, requests, base_firefox, expected_alive=args.alive)
+    else:
+        checks = evaluate_tabs(serial_text, requests, reports, base_firefox, expected_alive=args.alive)
     passed = overall(checks) and outcome == "ended"
     summary = {
         "run": run,
+        "scenario": scenario,
         "url": url,
         "diagnostic": args.url is not None,
         "image": relative(image),
@@ -442,6 +698,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "probe_outcome": outcome,
         "wall_seconds": round(time.time() - started, 1),
         "requests": requests,
+        "reports": reports,
         "checks": [check._asdict() for check in checks],
         "passed": passed,
         "serial_log": relative(run_dir / "serial.log"),
@@ -449,9 +706,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     for check in checks:
         print(f"{'PASS' if check.passed else 'FAIL'}: {check.name}: {check.detail}")
-    print(f"probe outcome {outcome}; requests {len(requests)}; summary {relative(run_dir / 'summary.json')}")
+    print(f"probe outcome {outcome}; requests {len(requests)}; reports {len(reports)}; "
+          f"summary {relative(run_dir / 'summary.json')}")
     if passed:
-        print("PASS: Firefox installed with rack, started in the COSMIC VM and loaded the test page")
+        print(f"PASS: {SUCCESS[scenario]}")
         disk.unlink(missing_ok=True)
         return 0
     print("FAIL: Firefox smoke did not pass; the data volume is kept for inspection:", relative(disk),
