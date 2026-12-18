@@ -5,12 +5,13 @@
 # Steps, in order. Each stops the build on failure, and nothing is packaged before the payload gate:
 #   1. Payload tree: podman builds config/firefox/Containerfile from packages.lock, or
 #      HATOS_FIREFOX_PAYLOAD_TREE is copied in (tests use this).
-#   2. HATOS files: the loader copy beside libxul.so, the defaults file, the licence record.
+#   2. HATOS files: the loader copy beside libxul.so, the defaults file, the licence record, and
+#      the launcher entry that replaces Alpine's (config/firefox/hatos-firefox.desktop).
 #   3. Payload gate (scripts/firefox_payload_check.py): every binary's libraries are in the
 #      payload, every locked package has a licence record, and the run-time file list is written.
 #   4. Firefox binary (T060): the pinned firefox-esr archive is fetched (or read from the cache),
 #      its SHA-256 is checked against packages.lock, and the payload's binary must match the
-#      file inside it.
+#      file inside it. The archive's build date is recorded as origin.built (T099).
 #   5. Launcher (T057): config/firefox/launcher.rs, built static for musl after its unit tests pass.
 #   6. Package: scripts/rack-pack.py, from config/firefox/manifest.json.in.
 #   7. Catalog: scripts/rack-catalog.py, signed with an Ed25519 key. If no key is given, a
@@ -77,6 +78,10 @@ fi
 cp -p "$payload/lib/ld-musl-x86_64.so.1" "$payload/firefox-esr/ld-musl-x86_64.so.1"
 install -D -m 0644 config/firefox/hatos-prefs.js "$payload/firefox-esr/browser/defaults/preferences/hatos.js"
 install -D -m 0644 "$licences" "$payload/share/licenses/packages.spdx"
+# The launcher entry (FR-009, T093). Alpine's entry runs firefox-esr, which this package does not run,
+# and Hat Rack refuses an entry that names a command. Rack writes the launch line itself.
+rm -f "$payload/share/applications/org.mozilla.firefox-esr.desktop"
+install -D -m 0644 config/firefox/hatos-firefox.desktop "$payload/share/applications/hatos-firefox.desktop"
 
 # 3. Payload gate. It writes the files the launcher needs at run time.
 python3 scripts/firefox_payload_check.py --payload "$payload" --lock "$lock" \
@@ -104,6 +109,8 @@ cmp -s "$upstream_binary" "$payload/firefox-esr/firefox-esr" \
     || fail "the payload's firefox-esr binary differs from the one in $apk_file"
 binary_sha256=$(sha256sum "$upstream_binary" | cut -d' ' -f1)
 rm -rf "$extract"
+# The build date of the pinned archive (T099): origin.built, so rack info can show the package date.
+apk_built=$(python3 scripts/apk_build_date.py "$apk") || fail "$apk_file has no usable build date"
 
 # 5. Launcher: unit tests on the host, then a static musl build installed as bin/firefox.
 mkdir -p "$launcher_dir"
@@ -134,6 +141,7 @@ python3 scripts/rack-pack.py \
     --cli "$(field .cli.name)" "$(field .cli.executable)" \
     --wayland "$(field .wayland.name)" "$(field .wayland.executable)" \
     --third-party "$(field .origin.name)" "$(field .origin.version)" "$(field .origin.source)" \
+    --third-party-built "$apk_built" \
     --license-file "$(field '.license_files[0]')" \
     --payload "$payload" --output "$package"
 
@@ -189,9 +197,10 @@ jq -n \
     --argjson bundle_size "$(stat -c %s "$bundle")" \
     --argjson expires "$expires" \
     --arg public_key "$public_hex" \
+    --argjson built "$apk_built" \
     '{
         id: $id, version: $version, revision: $revision,
-        origin: "prebuilt", upstream_version: $upstream, source: $source,
+        origin: "prebuilt", upstream_version: $upstream, source: $source, built: $built,
         checksum: $checksum, binary_sha256: $binary,
         branding: "official", hatos_changes: [],
         package: {file: "package/" + ($id + "-" + $version + "-r" + ($revision | tostring) + ".tar.gz"),

@@ -1,6 +1,8 @@
 //! Offline catalog verification for Hat Rack.
 
 mod catalog;
+mod date;
+mod desktop;
 mod package;
 mod store;
 mod ustar;
@@ -19,4 +21,5 @@ pub use store::{
     resolve_command, verify,
 };
 
-pub use store::{WaylandApp, system_wayland_apps, wayland_apps};
+pub use date::civil_date;
+pub use store::{WaylandApp, package_built, system_wayland_apps, wayland_apps};

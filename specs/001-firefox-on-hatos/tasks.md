@@ -218,20 +218,20 @@ This story does not need Firefox and starts in parallel with Phase 2.
 
 ### Tests for User Story 5
 
-- [ ] T089 [P] [US5] Unit tests in `crates/hatos-rack/src/store.rs` for publishing a desktop entry and icon on install and withdrawing them on removal and rollback
+- [X] T089 [P] [US5] Unit tests in `crates/hatos-rack/src/store.rs` for publishing a desktop entry and icon on install and withdrawing them on removal and rollback Done: `cargo test -p hatos-rack` passes 40 library tests, including the `store.rs` publish, withdraw, rollback and refusal tests (2026-12-18).
 - [ ] T090 [P] [US5] Test in `tests/test_firefox_package.py` that two runs of `scripts/build-firefox-package.sh` from one revision give identical bytes (FR-024c, SC-008)
 - [ ] T091 [P] [US5] Write `scripts/smoke-x86-firefox-lifecycle.py` as a failing test: install, start, update, start, roll back, start, base system update, start, remove; profile intact; base unchanged
 
 ### Implementation for User Story 5
 
-- [ ] T092 [US5] Publish and withdraw desktop entries for installed packages in `crates/hatos-rack/src/store.rs`, at a path on the data volume, satisfying T089
-- [ ] T093 [US5] Make COSMIC read that path: add it to the session's application directories in `config/cosmic-vm/session.sh`, so Firefox appears with name and icon without a session restart (FR-009)
+- [X] T092 [US5] Publish and withdraw desktop entries for installed packages in `crates/hatos-rack/src/store.rs`, at a path on the data volume, satisfying T089 Done: `store.rs` publishes to `<store>/share/applications` on install and upgrade, withdraws on remove and rollback, refuses `Exec`/`TryExec`/`Path` and path traversal in `Icon`, and never follows a symbolic link; see ADR 0009 and `docs/hat-rack-format.md` Desktop entries.
+- [ ] T093 [US5] Make COSMIC read that path: add it to the session's application directories in `config/cosmic-vm/session.sh`, so Firefox appears with name and icon without a session restart (FR-009) Status: not done. The session exports `XDG_DATA_DIRS` with `/var/lib/hatos/rack/share` first (`tests/test_cosmic_session.py`), but COSMIC pickup without a restart and the absolute `Icon` path are not verified; needs a COSMIC run in QEMU ([#522](https://github.com/OpenHATOS/hatos/issues/522), [#523](https://github.com/OpenHATOS/hatos/issues/523)).
 - [ ] T094 [US5] Make the package build deterministic in `scripts/build-firefox-package.sh` (sorted paths, fixed times and ownership), satisfying T090
 - [ ] T095 [US5] Complete `just smoke-x86-firefox-lifecycle` in `justfile` so that T091 passes, using the state transitions in `data-model.md` Firefox package
-- [ ] T096 [US5] Keep the profile when the package is removed, and document how to delete it, in `docs/firefox.md` (`data-model.md` Browser profile)
+- [X] T096 [US5] Keep the profile when the package is removed, and document how to delete it, in `docs/firefox.md` (`data-model.md` Browser profile) Done: removal is unit-tested to keep user data and profile (`remove_withdraws_the_entry_and_keeps_the_user_data_and_profile`); deletion steps are in `docs/firefox.md` Removing Firefox and its profile. The profile path is not measured on a guest ([#524](https://github.com/OpenHATOS/hatos/issues/524)).
 - [ ] T097 [P] [US5] Add a licence file for every package in `config/firefox/packages.lock` to `config/licenses/` and to the package's `share/licenses/` (FR-026; `data-model.md` Supporting file set.`licence`)
 - [ ] T098 [P] [US5] Write `config/firefox/UPDATING.md`: the manual update procedure within 14 days of an Alpine security release, ending in a published catalog (FR-017, SC-010)
-- [ ] T099 [US5] Show the installed Firefox version and package date to the user through `rack info` output in `crates/hatos-rack/src/main.rs` and state in `docs/firefox.md` that updates follow Alpine's releases (FR-017a)
+- [X] T099 [US5] Show the installed Firefox version and package date to the user through `rack info` output in `crates/hatos-rack/src/main.rs` and state in `docs/firefox.md` that updates follow Alpine's releases (FR-017a) Done: `rack info` prints the installed version and package date (`tests/cli.rs` `info_prints_the_installed_version_and_the_package_date`); the package date is the Alpine build date read by `scripts/apk_build_date.py`; `docs/firefox.md` Update says updates follow Alpine's releases (FR-017a).
 - [ ] T100 [US5] Write the limitation records for the missing sandbox, CPU rendering and every limit found so far, each per `data-model.md` Limitation record.`summary`, Limitation record.`issue`, Limitation record.`doc_anchor` and Limitation record.`workaround_default`, in `docs/firefox.md` and as GitHub issues with the `limitation` label (FR-015, FR-016, SC-009)
 - [ ] T101 [US5] Complete `docs/firefox.md`, and update `docs/commands.md`, `docs/testing.md`, `docs/user-guide.md`, `docs/kernel-build.md` and the `README.md` limits and credits (FR-027)
 - [ ] T102 [US5] On the mini PC: install, update, roll back, apply a base system update five times, remove; record SC-008 in `docs/firefox.md`
