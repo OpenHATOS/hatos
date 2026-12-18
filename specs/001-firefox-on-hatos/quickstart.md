@@ -109,7 +109,7 @@ On the mini PC, repeat "apply a base system update, then start Firefox" five tim
 
 Delivery is judged here, not in QEMU. Use the installed NVMe system on the Rust kernel
 ([docs/x86-mini-pc.md](../../docs/x86-mini-pc.md)), wired Ethernet, the speakers on the front jack and the monitor's built-in speaker.
-Detect HDMI audio with the Flint capture card and either set of speakers with the
+(HDMI audio is out of scope since 2026-12-18, #560; check the front jack only.) Detect audio from the front jack with the
 webcam microphone ([research R16](./research.md)).
 
 1. Copy the signed catalog to the machine and install Firefox with `rack` from a
