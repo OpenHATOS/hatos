@@ -25,7 +25,8 @@ stated.
 
 The machine boots Linux 7.3.7 (Alpine netboot) to a root shell with working
 Ethernet, NVMe and USB (Verified). `lsblk`, `lsusb` and `ip -br` are not in
-Alpine's BusyBox, so use `/proc`, `/sys` and `ip -4 a`.
+Alpine's BusyBox, so use `/proc`, `/sys` and `ip -4 a`, or install `usbutils`
+with `apk add`.
 
 ## Wiring and control from Kudzu
 
@@ -62,11 +63,13 @@ Alpine's BusyBox, so use `/proc`, `/sys` and `ip -4 a`.
    open). It serves `boot.ipxe` and the images. Swap the active image by editing
    `boot.ipxe`.
 
-**Bench attempt, 2026-12-18 (blocked, no netboot reached).** Relay power-on
-alone did not netboot the mini PC. The default NVMe-first order booted the
-installed system to the COSMIC greeter (Flint mean Y 72.3), not PXE and not the
-Alpine script in `boot.ipxe`. Nothing was typed at the greeter, and no login was
-made.
+**Bench attempt, 2026-12-18 (verified after Ethernet reconnected).** Relay
+power-on alone boots the installed NVMe system to the COSMIC greeter with the
+default NVMe-first order; select a one-time PXE entry to netboot. An earlier
+attempt returned to the menu because the Ethernet link was down: both Realtek
+and Intel UEFI PXE IPv4 reported `Checking Media Presence... No Media Present`,
+and the switch port had no link. After the Ethernet cable was reconnected, UEFI
+PXE IPv4 Intel booted Alpine 3.25 and leased `192.168.1.148/24`.
 
 Boot-menu findings, verified on the Flint:
 
@@ -75,15 +78,17 @@ Boot-menu findings, verified on the Flint:
   `UEFI: PXE IPv4 Realtek PCIe GBE`, `UEFI: PXE IPv6 Realtek PCIe GBE`,
   `UEFI: PXE IPv4 Intel(R) Ethernet Controller I225-V`, the matching IPv6
   entry, and `Enter Setup`. The highlight starts on HATOS.
-- Single `KEY down` presses moved the highlight. Enter on the Intel IPv4 entry
-  once left the menu with HATOS highlighted again. The screen went black for a
-  moment, so the PXE attempt probably failed quickly. The cause is Not verified:
-  `dnsmasq` on Kudzu logs nothing, and the Flint's capture rate was too low to
-  read any PXE message.
-- A later Enter, with HATOS highlighted, was followed by the NVMe boot and the
-  COSMIC greeter (probably Enter on HATOS; Not verified). Two keys were dropped
-  (`ERR usb not configured`, `ERR usb write timeout`), so key delivery through
-  the injector is not reliable for a multi-step menu.
+- From HATOS, three `KEY down` presses select `UEFI: PXE IPv4 Intel(R)
+  Ethernet Controller I225-V`; Enter boots it. Single keys can be dropped
+  (`ERR usb not configured`, `ERR usb write timeout`), so confirm the highlight
+  on the Flint capture before pressing Enter.
+- Enter with HATOS highlighted boots the installed NVMe system to the COSMIC
+  greeter.
+
+**Alpine netboot gotcha:** the Alpine initramfs does not load the Intel I225-V
+driver by default and its DHCP step sees only the Realtek NIC, whose link is
+down. Add `modules=igc` to the kernel command line so the Intel driver loads;
+`ip=dhcp` then selects the interface whose link is up.
 
 The mini PC was left powered off, as found (Flint `No signal found!`). The
 `boot.ipxe` script was restored to its previous content.
@@ -92,7 +97,7 @@ The mini PC was left powered off, as found (Flint `No signal found!`). The
 
 | Image | Result |
 | --- | --- |
-| Alpine 3.25 netboot (`vmlinuz-lts`, `initramfs-lts`, `modloop-lts`) | Booted to a `root` login with working network (Verified). |
+| Alpine 3.25 netboot (`vmlinuz-lts`, `initramfs-lts`, `modloop-lts`, with `modules=igc`) | Booted to a `root` login with working network over the Intel I225-V (`192.168.1.148`) (Verified 2026-12-18). |
 | `hatos-kernel-x86.efi` (Rust x86-64 kernel, [issue 185](https://github.com/OpenHATOS/hatos/issues/185)) | iPXE downloaded and started it. It prints only to COM1, so the screen showed nothing; the machine neither reset nor produced visible output (outcome Not verified). |
 | `build/x86-linux/boot.efi` (Linux with the QEMU config) | Booted; `simpledrm` and the framebuffer console printed the kernel log. It stalled waiting for a root disk because that config has no NVMe or NIC drivers (Verified). |
 | `build/x86-netboot/hatos-netboot.efi` | Built with `scripts/build-x86-netboot.sh` (Linux 7.3.7 fallback kernel plus the full HATOS root as an initramfs, with NVMe, `r8169`, `e1000e` and `igc` drivers). Fetched over HTTP at 05:04:16 and **booted to the HATOS launcher** ("Applications": Console, System Monitor, Notes, Uptime Clock, Files, About) on the Flint capture (Verified). This is HATOS's own compositor and launcher, not COSMIC. |
