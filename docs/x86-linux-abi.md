@@ -73,6 +73,54 @@ with these gaps. No coverage percentage follows from the table size.
 Anything outside a named case remains unmeasured in this comparison.
 For broader kernel regression checks run `just smoke-x86-rust-uefi`.
 
+## Fixture controls (K1, K2, K5, K7)
+
+The UEFI contract fixtures run on the Linux fallback as a control
+([contracts/kernel-abi.md](../specs/001-firefox-on-hatos/contracts/kernel-abi.md)). This
+is a measurement made for T036, not a release gate and not a `just` recipe.
+
+Measured on 2026-12-18 with the pinned reference, Linux 7.3.7 at
+`c75c928bb4af01748aa107d9fb254e7ac79c49a9`, built from a depth-1 `linux/` checkout with
+`config/qemu-x86-64.config` as `KCONFIG_ALLCONFIG` for `allnoconfig`. Each fixture is compiled
+with the flags in `scripts/smoke-x86-rust-uefi.py`, packed as `/init` in a `cpio newc`
+initramfs, and booted under QEMU `q35,accel=tcg` with `-cpu max -smp 4 -m 1536 -no-reboot`
+and the command line `console=ttyS0 rdinit=/init quiet panic=-1`.
+
+| Fixture | Rust kernel (`just smoke-x86-rust-uefi`) | Linux 7.3.7 control | Difference |
+| --- | --- | --- | --- |
+| K1 fault survive | PASS | PASS | none |
+| K2 signal handler | PASS | PASS | none |
+| K5 stack | PASS | PASS | none on the clauses kept in the fixture |
+| K7 probes | PASS | FAIL | `socket(AF_NETLINK, ...)` succeeds on Linux; K7 expects `EAFNOSUPPORT` |
+
+- K7: the Linux failure is the `AF_NETLINK` probe alone. The contract's own rule says
+  Linux wins, so the netlink clause of K7 conflicts with Linux. The fixture is unchanged and
+  the conflict is tracked in [#103](https://github.com/OpenHATOS/hatos/issues/103).
+- K5: the fixture does not check the 256-page guard gap. With an unlimited soft limit, Linux
+  keeps growing the stack past 1 GiB, so the HATOS-only bound fails on the control. The guard
+  is covered by the `kernel-core` unit tests, and the limit is tracked in
+  [#545](https://github.com/OpenHATOS/hatos/issues/545).
+
+Reproduce the Linux side from a clean worktree (the `linux/` checkout must be at the gitlink
+and clean):
+
+```sh
+git submodule update --init --depth 1 linux
+make -C linux O=build/x86-linux-control/linux ARCH=x86 \
+  KCONFIG_ALLCONFIG=config/qemu-x86-64.config allnoconfig
+make -C linux O=build/x86-linux-control/linux ARCH=x86 -j"$(nproc)" bzImage
+# Then, for each fixture (k1, k2, k5, k7): build it as /init, pack it, and boot it.
+rustc --edition=2024 --target=x86_64-unknown-linux-musl -C panic=abort -C opt-level=2 \
+  -D warnings -o build/x86-linux-control/k5/init tests/x86-k5-stack.rs
+(cd build/x86-linux-control/k5 && echo init | cpio -o -H newc > initramfs.cpio)
+qemu-system-x86_64 -machine q35,accel=tcg -cpu max -smp 4 -m 1536 -display none \
+  -monitor none -nic none -no-reboot -serial file:build/x86-linux-control/k5/serial.log \
+  -kernel build/x86-linux-control/linux/arch/x86/boot/bzImage \
+  -initrd build/x86-linux-control/k5/initramfs.cpio \
+  -append "console=ttyS0 rdinit=/init quiet panic=-1"
+grep -a "HATOS K" build/x86-linux-control/k5/serial.log
+```
+
 ## Release decision
 
 1. Run `just check` and `just smoke-x86-abi` on the release candidate.

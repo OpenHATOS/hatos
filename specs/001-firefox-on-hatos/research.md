@@ -341,6 +341,10 @@ in `docs/adr/` in the pull request that implements it. No ADR for this feature e
     3.2 times the gzip limit, before the manifest. The limits must be raised (T055), or the
     set pruned. The link closure alone is 211 MB decoded, which fits the decoded limit. Its
     gzip size is not measured yet.
+  - *Fixture controls, measured 2026-12-18 (T036).* K1 and K2 pass on the Rust kernel and on the
+    Linux 7.3.7 control. K5 passes on both after the stack change in T034. K7 passes on the Rust
+    kernel and fails on Linux at `AF_NETLINK` ([#103](https://github.com/OpenHATOS/hatos/issues/103)).
+    Details are in [docs/x86-linux-abi.md](../../../docs/x86-linux-abi.md#fixture-controls-k1-k2-k5-k7).
   - *Not measured.* That two builds are byte-identical (T090). A Rack store was not built:
     `rack-pack.py` refuses the payload (below).
   - *Relocation, measured 2026-12-15 (T016; `scripts/firefox_relocate_linux.py`, Linux fallback

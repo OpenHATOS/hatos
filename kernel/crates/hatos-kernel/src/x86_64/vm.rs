@@ -22,12 +22,13 @@ use core::{
 };
 
 use kernel_core::filemap::{FileId, FileRuns, Run};
+use kernel_core::stack;
 use kernel_core::vmspace::{
     Placement, Prot, Region, VmError, VmSpace, X86_PTE_PRESENT, X86_PTE_SHARED, X86_PTE_USER,
     X86_PTE_WRITE, x86_indices, x86_leaf_flags,
 };
 
-use super::{fail, fs, gop, lazy};
+use super::{fail, fs, gop, lazy, user};
 
 const PAGE: usize = 4096;
 /// Bits of a table entry that hold the address of the next table or the frame.
@@ -458,8 +459,36 @@ impl Space {
         copied.ok_or(-kernel_core::abi::errno::ENOMEM)
     }
 
+    /// Commits the stack pages that an access at `address` needs, when `address` lies in the
+    /// uncommitted reservation below the stack (contract K5). Any other access is left alone, so
+    /// a refused one still fails in the caller.
+    fn grow_if_reserved(&mut self, address: usize) {
+        let Some(reservation) = self.regions.region_at(address as u64) else {
+            return;
+        };
+        if reservation.prot.is_committed() {
+            return;
+        }
+        // The stack is the committed region that ends at the top of the window, and the reservation
+        // must end where the stack begins.
+        let Some(committed) = self.regions.region_at(reservation.end) else {
+            return;
+        };
+        if !committed.prot.is_committed() || committed.end != USER_END as u64 {
+            return;
+        }
+        let limit = user::stack_soft_limit();
+        if let Some(page) =
+            stack::growth_start(address as u64, committed.start, committed.end, limit)
+        {
+            // A failed commit (over the commit limit) leaves the reservation as it was.
+            let _ = self.protect(page, committed.start - page, Prot::READ_WRITE);
+        }
+    }
+
     /// Resolves one access to the page at `address` under the region's protection.
     fn resolve(&mut self, address: usize, writing: bool) -> bool {
+        self.grow_if_reserved(address);
         let Some(Region { prot, .. }) = self.regions.region_at(address as u64) else {
             return false;
         };
@@ -491,6 +520,7 @@ impl Space {
 
     /// The physical address of the byte at `address`, giving its page a frame if it has none.
     fn frame(&mut self, address: usize) -> Option<u64> {
+        self.grow_if_reserved(address);
         let prot = self.regions.region_at(address as u64)?.prot;
         if !prot.is_committed() {
             return None;
