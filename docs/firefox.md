@@ -39,15 +39,19 @@ Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-
 
 - The guest smoke harness (T061): `just smoke-x86-firefox`, and the smoke image that it boots,
   `just build-firefox-smoke-image`. In the COSMIC VM on the Rust kernel, rack imports, installs and
-  verifies the package on the data volume, and the launcher starts Firefox. The smoke does not pass
-  yet. Its SIGSEGV at address 0 ([#487](https://github.com/OpenHATOS/hatos/issues/487)) is fixed:
+  verifies the package on the data volume, and the launcher starts Firefox. The smoke passes (2026-12-18, run `vm-4010164`). Its SIGSEGV at address 0 ([#487](https://github.com/OpenHATOS/hatos/issues/487)) is fixed:
   the launcher sets `ICU_DATA`, and Firefox stays alive for 60 seconds. Its content processes now
   start ([#491](https://github.com/OpenHATOS/hatos/issues/491)): the kernel finds the package's
-  loader beside the binary (ADR 0008, contract K24), and the launcher runs the binary directly. Firefox
-  still loads no page, because the IPC channels between its processes fail. See
-  [Guest smoke (T061)](#guest-smoke-t061).
+  loader beside the binary (ADR 0008, contract K24), and the launcher runs the binary directly. The IPC
+  channels work (K25). On the rebased tree the harness passes its 60 s checks (two runs, `…044439Z` and
+  `…045146Z`): Firefox loads the test page and its script. `just smoke-x86-firefox` stopped at
+  the package build, because five pinned Alpine archives were no longer served
+  ([#513](https://github.com/OpenHATOS/hatos/issues/513)). The lock was regenerated on 2026-12-18, and the
+  package builds again; the smoke has not been re-run on that package. On the K25 tree the page was requested too late
+  in the 60 s window, because Firefox's start-up requests queue on the cache path
+  ([#512](https://github.com/OpenHATOS/hatos/issues/512)). See [Guest smoke (T061)](#guest-smoke-t061).
 
-Not done: a passing guest smoke, on the COSMIC session or headless. The `just` recipes
+Done (2026-12-18): `just smoke-x86-firefox` passes in full on the re-pinned package (base has no Firefox file, rack install and verify, start, alive 60 s, page and script each requested, probe status 0, no kernel exception). Not done: a run on the COSMIC session (not headless) and on the mini PC. The `just` recipes
 `smoke-x86-firefox-crash` and `smoke-x86-firefox-lifecycle` are still stubs that fail with
 "not implemented" (T062 and T063, and Story 5). Nothing has run on the mini PC (T065). T015 and
 T016 are not checked off in
@@ -111,20 +115,25 @@ layer, so the figures below were built with `TMPDIR` on `/home`.
 
 ### Measured figures
 
-Measured 2026-12-15, Alpine 3.25.0 base image, `firefox-esr` 153.8.0-r0 with 123 packages:
+Measured 2026-12-18, after the #513 re-pin (busybox, busybox-binsh and ssl_client at 1.38.0-r13;
+libtasn1 and sqlite-libs at r1), Alpine 3.25.0 base image, `firefox-esr` 153.8.0-r0 with 123 packages.
+The 2026-12-15 figures, before the re-pin, were 1,739 entries and 213,121,172 bytes gzipped. The
+change is the five files the build now writes (the loader copy, the launcher, the defaults, the
+licence record and the run-time list: 1,172,825 bytes). The 123 locked packages total the same size.
 
 | Measure | Value | Limit before T055 | Limit now |
 |---|---|---|---|
-| Entries (files and directories) | 1,739 (1,513 files, 226 directories) | 4,096 | 8,192 tar entries |
-| File bytes | 561,848,751 (535.8 MiB) | none stated | none stated |
-| Uncompressed ustar archive | 563,128,320 bytes (537.0 MiB) | 256 MiB | 768 MiB |
-| Gzip of that archive | 213,121,172 bytes (203.2 MiB) | 64 MiB | 256 MiB |
+| Entries (files and directories) | 1,746 (1,518 files, 228 directories) | 4,096 | 8,192 tar entries |
+| File bytes | 563,021,576 (536.9 MiB) | none stated | none stated |
+| Uncompressed ustar archive | 564,305,920 bytes (538.2 MiB) | 256 MiB | 768 MiB |
+| Gzip of that archive | 214,764,929 bytes (204.8 MiB) | 64 MiB | 256 MiB |
 
-The figures above are for the payload alone. The package that the build writes is
-**219,105,315 bytes** (209.0 MiB) with the launcher, the defaults, the licence records, the
-loader copy and the run-time file list (1,519 Hat Rack entries including the manifest).
-The catalog is 219,115,520 bytes. The new limits leave 22 % headroom in gzip bytes for the
-package, and 43 % in decoded bytes for the payload.
+The figures above are for the payload alone, measured with the packer's settings (USTAR, gzip
+level 6, mtime 0). The package that the build writes is **219,105,434 bytes** (209.0 MiB) with the
+launcher, the defaults, the licence records, the loader copy and the run-time file list (1,519 Hat
+Rack entries including the manifest). The catalog is 219,115,520 bytes. Against the new limits,
+the package uses 209.0 of its 256 MiB gzip limit (18 % headroom), and the payload's decoded archive
+uses 538.2 of 768 MiB (30 % headroom).
 
 The 123 packages include the base packages an empty root pulls in (`musl`, `busybox`,
 `ssl_client`). The payload has no symbolic links. Hat Rack v1 rejects them, so each link is a
@@ -428,6 +437,54 @@ Measured in the clean run (`...112759Z`):
 The `recvmsg` lines that looked like refusals in the earlier runs were logger artifacts, and the K8 check now
 compares thread ids. See contract K25 in `specs/001-firefox-on-hatos/contracts/kernel-abi.md`.
 
+### Diagnosis of the missing script request (#493, 2026-12-16 to 2026-12-18)
+
+Runs are in `build/firefox/smoke/`. This diagnosis used the four iterations allowed for #493. The
+runs were made with the harness as it stands, plus a diagnostic probe (below) in the first four rows.
+
+| Run | Probe and window | Result |
+|---|---|---|
+| `…112759Z` | K25 tree, default probe, 60 s | Page request 1, script request 0. Four `Exiting due to channel error.` lines after the probe's SIGTERM |
+| `…120344Z` | Gecko log to the serial console, 60 s (diagnostic) | The log (1.5 MB) slowed start-up. Page request 0 |
+| `…121242Z` | Gecko log to a file on the data volume, 60 s (diagnostic) | The probe's ALIVE line was malformed, so the alive check failed for that reason. The parent log shows the test page's HTTP channel created late in the window. Its cache callback arrived at the kill, so no connection to the test server was started. Page 0, script 0 |
+| `…122025Z` | Gecko log to a file, `--alive 150` (diagnostic) | Timed out at 900 s while host load was 39 (other projects' builds). Not valid |
+| `…043150Z` | Gecko log to a file, `--alive 150`, rebased tree (diagnostic) | Harness passes: alive 150 s, page 1, script 1. Server log `/`, `/app.js`, `/favicon.ico`. The probe's log dump failed (the guest has no `grep` or `sed` on its path), so the parent log was not captured |
+| `…044439Z` | Default probe, 60 s, rebased tree | Harness passes every check. Page 1, script 1 |
+| `…045146Z` | Default probe, 60 s, repeat | Harness passes every check. Page 1, script 1 |
+
+What the runs show, in the order measured:
+
+- The four `Exiting due to channel error.` lines (seven in `…043150Z`) come after the probe's SIGTERM, so
+  they are shutdown artefacts. No content process dies during the page load. Hypothesis (a) is not
+  supported.
+- The script is requested once the page has been parsed. With 150 s (`…043150Z`) the server logs `/`,
+  then `/app.js`. The script request is not blocked by IPC, memory, or a kernel refusal. Hypotheses (b)
+  and (c) are not supported for the script.
+- Before 60 s, Firefox's own start-up requests queue on the cache path. Each cache-backed channel waits in
+  `nsHttpChannel::Connect` with `AwaitingCacheCallbacks forces async` and a 20 s wait timer. In `…121242Z`
+  the test page is the sixth such channel, and its cache callback arrives at the kill. The cause of the
+  slow cache callbacks is not measured. Gecko's log has no timestamps in this build, and `cache2` was
+  enabled only in the runs that were not valid.
+- The rebased tree differs from the failing K25 tree. The failing `…112759Z` logs `link` (86, `ENOSYS`) ten
+  times and `symlink` (88, `ENOSYS`) twice from the content processes. The passing runs log neither.
+  Hard links and symlinks were added in `2ba96a1` (the filesystem calls for the Rust tools), and they
+  are in the rebased tree. This correlates with the change. The mechanism is not measured, and the host
+  load differed (39 in `…122025Z`, 8 in `…044439Z`).
+- Hypothesis (e), a commit limit or `mmap` failures, is not measured. The gap log (K8) records neither
+  `mmap` refusals nor `connect` or `socket` errors, so the absence of a line is not evidence.
+
+Status: T061 is done. `just smoke-x86-firefox` passes in full on the re-pinned package (2026-12-18; the re-pin fixed [#513](https://github.com/OpenHATOS/hatos/issues/513)). The start-up queue is
+[#512](https://github.com/OpenHATOS/hatos/issues/512). #493 is commented on, not closed. No kernel change
+was made by this work, so there is no K26.
+
+To repeat the measurement: set `MOZ_LOG_FILE=/data/firefox-smoke-profile/moz-%PID.log` and
+`MOZ_LOG='nsHttp:5,nsSocketTransport:4,ScriptLoader:5,DocLoader:4,nsDocShell:4,cache2:5'` in the probe's
+environment. The parent log is `moz--main.<pid>.log.moz_log` on the data volume, which the harness keeps
+only when the run fails (`debugfs -R "dump …" data.ext4`). Logging to the serial console changes the timing.
+The instrumented probe is in the WIP commit `b396fad` (on `phase4-script`), not in the smoke. In the guest, `grep` and
+`sed` were not on the probe's path (`/bin/grep` and `/bin/sed` do not exist), so that probe's in-guest dump
+printed nothing. How the guest should run them is not yet checked.
+
 ## Install
 
 *Run in the guest by the T061 smoke on 2026-12-16: import, install and verify pass, and the browser
@@ -471,9 +528,13 @@ replaces a pinned archive; an update then means regenerating the lock.
 - No content sandbox. This is a maintainer decision recorded in the feature plan.
 - Software rendering only. The defaults turn off the GPU buffer path and hardware video decoding
   (see [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)).
-- Firefox does not load pages from the package yet. Its content processes start (#491), but their IPC
-  channels fail, and no page is requested (see [Guest smoke (T061)](#guest-smoke-t061)). The cause is not
-  identified, and no GitHub issue is filed for it yet.
+- Firefox loads the smoke page only once its start-up requests have cleared the cache queue. On the K25
+  tree the page was late in the 60 s window in the measured runs
+  ([#512](https://github.com/OpenHATOS/hatos/issues/512)); the cause in the cache I/O path is not
+  measured. See [Guest smoke (T061)](#guest-smoke-t061).
+- Alpine can stop serving a pinned archive. Five archives in `config/firefox/packages.lock` returned
+  404 until the lock was regenerated on 2026-12-18 ([#513](https://github.com/OpenHATOS/hatos/issues/513)).
+  `just firefox-lock-check` reports any pinned archive that is no longer served.
 - Firefox follows Alpine 3.25's ESR build, which can lag upstream ESR.
 - The measured gap list is not proven complete. The kernel keeps up to 1024 keys per process
   and does not count drops (K8; see [Measured gap list](#measured-gap-list-t015-rust-kernel)).
@@ -531,3 +592,12 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Payload gate with the ICU data file | `python3 -m unittest tests.test_firefox_package` | Pass (7 tests, fixture now includes `share/icu/78.3/icudt78l.dat`) |
 | Linux fallback relocation, current payload | `just firefox-relocate-linux` (`…100728Z`) | Ran; headless 60 s, status 0, no crash, without `ICU_DATA` |
 | UEFI regression, after the smoke changes to `boot()` and the build script | `just smoke-x86-rust-uefi` | Pass (2026-12-16): exit 0, 55 PASS lines |
+| UEFI regression, on the rebased tree (#493) | `just smoke-x86-rust-uefi` | Pass (2026-12-18): exit 0, 61 PASS lines, 0 FAIL |
+| Python suite on the rebased tree (#493) | `just check-python` | Pass (2026-12-18): 288 tests |
+| Guest smoke, 60 s, rebased tree (#493) | `just smoke-x86-firefox` | Fails before the guest starts: the package build gets 404 for five pinned archives ([#513](https://github.com/OpenHATOS/hatos/issues/513)) |
+| Pinned archives, before the re-pin (#513) | `just firefox-lock-check` against the pre-re-pin lock (`git show 8673ddd:config/firefox/packages.lock`) | Fail (2026-12-18): 5 of 123 archives return 404 (busybox, busybox-binsh, ssl_client 1.38.0-r9; libtasn1 4.21.0-r0; sqlite-libs 3.54.1-r0) |
+| Lock regenerated (#513) | `scripts/firefox_lock.py` in the pinned Alpine image (see [config/firefox/README.md](../config/firefox/README.md#regenerate-the-lock)) | Done (2026-12-18): 123 packages, 997 files, 221 links; only the five pins above changed; firefox-esr 153.8.0-r0 unchanged |
+| Lock check after the re-pin (#513) | `just firefox-lock-check` | Pass (2026-12-18): 123 pinned archives, 0 not served |
+| Package build from the re-pinned lock (#513) | `just build-firefox-package` | Pass (2026-12-18): payload gate (166 files needed at run time), Alpine verification and catalog import; package 219,105,434 bytes |
+| Python suite after the re-pin (#513) | `just check-python` | Pass (2026-12-18): 306 tests |
+| Guest smoke harness, 60 s, rebased tree, existing catalog (#493) | `just build-firefox-smoke-image && python3 scripts/smoke-x86-firefox.py` (runs `…044439Z`, `…045146Z`) | Pass in both runs: alive 60 s, page 1, script 1, `/app.js` in the server log |

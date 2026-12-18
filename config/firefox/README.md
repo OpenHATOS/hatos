@@ -8,7 +8,8 @@ processes fail, so no page is loaded (see [docs/firefox.md](../../docs/firefox.m
 is built into a shipped system image. `just build-firefox-package` builds the payload, the package
 and the catalog under `build/firefox/`. `just build-firefox-throwaway` and `just firefox-gaps` use
 the files in `throwaway/` to build and measure a test-only image (T015), and
-`just firefox-relocate-linux` runs the payload from a store layout (T016). `just smoke-x86-firefox`
+`just firefox-relocate-linux` runs the payload from a store layout (T016). `just firefox-lock-check`
+checks that every pinned archive is still served (#513). `just smoke-x86-firefox`
 (T061) installs the package with rack in a smoke image and starts it headless. The crash and lifecycle
 smoke recipes are still stubs that fail with "not implemented" (see the justfile). See
 [docs/firefox.md](../../docs/firefox.md).
@@ -68,6 +69,34 @@ podman run --rm -v "$PWD/scripts:/gen:ro,Z" \
 
 The generator's statistics go to standard error. Review the diff before committing a new lock.
 An update means a new firefox-esr version, so the lock changes with it.
+
+Alpine can also rebuild a pinned package under a new revision (the `-rN` suffix) and then stop
+serving the old archive. That is a re-pin, not a new firefox-esr: the lock changes only the
+packages whose archives moved. The `,Z` mount option above is needed on SELinux hosts such as Fedora (issue #513).
+
+On 2026-12-18 `just firefox-lock-check` reported five archives as 404: busybox, busybox-binsh and
+ssl_client at 1.38.0-r9, libtasn1 at 4.21.0-r0 and sqlite-libs at 3.54.1-r0. The lock was
+regenerated with the command above. Those five packages now pin busybox, busybox-binsh and
+ssl_client at 1.38.0-r13, libtasn1 at 4.21.0-r1 and sqlite-libs at 3.54.1-r1. The package set,
+every file and link record, and firefox-esr 153.8.0-r0 did not change. The licence records in
+`config/licenses/firefox-packages.spdx` were updated to match.
+
+## Check that the pins are served
+
+Alpine stops serving an archive once a later build replaces it, and the build then fails with a
+404 from `wget` (issue #513). `just firefox-lock-check` sends a HEAD request for each pinned archive,
+at `REPOSITORY/x86_64/NAME-VERSION.apk`, and exits 1 if any answers with something other than 2xx
+or cannot be reached. It reports each one on standard error:
+
+```sh
+just firefox-lock-check
+```
+
+It needs network access, so it is not part of `just check`. Run it before
+`just build-firefox-package`, and after the lock or the mirror changes. Its unit tests,
+`tests/test_firefox_lock_check.py`, mock the HTTP layer and run in `just check-python`. The check
+confirms that each archive is served, not its SHA-256: the build checks the digest of every
+archive it downloads, and fails if one differs.
 
 ## Licence set
 

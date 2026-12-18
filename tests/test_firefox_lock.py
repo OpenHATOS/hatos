@@ -37,10 +37,10 @@ class ParseTests(unittest.TestCase):
 
     def test_installed_database_is_not_taken_as_a_repository(self):
         text = ("busybox policy:\n"
-                "  1.38.0-r9:\n"
+                "  1.38.0-r13:\n"
                 "    lib/apk/db/installed\n"
                 "    https://cdn.alpinelinux.org/v3.25/main\n")
-        self.assertEqual(firefox_lock.parse_policy_url(text, "1.38.0-r9"),
+        self.assertEqual(firefox_lock.parse_policy_url(text, "1.38.0-r13"),
                          "https://cdn.alpinelinux.org/v3.25/main")
 
     def test_licence_follows_the_heading(self):

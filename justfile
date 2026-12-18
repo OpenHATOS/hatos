@@ -794,11 +794,15 @@ check-wincompat:
     cargo nextest run -p hatos-pe -p hatos-winsrv -p hatos-win32 --locked
     python3 -m unittest tests/test_wincompat_oracle.py -v
 
-# Firefox on HATOS (specs/001-firefox-on-hatos). Implemented: build-firefox-package, build-firefox-throwaway, firefox-gaps, firefox-relocate-linux. The smoke recipes below are still stubs.
+# Firefox on HATOS (specs/001-firefox-on-hatos). Implemented: build-firefox-package, firefox-lock-check, build-firefox-throwaway, firefox-gaps, firefox-relocate-linux. The smoke recipes below are still stubs.
 
 # Build the Firefox ESR payload, the signed Hat Rack package and the offline catalog under build/firefox/ (T059, T060). Requires podman. The guest install is checked by the smoke test (T061).
 build-firefox-package:
     bash scripts/build-firefox-package.sh
+
+# Check that every archive pinned in config/firefox/packages.lock is still served: a HEAD request per archive, exit 1 on any 404 or failed request (issue #513). Needs network, so it is not in `just check`. Run it before a package build.
+firefox-lock-check:
+    python3 scripts/firefox_lock_check.py
 
 # THROWAWAY (T015, never shipped): build build/x86-cosmic/boot-firefox-throwaway.efi, a COSMIC VM image with the payload under /usr, the kernel option hatos.syscall-log=1 and a headless Firefox probe service. The guest password is random and discarded. Needs the built payload and HATOS_COSMIC_ROOT (default: the pinned COSMIC payload).
 build-firefox-throwaway:
