@@ -202,10 +202,10 @@ was refused by the process-slot limit: unreaped exited children counted against 
 | path | `/proc/self/stat` | was `ENOENT` | resolved (K12) |
 | syscall | `umask` (95), `getrusage` (98), `getpriority` and `setpriority` (140, 141), `clock_getres` (229), `fchown` (93) | `ENOSYS`, 597, 66, 381, 209 and 61 times before | implemented (K21, K23) |
 | syscall | `waitid` (247), `epoll_pwait` (281) | `ENOSYS`, 299 and 230 times before | implemented (K22) |
-| syscall | `link` (86), `symlink` (88), `gettimeofday` (96), syscall 252 | `ENOSYS`, 6, 2, 1 and 1 times after K21 to K23 | open (K17, outside K21 to K23) |
+| syscall | `link` (86), `symlink` (88), `gettimeofday` (96), syscall 252 | `ENOSYS`, 6, 2, 1 and 1 times after K21 to K23 | implemented (K28): `link` and `symlink` were already routed and are checked by K28; `gettimeofday` and `ioprio_get` (252) are new in K28. Not re-measured in Firefox |
 | syscall | 7, 24, 60, 99, 202, 228 | `ENOSYS` in earlier runs (K17) | not in the K21 run; 202, 24, 60 and 228 were in the K20 run. Not claimed as fixed (R14) |
 | option | `prctl` option 15 (`PR_SET_NAME`) and `PR_SET_VMA` | `ENOSYS`, 4,605 and 194 times | implemented (K21) |
-| option | `prctl` `PR_SET_PTRACER` (`1499557217`) | `ENOSYS`, 1 time after K21 to K23 | open (K17) |
+| option | `prctl` `PR_SET_PTRACER` (`1499557217`) | `ENOSYS`, 1 time after K21 to K23 | implemented (K28): the pid rule, with no ptrace. Not re-measured in Firefox |
 | path | `/proc/self/cgroup`, `/proc/sys/crypto/fips_enabled`, `/dev/random`, `/dev/urandom` | `ENOENT` | implemented (K23): empty cgroup file, `0` for FIPS, character devices 1:8 and 1:9 on devtmpfs |
 | path | `/proc/<pid>/statm`, `smaps`, `maps`, `oom_score_adj`, `stat` for another pid; `/sys/devices` paths | `ENOENT` | kept as `ENOENT`: procfs serves the calling process only, and there is no sysfs device tree (K16 limits) |
 | path | library search misses under `/lib`, `/usr/local/lib` and `/usr/lib/firefox-esr` | `ENOENT` | loader search order, not gaps |

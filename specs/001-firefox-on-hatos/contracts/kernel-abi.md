@@ -275,9 +275,11 @@ the measured gap list are appended as K9 onwards during implementation.
     `setpriority` (141) and `clock_getres` (229).
   - Implemented in K22: `waitid` (247) and `epoll_pwait` (281, with its sigmask).
   - Implemented in K23: `fchown` (93).
-  - Not implemented here: `fchownat` (260), which is not routed, and the `futex` operations (202).
-    The futex decision waits for the measured run (see research R14). `chown` (92) and `lchown`
-    (94) were already routed.
+  - Implemented in K28: `fchownat` (260), `fallocate` (285), `gettimeofday` (96), `ioprio_get`
+    (252), `prctl` `PR_SET_PTRACER`, and `clone(SIGCHLD, stack)` as fork. `link`, `symlink`,
+    `utimensat` and `readlink` were already routed; K28 checks them.
+  - Not implemented: the `futex` operations (202), not triaged in K28; the futex decision waits for
+    the measured run (see research R14). `chown` (92) and `lchown` (94) were already routed.
   - The remaining list after this change is the R14 re-measurement. Issues #469 and #470 are
     commented, not closed.
 
@@ -420,9 +422,9 @@ the measured gap list are appended as K9 onwards during implementation.
   no cgroups.
 - `fchown` (93) changes the owner of a regular file or directory descriptor. `-1` leaves an id as it
   is. A read-only mount is `EROFS`, and the volume checks privilege (`EPERM`). `chown` (92) and
-  `lchown` (94) were already routed. `fchownat` (260) is not routed and still returns `ENOSYS`,
-  which is logged. It needs `dirfd` resolution, which is not built yet.
-- Status (x86-64 Rust kernel): implemented, except `fchownat`. Checked by
+  `lchown` (94) were already routed. `fchownat` (260) was not routed here; K28 routes it, with
+  `dirfd` resolution.
+- Status (x86-64 Rust kernel): implemented. Checked by
   `tests/x86-k23-device-paths.rs` (contract `k23`). The fixture mounts devtmpfs on `/dev` and procfs
   on `/proc` itself, because a contract fixture runs as its own `/init` and the kernel mounts neither.
 
@@ -551,6 +553,52 @@ the measured gap list are appended as K9 onwards during implementation.
     and `access`, `readlink` and `faccessat` do not refresh them.
   - `/proc/<pid>/fd`, `/proc/<pid>/maps`, `/proc/<pid>/task` and `/proc/<pid>/environ` are not
     generated for other processes.
+
+## K28. File operations, clock and process calls Firefox makes
+
+- `link` (86) and `linkat` (265) make a hard link. A directory is `EPERM`, an existing new name is
+  `EEXIST`, a missing source is `ENOENT`, and a link across mounts is `EXDEV`. Without
+  `AT_SYMLINK_FOLLOW`, `linkat` links a final symbolic link itself; with it, the target.
+- `symlink` (88) and `symlinkat` (266) make a symbolic link. `readlink` (89) and `readlinkat`
+  (267) return the target without a NUL, and a short buffer is filled and truncated. A zero buffer
+  and a regular file are `EINVAL`.
+- `utimensat` (280) sets the access and modification times. `UTIME_NOW` sets the current time,
+  `UTIME_OMIT` leaves that time as it is, and a NULL array sets both to now. A nanosecond field
+  that is not below 1e9 (and is not a marker) is `EINVAL`. `AT_SYMLINK_NOFOLLOW` sets the time of a
+  symbolic link itself. A NULL path with a descriptor is `futimens`.
+- `fallocate` (285) with mode 0 extends the file to `offset + length`; the new bytes read as zeros.
+  `FALLOC_FL_KEEP_SIZE` allocates without changing the size. The checks run in Linux's order:
+  - an unknown mode bit, and `PUNCH_HOLE` without `KEEP_SIZE`, are `EOPNOTSUPP`;
+  - a descriptor not open for writing is `EBADF`;
+  - a pipe is `ESPIPE`, a directory is `EISDIR`, and another object is `ENODEV`;
+  - a negative offset or a length of zero or less is `EINVAL`;
+  - an offset and length past 16 TiB are `EFBIG`.
+  `PUNCH_HOLE` (with `KEEP_SIZE`), `ZERO_RANGE` and the other modes are `EOPNOTSUPP`. No blocks are
+  reserved, so `st_blocks` does not change and no `ENOSPC` is reported.
+- `fchownat` (260) changes the owner and group of a name relative to a directory descriptor.
+  `AT_SYMLINK_NOFOLLOW` changes a final symbolic link itself. An empty name is allowed only with
+  `AT_EMPTY_PATH`, which changes the object the descriptor names. Any other flag is `EINVAL`, a
+  missing name is `ENOENT`, and a relative name from a non-directory is `ENOTDIR`.
+- `gettimeofday` (96) writes the realtime clock as a `timeval` with microseconds. Either pointer
+  may be NULL; a bad pointer is `EFAULT`. The timezone is zero.
+- `ioprio_get` (252) with `IOPRIO_WHO_PROCESS` returns `0` for a live process, which is the value
+  Linux gives for a priority never set. `IOPRIO_WHO_PGRP` and `IOPRIO_WHO_USER` return
+  `IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 4)` (16388) when a live process matches; no match is `ESRCH`.
+  An unknown `which` is `EINVAL`.
+- `prctl(PR_SET_PTRACER)` (`0x59616d61`) returns `0` for `0`, for `PR_SET_PTRACER_ANY` (-1) and for a
+  live pid. A pid that is not live, or another negative pid, is `EINVAL`, as Linux with Yama.
+- `clone(SIGCHLD, stack)` is `fork`: the child is a copy of the caller, and it runs on `stack` when
+  `stack` is not zero. The other flag combinations keep their refusals.
+- Limits, not part of this clause: `ioprio_set` is `ENOSYS`; `PR_SET_PTRACER` records nothing,
+  because HATOS has no ptrace; `PUNCH_HOLE` and `ZERO_RANGE` are not implemented; `fallocate`
+  reserves no blocks; the `ioprio` default for a group or user is the default of every process, not
+  an aggregate of stored priorities; `PR_CAPBSET_READ` (23) and `futex` (202) are not in K28.
+- Status (x86-64 Rust kernel): implemented. Checked by `tests/x86-k28-fileops.rs` (contract `k28`,
+  on an NVMe data volume that holds the ext4 `/data`) and `tests/x86-k28-process.rs` (contract
+  `k28-process`). The fixtures were red on the kernel before this clause: `fallocate`, `fchownat`,
+  `gettimeofday`, `ioprio_get`, `PR_SET_PTRACER` and `clone(SIGCHLD)` failed, and the hard-link,
+  symbolic-link and `utimensat` checks already passed. The pure logic is in `kernel-core`
+  (`fallocate`, `ioprio`, `ptracer`, `timeofday`, `cred::fchownat_flags`) with unit tests.
 
 ## Gap-list scope for K9 to K12
 

@@ -428,6 +428,50 @@ impl Credentials {
     }
 }
 
+/// `AT_SYMLINK_NOFOLLOW`: `fchownat` changes a symbolic link itself, not its target.
+pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+/// `AT_EMPTY_PATH`: an empty name names the object the directory descriptor refers to.
+pub const AT_EMPTY_PATH: u64 = 0x1000;
+
+/// Checks the flags of `fchownat` (contract K28). Returns whether the call follows a final
+/// symbolic link, and whether an empty name is allowed.
+///
+/// # Errors
+///
+/// `EINVAL` for any bit other than `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH`.
+pub fn fchownat_flags(flags: u64) -> Result<(bool, bool), i64> {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(-errno::EINVAL);
+    }
+    Ok((flags & AT_SYMLINK_NOFOLLOW == 0, flags & AT_EMPTY_PATH != 0))
+}
+
+#[cfg(test)]
+mod fchownat_tests {
+    use super::*;
+
+    #[test]
+    fn no_flags_follow_and_refuse_an_empty_name() {
+        assert_eq!(fchownat_flags(0), Ok((true, false)));
+    }
+
+    #[test]
+    fn nofollow_and_empty_path_are_each_recorded() {
+        assert_eq!(fchownat_flags(AT_SYMLINK_NOFOLLOW), Ok((false, false)));
+        assert_eq!(fchownat_flags(AT_EMPTY_PATH), Ok((true, true)));
+        assert_eq!(
+            fchownat_flags(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH),
+            Ok((false, true))
+        );
+    }
+
+    #[test]
+    fn an_unknown_flag_is_einval() {
+        assert_eq!(fchownat_flags(0x800), Err(-errno::EINVAL));
+        assert_eq!(fchownat_flags(0x400), Err(-errno::EINVAL));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

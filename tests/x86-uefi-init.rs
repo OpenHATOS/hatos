@@ -1321,13 +1321,19 @@ fn test_build_files(root: &core::ffi::CStr) -> bool {
         {
             return fail(203);
         }
-        // sendfile, fallocate and copy_file_range must allow libc/std fallback.
-        for number in [40, 285, 326] {
+        // sendfile and copy_file_range must allow libc/std fallback.
+        for number in [40, 326] {
             if syscall(number, fd, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64) != -1
                 || *__errno_location() != 38
             {
                 return fail(208);
             }
+        }
+        // fallocate is implemented (contract K28): a zero length on a writable descriptor is EINVAL.
+        if syscall(285, fd, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64) != -1
+            || *__errno_location() != 22
+        {
+            return fail(208);
         }
         let stamps = [101_i64, 123, 202, 456];
         let update = [0_i64, (1 << 30) - 2, 303, 789];

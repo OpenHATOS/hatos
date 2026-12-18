@@ -316,7 +316,7 @@ impl MemFile {
         self.access() != open_flags::O_WRONLY
     }
 
-    fn writable(&self) -> bool {
+    pub(super) fn writable(&self) -> bool {
         self.access() != open_flags::O_RDONLY
     }
 

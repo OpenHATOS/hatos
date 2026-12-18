@@ -227,6 +227,8 @@ CONTRACT_FIXTURES = {
     "k25": ("tests/x86-k25-ipc-sockets.rs", "HATOS K25 IPC sockets: PASS", []),
     "k26": ("tests/x86-k26-signal-failure-record.rs", "HATOS K26 signal failure record: PASS", [11, 9, 6, 15]),
     "k27": ("tests/x86-k27-proc-other.rs", "HATOS K27 proc other: PASS", [9]),
+    "k28": ("tests/x86-k28-fileops.rs", "HATOS K28 file operations: PASS", []),
+    "k28-process": ("tests/x86-k28-process.rs", "HATOS K28 process: PASS", []),
 }
 # Contracts whose failure records all end by a signal that `kill` delivered (K26): every
 # record names the cause `killed`.
@@ -298,7 +300,7 @@ def k24_manifest_lines(work):
 
 # Contracts that map a file from the ext4 data volume. Such a run attaches the volume (as
 # HATOS_X86_SMOKE_NVME=1 does) and holds the file the fixture maps: `/data/shared/large.bin`.
-DATA_CONTRACTS = {"shared-file-map"}
+DATA_CONTRACTS = {"shared-file-map", "k28"}
 SHARED_FILE_BYTES = 32 << 20
 # Fixtures that are run only when selected by name, because they need kernel work that has not
 # landed. A plain run prints a SKIP line for each. Remove an entry when its task is done.
@@ -554,7 +556,7 @@ def main():
             tree = work / "data-tree"
             (tree / "home").mkdir(parents=True)
             (tree / "var").mkdir()
-            if contract in DATA_CONTRACTS:
+            if contract == "shared-file-map":
                 (tree / "shared").mkdir()
                 write_shared_file(tree / "shared" / "large.bin", SHARED_FILE_BYTES)
             ext4 = work / "data.ext4"

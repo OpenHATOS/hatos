@@ -1,0 +1,224 @@
+//! Static musl /init for the x86-64 UEFI smoke of contract K28, clock and process calls
+//! (specs/001-firefox-on-hatos/contracts/kernel-abi.md).
+//!
+//! `scripts/smoke-x86-rust-uefi.py` runs this with `HATOS_X86_SMOKE_CONTRACT=k28-process`. It
+//! checks, with the errnos Linux gives:
+//!
+//! - `gettimeofday` (96) fills `struct timeval` from the realtime clock, with the microseconds
+//!   below one million. A NULL `tv` is accepted, a bad pointer is EFAULT, and the timezone is
+//!   zero, as on Linux when no timezone has been set.
+//! - `ioprio_get` (252) with `IOPRIO_WHO_PROCESS` returns 0 (class none, level 0) for a live
+//!   process whose priority was never set; a missing process is ESRCH, and an unknown `which` is
+//!   EINVAL.
+//! - `prctl(PR_SET_PTRACER)` returns 0 for 0, for `PR_SET_PTRACER_ANY` (-1) and for a live pid,
+//!   and EINVAL for a pid that does not exist. HATOS has no ptrace, so nothing else changes.
+//! - `clone(SIGCHLD, 0)` is `fork`: the child exits with status 7, and `wait4` reports it.
+
+#![no_std]
+#![no_main]
+
+use core::{
+    ffi::{c_char, c_int, c_long},
+    panic::PanicInfo,
+};
+
+#[link(name = "c")]
+unsafe extern "C" {
+    fn syscall(number: c_long, ...) -> c_long;
+    fn write(fd: c_int, data: *const u8, length: usize) -> isize;
+    fn __errno_location() -> *mut c_int;
+    fn _exit(status: c_int) -> !;
+}
+
+const SYS_GETPID: c_long = 39;
+const SYS_CLONE: c_long = 56;
+const SYS_WAIT4: c_long = 61;
+const SYS_PRCTL: c_long = 157;
+const SYS_CLOCK_GETTIME: c_long = 228;
+const SYS_GETTIMEOFDAY: c_long = 96;
+const SYS_IOPRIO_GET: c_long = 252;
+
+const SIGCHLD: c_long = 17;
+const CLOCK_REALTIME: c_long = 0;
+const PR_SET_PTRACER: c_long = 0x5961_6d61;
+const PR_SET_PTRACER_ANY: c_long = -1;
+const IOPRIO_WHO_PROCESS: c_long = 1;
+const IOPRIO_WHO_INVALID: c_long = 9;
+const MISSING_PID: c_long = 999_999;
+const CHILD_STATUS: c_int = 7;
+
+const EFAULT: c_int = 14;
+const ESRCH: c_int = 3;
+const EINVAL: c_int = 22;
+
+fn say(message: &[u8]) {
+    // SAFETY: The buffer is readable for its whole length, and fd 1 is the console.
+    unsafe { write(1, message.as_ptr(), message.len()) };
+}
+
+fn errno() -> c_int {
+    // SAFETY: musl returns a pointer to this thread's errno, which is always valid.
+    unsafe { *__errno_location() }
+}
+
+/// Runs a system call. Returns its result, or the errno that it set.
+fn call(number: c_long, args: [c_long; 6]) -> Result<c_long, c_int> {
+    // SAFETY: errno belongs to this thread, and the pointer is always valid.
+    unsafe { *__errno_location() = 0 };
+    // SAFETY: The caller passes the arguments that the call takes. Every pointer refers to a
+    // buffer that outlives the call.
+    let result = unsafe { syscall(number, args[0], args[1], args[2], args[3], args[4], args[5]) };
+    if result == -1 { Err(errno()) } else { Ok(result) }
+}
+
+/// The address of a buffer that the kernel writes.
+fn address<T>(value: &mut T) -> c_long {
+    (value as *mut T) as usize as c_long
+}
+
+fn check(failures: &mut u32, label: &[u8], passed: bool) {
+    if !passed {
+        say(b"HATOS K28 process: FAIL ");
+        say(label);
+        say(b"\n");
+        *failures += 1;
+    }
+}
+
+/// The realtime clock as `[seconds, nanoseconds]`, or zeros if the call fails.
+fn realtime() -> [i64; 2] {
+    let mut now = [0_i64; 2];
+    let _ = call(SYS_CLOCK_GETTIME, [CLOCK_REALTIME, address(&mut now), 0, 0, 0, 0]);
+    now
+}
+
+fn gettimeofday_checks(failures: &mut u32) {
+    let before = realtime()[0];
+    let mut timeval = [0_i64; 2];
+    check(
+        failures,
+        b"gettimeofday fills struct timeval and returns 0",
+        call(SYS_GETTIMEOFDAY, [address(&mut timeval), 0, 0, 0, 0, 0]) == Ok(0),
+    );
+    let after = realtime()[0];
+    check(
+        failures,
+        b"gettimeofday reports the realtime clock in seconds",
+        before <= timeval[0] && timeval[0] <= after,
+    );
+    check(
+        failures,
+        b"gettimeofday microseconds are below one million",
+        (0..1_000_000).contains(&timeval[1]),
+    );
+    let mut zone = [1_i32; 2];
+    check(
+        failures,
+        b"gettimeofday with a timezone pointer returns a zero timezone",
+        call(SYS_GETTIMEOFDAY, [address(&mut timeval), address(&mut zone), 0, 0, 0, 0]) == Ok(0)
+            && zone == [0, 0],
+    );
+    check(
+        failures,
+        b"gettimeofday with NULL pointers returns 0",
+        call(SYS_GETTIMEOFDAY, [0, 0, 0, 0, 0, 0]) == Ok(0),
+    );
+    check(
+        failures,
+        b"gettimeofday with a bad pointer is EFAULT",
+        call(SYS_GETTIMEOFDAY, [1, 0, 0, 0, 0, 0]) == Err(EFAULT),
+    );
+}
+
+fn ioprio_checks(failures: &mut u32) {
+    let me = call(SYS_GETPID, [0, 0, 0, 0, 0, 0]).unwrap_or(-1);
+    check(
+        failures,
+        b"ioprio_get of the calling process is 0 when no priority was set",
+        call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(0),
+    );
+    check(
+        failures,
+        b"ioprio_get of the calling pid is 0 when no priority was set",
+        call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, me, 0, 0, 0, 0]) == Ok(0),
+    );
+    check(
+        failures,
+        b"ioprio_get of a missing process is ESRCH",
+        call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, MISSING_PID, 0, 0, 0, 0]) == Err(ESRCH),
+    );
+    check(
+        failures,
+        b"ioprio_get with an unknown which is EINVAL",
+        call(SYS_IOPRIO_GET, [IOPRIO_WHO_INVALID, 0, 0, 0, 0, 0]) == Err(EINVAL),
+    );
+}
+
+fn ptracer_checks(failures: &mut u32) {
+    let me = call(SYS_GETPID, [0, 0, 0, 0, 0, 0]).unwrap_or(-1);
+    check(
+        failures,
+        b"PR_SET_PTRACER with 0 returns 0",
+        call(SYS_PRCTL, [PR_SET_PTRACER, 0, 0, 0, 0, 0]) == Ok(0),
+    );
+    check(
+        failures,
+        b"PR_SET_PTRACER with PR_SET_PTRACER_ANY returns 0",
+        call(SYS_PRCTL, [PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0, 0]) == Ok(0),
+    );
+    check(
+        failures,
+        b"PR_SET_PTRACER with a live pid returns 0",
+        call(SYS_PRCTL, [PR_SET_PTRACER, me, 0, 0, 0, 0]) == Ok(0),
+    );
+    check(
+        failures,
+        b"PR_SET_PTRACER with a pid that does not exist is EINVAL",
+        call(SYS_PRCTL, [PR_SET_PTRACER, MISSING_PID, 0, 0, 0, 0]) == Err(EINVAL),
+    );
+}
+
+fn fork_checks(failures: &mut u32) {
+    match call(SYS_CLONE, [SIGCHLD, 0, 0, 0, 0, 0]) {
+        Ok(0) => {
+            // SAFETY: The child ends here with its status, and it never returns to the caller.
+            unsafe { _exit(CHILD_STATUS) }
+        }
+        Ok(child) => {
+            let mut status = [0 as c_int; 1];
+            let waited = call(
+                SYS_WAIT4,
+                [child, address(&mut status), 0, 0, 0, 0],
+            );
+            check(
+                failures,
+                b"clone(SIGCHLD, 0) creates a child that wait4 reports with status 7",
+                waited == Ok(child) && (status[0] >> 8) & 0xff == CHILD_STATUS,
+            );
+        }
+        Err(_) => check(failures, b"clone(SIGCHLD, 0) returns a child pid", false),
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *const c_char) -> c_int {
+    let mut failures = 0_u32;
+    gettimeofday_checks(&mut failures);
+    ioprio_checks(&mut failures);
+    ptracer_checks(&mut failures);
+    fork_checks(&mut failures);
+    if failures == 0 {
+        say(b"HATOS K28 process: PASS\n");
+        0
+    } else {
+        say(b"HATOS K28 process: FAIL\n");
+        1
+    }
+}
+
+#[panic_handler]
+fn panic(_: &PanicInfo<'_>) -> ! {
+    say(b"HATOS K28 process: panic\n");
+    // SAFETY: Ends the whole fixture after a failed assertion.
+    unsafe { _exit(2) }
+}
