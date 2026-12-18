@@ -58,3 +58,4 @@ pub mod vchiq_mmal;
 pub mod vectored;
 pub mod vfs;
 pub mod vmspace;
+pub mod xhci_iso;

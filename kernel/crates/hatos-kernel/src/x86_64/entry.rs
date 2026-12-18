@@ -67,6 +67,9 @@ mod ps2;
 #[path = "random.rs"]
 mod random;
 #[cfg(feature = "x86-hardware")]
+#[path = "usb_audio.rs"]
+mod usb_audio;
+#[cfg(feature = "x86-hardware")]
 #[path = "xhci.rs"]
 mod xhci;
 

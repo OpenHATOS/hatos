@@ -263,7 +263,10 @@ during boot. The opt-in sound smoke test sends a test tone and checks QEMU’s
 WAV recording. The COSMIC payload includes a GStreamer sink that sends Player
 audio to `/dev/hatos-pcm`. The [native HD Audio driver](docs/x86-mini-pc.md#native-hd-audio)
 uses that same device. `just smoke-x86-rust-hda` checks stereo output with
-QEMU `intel-hda` and `hda-duplex`. USB audio is not supported by the Rust kernel.
+QEMU `intel-hda` and `hda-duplex`. The Rust kernel also plays USB Audio Class 1.0
+output (full speed, 48 kHz stereo) on the xHCI controller, checked by
+`just smoke-x86-rust-usb-audio` in QEMU only; the mini PC front jack is not yet
+verified on hardware ([#390](https://github.com/OpenHATOS/hatos/issues/390)).
 Player qualification is tracked in [#376](https://github.com/OpenHATOS/hatos/issues/376). Interactive
 shells can seek in x86 RAM files such as their command history. PTY seeks return
 `ESPIPE`. The x86 PTY sends Ctrl+C to the foreground process group when
@@ -642,6 +645,7 @@ desktop distribution.
 - The Rust kernel's `/proc/self/fd/N` reopens only memfd descriptors (other kinds return `ENXIO`), and the generated `/proc/self` files (`stat`, `status`, `maps`, `fd`, `task`), `/proc/cpuinfo` and `/proc/meminfo` are snapshots taken at `open`, with fields the kernel does not track set to zero. `/proc/self/ns/user` does not exist, as K6 requires. `/proc/<pid>/stat`, `status` and `cmdline` are read-only for every live process (K27): `cmdline` is the exec-time argument vector cut at 4096 bytes, and the other processes' virtual size and descriptor count read as zero. Exited, unreaped children are not listed. See [the K4 and K6 notes](docs/kernel-build.md#shared-memory-and-process-information-contracts-k4-k6) and [the K26 and K27 notes](docs/kernel-build.md#signal-death-records-and-other-processes-procfs-files-contracts-k26-k27).
 - The COSMIC payload build installs current Alpine packages, so it is not reproducible. A 2026-12-14 build with `cosmic-comp` 1.12 and libinput 1.32 stopped before the greeter; reuse the tested payload ([#433](https://github.com/OpenHATOS/hatos/issues/433)).
 - On the mini PC, clicking **Applications** in the COSMIC panel removes the button and opens no launcher ([#434](https://github.com/OpenHATOS/hatos/issues/434)).
+- The x86-64 Rust kernel's USB audio playback (`usb-audio`, full speed, 48 kHz stereo) is verified in QEMU only. The mini PC front jack is not verified with this driver, and capture, high-speed devices and the shared Pi transport are not done ([#390](https://github.com/OpenHATOS/hatos/issues/390), [#538](https://github.com/OpenHATOS/hatos/issues/538)).
 - The Rust kernel keeps the SD root read-only and mounts the HATOS ext4 data partition read/write. It replays the internal JBD2 journal and reclaims legacy ext4 orphans on writable media. Journal recovery can continue on the Linux fallback after a hard stop. Directory opens build a snapshot of at most 4 MiB. The writer supports extent trees up to depth one. An ordered data write failure disables further writes on that mount. The Rust fstab activates one SD swap partition. The Linux fallback also mounts the FAT32 boot partition.
 - The Rust kernel resolves guest paths through a vnode mount tree and supports tmpfs, bind and move mounts, lazy unmount, and the dot-to-dot root pivot. See [the kernel build guide](docs/kernel-build.md).
 - The default Rust kernel still ignores `O_NOFOLLOW`, so the descriptor-relative symlink confinement in `hgit` and `hatos-ff-search` is race-safe only on the Linux fallback kernel ([#20](https://github.com/kerryhatcher/hatos/issues/20))

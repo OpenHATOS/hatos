@@ -201,6 +201,33 @@ def verify_sound(recording, periods, *, idle_probe=False):
         raise RuntimeError(f"PCM recording contains extra non-silent samples. See {recording}")
 
 
+def verify_usb_sound(recording, periods):
+    """Check the USB Audio recording: exact timing and sign pattern, gain read from the file.
+
+    QEMU's usb-audio applies a default playback volume, so full scale 4096 is recorded as
+    about 3855 (measured 2026-12-18). The amplitude is therefore read from the recording and
+    must lie between 0.7 and 1.0 of full scale. Every other sample must match the square
+    wave exactly: the same 32-frame half cycles, no gap, repeat or lost packet.
+    """
+    finalize_qemu_wav(recording)
+    with wave.open(str(recording), "rb") as audio:
+        if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (2, 2, 48000):
+            raise RuntimeError(f"Unexpected PCM recording format. See {recording}")
+        frames = audio.readframes(audio.getnframes())
+    first = next((i for i in range(0, len(frames), 4) if any(frames[i:i + 4])), None)
+    if first is None:
+        raise RuntimeError(f"USB audio recording is silent. See {recording}")
+    high = struct.unpack_from("<h", frames, first)[0]
+    low = struct.unpack_from("<h", frames, first + 4 * 32)[0]
+    if not (0.7 * 4096 <= high <= 4096 and -4096 <= low <= -0.7 * 4096):
+        raise RuntimeError(f"USB audio amplitude {high}/{low} is outside the tolerated gain. See {recording}")
+    expected = (struct.pack("<hh", high, high) * 32 + struct.pack("<hh", low, low) * 32) * (16 * periods)
+    if frames[first:first + len(expected)] != expected:
+        raise RuntimeError(f"USB audio recording lacks the complete test tone. See {recording}")
+    if any(frames[first + len(expected):]):
+        raise RuntimeError(f"USB audio recording contains extra non-silent samples. See {recording}")
+
+
 # Contract fixtures (specs/001-firefox-on-hatos/contracts/kernel-abi.md). Each entry names the
 # fixture source, the line it prints on success, and the signals of the failure records the
 # kernel must write, in order. Records are written only for faults that end a process.
@@ -394,8 +421,10 @@ def main():
     virtio_block = os.environ.get("HATOS_X86_SMOKE_VIRTIO_BLOCK") == "1"
     virtio_sound = os.environ.get("HATOS_X86_SMOKE_VIRTIO_SOUND") == "1"
     hda = os.environ.get("HATOS_X86_SMOKE_HDA") == "1"
-    pcm_userspace = hda or os.environ.get("HATOS_X86_SMOKE_PCM_USERSPACE") == "1"
-    virtio_sound = virtio_sound or (pcm_userspace and not hda)
+    # USB Audio Class 1.0 playback: QEMU usb-audio on the xHCI controller (issue #390, T071).
+    usb_audio = os.environ.get("HATOS_X86_SMOKE_USB_AUDIO") == "1"
+    pcm_userspace = hda or usb_audio or os.environ.get("HATOS_X86_SMOKE_PCM_USERSPACE") == "1"
+    virtio_sound = virtio_sound or (pcm_userspace and not hda and not usb_audio)
     cosmic_memory = os.environ.get("HATOS_X86_SMOKE_COSMIC_MEMORY") == "1"
     desktop_memory = cosmic_memory or os.environ.get("HATOS_X86_SMOKE_DESKTOP_MEMORY") == "1"
     if cosmic_memory:
@@ -415,10 +444,13 @@ def main():
     if gop is not None and (virtio_gpu or not re.fullmatch(r"[1-9]\d{2,3}x[1-9]\d{2,3}", gop)):
         raise ValueError("GOP display needs WIDTHxHEIGHT and no VirtIO GPU")
     syscall_log = os.environ.get("HATOS_X86_SMOKE_SYSCALL_LOG") == "1"
+    if usb_audio and (hda or virtio_gpu or virtio_block or virtio_sound or gop or nvme_data or nic
+                      or cosmic_memory or desktop_memory or syscall_log or contract):
+        raise ValueError("HATOS_X86_SMOKE_USB_AUDIO runs alone: unset the other HATOS_X86_SMOKE_ options")
     if contract is not None and (syscall_log or hda or virtio_gpu or virtio_block or virtio_sound
                                  or pcm_userspace or nic or nvme_env or gop or cosmic_memory or desktop_memory):
         raise ValueError("HATOS_X86_SMOKE_CONTRACT runs alone: unset the other HATOS_X86_SMOKE_ options")
-    hardware = hda or os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data or nic == "igb" or bool(gop)
+    hardware = hda or usb_audio or os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data or nic == "igb" or bool(gop)
     if syscall_log and (hardware or virtio_gpu or virtio_block or virtio_sound or pcm_userspace
                         or nic or cosmic_memory or desktop_memory):
         raise ValueError("HATOS_X86_SMOKE_SYSCALL_LOG runs alone: unset the other HATOS_X86_SMOKE_ options")
@@ -459,7 +491,7 @@ def main():
             + f"file /exec-sgid {init.relative_to(ROOT)} 2755 0 42\n"
             + "slink /init-link /init 777 0 0\n"
         )
-        if virtio_gpu or virtio_sound or hda or virtio_block or nvme_data or gop or syscall_log:
+        if virtio_gpu or virtio_sound or hda or usb_audio or virtio_block or nvme_data or gop or syscall_log:
             cmdline = work / "cmdline"
             options = ["hatos.target=console.target"]
             if syscall_log:
@@ -541,11 +573,14 @@ def main():
             # kernel's identity map; keep it in the 32-bit window like the Ryzen.
             args.extend(("-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0",
                          "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0"))
-        recording = results / ("hda.wav" if hda else "virtio-sound.wav")
-        if virtio_sound or hda:
+        recording = results / ("hda.wav" if hda else "usb-audio.wav" if usb_audio else "virtio-sound.wav")
+        if virtio_sound or hda or usb_audio:
             args.extend(("-audiodev", f"wav,id=smoke-audio,path={qemu_path(recording)},out.frequency=48000"))
             if hda:
                 args.extend(("-device", "intel-hda", "-device", "hda-duplex,audiodev=smoke-audio"))
+            elif usb_audio:
+                # Full-speed USB Audio Class 1.0 device on the same xHCI bus as the keyboard.
+                args.extend(("-device", "usb-audio,bus=xhci.0,audiodev=smoke-audio"))
             else:
                 args.extend(("-device", "virtio-sound-pci,audiodev=smoke-audio,streams=1"))
         if nvme_data:
@@ -642,6 +677,7 @@ def main():
                                     and "VirtIO sound PCM 0: prepared and released stereo S16 at 48000 Hz" in log
                                 ))
                                 and (not pcm_userspace or "HATOS PCM userspace: PASS" in log)
+                                and (not usb_audio or "HATOS USB audio: playback ready" in log)
                                 and (not virtio_block or "VirtIO block read/write/flush: PASS" in log)
                                 and (not nvme_data or "HATOS x86 ext4 /data mounted" in log)
                                 and (not nic or "userspace HTTP: PASS" in log)
@@ -675,7 +711,18 @@ def main():
                     except subprocess.TimeoutExpired:
                         vm.kill()
                         vm.wait()
-        if virtio_sound or hda:
+        if usb_audio:
+            # The driver logs one "drained" line per playback close: the bytes it sent and
+            # the packets the controller lost. Any lost packet would break the waveform.
+            drained = re.findall(r"HATOS USB audio: drained bytes=([0-9a-f]{16}) lost=([0-9a-f]{16})",
+                                 serial.read_text(errors="replace"))
+            if not drained or any(lost != "0" * 16 for _, lost in drained) or \
+                    int(drained[-1][0], 16) < 8 * 4096:
+                raise RuntimeError(f"USB audio playback drained short or lost packets: {drained}. See {serial}")
+            print(f"USB audio drained (bytes, lost): {drained}")
+        if usb_audio:
+            verify_usb_sound(recording, 8)
+        elif virtio_sound or hda:
             verify_sound(recording, 96 if hda else 8, idle_probe=hda)
         print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")
 
