@@ -27,19 +27,23 @@ def check_provenance(manifest, payload_paths):
     """Raise ValueError unless origin and licence fields are complete and consistent.
 
     A first-party package may omit both fields. A third-party package must name its upstream
-    and list at least one licence file, and each listed file must be in the payload.
+    and list at least one licence file, and each listed file must be in the payload. A
+    third-party origin may record the upstream build date (`built`, Unix seconds).
     """
     origin = manifest.get("origin")
     licence_files = manifest.get("license_files", [])
     if origin is not None:
         kind = origin.get("kind") if isinstance(origin, dict) else None
         if kind == "first-party":
-            if any(field in origin for field in ORIGIN_FIELD_LIMITS):
+            if any(field in origin for field in (*ORIGIN_FIELD_LIMITS, "built")):
                 raise ValueError("first-party origin must not name an upstream")
         elif kind == "third-party":
             if not all(valid_text(origin.get(field), limit)
                        for field, limit in ORIGIN_FIELD_LIMITS.items()):
                 raise ValueError("third-party origin needs a name, version and source")
+            built = origin.get("built")
+            if "built" in origin and not (type(built) is int and 0 < built <= 253_402_300_799):
+                raise ValueError("origin build date is out of range")
             if not licence_files:
                 raise ValueError("third-party package needs a licence file")
         else:

@@ -2,6 +2,7 @@ use std::io::Write;
 
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::{Compression, write::GzEncoder};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const TARGET: &str = "x86_64-unknown-linux-musl";
@@ -12,9 +13,13 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn append(archive: &mut Vec<u8>, name: &str, contents: &[u8]) {
+    append_mode(archive, name, contents, 0o644);
+}
+
+fn append_mode(archive: &mut Vec<u8>, name: &str, contents: &[u8], mode: u32) {
     let mut header = [0; 512];
     header[..name.len()].copy_from_slice(name.as_bytes());
-    header[100..107].copy_from_slice(b"0000644");
+    header[100..107].copy_from_slice(format!("{mode:07o}").as_bytes());
     header[124..135].copy_from_slice(format!("{:011o}", contents.len()).as_bytes());
     header[148..156].fill(b' ');
     header[156] = b'0';
@@ -107,4 +112,82 @@ pub fn bundle_with_base(
     );
     outer.resize(outer.len() + 1024, 0);
     outer
+}
+
+/// A signed offline bundle for one app with chosen payload files and manifest fields.
+///
+/// The app executable is always `payload/<id>` (mode 0755). `files` adds payload files;
+/// `extra` is merged into the top level of the manifest (for example `origin`).
+pub struct Fixture<'a> {
+    pub id: &'a str,
+    pub version: &'a str,
+    pub revision: u64,
+    pub max_base: u32,
+    pub wayland: bool,
+    pub files: Vec<(String, u32, Vec<u8>)>,
+    pub extra: Value,
+}
+
+impl Fixture<'_> {
+    /// Build the bundle, signed with `key`.
+    pub fn bundle(&self, key: &SigningKey) -> Vec<u8> {
+        let app = sample_executable();
+        let mut payload = vec![(self.id.to_owned(), 0o755, app)];
+        payload.extend(self.files.iter().cloned());
+        let records: Vec<Value> = payload
+            .iter()
+            .map(|(path, mode, bytes)| {
+                json!({
+                    "path": path, "sha256": digest(bytes), "size": bytes.len(),
+                    "mode": format!("{mode:04o}"),
+                })
+            })
+            .collect();
+        let wayland = if self.wayland {
+            json!({"name": "Sample", "executable": self.id})
+        } else {
+            Value::Null
+        };
+        let mut manifest = json!({
+            "schema_version": 1, "id": self.id, "version": self.version, "revision": 0,
+            "target": TARGET, "base_api": {"min": 1, "max": self.max_base},
+            "files": records,
+            "entry_points": {"cli": [{"name": self.id, "executable": self.id}], "wayland": wayland},
+            "source_revision": "test", "licenses": "MIT"
+        });
+        if let (Value::Object(base), Value::Object(extra)) = (&mut manifest, self.extra.clone()) {
+            base.extend(extra);
+        }
+        let mut tar = Vec::new();
+        append(&mut tar, "manifest.json", manifest.to_string().as_bytes());
+        for (path, mode, bytes) in &payload {
+            append_mode(&mut tar, &format!("payload/{path}"), bytes, *mode);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&tar).expect("fixture package bytes");
+        let package = encoder.finish().expect("finish fixture package");
+        let package_digest = digest(&package);
+        let catalog = json!({
+            "schema_version": 1, "repository": "test", "revision": self.revision,
+            "expires_unix": 253_402_300_799_u64,
+            "releases": [{
+                "id": self.id, "version": self.version, "revision": 0, "target": TARGET,
+                "base_api": {"min": 1, "max": self.max_base},
+                "size": package.len(), "sha256": package_digest
+            }]
+        })
+        .to_string();
+        let signature = key.sign(&[SIGNATURE_PREFIX, catalog.as_bytes()].concat());
+        let mut outer = Vec::new();
+        append(&mut outer, "catalog.json", catalog.as_bytes());
+        append(&mut outer, "catalog.sig", &signature.to_bytes());
+        append(
+            &mut outer,
+            &format!("packages/{package_digest}.tar.gz"),
+            &package,
+        );
+        outer.resize(outer.len() + 1024, 0);
+        outer
+    }
 }

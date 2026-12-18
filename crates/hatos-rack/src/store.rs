@@ -2,8 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, Permissions},
     io::{self, Read, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -14,7 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     EntryPoints, Release,
     catalog::{accepted_catalog, is_digest, is_id},
-    extract,
+    desktop, extract,
+    package::valid_path,
     ustar::invalid,
 };
 
@@ -673,6 +675,159 @@ fn store_file(directory: &Path, destination: &Path, bytes: &[u8]) -> io::Result<
     File::open(directory)?.sync_all()
 }
 
+/// The desktop entries a package ships in `share/applications`, read before anything is written.
+/// A package's desktop entry: its file name and contents.
+type DesktopFile = (String, Vec<u8>);
+
+fn package_desktop_files(payload: &Path) -> io::Result<Option<Vec<DesktopFile>>> {
+    let share = payload.join("share");
+    let applications = share.join("applications");
+    let Some(metadata) = symlink_entry(&share)? else {
+        return Ok(None);
+    };
+    if !metadata.is_dir() {
+        return Err(invalid("package share directory is not a directory"));
+    }
+    let Some(metadata) = symlink_entry(&applications)? else {
+        return Ok(None);
+    };
+    if !metadata.is_dir() {
+        return Err(invalid("package share/applications is not a directory"));
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&applications)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("desktop entry name is not UTF-8"))?;
+        if !name.ends_with(".desktop") {
+            continue;
+        }
+        if !valid_path(&name) || name.contains('/') {
+            return Err(invalid("invalid desktop entry name"));
+        }
+        if !entry.file_type()?.is_file() {
+            return Err(invalid("desktop entry is not a regular file"));
+        }
+        let mut bytes = Vec::new();
+        File::open(entry.path())?
+            .take(desktop::ENTRY_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > desktop::ENTRY_LIMIT {
+            return Err(invalid("desktop entry exceeds 64 KiB"));
+        }
+        files.push((name, bytes));
+    }
+    files.sort();
+    Ok((!files.is_empty()).then_some(files))
+}
+
+/// Metadata of a path without following a symbolic link. `None` when the path is absent.
+fn symlink_entry(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Create `path` inside `parent` as a real directory, or accept one that is already there.
+fn real_directory(parent: &Path, path: &Path) -> io::Result<()> {
+    match symlink_entry(path)? {
+        Some(metadata) if metadata.is_dir() => Ok(()),
+        Some(_) => Err(invalid(
+            "the desktop entry directory is not a real directory",
+        )),
+        None => {
+            fs::create_dir(path)?;
+            File::open(parent)?.sync_all()
+        }
+    }
+}
+
+/// Write one entry atomically: stage it beside the target, make it world-readable, rename it.
+/// A symbolic link at the target is replaced, not followed.
+fn write_entry(directory: &Path, name: &str, contents: &str) -> io::Result<()> {
+    let target = directory.join(name);
+    match symlink_entry(&target)? {
+        Some(metadata) if metadata.is_file() && fs::read(&target)? == contents.as_bytes() => {
+            return Ok(());
+        }
+        Some(metadata) if metadata.is_dir() => {
+            return Err(invalid("a directory is in the way of a desktop entry"));
+        }
+        _ => {}
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    staged.write_all(contents.as_bytes())?;
+    staged
+        .as_file()
+        .set_permissions(Permissions::from_mode(0o644))?;
+    staged.as_file().sync_all()?;
+    staged.persist(&target).map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// Publish the desktop entries of `generation` under `<store>/share/applications` and withdraw
+/// any entry the generation does not contain. Every package file is checked before the first write.
+fn publish(store: &Path, generation: &Generation) -> io::Result<()> {
+    let mut wanted = BTreeMap::new();
+    for (id, app) in &generation.apps {
+        let payload = store
+            .join("objects")
+            .join(&app.release.sha256)
+            .join("payload");
+        let Some(files) = package_desktop_files(&payload)? else {
+            continue;
+        };
+        if app.entry_points.wayland.is_none() {
+            return Err(invalid(
+                "package ships a desktop entry but has no Wayland entry",
+            ));
+        }
+        for (name, bytes) in files {
+            let rendered = desktop::render(id, &bytes, &payload)?;
+            if let Some(icon) = &rendered.icon {
+                match symlink_entry(icon)? {
+                    Some(metadata) if metadata.is_file() => {}
+                    _ => return Err(invalid("desktop icon is not a file in the package")),
+                }
+            }
+            if wanted.insert(name, rendered.contents).is_some() {
+                return Err(invalid("two packages publish the same desktop entry name"));
+            }
+        }
+    }
+
+    let share = store.join("share");
+    let applications = share.join("applications");
+    if wanted.is_empty() && symlink_entry(&share)?.is_none() {
+        return Ok(());
+    }
+    real_directory(store, &share)?;
+    real_directory(&share, &applications)?;
+    for (name, contents) in &wanted {
+        write_entry(&applications, name, contents)?;
+    }
+    for entry in fs::read_dir(&applications)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if wanted.contains_key(name.as_ref())
+            || !(name.ends_with(".desktop") || name.starts_with(".tmp"))
+        {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            return Err(invalid("a directory is in the desktop entry directory"));
+        }
+        // Removing a symbolic link removes the link, never its target.
+        fs::remove_file(entry.path())?;
+    }
+    File::open(&applications)?.sync_all()
+}
+
 fn ensure_object(store: &Path, release: &Release) -> io::Result<EntryPoints> {
     let objects = store.join("objects");
     let target = objects.join(&release.sha256);
@@ -755,8 +910,8 @@ pub fn apply_checked(
     {
         return Ok(plan);
     }
-    let next = if let Some(id) = &plan.rollback {
-        id.clone()
+    let (next, record) = if let Some(id) = &plan.rollback {
+        (id.clone(), generation(store, Some(id))?)
     } else {
         fs::create_dir_all(store.join("objects"))?;
         let directory = store.join("generations");
@@ -771,13 +926,21 @@ pub fn apply_checked(
                 ),
             ));
         }
-        let generation = build_generation(store, std::mem::take(&mut plan.selected))?;
-        let mut bytes = serde_json::to_vec(&generation).map_err(io::Error::other)?;
+        let record = build_generation(store, std::mem::take(&mut plan.selected))?;
+        let mut bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
         bytes.push(b'\n');
         let digest = hex::encode(Sha256::digest(&bytes));
         store_file(&directory, &directory.join(&digest), &bytes)?;
-        digest
+        (digest, record)
     };
+    // Entries are published before the active record moves, so a refused package leaves the
+    // previous generation and its entries in place.
+    if let Err(error) = publish(store, &record) {
+        if let Ok(previous) = generation(store, plan.active.as_deref()) {
+            let _ = publish(store, &previous);
+        }
+        return Err(error);
+    }
     let active = Active {
         current: Some(next),
         previous: plan.retained_generation.clone(),
@@ -933,4 +1096,353 @@ pub fn wayland_apps(store: &Path, base: u32) -> io::Result<Vec<WaylandApp>> {
         }
     }
     Ok(apps)
+}
+
+/// The publication date recorded in an installed package's origin (`origin.built`, Unix seconds).
+///
+/// # Errors
+/// Returns an error when the installed manifest cannot be read.
+pub fn package_built(store: &Path, app: &Installed) -> io::Result<Option<u64>> {
+    #[derive(Deserialize)]
+    struct Built {
+        built: Option<u64>,
+    }
+    #[derive(Deserialize)]
+    struct Recorded {
+        origin: Option<Built>,
+    }
+    let digest = &app.release.sha256;
+    if !is_digest(digest) {
+        return Err(invalid("invalid installed package digest"));
+    }
+    let bytes = read_state(&store.join("objects").join(digest).join("manifest.json"))?
+        .ok_or_else(|| invalid("installed manifest is missing"))?;
+    let recorded: Recorded = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    Ok(recorded.origin.and_then(|origin| origin.built))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        io::{self, Cursor},
+        os::unix::fs::{PermissionsExt, symlink},
+        path::{Path, PathBuf},
+    };
+
+    use ed25519_dalek::SigningKey;
+    use tempfile::TempDir;
+
+    use super::{Change, Installed, Source, apply, installed, package_built, prepare_app_data};
+    use crate::{import, support::Fixture};
+
+    const ICON: &str = "share/icons/hicolor/256x256/apps/sample.png";
+    const DESKTOP: &str = "[Desktop Entry]\nType=Application\nName=Sample Browser\nComment=Test\n\
+        Categories=Network;\nIcon=share/icons/hicolor/256x256/apps/sample.png\n";
+
+    struct Lab {
+        dir: TempDir,
+        store: PathBuf,
+        key: SigningKey,
+        public: [u8; 32],
+    }
+
+    impl Lab {
+        fn new() -> io::Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let store = dir.path().join("store");
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let public = key.verifying_key().to_bytes();
+            Ok(Self {
+                dir,
+                store,
+                key,
+                public,
+            })
+        }
+
+        fn import(&self, fixture: &Fixture<'_>) -> io::Result<()> {
+            import(
+                &self.store,
+                "test",
+                &self.public,
+                Some(500),
+                Cursor::new(fixture.bundle(&self.key)),
+            )
+            .map(drop)
+        }
+
+        fn apply(&self, change: Change<'_>) -> io::Result<()> {
+            let source = Source {
+                repository: "test",
+                key: &self.public,
+                now: Some(500),
+            };
+            apply(&self.store, Some(&source), 1, change).map(drop)
+        }
+
+        fn share(&self) -> PathBuf {
+            self.store.join("share/applications")
+        }
+
+        fn entry(&self) -> Option<String> {
+            fs::read_to_string(self.share().join("sample.desktop")).ok()
+        }
+
+        fn installed(&self) -> io::Result<Vec<Installed>> {
+            installed(&self.store, 1)
+        }
+
+        fn payload(&self, app: &Installed) -> PathBuf {
+            self.store
+                .join("objects")
+                .join(&app.release.sha256)
+                .join("payload")
+        }
+    }
+
+    /// A release of `sample` at `version`. The icon bytes change with the version, so each
+    /// release has its own payload.
+    fn app<'a>(revision: u64, version: &'a str, desktop: Option<&str>) -> Fixture<'a> {
+        let mut files = vec![(
+            ICON.to_owned(),
+            0o644,
+            format!("icon {version}").into_bytes(),
+        )];
+        if let Some(desktop) = desktop {
+            files.push((
+                "share/applications/sample.desktop".to_owned(),
+                0o644,
+                desktop.as_bytes().to_vec(),
+            ));
+        }
+        Fixture {
+            id: "sample",
+            version,
+            revision,
+            max_base: 1,
+            wayland: true,
+            files,
+            extra: serde_json::json!({}),
+        }
+    }
+
+    fn names(directory: &Path) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            names.push(entry?.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    #[test]
+    fn install_publishes_a_0644_entry_with_rack_launch_and_an_absolute_icon() -> io::Result<()> {
+        let lab = Lab::new()?;
+        lab.import(&app(1, "1.0.0", Some(DESKTOP)))?;
+        lab.apply(Change::Install("sample"))?;
+        let entry = lab.entry().expect("the entry is published");
+        let mode = fs::metadata(lab.share().join("sample.desktop"))?
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o644,
+            "the desktop session runs as another user"
+        );
+        let app = &lab.installed()?[0];
+        let icon = lab.payload(app).join(ICON);
+        assert!(entry.contains("Name=Sample Browser\n"), "{entry}");
+        assert!(entry.contains("Exec=/bin/rack launch sample\n"), "{entry}");
+        assert!(
+            entry.contains(&format!("Icon={}\n", icon.display())),
+            "{entry}"
+        );
+        assert_eq!(
+            names(&lab.share())?,
+            ["sample.desktop"],
+            "no temporary file is left"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_rewrites_the_entry_to_the_new_payload() -> io::Result<()> {
+        let lab = Lab::new()?;
+        lab.import(&app(1, "1.0.0", Some(DESKTOP)))?;
+        lab.apply(Change::Install("sample"))?;
+        let old = lab.payload(&lab.installed()?[0]);
+        lab.import(&app(2, "1.1.0", Some(DESKTOP)))?;
+        lab.apply(Change::Upgrade(None))?;
+        let new = lab.payload(&lab.installed()?[0]);
+        assert_ne!(old, new);
+        let entry = lab.entry().expect("the entry is published");
+        assert!(entry.contains(&format!("Icon={}\n", new.join(ICON).display())));
+        assert!(!entry.contains(&old.display().to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn remove_withdraws_the_entry_and_keeps_the_user_data_and_profile() -> io::Result<()> {
+        let lab = Lab::new()?;
+        lab.import(&app(1, "1.0.0", Some(DESKTOP)))?;
+        lab.apply(Change::Install("sample"))?;
+        let data_home = lab.dir.path().join("data");
+        let data = prepare_app_data(&data_home, "sample", None)?;
+        fs::write(data.join("saved"), b"user data")?;
+        let profile = lab.dir.path().join("home/.mozilla/firefox/profile");
+        fs::create_dir_all(&profile)?;
+        fs::write(profile.join("prefs.js"), b"user prefs")?;
+
+        lab.apply(Change::Remove("sample"))?;
+
+        assert!(lab.entry().is_none(), "removal withdraws the entry");
+        assert_eq!(fs::read(data.join("saved"))?, b"user data");
+        assert_eq!(fs::read(profile.join("prefs.js"))?, b"user prefs");
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_withdraws_an_entry_the_previous_generation_did_not_have() -> io::Result<()> {
+        let lab = Lab::new()?;
+        lab.import(&app(1, "1.0.0", None))?;
+        lab.apply(Change::Install("sample"))?;
+        assert!(lab.entry().is_none());
+        lab.import(&app(2, "1.1.0", Some(DESKTOP)))?;
+        lab.apply(Change::Upgrade(None))?;
+        assert!(lab.entry().is_some());
+        lab.apply(Change::Rollback(None))?;
+        assert!(
+            lab.entry().is_none(),
+            "rollback restores the earlier set of entries"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_entry_leaves_the_previous_generation_and_its_entry_in_place() -> io::Result<()> {
+        let lab = Lab::new()?;
+        lab.import(&app(1, "1.0.0", Some(DESKTOP)))?;
+        lab.apply(Change::Install("sample"))?;
+        let before_entry = lab.entry();
+        let before_active = fs::read(lab.store.join("active.json"))?;
+        let variants = [
+            "Exec=../../../bin/sh\n",
+            "Icon=../../../../etc/passwd\n",
+            "Icon=/etc/passwd\n",
+            "Icon=share/icons/hicolor/256x256/apps/missing.png\n",
+        ];
+        for (index, icon_line) in variants.iter().enumerate() {
+            let desktop = format!("[Desktop Entry]\nType=Application\nName=Evil\n{icon_line}");
+            let revision = 2 + u64::try_from(index).expect("index");
+            let version = format!("1.{}.0", index + 1);
+            lab.import(&app(revision, &version, Some(&desktop)))?;
+            let error = lab
+                .apply(Change::Upgrade(None))
+                .expect_err("the entry is refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{icon_line}");
+            assert_eq!(fs::read(lab.store.join("active.json"))?, before_active);
+            assert_eq!(lab.entry(), before_entry, "{icon_line} changed the entry");
+            assert_eq!(lab.installed()?[0].release.version, "1.0.0");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_publish_directory_that_is_a_symlink_is_not_followed() -> io::Result<()> {
+        let lab = Lab::new()?;
+        lab.import(&app(1, "1.0.0", Some(DESKTOP)))?;
+        let outside = lab.dir.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::create_dir_all(&lab.store)?;
+        symlink(&outside, lab.store.join("share"))?;
+
+        let error = lab
+            .apply(Change::Install("sample"))
+            .expect_err("a symlinked share directory is refused");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            names(&outside)?.is_empty(),
+            "nothing was written through the link"
+        );
+        assert!(!lab.store.join("active.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_desktop_file_needs_a_wayland_entry() -> io::Result<()> {
+        let lab = Lab::new()?;
+        let mut fixture = app(1, "1.0.0", Some(DESKTOP));
+        fixture.wayland = false;
+        lab.import(&fixture)?;
+        let error = lab
+            .apply(Change::Install("sample"))
+            .expect_err("a launcher entry for an app with no Wayland entry is refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        Ok(())
+    }
+
+    #[test]
+    fn two_packages_cannot_publish_the_same_file_name() -> io::Result<()> {
+        let lab = Lab::new()?;
+        lab.import(&app(1, "1.0.0", Some(DESKTOP)))?;
+        lab.apply(Change::Install("sample"))?;
+        let other = Fixture {
+            id: "other",
+            version: "1.0.0",
+            revision: 2,
+            max_base: 1,
+            wayland: true,
+            files: vec![
+                (
+                    "share/applications/sample.desktop".to_owned(),
+                    0o644,
+                    DESKTOP.as_bytes().to_vec(),
+                ),
+                (ICON.to_owned(), 0o644, b"other icon".to_vec()),
+            ],
+            extra: serde_json::json!({}),
+        };
+        lab.import(&other)?;
+        let error = lab
+            .apply(Change::Install("other"))
+            .expect_err("a second package cannot take the same entry name");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            lab.entry()
+                .is_some_and(|entry| entry.contains("Sample Browser"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn package_date_is_the_origin_build_date_recorded_in_the_installed_manifest() -> io::Result<()>
+    {
+        let lab = Lab::new()?;
+        let mut dated = app(1, "1.0.0", None);
+        dated.files.push((
+            "share/licenses/packages.spdx".to_owned(),
+            0o644,
+            b"MIT\n".to_vec(),
+        ));
+        dated.extra = serde_json::json!({
+            "license_files": ["share/licenses/packages.spdx"],
+            "origin": {"kind": "third-party", "name": "Upstream", "version": "1.0",
+                "source": "upstream archive", "built": 1_767_225_600_u64},
+        });
+        lab.import(&dated)?;
+        lab.apply(Change::Install("sample"))?;
+        let installed_app = &lab.installed()?[0];
+        assert_eq!(
+            package_built(&lab.store, installed_app)?,
+            Some(1_767_225_600)
+        );
+
+        let undated = app(2, "1.1.0", None);
+        lab.import(&undated)?;
+        lab.apply(Change::Upgrade(None))?;
+        assert_eq!(package_built(&lab.store, &lab.installed()?[0])?, None);
+        Ok(())
+    }
 }

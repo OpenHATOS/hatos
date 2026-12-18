@@ -490,8 +490,8 @@ printed nothing. How the guest should run them is not yet checked.
 *Run in the guest by the T061 smoke on 2026-12-16: import, install and verify pass, and the browser
 then fails (see [Guest smoke (T061)](#guest-smoke-t061)).* Firefox is installed from a terminal with Hat Rack, from the signed,
 offline catalog that the build writes. It is not part of the base image, so it does not change
-the base system. The CLI name is `firefox`, and the launcher entry appears in COSMIC after install
-(FR-009, T093). The steps, in a guest, are:
+the base system. The CLI name is `firefox`, and Hat Rack publishes its launcher entry for COSMIC
+(FR-009, T093; see [Launcher entry](#launcher-entry)). The steps, in a guest, are:
 
 ```sh
 rack --trust <trust.json> import hatos-firefox.tar
@@ -499,8 +499,8 @@ rack install firefox
 rack launch firefox
 ```
 
-The guest's trust file path and the COSMIC desktop entry are checked by the guest smoke test
-(T061), not here.
+The guest's trust file path is checked by the guest smoke test (T061). Whether COSMIC lists the
+launcher entry is not yet checked (see [Limits](#limits)).
 
 A release key is needed before a catalog is published. The build uses a development key unless
 `HATOS_FIREFOX_SIGNING_KEY` names another one (T108).
@@ -512,19 +512,93 @@ payload's `firefox-esr` and `lib` directories, and `exec`s `firefox-esr/firefox-
 [config/firefox/launcher.rs](../config/firefox/launcher.rs)). The kernel runs the binary through the copy
 of the loader beside it, so `/proc/self/exe` is the binary (#491).
 
+### Launcher entry
+
+The package ships `share/applications/hatos-firefox.desktop`, built from
+[config/firefox/hatos-firefox.desktop](../config/firefox/hatos-firefox.desktop). It sets the
+name, comment, categories and the icon `share/icons/hicolor/256x256/apps/firefox-esr.png`, and
+no command. The build removes Alpine's `org.mozilla.firefox-esr.desktop` from the payload, because
+that entry runs `firefox-esr`, which this package does not provide.
+
+Hat Rack writes the `Exec` line itself as `/bin/rack launch firefox`, and publishes the entry to
+`/var/lib/hatos/rack/share/applications/hatos-firefox.desktop`. The icon is published as its
+absolute path in the store. The session exports `XDG_DATA_DIRS` with `/var/lib/hatos/rack/share`
+first ([config/cosmic-vm/session.sh](../config/cosmic-vm/session.sh)). The rules for every desktop
+entry are in [Hat Rack format: desktop entries](hat-rack-format.md#desktop-entries), and the
+decision is [ADR 0009](adr/0009-publish-hat-rack-desktop-entries-from-the-store.md).
+
+Install writes the entry. Upgrade rewrites it when its content changes. Remove and rollback withdraw
+it when the generation no longer lists it. None of this has been seen in COSMIC yet (see
+[Limits](#limits)). The launcher in [docs/launcher.md](launcher.md) also reads
+`$XDG_DATA_DIRS/applications`, so it may list the entry too; that has not been measured.
+
+### Removing Firefox and its profile
+
+`rack remove firefox` removes the app from the active set and withdraws its launcher entry. It does
+not touch the Firefox profile or the app's data directory. Earlier generations stay available for
+`rack rollback`, which the format document describes as leaving "user data and earlier payloads
+available". The store test
+`remove_withdraws_the_entry_and_keeps_the_user_data_and_profile` checks that the entry is withdrawn
+and the user's files stay. It was not measured in a guest.
+
+The launcher does not choose a profile: it passes no `-profile` argument and does not change `HOME`.
+Firefox therefore uses its default profile, under `$HOME/.mozilla/firefox` for the guest user. That
+is Firefox's own default on Linux and has not been measured on HATOS (see [Limits](#limits)). To see
+the real path, open `about:support` in Firefox and read **Profile Directory**.
+
+To delete the profile after `rack remove firefox`:
+
+1. Quit Firefox.
+2. Check the profile directory in `about:support`, for example `~/.mozilla/firefox/<name>.default-esr`.
+3. Delete the profile directory shown there. To delete every Firefox profile of the user, delete
+   `$HOME/.mozilla/firefox`:
+
+   ```sh
+   rm -rf "$HOME/.mozilla/firefox"
+   ```
+
+This deletes the bookmarks, history, passwords and cookies in those profiles, and it cannot be
+undone. Hat Rack also creates a data directory for each app, `$XDG_DATA_HOME/hatos/rack/apps/firefox`,
+and passes it to the app as `HATOS_APP_DATA_DIR`. The Firefox launcher does not use it, but remove it
+too if it exists.
+
 ## Update
 
-*Planned, not yet available.* Firefox ESR from Alpine Linux 3.25 will be updated by a
-manual procedure within 14 days of an Alpine security update. The procedure will live in
-`config/firefox/UPDATING.md`. Updates will keep the previous package so that a rollback
-is possible. The lock pins each archive by URL and SHA-256, so the build fails if Alpine
-replaces a pinned archive; an update then means regenerating the lock.
+Firefox follows Alpine's releases (FR-017a). The package is the Alpine 3.25 ESR archive pinned in
+`config/firefox/packages.lock`, so its version is Alpine's (the lock's `153.8.0-r0`, upstream
+`153.8.0esr`). A newer Firefox reaches a guest only when the lock is regenerated against a newer
+Alpine release. The package date is the Alpine build date of that archive, read from the APK as
+`origin.built` (T099). Both are shown by:
+
+```sh
+rack info firefox
+```
+
+The first line is `installed: <version>-r<revision>, package date <YYYY-MM-DD>` (or `installed: no`),
+and each `available:` line is a release in the catalog. `rack --json info firefox` gives the same fields,
+with `package_date` (see [Hat Rack commands](hat-rack-format.md#application-generation-commands)).
+
+*Not yet available:* the update procedure in `config/firefox/UPDATING.md` (T098). That file does not
+exist yet. The lock pins each archive by URL and SHA-256, so the build fails if Alpine replaces a
+pinned archive; an update then means regenerating the lock. Hat Rack keeps retained generations, so
+`rack rollback` returns to an earlier package once a newer one is installed.
 
 ## Limits
 
 *To be completed.* Each limit will be listed here with its tracking issue, and
 `README.md` will be kept in step. Known so far:
 
+- The COSMIC launcher may not show a Hat Rack entry until the session restarts. The session exports
+  `XDG_DATA_DIRS` with the Hat Rack share directory first, so the path does not depend on the
+  directory existing at login. Whether a running launcher rescans the directory is not measured
+  ([#522](https://github.com/OpenHATOS/hatos/issues/522)). If the entry is missing after
+  `rack install firefox`, log out and back in, then check
+  `ls /var/lib/hatos/rack/share/applications`.
+- COSMIC's handling of an absolute `Icon=` path to a store file is not measured
+  ([#523](https://github.com/OpenHATOS/hatos/issues/523)).
+- The Firefox profile location is Firefox's default, not measured on the guest
+  ([#524](https://github.com/OpenHATOS/hatos/issues/524)). The steps in
+  [Removing Firefox and its profile](#removing-firefox-and-its-profile) must be checked there.
 - No content sandbox. This is a maintainer decision recorded in the feature plan.
 - Software rendering only. The defaults turn off the GPU buffer path and hardware video decoding
   (see [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)).
@@ -569,6 +643,11 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Payload build and measurement | `just build-firefox-package` | Built; figures above |
 | Hat Rack limits, `+` in paths, third-party origin and licence fields | `cargo nextest run -p hatos-rack`, 18 tests | Pass |
 | Hat Rack publishers: limits, entry count, origin and licence rules | `python3 -m unittest tests/test_rack_pack.py` (15 tests) | Pass |
+| Hat Rack desktop entries (install, upgrade, remove, rollback, refusals, symlinks), origin build date, `rack info` package date, profile kept | `cargo test -p hatos-rack` | Pass (2026-12-18): 40 library tests and 3 CLI tests |
+| Hat Rack lints and formatting | `cargo clippy -p hatos-rack --all-targets -- -D warnings`; `cargo fmt -p hatos-rack -- --check` | Pass (2026-12-18) |
+| Desktop entry and origin build date rules in the Python publishers | `python3 -m unittest tests/test_rack_pack.py tests/test_apk_build_date.py tests/test_firefox_desktop.py tests/test_cosmic_session.py` | Pass (2026-12-18) |
+| Build date of the pinned archive | `python3 scripts/apk_build_date.py build/firefox/apk/firefox-esr-153.8.0-r0.apk` | Pass: `1795540815` (2026-11-24 UTC), the same value recorded as `origin.built` |
+| Firefox package with the desktop entry and build date | `just build-firefox-package` | Pass (2026-12-18): 219,099,042 bytes; payload 1,518 files; `origin.built` 1795540815; `share/applications/hatos-firefox.desktop` present and Alpine's entry absent; import, install (publishes the entry) and verify in the pinned Alpine container |
 | Payload gate: fixture ELF closure, licence records, required list, build gate | `python3 -m unittest tests.test_firefox_package` (7 tests) | Pass |
 | Launcher: root, missing files, environment, arguments, messages | `rustc --edition 2024 --test config/firefox/launcher.rs` (9 tests), run by the build | Pass |
 | Launcher lints | `clippy-driver --edition 2024 -D warnings -W clippy::pedantic --test config/firefox/launcher.rs` | Pass |

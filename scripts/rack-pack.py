@@ -104,11 +104,18 @@ def add(archive, name, size, mode, source):
 
 
 def origin_fields(args):
-    """HATOS: the third-party origin named on the command line, or None for first-party."""
+    """HATOS: the third-party origin named on the command line, or None for first-party.
+
+    `origin.built` is the upstream build date (Unix seconds, Alpine's APK build date). It is
+    provenance, so the same inputs still give the same bytes.
+    """
     if args.third_party is None:
         return None
     name, version, source = args.third_party
-    return {"kind": "third-party", "name": name, "version": version, "source": source}
+    origin = {"kind": "third-party", "name": name, "version": version, "source": source}
+    if args.third_party_built is not None:
+        origin["built"] = args.third_party_built
+    return origin
 
 
 def build(args):
@@ -131,6 +138,10 @@ def build(args):
         require(path in files, f"licence file is not in the payload: {path}")
     origin = origin_fields(args)
     require(origin is None or args.license_file, "third-party package needs a licence file")
+    require(args.third_party_built is None or args.third_party is not None,
+            "build date needs a third-party origin")
+    require(args.third_party_built is None or 0 < args.third_party_built <= 253_402_300_799,
+            "origin build date is out of range")
     cli = [{"name": name, "executable": path} for name, path in args.cli]
     names = {entry["name"] for entry in cli}
     require(len(cli) <= 32 and len(names) == len(cli) and
@@ -193,6 +204,8 @@ def main():
     parser.add_argument("--wayland", nargs=2, metavar=("DISPLAY_NAME", "PATH"))
     parser.add_argument("--third-party", nargs=3, metavar=("NAME", "VERSION", "SOURCE"),
                         help="upstream of a third-party package; needs --license-file")
+    parser.add_argument("--third-party-built", type=int, metavar="UNIX",
+                        help="build date of the upstream package, Unix seconds (origin.built)")
     parser.add_argument("--license-file", action="append", default=[], metavar="PATH",
                         help="payload file that carries the licence record (repeatable)")
     parser.add_argument("--payload", type=Path, required=True)

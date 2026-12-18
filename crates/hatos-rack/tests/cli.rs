@@ -104,7 +104,7 @@ fn signed_catalog_and_generation_round_trip_through_cli() -> io::Result<()> {
         rack.json(&["--json", "info", "sample"])["result"]["selected"],
         Value::Null
     );
-    let first = rack.json(&["info", "sample"]);
+    let first = rack.json(&["--json", "info", "sample"])["result"]["releases"].clone();
     assert_eq!(first[0]["version"], "1.0.0");
     let obsolete_archive = format!("archives/{}", first[0]["sha256"].as_str().expect("digest"));
     let plan = rack.directory.path().join("saved.json");
@@ -154,6 +154,46 @@ fn signed_catalog_and_generation_round_trip_through_cli() -> io::Result<()> {
     fs::write(&rack.api, "2\n")?;
     assert_eq!(rack.json(&["--json", "list"])["result"]["apps"], json!([]));
     assert!(String::from_utf8_lossy(&rack.run(&["list"]).stderr).contains("incompatible"));
+    Ok(())
+}
+
+#[test]
+fn info_prints_the_installed_version_and_the_package_date() -> io::Result<()> {
+    let rack = Rack::new()?;
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let bundle = rack.directory.path().join("dated.tar");
+    let dated = support::Fixture {
+        id: "sample",
+        version: "1.0.0",
+        revision: 1,
+        max_base: 1,
+        wayland: true,
+        files: vec![(
+            "share/licenses/packages.spdx".to_owned(),
+            0o644,
+            b"MIT\n".to_vec(),
+        )],
+        extra: json!({
+            "license_files": ["share/licenses/packages.spdx"],
+            "origin": {"kind": "third-party", "name": "Upstream", "version": "1.0",
+                "source": "upstream archive", "built": 1_767_225_600_u64},
+        }),
+    };
+    fs::write(&bundle, dated.bundle(&key))?;
+    rack.success(&["import", bundle.to_str().expect("bundle path")]);
+    assert_eq!(
+        rack.success(&["info", "sample"]),
+        "installed: no\navailable: 1.0.0-r0 (base API 1-1)\n"
+    );
+    rack.success(&["install", "sample"]);
+    assert_eq!(
+        rack.success(&["info", "sample"]),
+        "installed: 1.0.0-r0, package date 2026-01-01\navailable: 1.0.0-r0 (base API 1-1)\n"
+    );
+    assert_eq!(
+        rack.json(&["--json", "info", "sample"])["result"]["package_date"],
+        "2026-01-01"
+    );
     Ok(())
 }
 

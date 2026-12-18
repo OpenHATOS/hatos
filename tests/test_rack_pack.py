@@ -231,6 +231,31 @@ class RackPackTests(unittest.TestCase):
         self.assertIn(b"third-party package needs a licence file", result.stderr)
         self.assertFalse(self.output.exists())
 
+    def test_third_party_package_records_the_upstream_build_date(self):
+        self.write_payload_file("share/licenses/packages.spdx")
+
+        result = self.pack(
+            "--third-party", "Mozilla Firefox ESR", "153.8.0esr", "alpine firefox-esr 153.8.0-r0",
+            "--third-party-built", "1767225600",
+            "--license-file", "share/licenses/packages.spdx",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_manifest()["origin"]["built"], 1767225600)
+
+    def test_build_date_needs_a_third_party_origin_and_a_positive_time(self):
+        self.write_payload_file("share/licenses/packages.spdx")
+        licence = ["--license-file", "share/licenses/packages.spdx"]
+
+        first_party = self.pack("--third-party-built", "1767225600")
+        self.assertNotEqual(first_party.returncode, 0)
+        self.assertIn(b"build date needs a third-party origin", first_party.stderr)
+        for value in ["0", "-1", "253402300800", "2026-01-01"]:
+            result = self.pack("--third-party", "Upstream", "1", "archive", "--third-party-built",
+                               value, *licence)
+            self.assertNotEqual(result.returncode, 0, value)
+            self.assertFalse(self.output.exists())
+
     def test_licence_file_must_be_part_of_the_payload(self):
         result = self.pack(
             "--third-party", "Mozilla Firefox ESR", "153.8.0esr", "alpine",

@@ -89,13 +89,18 @@ v1 refuses unknown fields.
 * `license_files` is an array of up to 64 payload paths. Each must name a file
   listed in `files`. A third-party package must list at least one, and those
   files are its licence records. Any package may list them.
+* `origin.built` is optional, and only a third-party origin may carry it. It is the
+  upstream build date, in Unix seconds: an integer from 1 to 253402300799
+  (9999-12-31). Rack shows it as the package date (`rack info`). Use the date the
+  upstream published, not the time of the Rack build, so the same inputs give the
+  same bytes. A first-party origin that carries it is refused.
 
 `licenses` (the SPDX expression) stays required for every package. The host
 publisher refuses a third-party package without a licence file, and the guest
 refuses a package whose licence file is not in the payload when it is installed.
 
 ```json
-"origin": {"kind": "third-party", "name": "Mozilla Firefox ESR", "version": "153.8.0esr", "source": "https://cdn.alpinelinux.org/v3.25/community/x86_64/firefox-esr-153.8.0-r0.apk sha256:dc0f150c541c58377f675b84c4abee8a8ceb16363490004039240cbba63afc7c"},
+"origin": {"kind": "third-party", "name": "Mozilla Firefox ESR", "version": "153.8.0esr", "source": "https://cdn.alpinelinux.org/v3.25/community/x86_64/firefox-esr-153.8.0-r0.apk sha256:dc0f150c541c58377f675b84c4abee8a8ceb16363490004039240cbba63afc7c", "built": 1795540815},
 "license_files": ["share/licenses/packages.spdx"]
 ```
 
@@ -363,14 +368,16 @@ and a `result` object.
 | Command | Fields in `result` |
 | --- | --- |
 | `search` | `base_api`, `ids` |
-| `info` | `repository`, `base_api`, `selected`, `releases` |
+| `info` | `repository`, `base_api`, `selected`, `package_date`, `releases` |
 | `list` | `selection`, `apps` |
 | `import` | `repository`, `revision`, `release_count` |
 | `verify` | `verified` |
 | `gc` | `plan_only`, `paths` |
 
 `info` reports the effective installed entry in `selected`, or `null`
-when the app is absent. `list` includes any fallback reason in the selection.
+when the app is absent, and `package_date` as `YYYY-MM-DD` from the installed
+manifest's `origin.built`, or `null` when the package does not record one.
+`list` includes any fallback reason in the selection.
 Errors use stderr and the exit status. `rack launch <id>` resolves an
 installed Wayland entry from the effective generation. It runs from the
 package payload directory in the caller’s graphical session and passes
@@ -379,9 +386,17 @@ the app’s persistent data directory in `HATOS_APP_DATA_DIR`.
 application and accepts the application's own output options after the command name.
 
 `search` prints sorted app IDs with a release compatible with the running base.
-The optional substring filters by ID. `info` prints the signed release metadata
-for the exact ID, including the compatibility range for each release. Both
-commands read the accepted catalog and require the configured trust and time.
+The optional substring filters by ID. Both commands read the accepted catalog and
+require the configured trust and time.
+
+`info` prints the installed version and package date first. Text output has
+`installed: <version>-r<revision>, package date <YYYY-MM-DD>` (or
+`package date not recorded`), or `installed: no` when the app is absent. Then it
+prints one `available: <version>-r<revision> (base API <min>-<max>)` line for each
+release in the accepted catalog. Before this change, text output was the release
+metadata as JSON; use `--json` for the full release fields. Package dates come from
+the upstream release, so an update shows the date of the Alpine release that the
+catalog was built from.
 
 Install and upgrade use the accepted, unexpired catalog. An exact version
 request such as `tuido@0.1.0` keeps that version pinned during later upgrades.
@@ -416,6 +431,37 @@ generation references, and cached archives referenced by neither a retained
 generation nor an accepted catalog. Both commands take the store lock and
 validate the retained generation records before selecting any objects.
 Every retained generation stays available for rollback.
+
+### Desktop entries
+
+A package may ship freedesktop desktop entries in `share/applications/*.desktop`
+and icons under `share/icons/`. Rack publishes them into
+`<store>/share/applications` (`/var/lib/hatos/rack/share/applications` on the
+guest) when a generation is applied, so the COSMIC session finds them through
+`XDG_DATA_DIRS` (`config/cosmic-vm/session.sh` exports `<store>/share` first).
+
+* Each entry must start with a `[Desktop Entry]` group and have `Type=Application`.
+  It may set only `Name`, `GenericName`, `Comment`, `Keywords`, `Categories`,
+  `NoDisplay`, `Hidden` and `Icon`. Localised keys (`Name[fr]`) are dropped, and a
+  duplicate key is refused.
+* `Exec`, `TryExec` and `Path` are refused. A package cannot name a command or a
+  directory. Rack writes `Exec=/bin/rack launch <id>` and `Terminal=false` itself,
+  so a desktop entry starts the package's Wayland entry point and nothing else. A
+  package with desktop entries must have a Wayland entry point.
+* `Icon` must be a relative path under `share/icons/` that ends in `.png`, `.svg` or
+  `.xpm`, with no `..`. Rack publishes the absolute path of the installed file.
+* An entry file is at most 64 KiB. Entry file names must be unique among the apps
+  in a generation.
+* Install and upgrade write each entry with mode 0644, through a temporary file and
+  a rename, and skip an entry whose content is unchanged. Remove and rollback
+  withdraw every entry the new generation does not list. Rack never follows a
+  symbolic link out of the store, and it refuses a store `share` or `applications`
+  directory that is a link.
+* Publication runs before the active record is replaced. If it fails, the
+  transaction fails and Rack restores the previous generation's entries, best effort.
+
+The decision is recorded in
+[ADR 0009](adr/0009-publish-hat-rack-desktop-entries-from-the-store.md).
 
 ### App data compatibility
 

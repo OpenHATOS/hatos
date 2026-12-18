@@ -572,6 +572,7 @@ The [SSH VM diagnostics](docs/telemetry.md#ssh-vm-diagnostics) can export child 
 
 ## ⚠️ Limits
 
+- Firefox, as a Hat Rack package, publishes its COSMIC launcher entry from the package. Whether a running COSMIC lists the entry without a session restart, and whether it accepts the absolute icon path, is not measured yet ([#522](https://github.com/OpenHATOS/hatos/issues/522), [#523](https://github.com/OpenHATOS/hatos/issues/523)). See [Firefox on HATOS](docs/firefox.md#limits).
 - Hat Rack has an x86-64 musl host package builder and offline catalog publisher.
   The x86-64 staging workflow includes `rack`. Signed import, installation,
   CLI launch, removal and generation rollback passed a two-boot Tuido test

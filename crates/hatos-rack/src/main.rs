@@ -149,16 +149,37 @@ fn browse(
         if releases.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "unknown app ID"));
         }
+        let selected = hatos_rack::installed(store, base)?
+            .into_iter()
+            .find(|app| app.release.id == query);
+        let package_date = selected
+            .as_ref()
+            .map(|app| hatos_rack::package_built(store, app))
+            .transpose()?
+            .flatten()
+            .map(hatos_rack::civil_date);
         if output.json {
-            let selected = hatos_rack::installed(store, base)?
-                .into_iter()
-                .find(|app| app.release.id == query);
             return output.result(serde_json::json!({
                 "repository": catalog.repository, "base_api": base, "selected": selected,
-                "releases": releases,
+                "package_date": package_date, "releases": releases,
             }));
         }
-        return output.value(&releases);
+        match &selected {
+            Some(app) => output.line(format_args!(
+                "installed: {}-r{}, package date {}",
+                app.release.version,
+                app.release.revision,
+                package_date.as_deref().unwrap_or("not recorded")
+            ))?,
+            None => output.line(format_args!("installed: no"))?,
+        }
+        for release in releases {
+            output.line(format_args!(
+                "available: {}-r{} (base API {}-{})",
+                release.version, release.revision, release.base_api.min, release.base_api.max
+            ))?;
+        }
+        return Ok(());
     }
     let ids: std::collections::BTreeSet<_> = catalog
         .releases

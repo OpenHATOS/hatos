@@ -65,6 +65,10 @@ struct Origin {
     name: Option<String>,
     version: Option<String>,
     source: Option<String>,
+    /// HATOS: the Unix time at which the upstream package was built (Alpine's APK build date).
+    /// It is provenance, not a build timestamp, so rebuilding the same inputs gives the same bytes.
+    #[serde(default)]
+    built: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -121,11 +125,21 @@ fn validate_origin(manifest: &Manifest) -> io::Result<()> {
     if let Some(origin) = &manifest.origin {
         match origin.kind.as_str() {
             "first-party" => {
-                if origin.name.is_some() || origin.version.is_some() || origin.source.is_some() {
+                if origin.name.is_some()
+                    || origin.version.is_some()
+                    || origin.source.is_some()
+                    || origin.built.is_some()
+                {
                     return Err(invalid("first-party origin must not name an upstream"));
                 }
             }
             "third-party" => {
+                if origin
+                    .built
+                    .is_some_and(|built| !(1..=253_402_300_799).contains(&built))
+                {
+                    return Err(invalid("origin build date is out of range"));
+                }
                 let named = [
                     (&origin.name, 128),
                     (&origin.version, 64),
@@ -751,6 +765,37 @@ mod tests {
         let mut dangling = third_party(json!({}));
         dangling["license_files"] = json!(["share/licenses/missing.txt"]);
         assert!(check_manifest(manifest_with(&files, dangling), &files).is_err());
+    }
+
+    #[test]
+    fn third_party_origin_records_the_upstream_build_date() {
+        let files = [app_file(), licence_file()];
+        let manifest = manifest_with(&files, third_party(json!({"built": 1_767_225_600_u64})));
+        assert!(check_manifest(manifest, &files).is_ok());
+    }
+
+    #[test]
+    fn origin_build_date_must_be_a_positive_unix_time_in_range() {
+        let files = [app_file(), licence_file()];
+        for built in [
+            json!(0),
+            json!(253_402_300_800_u64),
+            json!("2026-01-01"),
+            json!(-1),
+        ] {
+            let manifest = manifest_with(&files, third_party(json!({"built": built.clone()})));
+            assert!(check_manifest(manifest, &files).is_err(), "{built}");
+        }
+    }
+
+    #[test]
+    fn first_party_origin_must_not_carry_a_build_date() {
+        let files = [app_file()];
+        let manifest = manifest_with(
+            &files,
+            json!({"origin": {"kind": "first-party", "built": 1_767_225_600_u64}}),
+        );
+        assert!(check_manifest(manifest, &files).is_err());
     }
 
     #[test]
