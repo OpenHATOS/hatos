@@ -73,6 +73,12 @@ if [[ ${HATOS_FIREFOX_SMOKE:-0} == 1 ]]; then
     # The kernel's refused-request log (contract K8) is on, so a failed run shows what Firefox asked for.
     stage_args+=(--firefox-smoke --syscall-log)
     image=boot-data-firefox-smoke.efi
+    if [[ -n ${HATOS_FIREFOX_SMOKE_BASE_GENERATION:-} ]]; then
+        # LIFECYCLE (specs/001-firefox-on-hatos, T091): the base after a base update. It gets its own image,
+        # so the generation 1 smoke image is not replaced. Its base is the same except for one file.
+        stage_args+=(--firefox-smoke-base-generation "$HATOS_FIREFOX_SMOKE_BASE_GENERATION")
+        image=boot-data-firefox-smoke-base$HATOS_FIREFOX_SMOKE_BASE_GENERATION.efi
+    fi
 fi
 if [[ ${HATOS_COSMIC_EDITOR_PROOF:-0} == 1 ]]; then
     binaries+=(verify-editor)

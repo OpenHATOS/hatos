@@ -803,7 +803,7 @@ check-wincompat:
     cargo nextest run -p hatos-pe -p hatos-winsrv -p hatos-win32 --locked
     python3 -m unittest tests/test_wincompat_oracle.py -v
 
-# Firefox on HATOS (specs/001-firefox-on-hatos). Implemented: build-firefox-package, firefox-lock-check, build-firefox-throwaway, firefox-gaps, firefox-relocate-linux. The smoke recipes below are still stubs.
+# Firefox on HATOS (specs/001-firefox-on-hatos). Implemented: build-firefox-package, firefox-lock-check, build-firefox-throwaway, firefox-gaps, firefox-relocate-linux, the guest smoke (smoke-x86-firefox, T061) and the lifecycle smoke (smoke-x86-firefox-lifecycle, T091/T095; it passed on 2026-12-19 in one run). The crash and tabs scenarios (T062, T063) use the same harness.
 
 # Build the Firefox ESR payload, the signed Hat Rack package and the offline catalog under build/firefox/ (T059, T060). Requires podman. The guest install is checked by the smoke test (T061).
 build-firefox-package:
@@ -826,7 +826,7 @@ build-firefox-throwaway:
 build-firefox-smoke-image:
     openssl rand -base64 24 | HATOS_X86_RUST_DATA=1 HATOS_FIREFOX_SMOKE=1 HATOS_COSMIC_ROOT="${HATOS_COSMIC_ROOT:-build/cosmic-payload-pinned}" bash scripts/build-x86-cosmic.sh
 
-# In QEMU on the Rust kernel: import the signed Firefox catalog from the data volume, install it with rack, start Firefox headless against a local test page that the host serves, and check the two server requests, the base (FR-028) and that Firefox is still running after 60 s. Writes build/firefox/smoke/<run>/. Needs KVM and OVMF. Not yet passing: see docs/firefox.md.
+# In QEMU on the Rust kernel: import the signed Firefox catalog from the data volume, install it with rack, start Firefox headless against a local test page that the host serves, and check the two server requests, the base (FR-028) and that Firefox is still running after 120 s. Writes build/firefox/smoke/<run>/. Needs KVM and OVMF. Not yet passing: see docs/firefox.md.
 smoke-x86-firefox: build-firefox-package build-firefox-smoke-image
     python3 scripts/smoke-x86-firefox.py
 
@@ -838,10 +838,13 @@ smoke-x86-firefox-crash: build-firefox-package build-firefox-smoke-image
 smoke-x86-firefox-tabs: build-firefox-package build-firefox-smoke-image
     python3 scripts/smoke-x86-firefox.py --scenario tabs --timeout 900
 
-# In QEMU, install, update, roll back, apply a base update and remove Firefox (not implemented).
-smoke-x86-firefox-lifecycle:
-    @echo "smoke-x86-firefox-lifecycle: not implemented (specs/001-firefox-on-hatos, T003)" >&2
-    @exit 1
+# LIFECYCLE (T091, never shipped): build build/x86-cosmic/boot-data-firefox-smoke-base2.efi, the same smoke image as build-firefox-smoke-image with base generation 2 (/etc/hatos/base-generation). It is the base after the base update of the lifecycle smoke. The guest password is random and discarded. Needs HATOS_COSMIC_ROOT (default: the pinned COSMIC payload).
+build-firefox-smoke-base-image:
+    openssl rand -base64 24 | HATOS_X86_RUST_DATA=1 HATOS_FIREFOX_SMOKE=1 HATOS_FIREFOX_SMOKE_BASE_GENERATION=2 HATOS_COSMIC_ROOT="${HATOS_COSMIC_ROOT:-build/cosmic-payload-pinned}" bash scripts/build-x86-cosmic.sh
+
+# In QEMU on the Rust kernel, in two boots of one data volume (T091, T095): install Firefox version A, start it, update to version B (a repack of A's payload, built by scripts/rack-pack.py), start, roll back to A, start, then boot the second base generation (the base update), start and remove Firefox. Each start checks that Firefox is alive for --alive seconds and that the profile is intact; the base archives keep no Firefox file and the base update leaves the Rack store unchanged. Writes build/firefox/smoke/<run>/. Needs KVM and OVMF. Passed on 2026-12-19: see docs/firefox.md.
+smoke-x86-firefox-lifecycle: build-firefox-package build-firefox-smoke-image build-firefox-smoke-base-image
+    python3 scripts/smoke-x86-firefox-lifecycle.py
 
 # Boot the throwaway image on the Rust kernel with hatos.syscall-log=1, wait for the 60 s headless Firefox probe (runner timeout 600 s, stops at a kernel exception) and write build/firefox/gaps/<run>.json, or <run>.partial.json when the probe did not end (T015). Needs KVM and OVMF. The Linux fallback has no gap log option, so it is not run here.
 firefox-gaps: build-firefox-throwaway

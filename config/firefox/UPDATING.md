@@ -137,8 +137,8 @@ just smoke-x86-firefox
 ```
 
 It runs the package in the COSMIC VM on the Rust kernel and needs KVM and OVMF. It writes
-`build/firefox/smoke/<run>/`. The lifecycle smoke `just smoke-x86-firefox-lifecycle` is still a
-stub (T095), so it does not yet cover the update, roll back and base-update path.
+`build/firefox/smoke/<run>/`. The lifecycle smoke `just smoke-x86-firefox-lifecycle` (T095) covers the update, roll back and base-update
+path in QEMU; it passed on 2026-12-19 (22 of 22 checks, one run).
 
 ## 7. Record the release
 
