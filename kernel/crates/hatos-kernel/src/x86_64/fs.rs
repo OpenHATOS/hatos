@@ -695,6 +695,15 @@ fn write_event_counter(value: &mut u64, input: &[u8]) -> Result<usize, i64> {
     Ok(8)
 }
 
+/// The generated files of each `/proc/<pid>` directory (contract K27).
+const PROCESS_FILES: [&str; 3] = ["stat", "status", "cmdline"];
+
+/// Whether `path` is the proc root or lies under it, which is when the per-process directories
+/// are made current (contract K27).
+fn is_proc_path(path: &str) -> bool {
+    path == "/proc" || path.starts_with("/proc/")
+}
+
 impl Namespace {
     fn lookup(&mut self, path: &str) -> Result<Loc, i64> {
         self.lookup_path(path, true)
@@ -738,6 +747,9 @@ impl Namespace {
     }
 
     fn stat_at(&mut self, fd: Option<u64>, path: &str, follow: bool) -> Result<Stat, i64> {
+        if is_proc_path(path) {
+            self.refresh_process_directories()?;
+        }
         let location = self.lookup_at(fd, path, follow)?;
         self.stat_location(&location)
     }
@@ -1562,6 +1574,51 @@ impl Namespace {
         Ok(fd)
     }
 
+    /// Makes the `/proc/<pid>` directories match the live processes, with their `stat`, `status`
+    /// and `cmdline` files, and removes the directories of processes that have ended (contract
+    /// K27). `open` and `stat` call it for an absolute `/proc` path, so a listing or a lookup sees
+    /// the processes that are live when it is made.
+    fn refresh_process_directories(&mut self) -> Result<(), i64> {
+        if !self.proc_mounted() {
+            return Ok(());
+        }
+        let mount = self.lookup("/proc")?.mount;
+        let filesystem = self.tree.spec(mount).ok_or(-errno::ENOENT)?.fs;
+        let live = super::user::live_process_ids();
+        let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
+        let root = volume.lookup("/")?;
+        let listed: Vec<String> = volume
+            .readdir(root)?
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        for name in listed {
+            let Some(pid) = kernel_core::procfs::pid_of_name(&name) else {
+                continue;
+            };
+            if live.contains(&pid) {
+                continue;
+            }
+            for file in PROCESS_FILES {
+                let _ = volume.unlink(&alloc::format!("/{name}/{file}"), false);
+            }
+            let _ = volume.unlink(&alloc::format!("/{name}"), true);
+        }
+        for pid in live {
+            let directory = alloc::format!("/{pid}");
+            if volume.lookup(&directory).is_err() {
+                volume.mkdir(&directory, 0o555)?;
+            }
+            for file in PROCESS_FILES {
+                let path = alloc::format!("/{pid}/{file}");
+                if volume.lookup(&path).is_err() {
+                    volume.create_file(&path, 0o444, false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Makes the files of thread `tid` exist under `/proc/self/task`, and removes those of threads
     /// that have exited, so that `/proc/self/task` lists only the caller's threads.
     fn ensure_thread_files(&mut self, tid: i32) -> Result<(), i64> {
@@ -1594,6 +1651,9 @@ impl Namespace {
     fn open(&mut self, dir: Option<u64>, path: &str, flags: u32, mode: u32) -> Result<u64, i64> {
         let access = flags & open_flags::O_ACCMODE;
         let exclusive = flags & open_flags::O_CREAT != 0 && flags & open_flags::O_EXCL != 0;
+        if is_proc_path(path) {
+            self.refresh_process_directories()?;
+        }
         // HATOS: `/proc/self/fd/N` reopens a descriptor, and `/proc/self/task/<tid>` names a thread.
         if self.proc_mounted() {
             let pid = super::user::current_pid();

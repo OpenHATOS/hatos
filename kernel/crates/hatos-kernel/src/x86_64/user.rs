@@ -151,6 +151,11 @@ pub(super) fn load(elf: &[u8]) -> Entry {
         &credentials,
     )
     .unwrap_or_else(|_| fail("no memory for the initial stack"));
+    // HATOS: K27. Pid 1 starts with its boot argument vector.
+    // SAFETY: Boot is single-threaded, and no other code reads the command table yet.
+    unsafe {
+        (*addr_of_mut!(COMMAND_LINES)).insert(1, kernel_core::procfs::cmdline_bytes(["/init"]));
+    }
     // SAFETY: Boot is single-threaded, and the placeholder owns no tables to release.
     unsafe { *addr_of_mut!(ACTIVE_SPACE) = space };
     entry
@@ -683,6 +688,9 @@ const RUNNABLE_LIMIT: usize = if cfg!(feature = "x86-cosmic-memory") {
 /// Most exited children kept for their parents to reap: 4,096 entries of 440 bytes is about 1.8 MiB.
 const EXITED_LIMIT: usize = 4096;
 static mut EXITED_CHILDREN: Vec<ChildExit> = Vec::new();
+/// The argument vector of each live process, as `/proc/<pid>/cmdline` returns it (contract K27),
+/// keyed by process id. Boot and exec set it, fork copies it, and the process's end removes it.
+static mut COMMAND_LINES: BTreeMap<i32, Vec<u8>> = BTreeMap::new();
 
 /// A new image with an empty address space, for a fork.
 fn new_image() -> Result<Image, i64> {
@@ -887,6 +895,82 @@ pub(super) fn process_info() -> ProcessInfo {
             threads,
         }
     }
+}
+
+/// What `/proc/<pid>` reports about one live process (contract K27).
+pub(super) struct ProcessView {
+    /// The parent process id.
+    pub(super) parent: i32,
+    /// The command name of the process's main thread, NUL-padded.
+    pub(super) comm: [u8; 16],
+    /// The main thread's credentials.
+    pub(super) credentials: kernel_core::cred::Credentials,
+    /// Whether `no_new_privs` is set for the main thread.
+    pub(super) no_new_privileges: bool,
+    /// The threads in the process.
+    pub(super) threads: u32,
+    /// Whether this is the calling process.
+    pub(super) running: bool,
+    /// The argument vector, as `/proc/<pid>/cmdline` returns it.
+    pub(super) cmdline: Vec<u8>,
+}
+
+/// The ids of the live processes, each once, in ascending order (contract K27).
+pub(super) fn live_process_ids() -> Vec<i32> {
+    let mut ids: Vec<i32> = live_identities().iter().map(|id| id.tgid).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// What `/proc/<pid>` reports for the live process `pid`, or `None` when no thread of it is live
+/// (contract K27). The main thread gives the parent, the command and the credentials.
+pub(super) fn process_view(pid: i32) -> Option<ProcessView> {
+    let ids = live_identities();
+    let threads = ids.iter().filter(|id| id.tgid == pid).count();
+    if threads == 0 {
+        return None;
+    }
+    let main = ids
+        .iter()
+        .find(|id| id.tgid == pid && id.pid == pid)
+        .or_else(|| ids.iter().find(|id| id.tgid == pid))?;
+    // SAFETY: The dispatcher is the only writer of the command table, and it calls this.
+    let cmdline = unsafe {
+        (*core::ptr::addr_of!(COMMAND_LINES))
+            .get(&pid)
+            .cloned()
+            .unwrap_or_default()
+    };
+    // SAFETY: The dispatcher owns the active identity, and this only reads it.
+    let running = unsafe { ACTIVE.tgid } == pid;
+    Some(ProcessView {
+        parent: main.parent,
+        comm: main.comm,
+        credentials: main.credentials,
+        no_new_privileges: main.no_new_privileges,
+        threads: u32::try_from(threads).unwrap_or(u32::MAX),
+        running,
+        cmdline,
+    })
+}
+
+/// Gives the child process `child` a copy of its parent's argument vector, as fork does (contract
+/// K27). Fails with `ENOMEM`, and leaves the table as it was, when the copy cannot be reserved.
+fn inherit_command_line(parent: i32, child: i32) -> Result<(), i64> {
+    // SAFETY: The dispatcher is the only writer of the command table, and it calls this.
+    unsafe {
+        let lines = &mut *addr_of_mut!(COMMAND_LINES);
+        let Some(source) = lines.get(&parent) else {
+            return Ok(());
+        };
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(source.len())
+            .map_err(|_| -errno::ENOMEM)?;
+        copy.extend_from_slice(source);
+        lines.insert(child, copy);
+    }
+    Ok(())
 }
 
 /// One range of the calling process's address space, for `/proc/self/maps`. `prot` holds the
@@ -1178,6 +1262,8 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         context.clear_child_tid = 0;
         context.futex = None;
         context.wait_deadline = None;
+        inherit_command_line(ACTIVE.tgid, pid)
+            .map_err(|error| refuse(57, reason::RESERVE, error, runnable))?;
         super::fs::queue_child(pid).map_err(|error| refuse(57, reason::FILES, error, runnable))?;
         runnable.push_back(Task {
             context,
@@ -1284,6 +1370,9 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             return refuse(56, reason::PID_SPACE, -errno::EAGAIN, runnable);
         };
         let previous = ACTIVE;
+        if let Err(error) = inherit_command_line(previous.tgid, NEXT_PID) {
+            return refuse(56, reason::RESERVE, error, runnable);
+        }
         if let Err(error) = super::fs::begin_child(previous.tgid) {
             return refuse(56, reason::FILES, error, runnable);
         }
@@ -1511,6 +1600,14 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     super::gap_log::exec_image(path.as_bytes());
     // SAFETY: The dispatcher owns the active identity, and the exec has succeeded.
     unsafe { ACTIVE.comm = comm_of(path.as_bytes()) };
+    // HATOS: K27. The new image's argument vector is what `/proc/<pid>/cmdline` returns.
+    // SAFETY: The dispatcher owns the command table and the active identity, and the exec has succeeded.
+    unsafe {
+        (*addr_of_mut!(COMMAND_LINES)).insert(
+            ACTIVE.tgid,
+            kernel_core::procfs::cmdline_bytes(argv.iter().copied()),
+        );
+    }
     if let Some(mut parent) = parent {
         let child = save_context(frame, 0);
         // SAFETY: This is the vfork parent observed before the address-space swap.
@@ -2382,6 +2479,25 @@ fn write_file(fd: u64, address: u64, length: u64) -> i64 {
     super::fs::write(fd, input)
 }
 
+/// The signals that `kill` sends and that `deliver_signal` takes from a pending set, in the order
+/// they are taken: the control signals, then SIGSEGV (contract K26).
+fn kill_signals() -> impl Iterator<Item = u8> {
+    CONTROL_SIGNALS
+        .into_iter()
+        .chain(core::iter::once(super::signal::SIGSEGV))
+}
+
+/// The disposition of a signal that `kill` sends: the control table's for a control signal, and
+/// the process table's otherwise (contract K26).
+fn delivered_action(signal: u8) -> [u64; 4] {
+    match control_index(signal) {
+        // SAFETY: The dispatcher owns the active thread's signal configuration, and the index is
+        // one that `control_index` found in the table.
+        Some(index) => unsafe { SIGNALS.control_actions[index] },
+        None => handler_action(signal),
+    }
+}
+
 fn control_index(signal: u8) -> Option<usize> {
     CONTROL_SIGNALS
         .iter()
@@ -2396,7 +2512,13 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
     if signal > 64 {
         return Err(-errno::EINVAL);
     }
-    if signal != 0 && signal != SIGKILL && control_index(signal).is_none() {
+    // HATOS: K26. SIGSEGV is the one fault signal that `kill` delivers; its disposition is the
+    // process table's, as a fault's is.
+    if signal != 0
+        && signal != SIGKILL
+        && signal != super::signal::SIGSEGV
+        && control_index(signal).is_none()
+    {
         return Err(-errno::EOPNOTSUPP);
     }
     let caller = current_credentials();
@@ -2469,7 +2591,7 @@ fn pending_control_signal() -> Option<u8> {
     if pending & control_mask(SIGKILL) != 0 {
         return Some(SIGKILL);
     }
-    CONTROL_SIGNALS.into_iter().find(|&signal| {
+    kill_signals().find(|&signal| {
         depth == 0 && pending & control_mask(signal) != 0 && mask & control_mask(signal) == 0
     })
 }
@@ -2507,10 +2629,15 @@ pub(super) fn read_signals(watched: u64, output: &mut [u8]) -> Result<usize, i64
                 (128, 0, 0, 0)
             } else {
                 ACTIVE.pending_control &= !control_mask(signal);
-                let index = control_index(signal).unwrap();
-                let (pid, uid) = ACTIVE.control_senders[index];
-                ACTIVE.control_senders[index] = (0, 0);
-                (if pid == 0 { 128 } else { 0 }, pid.cast_unsigned(), uid, 0)
+                match control_index(signal) {
+                    Some(index) => {
+                        let (pid, uid) = ACTIVE.control_senders[index];
+                        ACTIVE.control_senders[index] = (0, 0);
+                        (if pid == 0 { 128 } else { 0 }, pid.cast_unsigned(), uid, 0)
+                    }
+                    // HATOS: K26. A SIGSEGV from `kill` keeps no sender, so it reads as a kernel signal.
+                    None => (128, 0, 0, 0),
+                }
             }
         };
         record.fill(0);
@@ -2843,10 +2970,7 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             if let Some(index) = control_index(signal) {
                 ACTIVE.control_senders[index] = (0, 0);
             }
-            (
-                control_index(signal).map_or([0; 4], |index| SIGNALS.control_actions[index]),
-                None,
-            )
+            (delivered_action(signal), None)
         }
     };
     let [handler, flags, _, _] = action;
@@ -2872,10 +2996,12 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
         if flags & super::signal::SA_RESETHAND != 0 {
             if signal == SIGCHLD {
                 SIGNALS.child_action = [0; 4];
+            } else if signal == SIGALRM {
+                SIGNALS.alarm_action = [0; 4];
             } else if let Some(index) = control_index(signal) {
                 SIGNALS.control_actions[index] = [0; 4];
             } else {
-                SIGNALS.alarm_action = [0; 4];
+                reset_handler(signal);
             }
         }
     }
@@ -2972,8 +3098,8 @@ fn suspend_wake() -> bool {
     // SAFETY: The dispatcher owns the active thread's pending signals, mask and dispositions.
     unsafe {
         let mut ignored = 0;
-        for (index, &signal) in CONTROL_SIGNALS.iter().enumerate() {
-            if SIGNALS.control_actions[index][0] == 1 {
+        for signal in kill_signals() {
+            if delivered_action(signal)[0] == 1 {
                 ignored |= control_mask(signal);
             }
         }
@@ -4967,6 +5093,12 @@ pub(super) fn finish_task(
     }
     // No sibling thread remains, so the process ends here (contract K8 count lines).
     super::gap_log::exited();
+    // SAFETY: The dispatcher owns the command table and the active identity, and the process ends
+    // here. The process id is copied out before the table is borrowed.
+    unsafe {
+        let tgid = ACTIVE.tgid;
+        (*addr_of_mut!(COMMAND_LINES)).remove(&tgid);
+    }
     if let Some(result) = exit_child(frame, wait_status) {
         return result;
     }
@@ -5219,6 +5351,8 @@ fn deliver_pending(frame: &mut SyscallFrame, mut result: i64) -> i64 {
         match deliver_signal(frame, result, signal) {
             Ok(()) => return result,
             Err(signal) => {
+                // HATOS: K26. The signal ends the process, so it writes the process's failure record.
+                super::signal::log_signal_death(frame, u8::try_from(signal).unwrap_or(0));
                 result = finish_task(frame, signal, true, u64::try_from(signal).unwrap());
             }
         }
@@ -5424,7 +5558,8 @@ fn getrusage(who: u64, output: u64) -> Result<i64, i64> {
 }
 
 /// The identities of the live tasks: the caller first, then a parent that waits for a `vfork`
-/// child, then the queued tasks. The nice values come from these.
+/// child, then the queued tasks. The nice values come from these, and `/proc` (contract K27) reads
+/// the live processes from them.
 fn live_identities() -> Vec<Identity> {
     // SAFETY: Only the synchronous dispatcher reads and changes the active and queued tasks.
     unsafe {

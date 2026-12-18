@@ -2,7 +2,7 @@
 
 extern crate alloc;
 
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
 
 pub const MMC_MAJOR: u32 = 179;
@@ -78,14 +78,20 @@ pub struct Facts<'a> {
     pub cap_permitted: u64,
     /// Whether `no_new_privs` is set.
     pub no_new_privs: bool,
+    /// The Linux state letter: `R` for the calling process, `S` for another live process, which
+    /// HATOS does not track more finely (contract K27).
+    pub state: char,
 }
 
-/// `/proc/<pid>/stat` for a process, or `/proc/self/task/<tid>/stat` for a thread. `state` is the
-/// Linux state letter. The 52 fields are in `proc(5)` order; only the pid, command, state,
+/// `/proc/<pid>/stat` for a process, or `/proc/self/task/<tid>/stat` for a thread, with the state
+/// letter from `facts`. The 52 fields are in `proc(5)` order; only the pid, command, state,
 /// parent, thread count and virtual size are supplied.
 #[must_use]
-pub fn stat_text(facts: &Facts<'_>, state: char) -> String {
-    let mut out = format!("{} ({}) {state} {}", facts.pid, facts.comm, facts.parent);
+pub fn stat_text(facts: &Facts<'_>) -> String {
+    let mut out = format!(
+        "{} ({}) {} {}",
+        facts.pid, facts.comm, facts.state, facts.parent
+    );
     // Fields 5 to 52, numbered as proc(5) numbers them.
     for field in 5..=52_u32 {
         let value = match field {
@@ -99,6 +105,15 @@ pub fn stat_text(facts: &Facts<'_>, state: char) -> String {
     out
 }
 
+/// The `State:` text of `/proc/<pid>/status` for a state letter.
+fn state_name(state: char) -> String {
+    match state {
+        'R' => String::from("R (running)"),
+        'S' => String::from("S (sleeping)"),
+        other => format!("{other}"),
+    }
+}
+
 /// `/proc/self/status`: the lines a process reads for its identity, memory and capabilities.
 #[must_use]
 pub fn status_text(facts: &Facts<'_>) -> String {
@@ -106,7 +121,7 @@ pub fn status_text(facts: &Facts<'_>) -> String {
     let vm_kib = facts.vsize_bytes / 1024;
     let mut out = String::new();
     let _ = writeln!(out, "Name:\t{}", facts.comm);
-    let _ = writeln!(out, "State:\tR (running)");
+    let _ = writeln!(out, "State:\t{}", state_name(facts.state));
     let _ = writeln!(out, "Tgid:\t{}", facts.tgid);
     let _ = writeln!(out, "Ngid:\t0");
     let _ = writeln!(out, "Pid:\t{}", facts.pid);
@@ -265,6 +280,50 @@ mod tests {
     }
 }
 
+/// Longest `cmdline` HATOS returns, in bytes (contract K27). A longer argument vector is cut
+/// here, so the file is never longer than one page.
+pub const CMDLINE_LIMIT: usize = 4096;
+
+/// The text of `/proc/<pid>/cmdline`: each argument followed by a NUL byte, cut at
+/// [`CMDLINE_LIMIT`] bytes (contract K27).
+#[must_use]
+pub fn cmdline_bytes<I, S>(args: I) -> Vec<u8>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for arg in args {
+        out.extend_from_slice(arg.as_ref().as_bytes());
+        out.push(0);
+        if out.len() >= CMDLINE_LIMIT {
+            break;
+        }
+    }
+    out.truncate(CMDLINE_LIMIT);
+    out
+}
+
+/// The pid that a directory name under `/proc` stands for: a positive number written without
+/// leading zeros. Any other name, such as `self` or `cpuinfo`, returns `None` (contract K27).
+#[must_use]
+pub fn pid_of_name(name: &str) -> Option<i32> {
+    if !all_digits(name) || name.starts_with('0') {
+        return None;
+    }
+    name.parse::<i32>().ok()
+}
+
+/// The pid and file name of `/proc/<pid>/stat`, `status` or `cmdline`, for a process other
+/// than the caller's own files (contract K27). `path` is relative to the proc root, as the
+/// generated-file lookup names it. Returns `None` for any other path.
+#[must_use]
+pub fn numbered_file(path: &str) -> Option<(i32, &str)> {
+    let (name, file) = path.strip_prefix('/')?.split_once('/')?;
+    let pid = pid_of_name(name)?;
+    matches!(file, "stat" | "status" | "cmdline").then_some((pid, file))
+}
+
 /// The part of `path` after `/proc/self/`, or after `/proc/<pid>/` when `pid` is the calling
 /// process. Returns `None` for any other path.
 #[must_use]
@@ -319,12 +378,13 @@ mod process_info_tests {
             cap_effective: 0x3f,
             cap_permitted: 0x3f,
             no_new_privs: true,
+            state: 'R',
         }
     }
 
     #[test]
     fn stat_has_52_linux_fields_with_supplied_values_in_place() {
-        let text = stat_text(&facts(), 'R');
+        let text = stat_text(&facts());
         let close = text.rfind(')').expect("command is parenthesised");
         assert!(text.starts_with("42 (init) R 7 "));
         let tail: Vec<&str> = text[close + 1..].split_ascii_whitespace().collect();
@@ -347,7 +407,8 @@ mod process_info_tests {
     fn thread_stat_names_the_thread_id() {
         let mut thread = facts();
         thread.pid = 43;
-        assert!(stat_text(&thread, 'S').starts_with("43 (init) S 7 "));
+        thread.state = 'S';
+        assert!(stat_text(&thread).starts_with("43 (init) S 7 "));
     }
 
     #[test]
@@ -479,5 +540,105 @@ mod k21_tests {
     fn comm_file_is_the_name_and_a_newline() {
         assert_eq!(comm_text("fx"), "fx\n");
         assert_eq!(comm_text("init"), "init\n");
+    }
+}
+
+#[cfg(test)]
+mod other_process_tests {
+    //! Contract K27: `/proc/<pid>/{stat,status,cmdline}` for other live processes.
+    use super::*;
+
+    #[test]
+    fn numbered_process_files_name_a_pid_and_one_file() {
+        assert_eq!(numbered_file("/42/stat"), Some((42, "stat")));
+        assert_eq!(numbered_file("/42/status"), Some((42, "status")));
+        assert_eq!(numbered_file("/42/cmdline"), Some((42, "cmdline")));
+        assert_eq!(numbered_file("/0/stat"), None, "no process has pid 0");
+        assert_eq!(
+            numbered_file("/042/stat"),
+            None,
+            "pids are written without leading zeros"
+        );
+        assert_eq!(numbered_file("/self/stat"), None);
+        assert_eq!(numbered_file("/42"), None);
+        assert_eq!(numbered_file("/42/fd/3"), None);
+        assert_eq!(
+            numbered_file("/42/maps"),
+            None,
+            "maps is not generated for other processes"
+        );
+        assert_eq!(numbered_file("/4x/stat"), None);
+        assert_eq!(
+            numbered_file("/cmdline"),
+            None,
+            "the boot command line is not a process"
+        );
+    }
+
+    #[test]
+    fn process_directory_names_are_canonical_pids() {
+        assert_eq!(pid_of_name("42"), Some(42));
+        assert_eq!(pid_of_name("1"), Some(1));
+        assert_eq!(pid_of_name("self"), None);
+        assert_eq!(pid_of_name("0"), None);
+        assert_eq!(pid_of_name("042"), None);
+        assert_eq!(pid_of_name("cpuinfo"), None);
+        assert_eq!(pid_of_name(""), None);
+    }
+
+    #[test]
+    fn cmdline_is_each_argument_followed_by_a_nul() {
+        assert_eq!(
+            cmdline_bytes(["/init", "-contentproc", "7"]),
+            "/init\0-contentproc\x007\0".as_bytes().to_vec()
+        );
+        assert_eq!(cmdline_bytes(core::iter::empty::<&str>()), Vec::<u8>::new());
+        assert_eq!(cmdline_bytes([""]), vec![0]);
+    }
+
+    #[test]
+    fn cmdline_keeps_the_first_bytes_up_to_the_documented_bound() {
+        assert_eq!(CMDLINE_LIMIT, 4096, "contract K27 documents this bound");
+        let long = "a".repeat(CMDLINE_LIMIT);
+        let bytes = cmdline_bytes([long.as_str(), "b"]);
+        assert_eq!(bytes, vec![b'a'; CMDLINE_LIMIT]);
+        let short = cmdline_bytes(["ab"]);
+        assert_eq!(short, b"ab\0".to_vec());
+    }
+
+    fn facts(state: char) -> Facts<'static> {
+        Facts {
+            pid: 42,
+            tgid: 42,
+            parent: 7,
+            comm: "exec-child",
+            threads: 1,
+            vsize_bytes: 0,
+            uids: [1000, 1000, 1000, 1000],
+            gids: [100, 100, 100, 100],
+            open_files: 0,
+            cap_effective: 0,
+            cap_permitted: 0,
+            no_new_privs: false,
+            state,
+        }
+    }
+
+    #[test]
+    fn stat_of_another_process_names_its_state_parent_and_command() {
+        let text = stat_text(&facts('S'));
+        assert!(text.starts_with("42 (exec-child) S 7 "), "{text}");
+        let close = text.rfind(')').unwrap();
+        let tail: Vec<&str> = text[close + 1..].split_ascii_whitespace().collect();
+        assert_eq!(tail.len(), 50, "fields 3 to 52");
+        assert_eq!(tail[0], "S");
+    }
+
+    #[test]
+    fn status_names_the_state_the_process_is_in() {
+        let sleeping = status_text(&facts('S'));
+        assert!(sleeping.contains("State:\tS (sleeping)\n"), "{sleeping}");
+        let running = status_text(&facts('R'));
+        assert!(running.contains("State:\tR (running)\n"), "{running}");
     }
 }

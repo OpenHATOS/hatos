@@ -296,7 +296,8 @@ the measured gap list are appended as K9 onwards during implementation.
 - `kill`, `tkill` and `tgkill` deliver SIGHUP, SIGINT, SIGABRT, SIGUSR1, SIGUSR2, SIGTERM and
   SIGRTMIN. `tkill` and `tgkill` deliver to the thread they name. Signal 0 checks only that the
   target exists. A process or thread that does not exist returns `ESRCH`. Other signals still
-  return `EOPNOTSUPP`, and `kill` still refuses PID 1 with `EPERM`.
+  return `EOPNOTSUPP`, and `kill` still refuses PID 1 with `EPERM`. K26 adds SIGSEGV to the
+  signals `kill` delivers.
 - Status (x86-64 Rust kernel): implemented. The pure rules (signal sets, `sigprocmask` changes,
   the mask a frame restores, and which pending signals may end a wait) are in
   `kernel-core/src/sigmask.rs` with unit tests. Checked by `tests/x86-k18-sigsuspend.rs`
@@ -492,6 +493,64 @@ the measured gap list are appended as K9 onwards during implementation.
 - Checked by `tests/x86-k25-ipc-sockets.rs` (contract `k25`), which `scripts/smoke-x86-rust-uefi.py`
   runs. The buffer rule is `kernel_core::socket_buffer`, with host unit tests run by
   `just check-kernel`.
+
+## K26. A process that ends by a signal it does not handle writes one failure record
+
+- A process that ends by a signal with its default action writes one failure record line on the
+  serial console, in the format of a fault's line (`data-model.md`, Failure record). Its `cause`
+  is `killed`, its `address` is `-`, and its `pc` is the instruction the process would resume at.
+  The signals are SIGSEGV sent with `kill`, SIGKILL, SIGABRT, SIGTERM, SIGHUP, SIGINT, SIGUSR1,
+  SIGUSR2, SIGALRM and SIGRTMIN. A fault that ends the process is recorded as K1 describes.
+- `kill`, `tkill` and `tgkill` deliver SIGSEGV as well as the signals K18 lists. SIGSEGV sent by
+  `kill` runs the handler that `rt_sigaction` installed for SIGSEGV, and it is blocked and ignored
+  as any signal is.
+- A process that exits, a handler that runs and returns, and a signal the process ignores write
+  no record. `exit` and `exit_group` write no record.
+- Status (x86-64 Rust kernel): implemented. The fault and signal names, and the line, are in
+  `kernel-core/src/fault.rs` (test module `signal_death_tests`). The record is written by
+  `user.rs` (`deliver_pending`) through `signal.rs` (`log_signal_death`). Checked by
+  `tests/x86-k26-signal-failure-record.rs` (contract `k26`), which expects the records of SIGSEGV,
+  SIGKILL, SIGABRT and SIGTERM in that order and none for the other three children.
+- Limits, not part of this clause:
+  - A record does not name the sender of a `kill`. A SIGSEGV from `kill` reads through `signalfd`
+    as a kernel signal (`si_code` `SI_KERNEL`, no pid).
+  - The `pc` is the instruction at the return from the call that delivered the signal, not the
+    instruction that sent it.
+
+## K27. `/proc/<pid>` of other live processes is read-only and readable by any process
+
+- `/proc/<pid>/stat`, `/proc/<pid>/status` and `/proc/<pid>/cmdline` exist for every live process
+  and are read-only. Any process may read them, as Linux allows for these files: the mode is
+  `0444`, and the read has no permission check.
+- A process is live while one of its threads is running or queued, or while it is a vfork parent
+  that waits for its child's exec. An exited child that no parent has waited for is not live. Its
+  files do not exist, and it is not listed.
+- `/proc` lists the pids of the live processes as directories, beside its other entries.
+- `cmdline` is the argument vector: each argument followed by a NUL byte. It is the argv of the
+  last exec, or the boot argv (`/init`) for pid 1, or the parent's argv for a process that has not
+  exec'd since its fork. It is cut at 4096 bytes (`kernel_core::procfs::CMDLINE_LIMIT`). The
+  environment is not returned.
+- `stat` and `status` of another process have the fields of K6. Its `State` is `S`. Its command,
+  parent, thread count, ids, capability sets and `no_new_privs` are supplied. Its virtual size
+  (`stat` field 23, `VmSize`) and its open-descriptor count (`FDSize`) are zero, as are the
+  memory and counter fields, because HATOS does not report them for another process.
+- For the calling process, `/proc/<own pid>/stat` and `status` have the same text as
+  `/proc/self/stat` and `/proc/self/status`.
+- Status (x86-64 Rust kernel): implemented. The text is in `kernel-core/src/procfs.rs` (tests
+  `other_process_tests`). The live set and the argv table are in `user.rs`, and the directories are
+  refreshed by `fs.rs` (`refresh_process_directories`) at each `open` and `stat` of a `/proc` path.
+  Checked by `tests/x86-k27-proc-other.rs` (contract `k27`): child A is exec'd with arguments,
+  `cmdline` matches byte for byte, a child with uid 1000 reads A's files, and after SIGKILL and
+  `wait` A's files and its directory entry are gone.
+- Limits, not part of this clause:
+  - A zombie (exited, not yet reaped) is not listed, where Linux lists it in state `Z`.
+  - `cmdline` is the exec-time vector. A process that rewrites its argv memory (`setproctitle`)
+    is not seen, where Linux shows the rewritten text.
+  - `stat` and `status` are snapshots taken at `open`, and `stat` of a pid file reports size 0.
+  - Only an absolute path refreshes the pid directories. A path relative to a directory descriptor,
+    and `access`, `readlink` and `faccessat` do not refresh them.
+  - `/proc/<pid>/fd`, `/proc/<pid>/maps`, `/proc/<pid>/task` and `/proc/<pid>/environ` are not
+    generated for other processes.
 
 ## Gap-list scope for K9 to K12
 

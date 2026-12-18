@@ -4,6 +4,9 @@
 //! filesystem is mounted. `fs.rs` recognises the paths that name a descriptor or a thread
 //! before it looks them up. For the other files it writes the current text into the file at
 //! open, as it does for `/proc/net/ip`. The text itself comes from `kernel_core::procfs`.
+//!
+//! Contract K27: `/proc/<pid>/stat`, `status` and `cmdline` for another live process are generated
+//! the same way. `fs.rs` makes the `/proc/<pid>` directories match the live processes first.
 
 use alloc::{
     format,
@@ -68,6 +71,7 @@ fn process_text(node: &str, open_files: u32) -> Option<String> {
         tgid: info.tgid,
         parent: info.parent,
         comm,
+        state: 'R',
         threads: u32::try_from(info.threads.len()).unwrap_or(u32::MAX),
         vsize_bytes: vsize,
         uids: [
@@ -88,13 +92,60 @@ fn process_text(node: &str, open_files: u32) -> Option<String> {
         no_new_privs: info.no_new_privileges,
     };
     match node {
-        "/self/stat" => Some(procfs::stat_text(&facts(info.tgid), 'R')),
+        "/self/stat" => Some(procfs::stat_text(&facts(info.tgid))),
         "/self/status" => Some(procfs::status_text(&facts(info.tgid))),
         "/self/maps" => Some(procfs::maps_text(&mappings(&ranges))),
         "/self/comm" => Some(procfs::comm_text(comm)),
         // Only the calling thread has a stat file: an exited thread's directory is removed.
-        _ => (thread? == info.tid).then(|| procfs::stat_text(&facts(info.tid), 'R')),
+        _ => (thread? == info.tid).then(|| procfs::stat_text(&facts(info.tid))),
     }
+}
+
+/// The text of `/<pid>/stat`, `/<pid>/status` or `/<pid>/cmdline` for a live process `pid` (contract
+/// K27). The caller's own `stat` and `status` come from the same facts as `/proc/self`. Another
+/// process has no address space that HATOS reports (its `VmSize` is zero), and no open-descriptor
+/// count (`FDSize` is zero), and it is in state `S`.
+fn numbered_text(pid: i32, file: &str, open_files: u32) -> Option<Vec<u8>> {
+    if pid == super::user::current_pid() && file != "cmdline" {
+        return process_text(&format!("/self/{file}"), open_files).map(String::into_bytes);
+    }
+    let view = super::user::process_view(pid)?;
+    if file == "cmdline" {
+        return Some(view.cmdline);
+    }
+    let comm = command(&view.comm);
+    let credentials = view.credentials;
+    let facts = procfs::Facts {
+        pid,
+        tgid: pid,
+        parent: view.parent,
+        comm,
+        state: if view.running { 'R' } else { 'S' },
+        threads: view.threads,
+        vsize_bytes: 0,
+        uids: [
+            credentials.uid,
+            credentials.euid,
+            credentials.suid,
+            credentials.fsuid,
+        ],
+        gids: [
+            credentials.gid,
+            credentials.egid,
+            credentials.sgid,
+            credentials.fsgid,
+        ],
+        open_files: 0,
+        cap_effective: credentials.caps_effective,
+        cap_permitted: credentials.caps_permitted,
+        no_new_privs: view.no_new_privileges,
+    };
+    let text = if file == "stat" {
+        procfs::stat_text(&facts)
+    } else {
+        procfs::status_text(&facts)
+    };
+    Some(text.into_bytes())
 }
 
 /// The text to write into the generated file at `node`, a path under the root of the proc
@@ -110,7 +161,12 @@ pub(super) fn file_text(node: &str, open_files: u32) -> Option<Vec<u8>> {
             let kib = |frames: u64| frames * 4;
             procfs::meminfo_text(kib(total), kib(total.saturating_sub(used)))
         }
-        _ => process_text(node, open_files)?,
+        _ => {
+            return match procfs::numbered_file(node) {
+                Some((pid, file)) => numbered_text(pid, file, open_files),
+                None => process_text(node, open_files).map(String::into_bytes),
+            };
+        }
     };
     Some(text.into_bytes())
 }
