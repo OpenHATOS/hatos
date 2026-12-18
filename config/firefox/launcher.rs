@@ -127,6 +127,25 @@ fn start_message(missing: &[String]) -> String {
     )
 }
 
+/// Checks that the payload under `root` holds every file on its required list (T064). The error
+/// is the one-line message for a start that cannot proceed; it names the missing files, or says the
+/// list itself is missing.
+fn check_payload(root: &Path) -> Result<(), String> {
+    let list = fs::read_to_string(root.join(REQUIRED_FILES)).map_err(|error| {
+        let reason = match error.kind() {
+            ErrorKind::NotFound => "the package list is missing".to_owned(),
+            _ => error.to_string(),
+        };
+        format!("Firefox cannot start: {reason}. Reinstall Firefox with rack.")
+    })?;
+    let missing = missing_files(root, &list);
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(start_message(&missing))
+    }
+}
+
 fn run() -> Result<(), String> {
     let executable = env::current_exe().map_err(|error| {
         format!("Firefox cannot start: this program's path is unknown ({error})")
@@ -137,17 +156,7 @@ fn run() -> Result<(), String> {
             executable.display()
         )
     })?;
-    let list = fs::read_to_string(root.join(REQUIRED_FILES)).map_err(|error| {
-        let reason = match error.kind() {
-            ErrorKind::NotFound => "the package list is missing".to_owned(),
-            _ => error.to_string(),
-        };
-        format!("Firefox cannot start: {reason}. Reinstall Firefox with rack.")
-    })?;
-    let missing = missing_files(&root, &list);
-    if !missing.is_empty() {
-        return Err(start_message(&missing));
-    }
+    check_payload(&root)?;
 
     let (program, arguments) = command_line(&root, env::args_os().skip(1).collect());
     let inherited = env::var_os("XDG_DATA_DIRS");
@@ -298,5 +307,69 @@ mod tests {
         let message = start_message(&["lib/libmissing.so.1".to_owned()]);
         assert!(message.contains(": lib/libmissing.so.1."), "{message}");
         assert!(!message.contains("more"), "{message}");
+    }
+
+    /// A payload root with the required list written, and every listed file created except
+    /// `skip`. The list names the binary, one library and the fonts file.
+    fn payload_with_list(name: &str, skip: Option<&str>) -> PathBuf {
+        let root = scratch(name);
+        let listed = [
+            "firefox-esr/firefox-esr",
+            "lib/libc.musl-x86_64.so.1",
+            "etc/fonts/fonts.conf",
+        ];
+        fs::create_dir_all(root.join("share/hatos")).unwrap();
+        fs::write(root.join(REQUIRED_FILES), listed.join("\n") + "\n").unwrap();
+        for relative in listed {
+            if Some(relative) == skip {
+                continue;
+            }
+            fs::create_dir_all(root.join(relative).parent().unwrap()).unwrap();
+            fs::write(root.join(relative), b"x").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_complete_payload_passes_the_start_check() {
+        let root = payload_with_list("complete", None);
+        assert_eq!(check_payload(&root), Ok(()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_library_is_named_in_one_line_and_refuses_the_start() {
+        let root = payload_with_list("library", Some("lib/libc.musl-x86_64.so.1"));
+        let message = check_payload(&root).expect_err("a missing library must refuse the start");
+        assert!(
+            message.starts_with("Firefox cannot start: 1 file(s)"),
+            "{message}"
+        );
+        assert!(message.contains("lib/libc.musl-x86_64.so.1"), "{message}");
+        assert!(
+            !message.contains('\n'),
+            "the message must be one line: {message:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_binary_is_named_and_refuses_the_start() {
+        let root = payload_with_list("binary", Some("firefox-esr/firefox-esr"));
+        let message = check_payload(&root).expect_err("a missing binary must refuse the start");
+        assert!(message.contains("firefox-esr/firefox-esr"), "{message}");
+        assert!(message.contains("rack install firefox"), "{message}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_package_list_says_to_reinstall() {
+        let root = scratch("no-list");
+        let message = check_payload(&root).expect_err("no list means no start");
+        assert_eq!(
+            message,
+            "Firefox cannot start: the package list is missing. Reinstall Firefox with rack."
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }
