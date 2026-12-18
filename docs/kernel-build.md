@@ -1984,6 +1984,8 @@ include:
     Indexed directories with invalid directory records or holes, and those larger
     than the writer's direct and single-indirect block limit, still reject entry
     changes with `EROFS`. This record check is not a full filesystem repair pass.
+    Cross-parent directory renames return `EOPNOTSUPP` until the moved directory's
+    parent entry and both parents' link counts can be updated correctly (#568).
   - `kernel-core/src/oom.rs` and `mm/mod.rs` provide the LRU page cache,
     OOM candidate selection on frame exhaustion, and `/proc/vmstat`.
 
