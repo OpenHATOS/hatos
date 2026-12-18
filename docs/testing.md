@@ -35,7 +35,7 @@ itself runs Firefox headless for 60 seconds. The runner's default timeout is 600
 This is a manual measurement, not a CI check: it needs KVM, OVMF, the payload and the COSMIC
 payload. The Linux relocation (`just firefox-relocate-linux`) is also manual. The Python tests for
 the stage planner, the gap runner and the relocation driver are `tests/test_firefox_*.py`, run by
-`just check-python`. The results are in [firefox](firefox.md#what-was-tested-and-where).
+`just check-python`. `just firefox-lock-check` makes network requests, so it is not in `just check`; its unit tests mock HTTP and run in `just check-python`. The results are in [firefox](firefox.md#what-was-tested-and-where).
 
 ## x86-64 ABI comparison
 

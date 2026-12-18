@@ -231,8 +231,8 @@ it, and a second app declaring a `notes` CLI name in the same generation.
 | Decoded package bytes including headers and padding | 768 MiB |
 | Complete offline bundle bytes including headers and padding | 1 GiB |
 
-The package limits were raised for the measured Firefox package (research R14:
-203.2 MiB gzipped, 537.0 MiB decoded, 1,739 entries). They are the same in
+The package limits were raised for the measured Firefox package (research R14, measured
+2026-12-18: 204.8 MiB gzipped, 538.2 MiB decoded, 1,746 entries). They are the same in
 `crates/hatos-rack/src/package.rs` and `scripts/rack_format.py`. The limits
 apply to counts and bytes actually read. Use checked size arithmetic
 and stream archives to bound memory use. Declare an error on exceeding a limit

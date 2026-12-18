@@ -45,13 +45,14 @@ Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-
   start ([#491](https://github.com/OpenHATOS/hatos/issues/491)): the kernel finds the package's
   loader beside the binary (ADR 0008, contract K24), and the launcher runs the binary directly. The IPC
   channels work (K25). On the rebased tree the harness passes its 60 s checks (two runs, `…044439Z` and
-  `…045146Z`): Firefox loads the test page and its script. `just smoke-x86-firefox` itself still stops at
-  the package build, because five pinned Alpine archives are no longer served
-  ([#513](https://github.com/OpenHATOS/hatos/issues/513)). On the K25 tree the page was requested too late
+  `…045146Z`): Firefox loads the test page and its script. `just smoke-x86-firefox` stopped at
+  the package build, because five pinned Alpine archives were no longer served
+  ([#513](https://github.com/OpenHATOS/hatos/issues/513)). The lock was regenerated on 2026-12-18, and the
+  package builds again; the smoke has not been re-run on that package. On the K25 tree the page was requested too late
   in the 60 s window, because Firefox's start-up requests queue on the cache path
   ([#512](https://github.com/OpenHATOS/hatos/issues/512)). See [Guest smoke (T061)](#guest-smoke-t061).
 
-Not done: a passing `just smoke-x86-firefox` (blocked by #513), on the COSMIC session or headless. The `just` recipes
+Not done: a passing `just smoke-x86-firefox` on the re-pinned package (the build no longer blocks it, #513; the smoke has not been re-run), on the COSMIC session or headless. The `just` recipes
 `smoke-x86-firefox-crash` and `smoke-x86-firefox-lifecycle` are still stubs that fail with
 "not implemented" (T062 and T063, and Story 5). Nothing has run on the mini PC (T065). T015 and
 T016 are not checked off in
@@ -115,20 +116,25 @@ layer, so the figures below were built with `TMPDIR` on `/home`.
 
 ### Measured figures
 
-Measured 2026-12-15, Alpine 3.25.0 base image, `firefox-esr` 153.8.0-r0 with 123 packages:
+Measured 2026-12-18, after the #513 re-pin (busybox, busybox-binsh and ssl_client at 1.38.0-r13;
+libtasn1 and sqlite-libs at r1), Alpine 3.25.0 base image, `firefox-esr` 153.8.0-r0 with 123 packages.
+The 2026-12-15 figures, before the re-pin, were 1,739 entries and 213,121,172 bytes gzipped. The
+change is the five files the build now writes (the loader copy, the launcher, the defaults, the
+licence record and the run-time list: 1,172,825 bytes). The 123 locked packages total the same size.
 
 | Measure | Value | Limit before T055 | Limit now |
 |---|---|---|---|
-| Entries (files and directories) | 1,739 (1,513 files, 226 directories) | 4,096 | 8,192 tar entries |
-| File bytes | 561,848,751 (535.8 MiB) | none stated | none stated |
-| Uncompressed ustar archive | 563,128,320 bytes (537.0 MiB) | 256 MiB | 768 MiB |
-| Gzip of that archive | 213,121,172 bytes (203.2 MiB) | 64 MiB | 256 MiB |
+| Entries (files and directories) | 1,746 (1,518 files, 228 directories) | 4,096 | 8,192 tar entries |
+| File bytes | 563,021,576 (536.9 MiB) | none stated | none stated |
+| Uncompressed ustar archive | 564,305,920 bytes (538.2 MiB) | 256 MiB | 768 MiB |
+| Gzip of that archive | 214,764,929 bytes (204.8 MiB) | 64 MiB | 256 MiB |
 
-The figures above are for the payload alone. The package that the build writes is
-**219,105,315 bytes** (209.0 MiB) with the launcher, the defaults, the licence records, the
-loader copy and the run-time file list (1,519 Hat Rack entries including the manifest).
-The catalog is 219,115,520 bytes. The new limits leave 22 % headroom in gzip bytes for the
-package, and 43 % in decoded bytes for the payload.
+The figures above are for the payload alone, measured with the packer's settings (USTAR, gzip
+level 6, mtime 0). The package that the build writes is **219,105,434 bytes** (209.0 MiB) with the
+launcher, the defaults, the licence records, the loader copy and the run-time file list (1,519 Hat
+Rack entries including the manifest). The catalog is 219,115,520 bytes. Against the new limits,
+the package uses 209.0 of its 256 MiB gzip limit (18 % headroom), and the payload's decoded archive
+uses 538.2 of 768 MiB (30 % headroom).
 
 The 123 packages include the base packages an empty root pulls in (`musl`, `busybox`,
 `ssl_client`). The payload has no symbolic links. Hat Rack v1 rejects them, so each link is a
@@ -468,8 +474,9 @@ What the runs show, in the order measured:
 - Hypothesis (e), a commit limit or `mmap` failures, is not measured. The gap log (K8) records neither
   `mmap` refusals nor `connect` or `socket` errors, so the absence of a line is not evidence.
 
-Status: T061 stays unchecked. The harness passes on the rebased tree, but `just smoke-x86-firefox` stops
-at the package build ([#513](https://github.com/OpenHATOS/hatos/issues/513)). The start-up queue is
+Status: T061 stays unchecked. The harness passes on the rebased tree. `just smoke-x86-firefox` stopped
+at the package build, which the 2026-12-18 re-pin fixed ([#513](https://github.com/OpenHATOS/hatos/issues/513));
+the smoke has not been re-run on the re-pinned package. The start-up queue is
 [#512](https://github.com/OpenHATOS/hatos/issues/512). #493 is commented on, not closed. No kernel change
 was made by this work, so there is no K26.
 
@@ -528,8 +535,9 @@ replaces a pinned archive; an update then means regenerating the lock.
   tree the page was late in the 60 s window in the measured runs
   ([#512](https://github.com/OpenHATOS/hatos/issues/512)); the cause in the cache I/O path is not
   measured. See [Guest smoke (T061)](#guest-smoke-t061).
-- `just smoke-x86-firefox` cannot build the package from `config/firefox/packages.lock`: five pinned
-  Alpine archives return 404 ([#513](https://github.com/OpenHATOS/hatos/issues/513)).
+- Alpine can stop serving a pinned archive. Five archives in `config/firefox/packages.lock` returned
+  404 until the lock was regenerated on 2026-12-18 ([#513](https://github.com/OpenHATOS/hatos/issues/513)).
+  `just firefox-lock-check` reports any pinned archive that is no longer served.
 - Firefox follows Alpine 3.25's ESR build, which can lag upstream ESR.
 - The measured gap list is not proven complete. The kernel keeps up to 1024 keys per process
   and does not count drops (K8; see [Measured gap list](#measured-gap-list-t015-rust-kernel)).
@@ -590,4 +598,9 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | UEFI regression, on the rebased tree (#493) | `just smoke-x86-rust-uefi` | Pass (2026-12-18): exit 0, 61 PASS lines, 0 FAIL |
 | Python suite on the rebased tree (#493) | `just check-python` | Pass (2026-12-18): 288 tests |
 | Guest smoke, 60 s, rebased tree (#493) | `just smoke-x86-firefox` | Fails before the guest starts: the package build gets 404 for five pinned archives ([#513](https://github.com/OpenHATOS/hatos/issues/513)) |
+| Pinned archives, before the re-pin (#513) | `just firefox-lock-check` against the pre-re-pin lock (`git show 8673ddd:config/firefox/packages.lock`) | Fail (2026-12-18): 5 of 123 archives return 404 (busybox, busybox-binsh, ssl_client 1.38.0-r9; libtasn1 4.21.0-r0; sqlite-libs 3.54.1-r0) |
+| Lock regenerated (#513) | `scripts/firefox_lock.py` in the pinned Alpine image (see [config/firefox/README.md](../config/firefox/README.md#regenerate-the-lock)) | Done (2026-12-18): 123 packages, 997 files, 221 links; only the five pins above changed; firefox-esr 153.8.0-r0 unchanged |
+| Lock check after the re-pin (#513) | `just firefox-lock-check` | Pass (2026-12-18): 123 pinned archives, 0 not served |
+| Package build from the re-pinned lock (#513) | `just build-firefox-package` | Pass (2026-12-18): payload gate (166 files needed at run time), Alpine verification and catalog import; package 219,105,434 bytes |
+| Python suite after the re-pin (#513) | `just check-python` | Pass (2026-12-18): 306 tests |
 | Guest smoke harness, 60 s, rebased tree, existing catalog (#493) | `just build-firefox-smoke-image && python3 scripts/smoke-x86-firefox.py` (runs `…044439Z`, `…045146Z`) | Pass in both runs: alive 60 s, page 1, script 1, `/app.js` in the server log |

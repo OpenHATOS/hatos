@@ -3,9 +3,13 @@
 
 Run inside the pinned Alpine base image, so that apk resolves against the signed index:
 
-  podman run --rm -v "$PWD/scripts:/gen:ro" docker.io/library/alpine@sha256:9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8d0b44381464e26b8b8d0d \
+  podman run --rm -v "$PWD/scripts:/gen:ro,Z" docker.io/library/alpine@sha256:9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8d0b44381464e26b8b8d0d \
     sh -c 'apk add --no-cache python3 binutils >/dev/null && python3 -I /gen/firefox_lock.py' \
     > config/firefox/packages.lock
+
+The ",Z" on the mount is needed on SELinux hosts (Fedora): without it the container gets
+"Permission denied" reading /gen (issue #513). The run takes about a minute and needs network
+access, because apk downloads every package to compute its SHA-256.
 
 What it does:
 1. Installs firefox-esr with --no-scripts into an empty root, so apk verifies every package

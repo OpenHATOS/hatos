@@ -1,8 +1,8 @@
 """Hat Rack v1 limits and provenance rules shared by the host publishers.
 
 The values mirror crates/hatos-rack/src/package.rs and docs/hat-rack-format.md. They were
-raised for the measured Firefox package (specs/001-firefox-on-hatos, research R14):
-203.2 MiB gzipped, 537.0 MiB decoded and 1,739 entries. Change them in both places.
+raised for the measured Firefox package (specs/001-firefox-on-hatos, research R14, measured
+2026-12-18): 204.8 MiB gzipped, 538.2 MiB decoded and 1,746 entries. Change them in both places.
 """
 import unicodedata
 

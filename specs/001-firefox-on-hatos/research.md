@@ -321,9 +321,11 @@ in `docs/adr/` in the pull request that implements it. No ADR for this feature e
   - *Source tree.* 997 regular files (445,875,798 bytes), 221 symbolic links and one link to
     a directory (`xkeyboard-config-2`). Hat Rack v1 rejects links, so the payload stores each
     link as a copy of its target, and the directory link as copies of the 74 files beneath it.
-  - *Payload.* 1,513 files and 226 directories, so **1,739 entries** (limit 4,096).
-    561,848,751 file bytes (535.8 MiB). **563,128,320 bytes as an uncompressed ustar archive
-    (537.0 MiB; limit 256 MiB). 213,121,172 bytes gzipped (203.2 MiB; limit 64 MiB).** The
+  - *Payload, re-measured 2026-12-18 after the #513 re-pin.* 1,518 files and 228 directories, so
+    **1,746 entries** (limit 4,096). 563,021,576 file bytes (536.9 MiB). **564,305,920 bytes as an
+    uncompressed ustar archive (538.2 MiB; limit 256 MiB). 214,764,929 bytes gzipped (204.8 MiB;
+    limit 64 MiB).** On 2026-12-15 these were 1,739 entries, 563,128,320 and 213,121,172 bytes; the five
+    files the build adds account for the difference, and the 123 locked packages total the same size. The
     copies of links and of the linked directory add 115,972,953 bytes.
   - *Link closure.* Entries reached by following DT_NEEDED from the launcher, from
     `libxul.so` (the launcher `dlopen`s it: it imports `dlopen` and names the file) and from
@@ -756,8 +758,11 @@ Full table and method in [docs/firefox.md](../../docs/firefox.md#guest-smoke-t06
 - On the rebased tree (`link` and `symlink` implemented in `2ba96a1`), the default 60 s smoke passes in
   two runs (`…044439Z`, `…045146Z`). The K25 tree logged `link` as ENOSYS ten times from the content
   processes. The correlation is recorded, not a proven mechanism.
-- The package recipe is blocked by five Alpine archives that return 404 ([#513](https://github.com/OpenHATOS/hatos/issues/513)).
-  T061 stays unchecked until `just smoke-x86-firefox` passes.
+- The package recipe was blocked by five Alpine archives that returned 404 ([#513](https://github.com/OpenHATOS/hatos/issues/513)).
+  On 2026-12-18 the lock was regenerated (`scripts/firefox_lock.py`): busybox, busybox-binsh and ssl_client
+  moved to 1.38.0-r13, libtasn1 to 4.21.0-r1 and sqlite-libs to 3.54.1-r1. `just build-firefox-package` passes
+  again, and `just firefox-lock-check` finds all 123 archives. T061 stays unchecked until `just smoke-x86-firefox`
+  passes on the re-pinned package.
 
 ## R15. Acceptance is on the physical mini PC
 

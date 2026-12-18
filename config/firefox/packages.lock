@@ -15,8 +15,8 @@ package at-spi2-core-libs 2.62.2-r0 https://cdn.alpinelinux.org/v3.25/main 78adb
 package avahi-libs 0.9_rc5-r1 https://cdn.alpinelinux.org/v3.25/main d87a39508b044ce249c5fd9a4492152d8deab7ebb1879498e65e013487798755 LGPL-2.1-or-later
 package brotli-libs 1.2.1-r0 https://cdn.alpinelinux.org/v3.25/main c67ba30081a2718359e979d9985e5c2cc361eab02ec050d8a24e74ead74e44e4 MIT
 package bubblewrap 0.13.1-r1 https://cdn.alpinelinux.org/v3.25/main 83d8602d197a2ed777d919cbfd75d3793fda3fd1150a18cf96724247516ad369 LGPL-2.1-or-later
-package busybox 1.38.0-r9 https://cdn.alpinelinux.org/v3.25/main 85d189f5943ad2fb852731b1f45342faffde89d923eac22a07ddbe91f5c0134a GPL-2.0-only
-package busybox-binsh 1.38.0-r9 https://cdn.alpinelinux.org/v3.25/main 43e6574cbee075d6192da79e68a43fe0c6a49a16c9597126ec6c3dda8463e9cd GPL-2.0-only
+package busybox 1.38.0-r13 https://cdn.alpinelinux.org/v3.25/main c052b732278c0ddae64ae49c1e1c0c0243a2657402a3dbd2028d6e75f24b1c8b GPL-2.0-only
+package busybox-binsh 1.38.0-r13 https://cdn.alpinelinux.org/v3.25/main dff14c9e59422138bc9317b8a6eedaf23aae8ed05b82b02a7d3a1dbf12cad7a4 GPL-2.0-only
 package cairo 1.18.4-r1 https://cdn.alpinelinux.org/v3.25/main c88bd511e52fd611d72554e42f105dd18f61e937eb0893cf215268a833addfa5 LGPL-2.1-or-later OR MPL-1.1
 package cairo-gobject 1.18.4-r1 https://cdn.alpinelinux.org/v3.25/main eec68231e11f79188e08e5a9311eadd3b9dc817eb7387088b7bd72431fff62c6 LGPL-2.1-or-later OR MPL-1.1
 package cups-libs 2.4.21-r0 https://cdn.alpinelinux.org/v3.25/main ffbbd2fb2c3ceacade6a91325729403478792bcedb191b94549d5aee364f7a5c Apache-2.0
@@ -76,7 +76,7 @@ package libseccomp 2.6.2-r0 https://cdn.alpinelinux.org/v3.25/main 5a065c202c104
 package libsharpyuv 1.6.0-r0 https://cdn.alpinelinux.org/v3.25/main 003b8122ce4accca1a788498a3cca60bc8d1a6a2214eae1178f835b00a4089c3 BSD-3-Clause
 package libssl3 3.5.10-r0 https://cdn.alpinelinux.org/v3.25/main 6a470f7a398d115425f2e0393408f5e13e6eba2eebb11091f488e51c91e5d5da Apache-2.0
 package libstdc++ 15.2.0-r9 https://cdn.alpinelinux.org/v3.25/main f4929ec367086be137ccf13149faae1675e3a6d5affaa9ed3bb21d8202c3f37f GPL-2.0-or-later AND LGPL-2.1-or-later
-package libtasn1 4.21.0-r0 https://cdn.alpinelinux.org/v3.25/main 91c8e08dc5deb7f8b5134d48be1d2d0c63d75e0e3986307013c3cad28f2eb725 LGPL-2.1-or-later
+package libtasn1 4.21.0-r1 https://cdn.alpinelinux.org/v3.25/main 79cd7384a0cb528865f03f7a34d411f44fa588e7da5533fe22a3fedbb303726f LGPL-2.1-or-later
 package libtheora 1.2.0-r1 https://cdn.alpinelinux.org/v3.25/main c4313dcce32f5ac49ea7550ebeeccf9f7cae545af30461a4d10f8cf7fdfbeb94 BSD-3-Clause
 package libunistring 1.4.2-r0 https://cdn.alpinelinux.org/v3.25/main 395e8f8778d969718746266339546d9333afec1129993b732f3bacb7ab5254e7 GPL-2.0-or-later OR LGPL-3.0-or-later
 package libva 2.24.1-r0 https://cdn.alpinelinux.org/v3.25/main f9b51ecee9b5359552256eb1cc7ac386f884a3171ec4627c91fae7f480ca527d MIT
@@ -119,8 +119,8 @@ package rav1e-libs 0.8.1-r0 https://cdn.alpinelinux.org/v3.25/community 57e39c5d
 package scudo-malloc 23.1.6-r0 https://cdn.alpinelinux.org/v3.25/main bb0e1acf36a6c59c8247dc76c99b7f810ef71628fcc21c0be6bea5cf7dad50fc Apache-2.0 WITH LLVM-exception
 package shared-mime-info 2.4-r7 https://cdn.alpinelinux.org/v3.25/main 3fe7cb586402d8a9aa035f421544ada1122ff1fb746d704bfe30b3ee0041d79e GPL-2.0-or-later
 package soxr 0.1.3-r7 https://cdn.alpinelinux.org/v3.25/community be1342f21714a4a236a2fdddd68cd56e4408b39a0717fa13a32911cdd5329a1e LGPL-2.1-or-later
-package sqlite-libs 3.54.1-r0 https://cdn.alpinelinux.org/v3.25/main 5dfd76936e795efd988d6bad4949b8d20c410d6dc9dd256da884111f668f3915 blessing
-package ssl_client 1.38.0-r9 https://cdn.alpinelinux.org/v3.25/main 59374ac1411f93a840427ac37d6e1efc4aaadd31ec7ae908784cad1a02d29c75 GPL-2.0-only
+package sqlite-libs 3.54.1-r1 https://cdn.alpinelinux.org/v3.25/main 043c7afb6f3397f4d21f11cb5ddcd00de36a9b2d82477c73dee37b46b9bad236 blessing
+package ssl_client 1.38.0-r13 https://cdn.alpinelinux.org/v3.25/main 5933ae84f4ad0d1e60752ff39a8016e4a649f0e6817f3cb712f82234a7e97b0f GPL-2.0-only
 package wayland-libs-client 1.26.0-r0 https://cdn.alpinelinux.org/v3.25/main b9f240715e7f7cf14473cc3bc7e3de6c2089d607d8dad2ada4b8aaff6666a1e1 MIT
 package wayland-libs-cursor 1.26.0-r0 https://cdn.alpinelinux.org/v3.25/main 086fca44dc4ef9c9b09e61d3feb2b8a52c58003a0bf106292f6f2df1c8dc1425 MIT
 package wayland-libs-egl 1.26.0-r0 https://cdn.alpinelinux.org/v3.25/main 9ba33e404b0d8149338a42a7281b42641739f33f986a7c8a1bb5e2eaf3912536 MIT
