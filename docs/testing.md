@@ -1057,9 +1057,10 @@ For a new interactive behavior, exercise it in `just gui` as well.
 
 ```sh
 just check-kernel
-just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys and smoke-rust-pselect6)
+just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys, smoke-rust-pselect6 and smoke-rust-epoll-et)
 just smoke-rust-enosys   # 1000x unimplemented syscall ENOSYS + zero UART spam
 just smoke-rust-pselect6 # AArch64 pselect6 / select validation, fd sets, timeout writeback, atomic sigmask/EINTR
+just smoke-rust-epoll-et # AArch64 edge-triggered epoll eventfd and async child-exit wakeups
 just smoke-gui           # or: just smoke-rust-gui
 just smoke-hid           # or: just smoke-rust-hid
 just smoke-ssh           # or: just smoke-rust-ssh
@@ -1088,6 +1089,13 @@ into a 3-entry disposable `-initrd` and runs
 `build/rust-kernel/Image-slim`, verifying `pselect6`/`select` validation,
 high/closed FDs, timeout remaining writeback, and atomic temporary signal-mask
 `EINTR` delivery/restoration; its log is saved to `build/rust-pselect6-smoke.log`.
+`just smoke-rust-epoll-et` packs [tests/rust-epoll-et.rs](../tests/rust-epoll-et.rs)
+into a 3-entry disposable `-initrd` and runs
+[scripts/smoke-rust-epoll-et.py](../scripts/smoke-rust-epoll-et.py) against
+`build/rust-kernel/Image-slim`, verifying that an edge-triggered `eventfd`
+watch reports every write while the counter stays readable and that a SIGCHLD
+handler wakes an async child waiter for two successive children; its log is
+saved to `build/rust-epoll-et-smoke.log`.
 
 `just smoke-posix-utilities` compiles the static guest PID 1 fixture
 [tests/rust-posix-utilities-init.rs](../tests/rust-posix-utilities-init.rs),
@@ -1097,7 +1105,7 @@ against `build/rust-kernel/Image` to verify `diffutils` (`diff`, `cmp`,
 `diffutils.txt`), `coreutils --list`, and Brush builtins. The recipe saves its log to
 `build/posix-utilities-smoke.log`.
 
-`just smoke-rust-kernel` runs `just smoke-rust-enosys` and `just smoke-rust-pselect6` first and then runs
+`just smoke-rust-kernel` runs `just smoke-rust-enosys`, `just smoke-rust-pselect6`, and `just smoke-rust-epoll-et` first and then runs
 [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) with the full
 HATOS initramfs, verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init`
 (`hatos-init` PID 1) activating `console.target`, spawning `hatos-console` →
@@ -1123,11 +1131,13 @@ outbound TCP/UDP round trips.
 
 To check for the non-PTY send stall from #38, run repeated transfers on one
 boot. Each download uses closed stdin and checks the full digest and exit
-status. `sendto` and `sendmsg` rearm edge-triggered write readiness after a
-short send or `EAGAIN`, just as `write` does. Pipe and socket reads and writes
-likewise rearm readiness while the buffer still holds data or space, and an
-exhausted pipe polls as readable as well as hung up, matching Linux so
-edge-triggered consumers observe EOF. CPU 0 keeps executing while idle instead
+status. Successful reads, writes, `sendto`/`sendmsg`, and socket accepts record
+readiness activity for edge-triggered `epoll` watches even when readiness stays
+asserted; an `eventfd` write wakes a watcher again while the counter remains
+readable. Pipe and socket reads and writes likewise rearm readiness while the
+buffer still holds data or space, and an exhausted pipe polls as readable as
+well as hung up, matching Linux so edge-triggered consumers observe EOF. CPU 0
+keeps executing while idle instead
 of entering `wfi`: under QEMU TCG the virtual clock advances only while a vCPU
 runs, so with every core halted the armed tick never fires and the poll-only
 USB and network paths have no other wake source.

@@ -1448,7 +1448,12 @@ include:
   `rt_sigprocmask`/`rt_sigreturn` trampoline), and queued POSIX signal syscalls
   (`rt_sigsuspend`, `rt_sigpending`, `rt_sigtimedwait`, `rt_sigqueueinfo`,
   `rt_tgsigqueueinfo`, plus FIFO real-time `SIGRTMIN..=SIGRTMAX` queueing with
-  `siginfo_t` payload, [#80](https://github.com/OpenHATOS/hatos/issues/80)). A new signal frame replaces an
+  `siginfo_t` payload, [#80](https://github.com/OpenHATOS/hatos/issues/80)).
+  Edge-triggered `epoll` watches record readiness activity on successful reads,
+  writes, socket accepts, and `eventfd` writes even when readiness remains
+  asserted, so repeated `eventfd` wakeups and a `SIGCHLD` handler waking an
+  async child waiter deliver each notification; `just smoke-rust-epoll-et`
+  verifies this with two child exits. A new signal frame replaces an
   existing authorization at the same address; distinct addresses remain recorded
   regardless of stack order. At the 64-record limit, delivery of a distinct
   frame fails with SIGSEGV. Abandoned frames at distinct addresses can exhaust

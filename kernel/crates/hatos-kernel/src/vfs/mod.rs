@@ -517,7 +517,7 @@ pub struct OpenFile {
     pub ofd_id: u64,
     pub object: IrqSpinLock<FileObject>,
     pub status_flags: IrqSpinLock<kernel_core::vfs::OpenFlags>,
-    /// Incremented after `EAGAIN` or short I/O, resetting `EPOLLET` latches.
+    /// Readiness activity counter that resets `EPOLLET` latches.
     pub io_seq: AtomicU64,
     mount: Option<(MountId, Arc<()>)>,
 }
@@ -567,21 +567,21 @@ impl OpenFile {
         self.status_flags.lock().get() & open_flags::O_PATH != 0
     }
 
-    /// Rearm edge-triggered `epoll` after I/O consumes the available readiness.
+    /// Record I/O activity that changes edge-triggered `epoll` readiness.
+    ///
+    /// Edge-triggered watches compare this sequence with their last delivered
+    /// state, so every operation that can raise or consume readiness must
+    /// advance it even when readiness never drops to zero between events.
     pub fn bump_io_seq(&self) {
         self.io_seq.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Preserve the write result and rearm readiness when the writer runs out of space.
+    /// Preserve the write result and record write activity for edge-triggered `epoll`.
     ///
     /// # Errors
     /// Returns the original write error, if any.
-    pub fn record_write_result(
-        &self,
-        requested: usize,
-        result: Result<usize, i64>,
-    ) -> Result<usize, i64> {
-        if result == Err(-errno::EAGAIN) || matches!(result, Ok(n) if n < requested) {
+    pub fn record_write_result(&self, result: Result<usize, i64>) -> Result<usize, i64> {
+        if result.is_ok() || result == Err(-errno::EAGAIN) {
             self.bump_io_seq();
         }
         result
@@ -2263,13 +2263,8 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
     if let Some(target) = fast {
         return match target {
             FastRead::Inet(sock) => {
-                let (res, more) = {
-                    let mut s = sock.lock();
-                    let r = s.try_recv(dst).map(|(n, _)| n);
-                    let more = r.is_ok() && (s.poll_events(poll::POLLIN) & poll::POLLIN) != 0;
-                    (r, more)
-                };
-                if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < dst.len()) || more {
+                let res = sock.lock().try_recv(dst).map(|(n, _)| n);
+                if res.is_ok() || res == Err(-errno::EAGAIN) {
                     file.bump_io_seq();
                 }
                 res
@@ -2368,14 +2363,7 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             FileObject::PipeRead(pipe) => {
                 let mut g = pipe.lock();
                 if !g.buf.is_empty() {
-                    let n = g.buf.read(dst);
-                    // Re-arm edge-triggered readiness while data remains, so a
-                    // consumer that cleared its readiness after a full read still
-                    // observes what arrived in between.
-                    if !g.buf.is_empty() {
-                        file.bump_io_seq();
-                    }
-                    Ok(n)
+                    Ok(g.buf.read(dst))
                 } else if g.writers == 0 {
                     Ok(0)
                 } else {
@@ -2390,7 +2378,7 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             FileObject::InetSocket(_) | FileObject::FatFile { .. } => unreachable!(),
         }
     };
-    if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < dst.len()) {
+    if res.is_ok() || res == Err(-errno::EAGAIN) {
         file.bump_io_seq();
     }
     res
@@ -2456,7 +2444,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 Ok(n)
             }
         };
-        return file.record_write_result(src.len(), res);
+        return file.record_write_result(res);
     }
 
     let res = {
@@ -2558,12 +2546,6 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                     return Err(-errno::EPIPE);
                 }
                 let n = g.buf.write(src);
-                // Re-arm edge-triggered writability while capacity remains, so a
-                // producer that cleared its readiness after a full send still sees
-                // the space freed by the consumer.
-                if !g.buf.is_full() {
-                    file.bump_io_seq();
-                }
                 if n == 0 && !src.is_empty() {
                     Err(-errno::EAGAIN)
                 } else {
@@ -2576,7 +2558,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FileObject::PtySlave(pty) => pty.lock().slave_write(src),
         }
     };
-    file.record_write_result(src.len(), res)
+    file.record_write_result(res)
 }
 
 fn ext4_write_flags(file: &OpenFile) -> Result<u32, i64> {
