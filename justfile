@@ -452,6 +452,10 @@ smoke-x86-rust-uefi:
 smoke-x86-rust-hda:
     HATOS_X86_SMOKE_HDA=1 python3 scripts/smoke-x86-rust-uefi.py
 
+# Exercise USB Audio Class 1.0 playback on QEMU usb-audio behind the xHCI controller.
+smoke-x86-rust-usb-audio:
+    HATOS_X86_SMOKE_USB_AUDIO=1 python3 scripts/smoke-x86-rust-uefi.py
+
 # Check contract K8: refused calls and missing paths log gap lines with hatos.syscall-log=1.
 smoke-x86-rust-syscall-log:
     HATOS_X86_SMOKE_SYSCALL_LOG=1 python3 scripts/smoke-x86-rust-uefi.py

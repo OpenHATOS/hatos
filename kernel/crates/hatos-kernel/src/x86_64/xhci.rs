@@ -3,9 +3,13 @@
 //! Only controllers whose registers sit below 4 GiB are used, because the
 //! kernel's identity map covers that range (uncached above 3 GiB).
 use super::pcicfg::{self as pci, Function};
-use super::{serial, serial_hex};
+use super::{serial, serial_hex, usb_audio};
 use alloc::{alloc::Layout, collections::VecDeque};
 use core::ptr::{read_volatile, write_volatile};
+use kernel_core::usb_class::{IsoSpeed, PcmFrameLayout, UacRequest, select_uac1_alt};
+use kernel_core::xhci_iso::{
+    EP_TYPE_ISOCH_OUT, Timing, XhciSpeed, endpoint_dw1, endpoint_dw4, interval_field,
+};
 
 const CLASS_XHCI: u32 = 0x0c_0330;
 const USBCMD_RUN: u32 = 1;
@@ -310,6 +314,7 @@ unsafe fn start_and_noop(base: usize, operational: usize, device: &mut [u32; 3])
             memory: [None; MAX_PORTS],
             quarantined: [false; MAX_PORTS],
             due: [0; MAX_PORTS],
+            audio: [None; MAX_PORTS],
             scanned: 0,
         };
         let mut first = true;
@@ -452,8 +457,9 @@ unsafe fn describe_device(
     slot: u32,
     port: usize,
     memory: &Memory,
-) -> ([u32; 3], Option<HidDevice>) {
+) -> ([u32; 3], Option<HidDevice>, Option<AudioEndpoint>) {
     let mut hid_device = None;
+    let mut audio_device = None;
     // SAFETY: Per the function contract. Context layouts follow xHCI 1.1 section 6.
     let result = unsafe {
         describe(
@@ -465,9 +471,10 @@ unsafe fn describe_device(
             port,
             memory,
             &mut hid_device,
+            &mut audio_device,
         )
     };
-    (result, hid_device)
+    (result, hid_device, audio_device)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -480,6 +487,7 @@ unsafe fn describe(
     port: usize,
     memory: &Memory,
     hid_device: &mut Option<HidDevice>,
+    audio_device: &mut Option<AudioEndpoint>,
 ) -> [u32; 3] {
     // SAFETY: Per the function contract. Context layouts follow xHCI 1.1 section 6.
     unsafe {
@@ -592,22 +600,23 @@ unsafe fn describe(
         }
         let vendor = read_volatile((buffer + 8) as *const u16);
         let product = read_volatile((buffer + 10) as *const u16);
-        // HATOS: set up boot-protocol HID interfaces and poll their reports.
-        *hid_device = hid(
-            ring,
-            &Endpoint0 {
-                slot,
-                speed,
-                context,
-                input,
-                output,
-                transfers,
-                buffer,
-                rings: memory.rings,
-                buffers: memory.buffers,
-            },
-            &mut next_trb,
-        );
+        let endpoint0 = Endpoint0 {
+            slot,
+            speed,
+            context,
+            input,
+            output,
+            transfers,
+            buffer,
+            rings: memory.rings,
+            buffers: memory.buffers,
+        };
+        // HATOS: set up boot-protocol HID interfaces and poll their reports. A device
+        // without them may be a UAC1 playback device; configure that instead.
+        *hid_device = hid(ring, &endpoint0, &mut next_trb);
+        if hid_device.is_none() {
+            *audio_device = audio_attach(base, ring, &endpoint0, &mut next_trb, memory);
+        }
         [
             0,
             u32::from(vendor) << 16 | u32::from(product),
@@ -617,6 +626,157 @@ unsafe fn describe(
 }
 
 const ADDRESS_BSR: u32 = 1 << 9;
+
+/// The xHCI speed rules for a PORTSC speed field value (1 full, 2 low, 3 high, 4 super).
+fn port_speed(value: u32) -> Option<XhciSpeed> {
+    match value {
+        1 => Some(XhciSpeed::Full),
+        2 => Some(XhciSpeed::Low),
+        3 => Some(XhciSpeed::High),
+        4 => Some(XhciSpeed::Super),
+        _ => None,
+    }
+}
+
+/// Configures a UAC1 playback interface for 48 kHz stereo S16LE on a full-speed
+/// device, and returns its isochronous OUT endpoint. The alternate setting comes from
+/// `select_uac1_alt`. The order follows xHCI 4.6.6 and USB 2.0 section 9.4.10: the
+/// Configure Endpoint command, then SET_CONFIGURATION, then SET_INTERFACE. The 48 kHz
+/// request is sent last and ignored if the device rejects it (a fixed-rate device).
+///
+/// # Safety
+/// As [`hid`]: the device must be addressed and endpoint 0 must have room for the
+/// control transfers. `memory` must hold the endpoint ring and buffers.
+unsafe fn audio_attach(
+    base: usize,
+    ring: &mut CommandRing,
+    device: &Endpoint0,
+    next_trb: &mut usize,
+    memory: &Memory,
+) -> Option<AudioEndpoint> {
+    // Only full-speed playback is supported (`usb_audio` schedules in 1 ms frames).
+    if device.speed != 1 {
+        return None;
+    }
+    // SAFETY: Per the function contract. Context layouts follow xHCI 1.1 section 6.
+    unsafe {
+        let (config, total) = read_configuration(ring, device, next_trb)?;
+        let layout = PcmFrameLayout::new(2, 2).ok()?;
+        let selection = select_uac1_alt(
+            &config[..total],
+            IsoSpeed::Full,
+            UacRequest {
+                rate: 48_000,
+                layout,
+            },
+        )
+        .ok()?;
+        let stream = selection.stream;
+        let field =
+            interval_field(XhciSpeed::Full, Timing::Isochronous, selection.b_interval).ok()?;
+        // OUT endpoints use the even device context index: twice the endpoint number.
+        let dci = u32::from(stream.ep_out) * 2;
+        let ring_memory = memory.audio_ring;
+        let context = device.input + (dci as usize + 1) * device.context;
+        for word in 0..device.context / 4 {
+            write_volatile((context + word * 4) as *mut u32, 0);
+        }
+        write_volatile(context as *mut u32, u32::from(field) << 16);
+        write_volatile(
+            (context + 4) as *mut u32,
+            endpoint_dw1(EP_TYPE_ISOCH_OUT, 0, stream.mps),
+        );
+        write_volatile((context + 8) as *mut u64, ring_memory as u64 | 1);
+        write_volatile(
+            (context + 16) as *mut u32,
+            endpoint_dw4(stream.mps, stream.mps),
+        );
+        // Slot context: current values, with the highest endpoint index raised to `dci`.
+        for word in 0..device.context / 4 {
+            let current = read_volatile((device.output + word * 4) as *const u32);
+            write_volatile(
+                (device.input + device.context + word * 4) as *mut u32,
+                current,
+            );
+        }
+        let slot_word = (device.input + device.context) as *mut u32;
+        let entries = (read_volatile(slot_word) >> 27).max(dci);
+        write_volatile(
+            slot_word,
+            read_volatile(slot_word) & 0x07ff_ffff | entries << 27,
+        );
+        write_volatile(device.input as *mut u32, 0);
+        write_volatile((device.input + 4) as *mut u32, 1 | 1 << dci);
+        match ring.submit(
+            device.input as u64,
+            TRB_TYPE_CONFIGURE_ENDPOINT | device.slot << 24,
+        ) {
+            Some((code, _)) if code >> 24 == 1 => {}
+            _ => {
+                serial("xhci: audio configure-endpoint refused\r\n");
+                return None;
+            }
+        }
+        let value = config.get(5).copied().unwrap_or(1);
+        if control(
+            ring,
+            device,
+            next_trb,
+            u32::from(value) << 16 | 9 << 8,
+            0,
+            0,
+            false,
+        ) & !12
+            != 1
+        {
+            serial("xhci: audio set-configuration failed\r\n");
+            return None;
+        }
+        // SET_INTERFACE(alternate setting) on the playback interface.
+        if control(
+            ring,
+            device,
+            next_trb,
+            0x01 | 0x0b << 8 | u32::from(stream.alt) << 16,
+            u32::from(stream.iface),
+            0,
+            false,
+        ) & !12
+            != 1
+        {
+            serial("xhci: audio set-interface failed\r\n");
+            return None;
+        }
+        // UAC1 SET_CUR of SAMPLING_FREQ_CONTROL on the endpoint: 48 000 Hz as 3 bytes.
+        let rate = 48_000u32.to_le_bytes();
+        for (offset, byte) in rate[..3].iter().enumerate() {
+            write_volatile((device.buffer + offset) as *mut u8, *byte);
+        }
+        let code = control(
+            ring,
+            device,
+            next_trb,
+            0x22 | 0x01 << 8 | 0x0100 << 16,
+            u32::from(stream.ep_out) | 3 << 16,
+            3,
+            false,
+        );
+        if code & !12 != 1 {
+            serial("xhci: audio sampling-rate request not accepted code=");
+            serial_hex(u64::from(code));
+            serial("\r\n");
+        }
+        let mfindex = base + (read_volatile(reg(base, 0x18)) & !0x1f) as usize;
+        Some(AudioEndpoint {
+            dci,
+            ring: ring_memory,
+            buffers: memory.audio_buffers,
+            mfindex,
+            max_packet: stream.mps,
+            b_interval: selection.b_interval,
+        })
+    }
+}
 
 /// Reads the device descriptor's first `length` bytes through endpoint 0 and
 /// returns the transfer completion code (1 or 13 mean success, 0 means timeout).
@@ -855,20 +1015,19 @@ impl InterruptRing {
     }
 }
 
-/// Configures the device's boot-protocol HID interfaces and queues their report
-/// buffers. Returns the running state, or `None` if the device has no such
-/// interface or a step failed.
+/// Reads the device's configuration descriptor (at most 250 bytes) and returns it
+/// with its length. The first read takes the 9-byte header to learn wTotalLength.
 ///
 /// # Safety
-/// The device must be addressed with endpoint 0's ring at `device.transfers`.
-unsafe fn hid(
+/// As [`control`]: the slot must be addressed and `device` must describe its
+/// endpoint 0 ring, with room for six more TRBs.
+unsafe fn read_configuration(
     ring: &mut CommandRing,
     device: &Endpoint0,
     next_trb: &mut usize,
-) -> Option<HidDevice> {
-    // SAFETY: Per the function contract; offsets follow xHCI 1.1 section 6.
+) -> Option<([u8; 250], usize)> {
+    // SAFETY: Per the function contract. The data lands in the endpoint 0 scratch buffer.
     unsafe {
-        // Read the 9-byte configuration header, then the whole descriptor.
         let got = control(
             ring,
             device,
@@ -898,6 +1057,24 @@ unsafe fn hid(
         for (index, byte) in config.iter_mut().enumerate().take(total) {
             *byte = read_volatile((device.buffer + index) as *const u8);
         }
+        Some((config, total))
+    }
+}
+
+/// Configures the device's boot-protocol HID interfaces and queues their report
+/// buffers. Returns the running state, or `None` if the device has no such
+/// interface or a step failed.
+///
+/// # Safety
+/// The device must be addressed with endpoint 0's ring at `device.transfers`.
+unsafe fn hid(
+    ring: &mut CommandRing,
+    device: &Endpoint0,
+    next_trb: &mut usize,
+) -> Option<HidDevice> {
+    // SAFETY: Per the function contract; offsets follow xHCI 1.1 section 6.
+    unsafe {
+        let (config, total) = read_configuration(ring, device, next_trb)?;
         let mut found = [HidEndpoint::default(); 2];
         let (value, count) = parse_hid(&config[..total], &mut found);
         if count == 0 {
@@ -933,6 +1110,7 @@ unsafe fn hid(
                 cycle: 1,
             },
         ];
+        let speed = port_speed(device.speed)?;
         let mut highest = 1;
         let mut add = 1u32;
         for (endpoint, queue) in found[..count].iter().zip(queues.iter_mut()) {
@@ -941,16 +1119,10 @@ unsafe fn hid(
             queue.max_packet = usize::from(endpoint.max_packet & 0x7ff).min(64);
             add |= 1 << queue.dci;
             highest = highest.max(queue.dci);
-            // Interval is an exponent of 125 microseconds: milliseconds for full
-            // and low speed need converting, high speed already counts them.
-            let interval = if device.speed == 3 {
-                u32::from(endpoint.interval.max(1)) - 1
-            } else {
-                let eighths = u32::from(endpoint.interval.max(1)) * 8;
-                (32 - eighths.leading_zeros())
-                    .saturating_sub(1)
-                    .clamp(3, 10)
-            };
+            // The Interval field depends on the port speed: full and low speed
+            // interrupt endpoints count frames (issue #537 covers isochronous ones).
+            let interval = interval_field(speed, Timing::Interrupt, endpoint.interval.max(1))
+                .map_or(0, u32::from);
             let context = device.input + (queue.dci as usize + 1) * device.context;
             for word in 0..8 {
                 write_volatile((context + word * 4) as *mut u32, 0);
@@ -1091,16 +1263,22 @@ struct Memory {
     buffer: usize,
     rings: usize,
     buffers: usize,
+    /// Isochronous OUT transfer ring of a UAC1 playback device (`usb_audio`).
+    audio_ring: usize,
+    /// Packet buffers of that ring.
+    audio_buffers: usize,
 }
 
 impl Memory {
-    const SIZES: [usize; 6] = [
+    const SIZES: [usize; 8] = [
         34 * 64,
         32 * 64,
         CONTROL_TRBS * 16,
         256,
         2 * RING_TRBS * 16,
         2 * RING_TRBS * 64,
+        (usb_audio::RING_USABLE + 1) * 16,
+        usb_audio::RING_USABLE * usb_audio::PACKET_STRIDE,
     ];
 
     fn new() -> Option<Self> {
@@ -1111,6 +1289,8 @@ impl Memory {
             buffer: dma(Self::SIZES[3], 64)?,
             rings: dma(Self::SIZES[4], 64)?,
             buffers: dma(Self::SIZES[5], 64)?,
+            audio_ring: dma(Self::SIZES[6], 64)?,
+            audio_buffers: dma(Self::SIZES[7], 64)?,
         })
     }
 
@@ -1122,6 +1302,8 @@ impl Memory {
             self.buffer,
             self.rings,
             self.buffers,
+            self.audio_ring,
+            self.audio_buffers,
         ];
         for (start, size) in parts.into_iter().zip(Self::SIZES) {
             // SAFETY: `new` allocated `size` bytes at `start`, and the slot that
@@ -1141,6 +1323,24 @@ struct HidDevice {
     protocols: [u8; 2],
 }
 
+/// A UAC1 playback endpoint that [`audio_attach`] configured.
+#[derive(Clone, Copy)]
+struct AudioEndpoint {
+    dci: u32,
+    ring: usize,
+    buffers: usize,
+    mfindex: usize,
+    max_packet: u16,
+    b_interval: u8,
+}
+
+/// The slot and endpoint of an attached playback device, for event routing.
+#[derive(Clone, Copy)]
+struct AudioRoute {
+    slot: u32,
+    dci: u32,
+}
+
 /// A running controller: its rings and the HID device on each root port.
 /// HATOS addition for the mini PC.
 struct Controller {
@@ -1150,6 +1350,8 @@ struct Controller {
     ports: usize,
     ring: CommandRing,
     devices: [Option<HidDevice>; MAX_PORTS],
+    /// Playback device on each root port, if its audio endpoint is attached.
+    audio: [Option<AudioRoute>; MAX_PORTS],
     memory: [Option<Memory>; MAX_PORTS],
     /// Ports whose slot memory must not be reused until a controller reset.
     quarantined: [bool; MAX_PORTS],
@@ -1192,7 +1394,7 @@ impl Controller {
                     memory
                 }
             };
-            let (result, hid_device) = describe_device(
+            let (result, hid_device, audio_device) = describe_device(
                 self.base,
                 self.operational,
                 &mut self.ring,
@@ -1202,7 +1404,25 @@ impl Controller {
                 &memory,
             );
             self.devices[port] = hid_device;
-            if hid_device.is_none() {
+            if let Some(endpoint) = audio_device {
+                let attached = usb_audio::attach(usb_audio::Endpoint {
+                    slot,
+                    dci: endpoint.dci,
+                    ring: endpoint.ring,
+                    buffers: endpoint.buffers,
+                    doorbell: self.ring.doorbells + slot as usize * 4,
+                    mfindex: endpoint.mfindex,
+                    max_packet: endpoint.max_packet,
+                    b_interval: endpoint.b_interval,
+                });
+                if attached {
+                    self.audio[port] = Some(AudioRoute {
+                        slot,
+                        dci: endpoint.dci,
+                    });
+                }
+            }
+            if hid_device.is_none() && self.audio[port].is_none() {
                 self.release(slot, port);
             }
             result
@@ -1254,6 +1474,10 @@ impl Controller {
                         serial("xhci: HID device removed\r\n");
                         super::ps2::remove_usb((controller_index * 16 + port) as u8);
                         self.release(device.slot, port);
+                    }
+                    if let Some(route) = self.audio[port].take() {
+                        usb_audio::detach(route.slot);
+                        self.release(route.slot, port);
                     }
                     self.due[port] = if value & PORT_CONNECTED != 0 {
                         now + DEBOUNCE_MS
@@ -1336,6 +1560,15 @@ impl Controller {
             return;
         }
         let (slot, dci) = (control >> 24, control >> 16 & 0x1f);
+        if self
+            .audio
+            .iter()
+            .flatten()
+            .any(|route| route.slot == slot && route.dci == dci)
+        {
+            usb_audio::complete(slot, dci, parameter, (status >> 24) as u8);
+            return;
+        }
         let Some((port, device)) =
             self.devices
                 .iter_mut()

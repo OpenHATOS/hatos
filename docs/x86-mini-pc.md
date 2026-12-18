@@ -19,7 +19,7 @@ stated.
 | Storage | One 512 GB NVMe drive (`nvme0n1`, about 477 GiB). The [live installer](#live-installer) replaced Fedora with HATOS on 2026-12-12. Use disposable disks for destructive tests. |
 | Ethernet | Two NICs: Intel I225-V `1C:83:41:32:15:0F` (driver `igc`) and a second NIC `1C:83:41:32:15:10` (type Not verified). |
 | Wi-Fi / Bluetooth | Realtek RTL8821CE at `0000:03:00.0` (`10ec:c821`). The Linux fallback's `rtw88_8821ce` driver and firmware load and expose `wlan0` (Verified 2026-12-11). Realtek Bluetooth radio `0bda:c821`. |
-| Audio | C-Media USB audio device `0d8c:0014`, and the AMD HDMI HDA (`HD-Audio Generic`, HDMI 0–3). A kernel with `config/x86-sound.config` exposes both (`aplay -l`). |
+| Audio | C-Media USB audio device `0d8c:0014`, and the AMD HDMI HDA (`HD-Audio Generic`, HDMI 0–3). A kernel with `config/x86-sound.config` exposes both (`aplay -l`). The Rust kernel plays the USB device in QEMU only; see [USB audio on the Rust kernel](#usb-audio-on-the-rust-kernel-issue-390-t066-to-t071). |
 | USB | Four xHCI controllers. The HID injector (below) is on a rear port of 05:00.3 (`usb 1-3` or `usb 1-4` depending on the port). |
 | Serial | No COM1 cable. Kernels that only print to the legacy serial port show nothing on screen. |
 
@@ -290,6 +290,42 @@ drained and the PCM userspace check passed, but the driver selected no audible
 sink and neither recorder measured the 750 Hz tone. HDMI playback on the mini
 PC remains not audible; the next work is the sink detection and display-side
 audio path (T072/T073).
+
+## USB audio on the Rust kernel (issue #390, T066 to T071)
+
+The front jack is the C-Media device `0d8c:0014`. Descriptors read on the
+mini PC (2026-12-18, [#390](https://github.com/OpenHATOS/hatos/issues/390)):
+USB Audio Class 1.0 (bcdADC 1.00), playback AudioStreaming interface 1 alternate
+setting 1 with an isochronous OUT endpoint 1 (adaptive, wMaxPacketSize 200, 1 ms
+interval), stereo 16-bit PCM at 48000 and 44100 Hz. Interface 2 has a mono sync
+IN endpoint for capture, and a HID interface. Class 2.0 parsing (T067) is not
+needed.
+
+The Rust kernel's xHCI driver (`x86_64/xhci.rs`) now configures that isochronous
+OUT endpoint, selects the 48 kHz stereo alternate setting, and
+`x86_64/usb_audio.rs` sends PCM from `/dev/hatos-pcm` as one packet per service
+interval. The pure logic is in `kernel-core/src/xhci_iso.rs` and
+`kernel-core/src/usb_class.rs`, with host tests (see
+the x86-64 isochronous note in the USB section of [kernel build notes](kernel-build.md)).
+A USB playback device takes precedence over HD Audio and VirtIO sound.
+
+| Check | Result |
+| --- | --- |
+| `just smoke-x86-rust-usb-audio` (QEMU `usb-audio`, full speed) | Passes. The device attaches, the driver sends 32832 bytes (the 8-period test tone plus 64 bytes of padding) with no lost packet, and `usb-audio.wav` holds the exact square wave (32 frames high then 32 low, repeated, with no gap or repeat) at about 0.94 of full scale. QEMU applies its own playback volume, so the check reads the amplitude from the file. |
+| Keyboard and pointer HID through `qemu-xhci` (`HATOS_X86_SMOKE_HARDWARE=1`) | Passes after the interval change. |
+| Mini PC front jack, Rust kernel | **Not verified.** The code has not been run on the mini PC. Nothing has been played through the front jack with this driver. |
+
+Known limits, all recorded on [#390](https://github.com/OpenHATOS/hatos/issues/390):
+
+- Only full-speed playback is driven. High-speed isochronous scheduling in
+  microframes and capture from the sync IN endpoint are not implemented.
+- The 48 kHz SET_CUR is sent once and ignored if refused. A device that stalls it
+  is still used at its own rate, and the rate is not checked against 48 kHz.
+- One playback device at a time. A second one is ignored with a serial line.
+- Missed service and overrun are counted (`lost=` on the `drained` line), not
+  recovered beyond restarting the frame schedule. The smoke requires `lost=0`.
+- The DWC2 (Pi) path still uses bulk transfers and is not changed by this work
+  (T069, [#538](https://github.com/OpenHATOS/hatos/issues/538)).
 
 ## Sound on the Linux fallback (verified 2026-12-11)
 
@@ -901,7 +937,7 @@ access; the upstream `pci.rs` is VirtIO-only), `xhci.rs`, `igc.rs` and
 | Storage | [Installed NVMe boot](#live-installer) on the mini PC. `just smoke-x86-installer` checks both system slots in QEMU; `just smoke-x86-rust-nvme` checks data writes and flushes separately. |
 | Network stack | The [Intel Ethernet test](#igc-i225-v-driver) covers the DHCP lease, ICMP, UDP DNS and HTTP separately from the earlier discovery-only probe. |
 | Display path | Verified 1920x1080 COSMIC login on the mini PC and QEMU. Boot-time GOP selection, software rendering and [whole-frame copies](#display-modes-and-frame-copy-cost), no GPU acceleration. |
-| HD Audio | [Native PCM](#native-hd-audio) verified in QEMU only. The USB speaker path was tested on Linux, not the Rust kernel. |
+| HD Audio | [Native PCM](#native-hd-audio) verified in QEMU only. The USB speaker path was tested on Linux; the Rust kernel's [USB playback](#usb-audio-on-the-rust-kernel-issue-390-t066-to-t071) is verified in QEMU only. |
 | Multi-process ABI | Verified by the COSMIC session above. |
 
 

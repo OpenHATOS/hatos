@@ -881,7 +881,8 @@ test tone followed by two periods of silence to drain the host audio buffer.
 It validates the stereo samples in the host-side
 `virtio-sound.wav` recording after QEMU exits.
 
-On supported VirtIO and HD Audio devices, devtmpfs exposes `/dev/hatos-pcm` as a
+On supported VirtIO, HD Audio and USB Audio Class 1.0 devices (the last one is
+preferred when attached, see the x86-64 USB audio note above), devtmpfs exposes `/dev/hatos-pcm` as a
 write-only device available to unprivileged processes. It accepts interleaved stereo
 signed 16-bit little-endian PCM at 48 kHz. One open file description owns the
 stream at a time. Writes can return short counts and wait for one period of
@@ -901,7 +902,9 @@ to keep the same EFI for a [mini PC microphone check](x86-mini-pc.md#native-hd-a
 The driver polls the stream on syscalls and timer ticks. If a writer goes
 quiet for 250 ms, the next poll stops DMA before the ring replays stale audio.
 Long kernel operations can delay this check. The driver supports
-one direct converter-to-pin route at a time, not mixers, recording or USB audio.
+one direct converter-to-pin route at a time, not mixers or recording. USB audio
+is a separate driver (see the x86-64 USB audio note in the Bluetooth, USB and
+camera list).
 
 The COSMIC container builds and packages `hatospcmsink`. On a VM
 with a supported audio device, GStreamer discovers the sink and converts
@@ -1746,12 +1749,37 @@ include:
     44100 Hz full-speed pattern is nine 44-sample packets then one 45), the bytes
     per packet for channels and subslot size, the wMaxPacketSize check with
     `IsoError::ExceedsMaxPacket`, and the choice of an AudioStreaming alternate
-    setting for a requested rate and format. No driver calls these yet. The DWC2
-    path still picks the first isochronous OUT alternate without matching the
-    format, and it sends PCM with bulk transfers. The xHCI isochronous path
-    (T068 to T070) has not started. No captured configuration descriptor for the
-    C-Media device (`0d8c:0014`) exists yet, so these tests use synthetic bytes
-    from the UAC1 layout.
+    setting for a requested rate and format. The x86 xHCI driver calls these
+    (see the x86-64 section below). The DWC2 path still picks the first
+    isochronous OUT alternate without matching the format, and it sends PCM with
+    bulk transfers (issue #538; the shared transport, T069, is not done). The
+    C-Media device (`0d8c:0014`) is UAC 1.0 with the descriptors recorded on #390,
+    and its configuration is not yet captured in a test fixture, so the tests in
+    this file use synthetic bytes from the UAC1 layout.
+  - x86-64 xHCI isochronous OUT (issue #390, T068 to T071), in
+    `kernel-core/src/xhci_iso.rs` (host tests under `just check-kernel`) and
+    `hatos-kernel/src/x86_64/{xhci,usb_audio}.rs`. The pure part covers the endpoint
+    context Interval field (issue #537: a full-speed isochronous endpoint counts
+    frames, so its field is `bInterval + 2`; full- and low-speed interrupt keep the
+    `floor(log2(8 × bInterval))` rule; high and super speed use `bInterval − 1`,
+    checked against Linux `xhci-mem.c`), the isochronous OUT endpoint context
+    (EP type 1, CErr 0), the isochronous TRB (type 5, Frame ID in bits 20 to 30,
+    IOC, cycle), frame scheduling from MFINDEX with a restart when the controller
+    runs past the schedule, the in-flight ring model with Link TRB handling, and
+    the completion codes. Missed service (23), transaction error (4), underrun
+    (14), overrun (15) and isoch buffer overrun (31) count as lost packets and the
+    stream continues. Other codes end the stream. The driver configures an
+    isochronous OUT endpoint on full-speed devices only, choosing the 48 kHz stereo
+    S16LE alternate with `select_uac1_alt` after SET_CONFIGURATION, and sends 48 kHz
+    SET_CUR as a best effort (ignored if the device refuses it). Packets come from
+    `/dev/hatos-pcm`, one per service interval, and are paced by the controller
+    through the ring. A USB device takes precedence over HD Audio and VirtIO sound
+    when attached. The smoke for this path is `just smoke-x86-rust-usb-audio`
+    (QEMU `usb-audio`, full-speed UAC1), which checks the timing and sign pattern of
+    `usb-audio.wav` and that no packet was lost. Its amplitude is read from the
+    recording and must be between 0.7 and 1.0 of full scale, because QEMU applies
+    a playback volume. It is verified in QEMU only. The mini PC front jack has not
+    been driven by this code yet.
   - `drivers/v3d.rs` (`kernel-core/src/v3d.rs`) enables QPUs via
     `TAG_ENABLE_QPU` (`0x0003_0012`) before probing `0x3fc0_0000` (`/dev/v3d`,
     `/proc/v3d`), and `drivers/camera.rs` probes `ril.camera` over `VCHIQ`
