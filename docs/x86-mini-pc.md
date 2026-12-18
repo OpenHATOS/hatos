@@ -238,7 +238,58 @@ reported no HDMI sink on pin 3, converter 2. The second controller
 QEMU recorded the exact stereo waveform. The first mini PC test fetched
 the EFI but gave no visible console result. The 48-second Flint recording
 had no 750 Hz tone (peak 5 counts on 16-bit input). The bench microphone
-was disconnected. Native playback on the mini PC remains unverified.
+was disconnected. Native playback on the mini PC remains unverified; the
+2026-12-18 rerun is recorded below.
+
+## USB and HDMI audio bench measurements (2026-12-18)
+
+T018: On Alpine 3.25 netboot (Linux 7.3.7-1-lts, `modules=igc`), `lsusb -v -d
+0d8c:0014` on the mini PC reported the front-jack device as bus 3 device 2,
+Full Speed (12 Mbps), `bcdUSB 1.10`, `bcdDevice 1.00`, C-Media Electronics
+Inc. USB Audio Device. Configuration 1 has four interfaces:
+
+- Interface 0, AudioControl, alternate 0: class 1, subclass 1, protocol 0,
+  header `bcdADC 1.00` — USB Audio Class 1.0 (UAC1).
+- Interface 1, AudioStreaming playback: alternate 0 with no endpoints;
+  alternate 1 with EP 1 OUT (isochronous adaptive, 200-byte max packet,
+  1 ms interval, sampling-frequency control), Format Type I, 2 channels,
+  16-bit PCM, discrete 48000 and 44100 Hz.
+- Interface 2, AudioStreaming capture: alternate 0 with no endpoints;
+  alternate 1 with EP 2 IN (isochronous synchronous, 100-byte max packet,
+  1 ms interval, sampling-frequency control), Format Type I, 1 channel,
+  16-bit PCM, discrete 48000 and 44100 Hz.
+- Interface 3, HID: alternate 0 with EP 7 IN (interrupt, 4-byte max packet,
+  2 ms interval).
+
+T019: Built `build/hda.efi` on 2026-12-18 with
+`HATOS_X86_SMOKE_EFI_OUT="$PWD/build/hda.efi" just smoke-x86-rust-hda`
+(QEMU PASS; sha256 `b85030205e5b057599e13cf5164baf4998cf432ccfc695567229e640158bee7a`)
+and netbooted it on the mini PC while recording the Flint HDMI audio input and
+the C920 microphone for 35 s. The console reported:
+
+```text
+HATOS HDA codec mask=0000000000000001
+HATOS HDA codec=000000001002aa01
+HATOS HDA codec mask=0000000000000000
+HATOS HDA: no supported playback route
+HATOS HDA: HDMI no sink detected pin=0000000000000003 dac=0000000000000002
+HATOS HDA: drained bytes=0000000000060000
+HATOS PCM userspace: PASS
+HATOS x86 kernel: /init exit=0000000000000000
+```
+
+- Flint (HDMI digital audio): mean amplitude -94.4 dBFS, RMS -90.4 dBFS,
+  peak -78.3 dBFS. Maximum 0.5 s 750 Hz amplitude -125.1 dBFS (silence).
+- C920 webcam microphone: mean amplitude -31.6 dBFS, RMS -29.6 dBFS, peak
+  -14.9 dBFS; maximum 0.5 s 750 Hz amplitude -50.5 dBFS. No 750 Hz tone.
+- Earlier silence baselines: Flint mean -90.3 dBFS, C920 mean -30.7 dBFS
+  (max -17.1 dBFS).
+
+The fixture's 393216 bytes (`0x60000`, 2.048 s of 48 kHz stereo 16-bit PCM)
+drained and the PCM userspace check passed, but the driver selected no audible
+sink and neither recorder measured the 750 Hz tone. HDMI playback on the mini
+PC remains not audible; the next work is the sink detection and display-side
+audio path (T072/T073).
 
 ## Sound on the Linux fallback (verified 2026-12-11)
 

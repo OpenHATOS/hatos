@@ -803,10 +803,14 @@ this plan.
   The x86 xHCI driver handles HID boot devices only and has no isochronous transfer
   code. The work is therefore isochronous endpoints in the xHCI driver, the existing
   class logic made usable from x86 (shared, not copied), and the device exposed behind
-  the existing PCM endpoint. Whether this device is class 1.0 and which rates it
-  offers are **not checked**; read its descriptors first. A class 2.0 device would
-  need new parsing. This takes #390's "USB audio is out of scope" line into this
-  feature.
+  the existing PCM endpoint. T018 measured on 2026-12-18 (see the mini PC docs): the
+  device is USB Audio Class 1.0 (UAC1: AudioControl `bcdADC 1.00`; interface class 1,
+  subclass 1, protocol 0), Full Speed. Playback is interface 1 alternate 1 (EP 1 OUT
+  isochronous adaptive, stereo 16-bit PCM, discrete 48000/44100 Hz); capture is
+  interface 2 alternate 1 (EP 2 IN isochronous synchronous, mono 16-bit PCM at the
+  same rates). Alternate 0 has no endpoints, and no class 2.0 parser is needed; the
+  existing UAC1 path matches. This takes #390's "USB audio is out of scope" line into
+  this feature.
 - **HDMI**: `x86_64/hda.rs` already routes AMD HDMI stereo, and QEMU playback is
   tested, but audible output on hardware is Not verified. Two things are unknown and
   are separated in M0: whether the existing driver already produces sound on a sink
@@ -816,7 +820,14 @@ this plan.
   the firmware-set display mode does not carry audio, HDMI sound needs display-side
   work (enabling audio on the HDMI output and sending the audio description the sink
   expects), which is larger than a codec fix. **This is the main schedule risk in
-  Increment 1.**
+  Increment 1.** T019 re-run on 2026-12-18 on the current monitor/Flint setup
+  (`build/hda.efi`) found codec `1002:aa01`, logged `HATOS HDA: no supported playback
+  route` for the controller with codec mask zero, and logged `HATOS HDA: HDMI no sink
+  detected pin=0000000000000003 dac=0000000000000002`. DMA drained `0x60000` and the
+  PCM userspace check passed, but Flint HDMI capture was silent (RMS -90.4 dBFS, no
+  750 Hz tone) and the C920 microphone recorded no 750 Hz tone (mean -31.6 dBFS).
+  HDMI audio is still not audible on the mini PC; T072/T073 must address sink
+  detection and the display-side audio path.
 - **Bench** (maintainer, 2026-12-15): the attached monitor has a built-in speaker and
   is the HDMI sink; a set of speakers is on the front jack; HDMI audio can be detected
   through the Flint capture card; either set of speakers can be detected through the
