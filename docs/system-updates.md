@@ -1,4 +1,43 @@
-# Pi 3 B system updates
+# System updates
+
+## x86-64 VM OTA
+
+Run `just smoke-x86-ota` for an end-to-end signed update in the Linux-backed
+x86-64 UEFI VM. Pass `--accel tcg` if KVM is unavailable. The smoke provisions a
+new GPT image and a loopback HTTPS repository with disposable TLS and release
+signing keys. It uses `hatosctl update check`, `fetch`, `trial`, `confirm`, and
+`rollback` from the guest. The build and run prerequisites are in the
+[VM testing guide](testing.md#x86-64-linux-vm).
+
+The `x86_64` release layout is `uefi-ab`. Its channel is
+`/channels/demo/x86_64/uefi-ab.json` and its immutable release objects are under
+`/releases/x86_64/uefi-ab/`. The signed bundle covers the two FAT boot banks and
+the root image. The VM attaches the OTA disk as its first virtio-blk device.
+Its GPT entries are the fixed selector ESP, bank A and B ESPs, a redundant boot
+state partition, root A and B, and writable shared data, in that order.
+The selector uses the sibling partitions on its own GPT disk. Each update
+stages the inactive bank and root. The boot state consumes a trial before
+starting it. Linux PID 1 arms the QEMU i6300esb watchdog before mounting the
+trial root. Confirmation writes the durable state before disarming the watchdog.
+A missing trial EFI image falls back to the confirmed pair at the selector.
+
+The default HTTPS origin is `https://updates.openhatos.org`. An operator can
+write a single HTTPS origin without a path to `/etc/local/update/origin`.
+An optional PEM CA in `/etc/local/update/ca.pem` supplies the TLS trust for this
+configured origin. Release signature verification still uses the provisioned
+release trust. The VM smoke configures its own origin and CA.
+
+This layout targets the pinned Linux guest with OVMF, Q35, virtio-blk, and the
+emulated watchdog. Native Rust x86-64 storage, physical PC acceptance, and a
+public x86-64 channel are tracked in [#372](https://github.com/OpenHATOS/hatos/issues/372).
+
+The KVM smoke downloaded and verified a 112 MB signed release, read back the
+unchanged A bank and staged B bank, and booted the new root from B. QEMU
+reported a watchdog reset for the first trial, and the selector returned to A.
+The second trial confirmed generation 1 and kept B across reboot. Explicit
+rollback returned to A while retaining shared data and the generation floor.
+
+## Pi 3 B system updates
 
 The default SD layout has one system root. The opt-in `ab1` layout adds
 a second system slot and uses the same shared data layout. Signed network

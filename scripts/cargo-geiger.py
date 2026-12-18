@@ -139,6 +139,13 @@ def collect_reports(root: Path, pr_base: str | None = None) -> list[tuple[str, d
             )
             x86_row["crate"] = "hatos-kernel-x86"
             reports.append(("kernel (x86_64-uefi)", x86_row))
+        elif manifest.parent.name == "hatos-boot-uefi":
+            reports.append(
+                (
+                    "kernel (x86_64-uefi)",
+                    scan_manifest(manifest, target="x86_64-unknown-uefi", features=["x86-uefi"]),
+                )
+            )
         else:
             reports.append(
                 ("kernel", scan_manifest(manifest, target="aarch64-unknown-none-softfloat"))

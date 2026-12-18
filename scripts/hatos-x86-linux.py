@@ -50,13 +50,17 @@ def make_disk(path, partitions):
         os.link(staged, path)  # Publish without overwriting an existing disk.
 
 
+def make_efi_filesystem(esp, image, destination):
+    allocate(esp, 64)
+    run("mkfs.fat", "-F", "32", esp)
+    run("mmd", "-i", esp, "::/EFI", f"::/EFI/{destination.parent.name}")
+    run("mcopy", "-i", esp, image, f"::{destination}")
+
+
 def make_efi(directory):
     with tempfile.TemporaryDirectory(dir=directory) as temporary:
         esp = Path(temporary) / "esp"
-        allocate(esp, 64)
-        run("mkfs.fat", "-F", "32", esp)
-        run("mmd", "-i", esp, "::/EFI", "::/EFI/BOOT")
-        run("mcopy", "-i", esp, BUILD / "boot.efi", "::/EFI/BOOT/BOOTX64.EFI")
+        make_efi_filesystem(esp, BUILD / "boot.efi", Path("/EFI/BOOT/BOOTX64.EFI"))
         disk = directory / "boot.raw"
         make_disk(disk, [(esp, "U")])
     return disk
@@ -66,15 +70,29 @@ def qemu_path(path):
     return str(path).replace(",", ",,")
 
 
-def launch(directory, disk, port, accel, graphical=False):
+def launch(directory, disk, port, accel, graphical=False, *, ota=False):
     storage = disk or directory / "storage.raw"
-    with (BUILD / "build.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH)
-        boot = make_efi(directory)
-        if not storage.exists():
-            make_disk(storage, [
-                (BUILD / "root.ext4", "linux"), (BUILD / "data.ext4", "linux"),
-            ])
+    if ota:
+        if disk is None or not disk.is_file():
+            raise ValueError("OTA requires a provisioned VM disk")
+        drives = [
+            "-drive", f"if=none,id=ota,format=raw,file={qemu_path(storage)}",
+            "-device", "virtio-blk-pci,drive=ota,bootindex=0",
+            "-device", "i6300esb", "-action", "watchdog=reset",
+        ]
+    else:
+        with (BUILD / "build.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            boot = make_efi(directory)
+            if not storage.exists():
+                make_disk(storage, [
+                    (BUILD / "root.ext4", "linux"), (BUILD / "data.ext4", "linux"),
+                ])
+        drives = [
+            "-drive", f"if=none,id=esp,format=raw,file={qemu_path(boot)}",
+            "-device", "ide-hd,drive=esp,bootindex=0",
+            "-drive", f"if=virtio,format=raw,file={qemu_path(storage)}",
+        ]
     variables = directory / "vars.fd"
     shutil.copyfile(OVMF / "OVMF_VARS.fd", variables)
     qmp = directory / "qmp"
@@ -88,22 +106,20 @@ def launch(directory, disk, port, accel, graphical=False):
         "-qmp", f"unix:{qemu_path(qmp)},server=on,wait=off", "-no-reboot",
         "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(OVMF / 'OVMF_CODE.fd')}",
         "-drive", f"if=pflash,format=raw,file={qemu_path(variables)}",
-        "-drive", f"if=none,id=esp,format=raw,file={qemu_path(boot)}",
-        "-device", "ide-hd,drive=esp,bootindex=0",
-        "-drive", f"if=virtio,format=raw,file={qemu_path(storage)}",
+        *drives,
         "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22",
         "-device", "virtio-net-pci,netdev=net0",
         "-device", "qemu-xhci", "-device", "usb-kbd", "-device", "usb-tablet",
     ], cwd=ROOT)
 
 
-def ssh_command(port):
+def ssh_command(port, timeout=30):
     base = ssh_base(port, BUILD / "ssh")
 
     def ssh(command):
         return subprocess.run(
             [*base, "hatos@127.0.0.1", command],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=timeout,
         )
     return ssh
 

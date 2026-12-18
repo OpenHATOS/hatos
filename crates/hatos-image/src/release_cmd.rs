@@ -12,9 +12,14 @@ use std::{
 
 use hatos_release::{
     SigningKey,
-    bundle::{BuildParams, Manifest, build_bundle, build_firmware_bundle, parse_signing_key},
+    bootenv::initial_image,
+    bundle::{
+        BuildParams, Manifest, UEFI_LAYOUT, build_bundle, build_firmware_bundle, build_uefi_bundle,
+        parse_signing_key,
+    },
     channel::Channel,
-    hex,
+    env::EnvStore,
+    hex, state,
     trust::{Policy, now_unix},
     update::verify_bundle,
 };
@@ -32,12 +37,24 @@ pub(crate) fn run(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
         Some("keygen") => keygen(args, out),
         Some("build") => build(args, out),
         Some("channel") => channel(args, out),
+        Some("init-bootenv") => init_bootenv(args),
         Some("trust-policy") => trust_policy(args, out),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "release needs keygen, build, channel or trust-policy",
+            "release needs keygen, build, channel, init-bootenv or trust-policy",
         )),
     }
+}
+
+fn init_bootenv(mut args: Args) -> io::Result<()> {
+    let dest = args.required("--out")?;
+    args.finish()?;
+    let mut env = EnvStore::new();
+    env.set(state::KEY_CONFIRMED, "a")
+        .map_err(|_| io::Error::other("could not initialize the confirmed slot"))?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(dest)?;
+    file.write_all(&initial_image(&env).map_err(io::Error::other)?)?;
+    file.sync_all()
 }
 
 fn keygen(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
@@ -181,6 +198,11 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     let generation = number(&mut args, "--generation")?.unwrap_or(1);
     let min_slot_size = number(&mut args, "--min-slot-size")?;
     let raw = args.flag("--raw");
+    let uefi = match args.value("--layout")?.as_deref() {
+        None => false,
+        Some(UEFI_LAYOUT) => true,
+        Some(_) => return Err(crate::invalid("release --layout must be uefi-ab")),
+    };
     let firmware = match (args.value_os("--boot-a")?, args.value_os("--boot-b")?) {
         (Some(a), Some(b)) => Some([PathBuf::from(a), PathBuf::from(b)]),
         (None, None) => None,
@@ -191,6 +213,9 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
             ));
         }
     };
+    if uefi && firmware.is_none() {
+        return Err(crate::invalid("uefi-ab requires both EFI banks"));
+    }
     args.finish()?;
     let params = BuildParams {
         version,
@@ -201,7 +226,7 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     };
     let signing = parse_signing_key(&fs::read_to_string(&key)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let manifest = write_release(&image, firmware.as_ref(), &dest, &signing, &params)?;
+    let manifest = write_release(&image, firmware.as_ref(), &dest, &signing, &params, uefi)?;
     writeln!(
         out,
         "wrote {} (version {}, generation {}, {} image bytes, sha256 {})",
@@ -221,6 +246,7 @@ fn write_release(
     dest: &Path,
     key: &SigningKey,
     params: &BuildParams,
+    uefi: bool,
 ) -> io::Result<Manifest> {
     let mut partial = dest.as_os_str().to_owned();
     partial.push(".partial");
@@ -238,10 +264,19 @@ fn write_release(
                         "firmware bank {role} must be {BOOT_BANK_BYTES} bytes"
                     )));
                 }
-                check_firmware_role(bank, 0, size, role)
-                    .map_err(|error| crate::invalid(format!("firmware bank {role}: {error}")))?;
+                if uefi {
+                    crate::fat::check_uefi_bank(bank, size, &params.kernel_sha256)?;
+                } else {
+                    check_firmware_role(bank, 0, size, role).map_err(|error| {
+                        crate::invalid(format!("firmware bank {role}: {error}"))
+                    })?;
+                }
             }
-            build_firmware_bundle(&mut writer, key, params, &mut root, &mut banks)?
+            if uefi {
+                build_uefi_bundle(&mut writer, key, params, &mut root, &mut banks)?
+            } else {
+                build_firmware_bundle(&mut writer, key, params, &mut root, &mut banks)?
+            }
         } else {
             build_bundle(&mut writer, key, params, &mut root)?
         };
@@ -412,6 +447,69 @@ mod tests {
         let manifest = verify_bundle(File::open(d.join("rel.hrel")).unwrap(), &key).unwrap();
         assert_eq!(manifest.layout, hatos_release::bundle::FIRMWARE_LAYOUT);
         assert!(manifest.firmware.is_some());
+    }
+
+    #[test]
+    fn uefi_release_requires_both_banks_to_match_the_kernel() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write_keypair(d, "update", &[13; 32]).unwrap();
+        fs::write(d.join("root.ext4"), [0; 4096]).unwrap();
+        let kernel = d.join("Image");
+        fs::write(&kernel, b"MZ test kernel").unwrap();
+        for name in ["a.fat", "b.fat"] {
+            crate::fat::write_fat32(
+                &d.join(name),
+                BOOT_BANK_BYTES,
+                "HATOS-TEST",
+                &[("EFI/HATOS/KERNEL.EFI".into(), kernel.clone())],
+            )
+            .unwrap();
+        }
+        let a = d.join("a.fat");
+        let b = d.join("b.fat");
+        let paired = [
+            "--layout",
+            UEFI_LAYOUT,
+            "--boot-a",
+            a.to_str().unwrap(),
+            "--boot-b",
+            b.to_str().unwrap(),
+        ];
+        for layout in [UEFI_LAYOUT, "invalid"] {
+            assert!(run(build_args(d, &["--layout", layout]), &mut Vec::new()).is_err());
+        }
+        run(build_args(d, &paired), &mut Vec::new()).unwrap();
+        let key = parse_public_key(&fs::read_to_string(d.join("update.pub")).unwrap()).unwrap();
+        let manifest = verify_bundle(File::open(d.join("rel.hrel")).unwrap(), &key).unwrap();
+        assert_eq!(manifest.layout, UEFI_LAYOUT);
+        assert_eq!(manifest.board, hatos_release::bundle::X86_BOARD);
+        fs::write(&kernel, b"MZ different kernel").unwrap();
+        let error = run(build_args(d, &paired), &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("EFI bank kernel does not match"));
+    }
+
+    #[test]
+    fn init_bootenv_creates_redundant_state_and_preserves_existing_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("env");
+        let args = || args(&["init-bootenv", "--out", path.to_str().unwrap()]);
+        run(args(), &mut Vec::new()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let (primary, redundant) = bytes.split_at(hatos_release::bootenv::ENV_SIZE);
+        for copy in [primary, redundant] {
+            assert_eq!(
+                EnvStore::decode(copy, true)
+                    .unwrap()
+                    .get(state::KEY_CONFIRMED),
+                Some("a")
+            );
+        }
+        assert_eq!(
+            run(args(), &mut Vec::new()).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

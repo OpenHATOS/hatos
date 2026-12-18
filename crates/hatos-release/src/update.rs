@@ -17,7 +17,7 @@ use ed25519_dalek::VerifyingKey;
 use sha2::{Digest, Sha256};
 
 use crate::bootenv::BootEnv;
-use crate::bundle::{FIRMWARE_LAYOUT, ImagePart, LAYOUT, Manifest, VerifiedBundle};
+use crate::bundle::{ImagePart, LAYOUT, Manifest, VerifiedBundle, has_firmware_banks};
 use crate::device::{RawDevice, read_exact_at, write_all_at};
 use crate::error::{BundleError, Error};
 use crate::hex;
@@ -387,7 +387,7 @@ pub fn trial(host: &mut dyn Host) -> Result<Slot, Error> {
             "slot {target} holds no valid ext4 filesystem; stage a release again"
         )));
     }
-    if host.layout()? == FIRMWARE_LAYOUT && !bank_has_fat32(host, target) {
+    if has_firmware_banks(host.layout()?) && !bank_has_fat32(host, target) {
         return Err(Error::Refused(format!(
             "slot {target} holds no usable FAT32 bank; stage a release again"
         )));
@@ -434,7 +434,7 @@ pub fn rollback(host: &mut dyn Host) -> Result<Slot, Error> {
     let layout = host.layout()?;
     let other = running.other();
     let other_valid =
-        slot_has_ext4(host, other) && (layout != FIRMWARE_LAYOUT || bank_has_fat32(host, other));
+        slot_has_ext4(host, other) && (!has_firmware_banks(layout) || bank_has_fat32(host, other));
     let mut planned = boot.env.clone();
     let next = state::rollback(&mut planned, running, other_valid)?;
     boot.env = planned;
@@ -447,6 +447,7 @@ pub fn rollback(host: &mut dyn Host) -> Result<Slot, Error> {
 pub(crate) mod fake {
     use super::*;
     use crate::bootenv::initial_image;
+    use crate::bundle::FIRMWARE_LAYOUT;
     use crate::device::MemDevice;
     use crate::env::EnvStore;
     use std::cell::RefCell;

@@ -21,8 +21,8 @@ pub enum BootPlan<'a> {
 
 pub fn boot_plan(cmdline: &str, full_system: bool) -> BootPlan<'_> {
     if let Some(spec) = super::boot_option(cmdline, "hatos.root=") {
-        let has_firmware_banks = super::boot_option(cmdline, "hatos.layout=") == Some("ab2");
-        BootPlan::Switch(physical_root_spec(spec, has_firmware_banks))
+        let layout = super::boot_option(cmdline, "hatos.layout=");
+        BootPlan::Switch(physical_root_spec(spec, layout))
     } else if full_system {
         BootPlan::Start(super::boot_target(cmdline))
     } else {
@@ -32,12 +32,14 @@ pub fn boot_plan(cmdline: &str, full_system: bool) -> BootPlan<'_> {
 
 // The selector names the physical slot. An OTA image can carry either slot's
 // original ext4 label, so an A/B boot must resolve by partition number.
-fn physical_root_spec(spec: &str, has_firmware_banks: bool) -> &str {
-    match (spec, has_firmware_banks) {
-        ("LABEL=hatos-root-a", true) => "/dev/mmcblk0p5",
-        ("LABEL=hatos-root-b", true) => "/dev/mmcblk0p6",
-        ("LABEL=hatos-root-a", false) => "/dev/mmcblk0p2",
-        ("LABEL=hatos-root-b", false) => "/dev/mmcblk0p3",
+fn physical_root_spec<'a>(spec: &'a str, layout: Option<&str>) -> &'a str {
+    match (spec, layout) {
+        ("LABEL=hatos-root-a", Some("uefi-ab")) => "/dev/vda5",
+        ("LABEL=hatos-root-b", Some("uefi-ab")) => "/dev/vda6",
+        ("LABEL=hatos-root-a", Some("ab2")) => "/dev/mmcblk0p5",
+        ("LABEL=hatos-root-b", Some("ab2")) => "/dev/mmcblk0p6",
+        ("LABEL=hatos-root-a", _) => "/dev/mmcblk0p2",
+        ("LABEL=hatos-root-b", _) => "/dev/mmcblk0p3",
         _ => spec,
     }
 }
@@ -164,6 +166,14 @@ mod tests {
             (
                 "hatos.root=LABEL=hatos-root-b hatos.layout=ab2",
                 "/dev/mmcblk0p6",
+            ),
+            (
+                "hatos.root=LABEL=hatos-root-a hatos.layout=uefi-ab",
+                "/dev/vda5",
+            ),
+            (
+                "hatos.root=LABEL=hatos-root-b hatos.layout=uefi-ab",
+                "/dev/vda6",
             ),
         ] {
             assert_eq!(boot_plan(cmdline, false), BootPlan::Switch(device));

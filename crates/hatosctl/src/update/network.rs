@@ -17,14 +17,48 @@ use hatos_release::{
 use sha2::{Digest, Sha256};
 use ureq::{
     Agent, Body,
-    http::{Response, StatusCode},
-    tls::TlsConfig,
+    http::{Response, StatusCode, Uri},
+    tls::{Certificate, RootCerts, TlsConfig},
 };
 
 const ORIGIN: &str = "https://updates.openhatos.org";
 const ATTEMPTS: u32 = 3;
 const BODY_GRACE_SECS: u64 = 120;
 const BUNDLE_BYTES_PER_SEC: u64 = 256 * 1024;
+
+fn repository_tls(directory: &Path) -> Result<(String, TlsConfig), Error> {
+    let mut tls = TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()));
+    let origin = match std::fs::read_to_string(directory.join("origin")) {
+        Ok(origin) => {
+            let origin: Uri = origin.trim().parse().map_err(io::Error::other)?;
+            let authority = origin
+                .authority()
+                .filter(|authority| !authority.as_str().contains('@'));
+            let Some(authority) = authority.filter(|_| {
+                origin.scheme_str() == Some("https")
+                    && matches!(origin.path(), "" | "/")
+                    && origin.query().is_none()
+            }) else {
+                return Err(Error::Refused(
+                    "update origin must be an HTTPS origin without a path".into(),
+                ));
+            };
+            match std::fs::read(directory.join("ca.pem")) {
+                Ok(contents) => {
+                    let ca = Certificate::from_pem(&contents).map_err(io::Error::other)?;
+                    tls = tls.root_certs(RootCerts::from([ca]));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            format!("https://{authority}")
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ORIGIN.to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+    Ok((origin, tls.build()))
+}
 
 pub(super) fn run(
     fetch: bool,
@@ -33,6 +67,7 @@ pub(super) fn run(
     data: &Path,
     out: &mut impl Write,
 ) -> Result<(), Error> {
+    let (origin, tls) = repository_tls(Path::new("/etc/local/update"))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?;
@@ -43,14 +78,10 @@ pub(super) fn run(
         .timeout_global(Some(Duration::from_secs(600)))
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_body(Some(Duration::from_secs(BODY_GRACE_SECS)))
-        .tls_config(
-            TlsConfig::builder()
-                .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
-                .build(),
-        )
+        .tls_config(tls)
         .build()
         .into();
-    let channel = channel(&agent, key, now.as_secs(), host.layout()?)?;
+    let channel = channel(&agent, &origin, key, now.as_secs(), host.layout()?)?;
     let (confirmed, floor) = update::generations(host)?;
     writeln!(
         out,
@@ -63,7 +94,7 @@ pub(super) fn run(
     }
     if fetch {
         let mut file = tempfile::tempfile_in(data)?;
-        let url = format!("{ORIGIN}{}", channel.object_path());
+        let url = format!("{origin}{}", channel.object_path());
         download(&agent, &url, &channel, &mut file, out)?;
         update::verify_bundle(&mut file, key)?;
         writeln!(out, "downloaded and verified {} bytes", channel.bundle_len)?;
@@ -79,10 +110,16 @@ pub(super) fn run(
     Ok(())
 }
 
-fn channel(agent: &Agent, key: &VerifyingKey, now: u64, layout: &str) -> Result<Channel, Error> {
+fn channel(
+    agent: &Agent,
+    origin: &str,
+    key: &VerifyingKey,
+    now: u64,
+    layout: &str,
+) -> Result<Channel, Error> {
     let path = channel_path(layout)?;
     let mut reply = agent
-        .get(&format!("{ORIGIN}{path}"))
+        .get(&format!("{origin}{path}"))
         .header("Cache-Control", "no-cache")
         .header("Accept-Encoding", "identity")
         .call()
@@ -268,6 +305,27 @@ mod tests {
     fn release_body_budget_accounts_for_the_signed_size() {
         assert_eq!(bundle_body_timeout(1), Duration::from_secs(121));
         assert_eq!(bundle_body_timeout(94_655_035), Duration::from_secs(482));
+    }
+
+    #[test]
+    fn alternate_repository_must_be_an_https_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(repository_tls(dir.path()).unwrap().0, ORIGIN);
+        let setting = dir.path().join("origin");
+        for invalid in [
+            "http://10.0.2.2:8443",
+            "https://10.0.2.2:8443/updates",
+            "https://10.0.2.2:8443/?mirror=1",
+            "https://user@10.0.2.2:8443",
+        ] {
+            std::fs::write(&setting, invalid).unwrap();
+            assert!(repository_tls(dir.path()).is_err(), "{invalid}");
+        }
+        std::fs::write(setting, "https://10.0.2.2:8443/\n").unwrap();
+        assert_eq!(
+            repository_tls(dir.path()).unwrap().0,
+            "https://10.0.2.2:8443"
+        );
     }
 
     fn response(stream: &mut std::net::TcpStream, message: &[u8]) -> String {
