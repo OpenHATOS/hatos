@@ -35,8 +35,9 @@ const BRK_BASE: usize = if cfg!(feature = "x86-desktop-memory") {
 };
 /// Most bytes the program break may span above `BRK_BASE`.
 const BRK_SPAN: usize = 1 << 30;
-/// Stack reserved for the initial thread: the 8 MiB that `RLIMIT_STACK` reports (contract K5).
-const STACK_SIZE: usize = 8 * 1024 * 1024;
+/// Largest argument and environment block that `exec` accepts: the default soft `RLIMIT_STACK`
+/// (8 MiB). The stack itself grows on fault up to the soft limit (contract K5).
+const ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
 const PAGE_SIZE: usize = 4096;
 /// Largest executable that `exec` reads and the loader accepts.
 const IMAGE_BYTES: usize = if cfg!(feature = "x86-desktop-memory") {
@@ -199,9 +200,18 @@ fn install_image(
     if let Some((elf, image)) = interpreter {
         map_segments(space, elf, image)?;
     }
+    // The stack commits only its top pages now. Below it lies a `PROT_NONE` reservation, with the
+    // guard gap at its bottom, and a fault in the reservation commits pages on demand (contract K5).
+    let floor = kernel_core::stack::reservation_floor(USER_END as u64) as usize;
+    let initial = kernel_core::stack::INITIAL_COMMIT as usize;
     space.map(
-        Placement::Fixed((USER_END - STACK_SIZE) as u64),
-        STACK_SIZE as u64,
+        Placement::Fixed(floor as u64),
+        (USER_END - initial - floor) as u64,
+        Prot::NONE,
+    )?;
+    space.map(
+        Placement::Fixed((USER_END - initial) as u64),
+        initial as u64,
         Prot::READ_WRITE,
     )?;
     space.map(
@@ -502,6 +512,9 @@ struct Identity {
     pending_control: u64,
     control_senders: [(i32, u32); CONTROL_SIGNALS.len()],
     nofile: [u64; 2],
+    /// The soft and hard `RLIMIT_STACK` (contract K5). The soft limit bounds the growth of the
+    /// main-thread stack. A fork copies it, and an exec keeps it, as on Linux.
+    stack: [u64; 2],
     comm: [u8; 16],
     /// The file creation mask (`umask`), its low nine bits (contract K21). Fork copies it.
     umask: u32,
@@ -636,6 +649,10 @@ static mut ACTIVE: Identity = Identity {
     pending_control: 0,
     control_senders: [(0, 0); CONTROL_SIGNALS.len()],
     nofile: [super::fs::FD_LIMIT; 2],
+    stack: [
+        kernel_core::stack::DEFAULT_SOFT,
+        kernel_core::abi::rlimit::RLIM_INFINITY,
+    ],
     comm: *b"init\0\0\0\0\0\0\0\0\0\0\0\0",
     umask: 0o022,
     nice: 0,
@@ -1503,7 +1520,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     let env = exec_vector(env).map_err(|error| refuse(59, reason::ARGUMENTS, error, runnable))?;
     let stack_bytes =
         argv.iter().chain(&env).map(|s| s.len() + 9).sum::<usize>() + path.len() + 512;
-    if stack_bytes > STACK_SIZE {
+    if stack_bytes > ARGUMENT_BYTES {
         return Err(refuse(59, reason::ARGUMENTS, -errno::E2BIG, runnable));
     }
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -5928,27 +5945,45 @@ pub(super) fn descriptor_limit() -> u64 {
     unsafe { ACTIVE.nofile[0] }
 }
 
-/// `RLIMIT_STACK`. The soft and hard limits are both 8 MiB, the size the initial stack
-/// reaches (contract K5). A request for another value fails.
+/// `RLIMIT_STACK` (contract K5). The soft limit starts at 8 MiB and the hard limit is unlimited,
+/// as on Linux. A request sets both limits, lowers either one, or raises the hard limit with
+/// `CAP_SYS_RESOURCE`. The soft limit bounds the growth of the main-thread stack from the next fault.
 fn stack_resource_limit(new: u64, old: u64) -> Result<i64, i64> {
-    let limits = [
-        kernel_core::resource::DEFAULT_STACK_SOFT,
-        kernel_core::resource::DEFAULT_STACK_HARD,
-    ];
+    // SAFETY: Only the dispatcher accesses the active task limits.
+    let previous = unsafe { ACTIVE.stack };
+    let next = if new == 0 {
+        None
+    } else {
+        let input = user_buffer(new, 16, false).ok_or(-errno::EFAULT)?;
+        // SAFETY: Both consecutive u64 values are readable.
+        let limits = unsafe { input.cast::<[u64; 2]>().read_unaligned() };
+        if limits[0] > limits[1] {
+            return Err(-errno::EINVAL);
+        }
+        if limits[1] > previous[1]
+            && !current_credentials().is_privileged(kernel_core::cred::CAP_SYS_RESOURCE)
+        {
+            return Err(-errno::EPERM);
+        }
+        Some(limits)
+    };
     if old != 0 {
         let output = user_buffer(old, 16, true).ok_or(-errno::EFAULT)?;
         // SAFETY: The checked output holds both limits.
-        unsafe { output.cast::<[u64; 2]>().write_unaligned(limits) };
+        unsafe { output.cast::<[u64; 2]>().write_unaligned(previous) };
     }
-    if new != 0 {
-        let input = user_buffer(new, 16, false).ok_or(-errno::EFAULT)?;
-        // SAFETY: Both consecutive u64 values are readable.
-        let requested = unsafe { input.cast::<[u64; 2]>().read_unaligned() };
-        if requested != limits {
-            return Err(-errno::EPERM);
-        }
+    if let Some(next) = next {
+        // SAFETY: Only the dispatcher changes the active task limits.
+        unsafe { ACTIVE.stack = next };
     }
     Ok(0)
+}
+
+/// The soft `RLIMIT_STACK` of the active process. It bounds how far the main-thread stack may grow
+/// (contract K5).
+pub(super) fn stack_soft_limit() -> u64 {
+    // SAFETY: The fault and dispatch paths on this CPU are the only readers of the active limits.
+    unsafe { ACTIVE.stack[0] }
 }
 
 fn fd_resource_limit(

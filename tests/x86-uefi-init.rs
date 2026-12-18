@@ -893,7 +893,7 @@ fn test_fd_limits() -> bool {
     // SAFETY: The limit buffers match the Linux rlimit ABI.
     unsafe {
         syscall(302, 0_u32, 3_u32, 0_u64, previous.as_mut_ptr()) == 0
-            && previous == [8 * 1024 * 1024; 2]
+            && previous == [8 * 1024 * 1024, u64::MAX]
             && syscall(97, 7_u32, previous.as_mut_ptr()) == 0
             && previous == [limit; 2]
             && (!cfg!(hatos_cosmic_memory)

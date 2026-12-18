@@ -65,6 +65,22 @@ the measured gap list are appended as K9 onwards during implementation.
 - `getrlimit(RLIMIT_STACK)` reports the real limit.
 - Overflow raises SIGSEGV as in K1 and K2 and can be handled on an alternate stack.
 
+### Implementation status (T034, x86-64 Rust kernel)
+
+- Met: the stack commits 64 KiB at `execve` and grows on fault inside a 1 GiB `PROT_NONE`
+  reservation, up to the soft `RLIMIT_STACK`, with a 256-page guard gap below the reservation
+  (`kernel-core/src/stack.rs`, `vm.rs`). `getrlimit` reports 8 MiB soft and unlimited hard, as
+  Linux does. `setrlimit` stores both values; a lowered soft limit applies to later growth.
+  Overflow past the soft limit or into the guard gap is SIGSEGV.
+- Not met: a soft limit above 1 GiB is stored, but growth stops at 1 GiB. Linux grows to the
+  soft limit ([#545](https://github.com/OpenHATOS/hatos/issues/545)). The contract's wording
+  does not require more than 8 MiB.
+- Fixture: `tests/x86-k5-stack.rs`, with the failure records `[11, 11]` checked by
+  `scripts/smoke-x86-rust-uefi.py`. It passes on the Linux control as well
+  ([results](../../../docs/x86-linux-abi.md#fixture-controls-k1-k2-k5-k7)). The 256-page guard
+  gap is not in the fixture, because Linux does not keep the same guard for an unlimited stack.
+  The kernel-core unit tests cover it.
+
 ## K6. Process information
 
 - `/proc/self/fd` is a directory with one entry per open descriptor.

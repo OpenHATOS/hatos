@@ -4,12 +4,20 @@
 //! `scripts/smoke-x86-rust-uefi.py` runs this with `HATOS_X86_SMOKE_CONTRACT=k5`. The
 //! fixture checks four things:
 //!
-//! - `getrlimit(RLIMIT_STACK)` reports the 8 MiB limit.
+//! - `getrlimit(RLIMIT_STACK)` reports the 8 MiB soft limit and an unlimited hard limit, as Linux.
 //! - The initial thread uses about 7 MiB of stack, touching every page, and the stack grows
 //!   on demand to get there.
 //! - A child that overflows its stack with a handler on the alternate stack (`SA_ONSTACK`)
 //!   gets SIGSEGV on the alternate stack, and its handler runs there.
 //! - A child that overflows its stack with no handler ends by SIGSEGV.
+//! - A child that lowers the soft limit to 1 MiB still grows the stack inside the limit, and a
+//!   write 2 MiB below the top ends by SIGSEGV.
+//! - A child that raises the soft limit to unlimited grows the stack to 1 GiB less 1 MiB below
+//!   the top. Linux grows the stack the same way, so this clause holds on both kernels.
+//!
+//! The 256-page guard gap is not tested here. Linux's guard sits above the next mapping and does
+//! not limit an unlimited stack to 1 GiB, so a fixture check would pass on HATOS and fail on the
+//! Linux control. The kernel-core unit tests cover the guard.
 #![no_std]
 #![no_main]
 
@@ -32,13 +40,19 @@ unsafe extern "C" {
 const RT_SIGACTION: c_long = 13;
 const WAIT4: c_long = 61;
 const GETRLIMIT: c_long = 97;
+const SETRLIMIT: c_long = 160;
 const SIGALTSTACK: c_long = 131;
 const RLIMIT_STACK: c_long = 3;
 const SIGSEGV: c_int = 11;
 const SA_SIGINFO: u64 = 0x4;
 const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_RESTORER: u64 = 0x0400_0000;
+const RLIM_INFINITY: u64 = u64::MAX;
 const EIGHT_MIB: u64 = 8 << 20;
+const ONE_MIB: usize = 1 << 20;
+const HALF_MIB: usize = 512 << 10;
+/// Size of the `PROT_NONE` reservation below the stack (contract K5 and `kernel-core::stack`).
+const RESERVE: usize = 1 << 30;
 /// Bytes of stack used by one recursion frame in `touch_stack`.
 const FRAME_BYTES: usize = 64 * 1024;
 /// Frames that cover about 7 MiB, under the 8 MiB limit.
@@ -164,6 +178,57 @@ fn child_overflow_default() -> ! {
     unsafe { _exit(6) }
 }
 
+/// An address in the current frame, which is near the top of the stack.
+#[inline(never)]
+fn here() -> usize {
+    let marker = 0_u8;
+    black_box(&marker) as *const u8 as usize
+}
+
+/// Writes one byte at `address`. A write that the kernel refuses ends the process by SIGSEGV.
+#[inline(never)]
+fn touch(address: usize) {
+    // SAFETY: The kernel either grows the stack to cover the address or refuses it. A refused
+    // access raises SIGSEGV, which ends the child before this write returns.
+    unsafe { ptr::write_volatile(address as *mut u8, 1) };
+}
+
+/// Sets the soft and hard `RLIMIT_STACK`, with the hard limit unlimited. Returns whether it worked.
+fn set_stack_soft_limit(soft: u64) -> bool {
+    let limit = [soft, RLIM_INFINITY];
+    // SAFETY: setrlimit reads two 64-bit values from the complete array.
+    unsafe { syscall(SETRLIMIT, RLIMIT_STACK, limit.as_ptr()) == 0 }
+}
+
+/// Lowers the soft limit to 1 MiB. A write 512 KiB below the top is inside the limit and grows the
+/// stack. A write 2 MiB below the top is past the limit and must end the child by SIGSEGV.
+fn child_lowered_limit() -> ! {
+    if !set_stack_soft_limit(ONE_MIB as u64) {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(7) }
+    }
+    let base = here();
+    touch(base - HALF_MIB);
+    touch(base - 2 * ONE_MIB);
+    // SAFETY: Reached only if the write past the limit did not fault.
+    unsafe { _exit(8) }
+}
+
+/// Raises the soft limit to unlimited. A write 1 GiB less 1 MiB below the top grows the stack into
+/// the reservation, and reading it back gives the byte written.
+fn child_raised_limit_grows() -> ! {
+    if !set_stack_soft_limit(RLIM_INFINITY) {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(7) }
+    }
+    let target = here() - (RESERVE - ONE_MIB);
+    touch(target);
+    // SAFETY: The write above committed the page, so the address is readable.
+    let value = unsafe { ptr::read_volatile(target as *const u8) };
+    // SAFETY: Ends the child with the status that the parent checks.
+    unsafe { _exit(if value == 1 { 0 } else { 9 }) }
+}
+
 /// Forks a child, runs `body`, and returns its wait status.
 fn run_child(body: fn() -> !) -> Option<c_int> {
     // SAFETY: The child calls only `body`, which never returns.
@@ -185,12 +250,14 @@ extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *cons
     let mut limit = [0_u64; 2];
     // SAFETY: getrlimit writes two 64-bit values into the complete array.
     let limited = unsafe { syscall(GETRLIMIT, RLIMIT_STACK, limit.as_mut_ptr()) } == 0;
-    let mut passed = limited && limit[0] == EIGHT_MIB;
+    let mut passed = limited && limit[0] == EIGHT_MIB && limit[1] == RLIM_INFINITY;
     // The initial thread's stack grows to about 7 MiB, which is more than the boot-time reservation.
     let touched = touch_stack(TOUCH_FRAMES - 1);
     passed &= touched != 0;
     passed &= matches!(run_child(child_overflow_with_handler), Some(0));
     passed &= matches!(run_child(child_overflow_default), Some(status) if status & 0x7f == SIGSEGV && status >> 8 == 0);
+    passed &= matches!(run_child(child_lowered_limit), Some(status) if status & 0x7f == SIGSEGV);
+    passed &= matches!(run_child(child_raised_limit_grows), Some(0));
     if passed {
         say(b"HATOS K5 stack: PASS\n");
         0
