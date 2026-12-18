@@ -85,7 +85,8 @@ HATOS adds no fields and does not read the profile.
 
 ## Failure record
 
-Written by the kernel when a process ends because of a fault (FR-012).
+Written by the kernel when a process ends because of a fault (FR-012), or by a signal it does not
+handle, such as SIGKILL or SIGTERM with its default action (K26).
 
 | Field | Type |
 |---|---|
@@ -93,7 +94,7 @@ Written by the kernel when a process ends because of a fault (FR-012).
 | `pid`, `tid` | integers |
 | `command` | short process name |
 | `signal` | signal number and name |
-| `cause` | fault kind: bad address, protection, illegal instruction, arithmetic, abort, stack |
+| `cause` | fault kind: bad address, protection, illegal instruction, arithmetic, abort, stack; `killed` for a signal that is not a fault (K26) |
 | `address` | faulting address, when the fault has one |
 | `pc` | instruction address |
 

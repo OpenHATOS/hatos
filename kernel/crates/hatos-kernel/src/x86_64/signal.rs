@@ -1,5 +1,6 @@
-//! Contracts K1, K2 and K5 for the x86-64 kernel: a CPU exception taken in user mode becomes a
+//! Contracts K1, K2, K5 and K26 for the x86-64 kernel: a CPU exception taken in user mode becomes a
 //! Linux signal for the faulting thread, and an unhandled fault ends the process by that signal.
+//! A process that ends by any other unhandled signal writes the same failure record (K26).
 //!
 //! The mapping, the frame layout and the mask rules are pure logic in `kernel_core::fault` and
 //! `kernel_core::sigframe`, checked on the host. This module holds the IDT entries, the
@@ -279,9 +280,40 @@ fn user_fault(frame: &mut SyscallFrame, vector: u64, code: u64, cr2: u64) {
     user::end_faulted(frame, signal);
 }
 
-/// Writes the failure record for a process that ends by a fault (`data-model.md`, Failure
-/// record): time, pid, tid, command, signal, cause, address and pc.
+/// Writes the failure record for a process that ends by a fault, and the fault-map line after it.
 fn log_failure(frame: &SyscallFrame, fault: &Fault) {
+    let pid = write_record(frame, fault);
+    // HATOS: diagnostic only. Names the mapping that holds the faulting instruction, so a
+    // library offset can be read from the failure (docs/firefox.md, fault map).
+    let region = user::mapped_ranges()
+        .into_iter()
+        .find(|range| (range.start..range.end).contains(&frame.instruction))
+        .map(|range| (range.start, range.end, range.prot));
+    let mut map = String::new();
+    let _ = fault::write_fault_map(&mut map, pid, frame.instruction, region);
+    serial(&map);
+    serial("\r\n");
+}
+
+/// Writes the failure record for a process that ends by a signal it does not handle, sent by
+/// `kill` or raised by a kernel timer (contract K26). The line is a fault's line with
+/// `cause="killed"` and no address. A fault uses `log_failure`, which also writes its fault map.
+pub(super) fn log_signal_death(frame: &SyscallFrame, signal: u8) {
+    let Some(signal) = Signal::from_number(signal) else {
+        return;
+    };
+    let fault = Fault {
+        signal,
+        si_code: fault::SI_USER,
+        si_addr: None,
+        cause: Cause::Killed,
+    };
+    write_record(frame, &fault);
+}
+
+/// Writes one failure-record line for the active process (`data-model.md`, Failure record):
+/// time, pid, tid, command, signal, cause, address and pc. Returns the process id.
+fn write_record(frame: &SyscallFrame, fault: &Fault) -> u32 {
     let command = user::current_command();
     let length = command
         .iter()
@@ -300,16 +332,7 @@ fn log_failure(frame: &SyscallFrame, fault: &Fault) {
     let _ = fault::write_failure_record(&mut line, &record);
     serial(&line);
     serial("\r\n");
-    // HATOS: diagnostic only. Names the mapping that holds the faulting instruction, so a
-    // library offset can be read from the failure (docs/firefox.md, fault map).
-    let region = user::mapped_ranges()
-        .into_iter()
-        .find(|range| (range.start..range.end).contains(&frame.instruction))
-        .map(|range| (range.start, range.end, range.prot));
-    let mut map = String::new();
-    let _ = fault::write_fault_map(&mut map, record.pid, frame.instruction, region);
-    serial(&map);
-    serial("\r\n");
+    record.pid
 }
 
 /// Converts the signal words that `user.rs` builds for control, alarm and child signals to the

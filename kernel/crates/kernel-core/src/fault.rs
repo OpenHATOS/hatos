@@ -65,32 +65,85 @@ const PF_PRESENT: u64 = 1 << 0;
 /// Page-fault error-code bit PK: the fault was a protection-key violation.
 const PF_PROTECTION_KEY: u64 = 1 << 5;
 
-/// A signal HATOS delivers for a CPU fault. Numbers follow Linux, which is the same on
+/// `si_code` for a signal sent by a process with `kill`, `tkill` or `tgkill` (`SI_USER`).
+pub const SI_USER: i32 = 0;
+
+/// A signal HATOS delivers that can end a process: a CPU fault signal, or a signal that `kill`
+/// and the kernel's timers deliver (contract K26). Numbers follow Linux, which is the same on
 /// x86-64 and `AArch64` for these signals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
+    /// `SIGHUP` (1).
+    Hup,
+    /// `SIGINT` (2).
+    Int,
     /// `SIGILL` (4).
     Ill,
     /// `SIGTRAP` (5).
     Trap,
+    /// `SIGABRT` (6).
+    Abrt,
     /// `SIGBUS` (7).
     Bus,
     /// `SIGFPE` (8).
     Fpe,
+    /// `SIGKILL` (9).
+    Kill,
+    /// `SIGUSR1` (10).
+    Usr1,
     /// `SIGSEGV` (11).
     Segv,
+    /// `SIGUSR2` (12).
+    Usr2,
+    /// `SIGALRM` (14).
+    Alrm,
+    /// `SIGTERM` (15).
+    Term,
+    /// `SIGRTMIN` (34).
+    Rtmin,
 }
 
 impl Signal {
+    /// The signal with Linux number `number`, or `None` for a number HATOS does not deliver.
+    #[must_use]
+    pub const fn from_number(number: u8) -> Option<Self> {
+        Some(match number {
+            1 => Self::Hup,
+            2 => Self::Int,
+            4 => Self::Ill,
+            5 => Self::Trap,
+            6 => Self::Abrt,
+            7 => Self::Bus,
+            8 => Self::Fpe,
+            9 => Self::Kill,
+            10 => Self::Usr1,
+            11 => Self::Segv,
+            12 => Self::Usr2,
+            14 => Self::Alrm,
+            15 => Self::Term,
+            34 => Self::Rtmin,
+            _ => return None,
+        })
+    }
+
     /// The name the failure record prints, for example `SIGSEGV`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Hup => "SIGHUP",
+            Self::Int => "SIGINT",
             Self::Ill => "SIGILL",
             Self::Trap => "SIGTRAP",
+            Self::Abrt => "SIGABRT",
             Self::Bus => "SIGBUS",
             Self::Fpe => "SIGFPE",
+            Self::Kill => "SIGKILL",
+            Self::Usr1 => "SIGUSR1",
             Self::Segv => "SIGSEGV",
+            Self::Usr2 => "SIGUSR2",
+            Self::Alrm => "SIGALRM",
+            Self::Term => "SIGTERM",
+            Self::Rtmin => "SIGRTMIN",
         }
     }
 
@@ -98,20 +151,40 @@ impl Signal {
     #[must_use]
     pub const fn number(self) -> i32 {
         match self {
+            Self::Hup => 1,
+            Self::Int => 2,
             Self::Ill => 4,
             Self::Trap => 5,
+            Self::Abrt => 6,
             Self::Bus => 7,
             Self::Fpe => 8,
+            Self::Kill => 9,
+            Self::Usr1 => 10,
             Self::Segv => 11,
+            Self::Usr2 => 12,
+            Self::Alrm => 14,
+            Self::Term => 15,
+            Self::Rtmin => 34,
         }
     }
 
-    /// The default disposition from `signal(7)`. Every fault signal dumps core by default.
-    /// HATOS writes no core file, so the process ends by the signal without a core.
+    /// The default disposition from `signal(7)`. The fault signals and `SIGABRT` dump core by
+    /// default. HATOS writes no core file, so the process ends by the signal without a core. The
+    /// rest terminate the process.
     #[must_use]
     pub const fn default_action(self) -> DefaultAction {
         match self {
-            Self::Ill | Self::Trap | Self::Bus | Self::Fpe | Self::Segv => DefaultAction::Core,
+            Self::Ill | Self::Trap | Self::Abrt | Self::Bus | Self::Fpe | Self::Segv => {
+                DefaultAction::Core
+            }
+            Self::Hup
+            | Self::Int
+            | Self::Kill
+            | Self::Usr1
+            | Self::Usr2
+            | Self::Alrm
+            | Self::Term
+            | Self::Rtmin => DefaultAction::Term,
         }
     }
 }
@@ -121,6 +194,8 @@ impl Signal {
 pub enum DefaultAction {
     /// Terminate the process by the signal, with a core dump in Linux.
     Core,
+    /// Terminate the process by the signal, without a core dump.
+    Term,
 }
 
 /// The fault kind written to the failure record (`data-model.md`, Failure record).
@@ -138,6 +213,8 @@ pub enum Cause {
     Abort,
     /// A stack-segment fault.
     Stack,
+    /// A signal that is not a fault, which ended the process by its default action (K26).
+    Killed,
 }
 
 impl Cause {
@@ -151,6 +228,7 @@ impl Cause {
             Self::Arithmetic => "arithmetic",
             Self::Abort => "abort",
             Self::Stack => "stack",
+            Self::Killed => "killed",
         }
     }
 }
@@ -662,5 +740,109 @@ mod failure_record_tests {
         let mut line = String::new();
         write_failure_record(&mut line, &odd).unwrap();
         assert!(line.contains(" command=bad?name?? "), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod signal_death_tests {
+    //! Contract K26: a process that ends by a signal it does not handle writes one record, in the
+    //! same line as a fault's, with `cause="killed"` and no address.
+    use super::*;
+
+    const USER_PC: u64 = 0x0000_0040_1700_0000;
+
+    #[test]
+    fn delivered_signals_keep_linux_numbers_and_names() {
+        let table = [
+            (1, Signal::Hup, "SIGHUP"),
+            (2, Signal::Int, "SIGINT"),
+            (6, Signal::Abrt, "SIGABRT"),
+            (9, Signal::Kill, "SIGKILL"),
+            (10, Signal::Usr1, "SIGUSR1"),
+            (11, Signal::Segv, "SIGSEGV"),
+            (12, Signal::Usr2, "SIGUSR2"),
+            (14, Signal::Alrm, "SIGALRM"),
+            (15, Signal::Term, "SIGTERM"),
+            (34, Signal::Rtmin, "SIGRTMIN"),
+        ];
+        for (number, signal, name) in table {
+            assert_eq!(Signal::from_number(number), Some(signal), "{name}");
+            assert_eq!(signal.number(), i32::from(number), "{name}");
+            assert_eq!(signal.name(), name);
+        }
+        // SIGPIPE (13) is not a signal HATOS delivers, and neither is SIGCHLD (17).
+        assert_eq!(Signal::from_number(13), None);
+        assert_eq!(Signal::from_number(17), None);
+    }
+
+    #[test]
+    fn default_actions_follow_signal_seven() {
+        assert_eq!(Signal::Abrt.default_action(), DefaultAction::Core);
+        assert_eq!(Signal::Segv.default_action(), DefaultAction::Core);
+        for signal in [
+            Signal::Hup,
+            Signal::Int,
+            Signal::Kill,
+            Signal::Usr1,
+            Signal::Usr2,
+            Signal::Alrm,
+            Signal::Term,
+            Signal::Rtmin,
+        ] {
+            assert_eq!(
+                signal.default_action(),
+                DefaultAction::Term,
+                "{}",
+                signal.name()
+            );
+        }
+    }
+
+    #[test]
+    fn killed_process_writes_one_record_line_without_an_address() {
+        let record = FailureRecord {
+            time_ns: 77,
+            pid: 9,
+            tid: 9,
+            command: b"firefox-esr",
+            fault: Fault {
+                signal: Signal::Term,
+                si_code: SI_USER,
+                si_addr: None,
+                cause: Cause::Killed,
+            },
+            pc: USER_PC,
+        };
+        let mut line = String::new();
+        write_failure_record(&mut line, &record).unwrap();
+        assert_eq!(
+            line,
+            "HATOS failure: time=77 pid=9 tid=9 command=firefox-esr signal=15 SIGTERM \
+             cause=\"killed\" address=- pc=0000004017000000"
+        );
+    }
+
+    #[test]
+    fn sigsegv_sent_with_kill_names_the_same_signal_as_a_fault() {
+        let record = FailureRecord {
+            time_ns: 1,
+            pid: 5,
+            tid: 5,
+            command: b"fixture",
+            fault: Fault {
+                signal: Signal::Segv,
+                si_code: SI_USER,
+                si_addr: None,
+                cause: Cause::Killed,
+            },
+            pc: USER_PC,
+        };
+        let mut line = String::new();
+        write_failure_record(&mut line, &record).unwrap();
+        assert!(
+            line.contains(" signal=11 SIGSEGV cause=\"killed\" address=- pc="),
+            "{line}"
+        );
+        assert_eq!(Cause::Killed.as_str(), "killed");
     }
 }

@@ -217,15 +217,20 @@ CONTRACT_FIXTURES = {
     "k13": ("tests/x86-k13-socket-options.rs", "HATOS K13 socket options: PASS", []),
     "k14": ("tests/x86-k14-blocking-receive.rs", "HATOS K14 blocking receive: PASS", []),
     "k15": ("tests/x86-k15-gs-base.rs", "HATOS K15 GS base: PASS", []),
-    "k18": ("tests/x86-k18-sigsuspend.rs", "HATOS K18 sigsuspend: PASS", []),
+    "k18": ("tests/x86-k18-sigsuspend.rs", "HATOS K18 sigsuspend: PASS", [15]),
     "k19": ("tests/x86-k19-pwritev2.rs", "HATOS K19 pwritev2: PASS", []),
     "k20": ("tests/x86-k20-fork-zombies.rs", "HATOS K20 fork zombies: PASS", []),
     "k21": ("tests/x86-k21-process-state.rs", "HATOS K21 process state: PASS", []),
-    "k22": ("tests/x86-k22-wait-epoll.rs", "HATOS K22 wait epoll: PASS", []),
+    "k22": ("tests/x86-k22-wait-epoll.rs", "HATOS K22 wait epoll: PASS", [9]),
     "k23": ("tests/x86-k23-device-paths.rs", "HATOS K23 device paths: PASS", []),
     "k24": ("tests/x86-k24-interp-fallback.rs", "HATOS K24 interp fallback: PASS", []),
     "k25": ("tests/x86-k25-ipc-sockets.rs", "HATOS K25 IPC sockets: PASS", []),
+    "k26": ("tests/x86-k26-signal-failure-record.rs", "HATOS K26 signal failure record: PASS", [11, 9, 6, 15]),
+    "k27": ("tests/x86-k27-proc-other.rs", "HATOS K27 proc other: PASS", [9]),
 }
+# Contracts whose failure records all end by a signal that `kill` delivered (K26): every
+# record names the cause `killed`.
+KILL_CONTRACTS = {"k18", "k22", "k26", "k27"}
 # K24 (ADR 0008): helper programs and the directory layout the fixture execs. The programs'
 # PT_INTERP is K24_MISSING_INTERP, which is never created, or K24_PRESENT_INTERP, which the
 # fixture's case C creates as a poison loader. K24_ROLES are the --cfg roles of the helper source.
@@ -298,7 +303,11 @@ SHARED_FILE_BYTES = 32 << 20
 # Fixtures that are run only when selected by name, because they need kernel work that has not
 # landed. A plain run prints a SKIP line for each. Remove an entry when its task is done.
 PENDING_CONTRACT_FIXTURES = {}
-SIGNAL_NAMES = {4: "SIGILL", 5: "SIGTRAP", 7: "SIGBUS", 8: "SIGFPE", 11: "SIGSEGV"}
+SIGNAL_NAMES = {
+    1: "SIGHUP", 2: "SIGINT", 4: "SIGILL", 5: "SIGTRAP", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE",
+    9: "SIGKILL", 10: "SIGUSR1", 11: "SIGSEGV", 12: "SIGUSR2", 14: "SIGALRM", 15: "SIGTERM",
+    34: "SIGRTMIN",
+}
 # One failure record per process-ending fault (data-model.md, Failure record). Hex fields
 # use the kernel's 16-digit style; an absent address is "-".
 FAILURE_RECORD = re.compile(
@@ -317,7 +326,7 @@ def write_shared_file(path, size):
 
 
 def verify_failure_records(contract, serial):
-    """Check K1 and K9: each fatal fault writes one well-formed failure record."""
+    """Check K1, K9 and K26: each fatal fault or signal death writes one well-formed failure record."""
     text = serial.read_text(errors="replace")
     records = [FAILURE_RECORD.match(line) for line in text.splitlines() if line.startswith("HATOS failure:")]
     if any(record is None for record in records):
@@ -331,6 +340,8 @@ def verify_failure_records(contract, serial):
             raise RuntimeError(f"Failure record names the wrong signal. See {serial}")
         if record.group(7) == "bad address" and record.group(8) == "-":
             raise RuntimeError(f"Failure record lacks the faulting address. See {serial}")
+    if contract in KILL_CONTRACTS and any(record.group(7) != "killed" for record in records):
+        raise RuntimeError(f"{contract} failure record names a cause other than killed. See {serial}")
     pids = [record.group(2) for record in records]
     if len(set(pids)) != len(pids):
         raise RuntimeError(f"Two failure records name the same process. See {serial}")
