@@ -70,15 +70,32 @@ fi
 echo "FIREFOX SMOKE INSTALL PASS"
 
 mkdir -p /data/firefox-smoke-profile
-MOZ_HEADLESS=1 MOZ_CRASHREPORTER_DISABLE=1 HOME=/root \
+# DIAGNOSTIC (#493): Gecko's log goes to one file per process on the data volume (MOZ_LOG_FILE, %PID),
+# not to the serial console. Writing it to serial slowed start-up so much that the page was not loaded
+# within the alive time (run ...120344Z). The modules are the HTTP channels, the socket transport, the
+# script loader, and the document loader and docshell. After the alive check, the lines that name the
+# test page, its script, or a socket error are printed to serial with the prefix MOZLOG.
+echo "FIREFOX SMOKE MOZ_LOG modules=nsHttp:5,nsSocketTransport:4,ScriptLoader:5,DocLoader:4,nsDocShell:4,cache2:5 file=moz--*.moz_log"
+rm -f /data/firefox-smoke-profile/moz--*.moz_log
+MOZ_LOG_FILE=/data/firefox-smoke-profile/moz-%PID.log \
+    MOZ_LOG='nsHttp:5,nsSocketTransport:4,ScriptLoader:5,DocLoader:4,nsDocShell:4,cache2:5' \
+    MOZ_HEADLESS=1 MOZ_CRASHREPORTER_DISABLE=1 HOME=/root \
     /bin/rack --trust /data/trust.json run firefox --headless --no-remote \
     --profile /data/firefox-smoke-profile "$url" &
 pid=$!
 echo "FIREFOX SMOKE FIREFOX START pid=$pid url=$url"
+echo "FIREFOX SMOKE TIME start=$(date +%s)"
 
 sleep "$alive"
 if kill -0 "$pid" 2>/dev/null; then
     echo "FIREFOX SMOKE ALIVE after=${alive}s pid=$pid"
+    echo "FIREFOX SMOKE TIME alive=$(date +%s)"
+    # DIAGNOSTIC (#493): the log lines for the test page and its script, and for socket errors.
+    # The files are /data/firefox-smoke-profile/moz--main.<pid>.log.moz_log and moz--child.<pid>... .
+    for log in /data/firefox-smoke-profile/moz--main.*.moz_log; do
+        grep -E '10\.0\.2\.2|app\.js|ScriptLoader::|nsSocketTransport::(Init|Connect)|E/nsSocketTransport|E/nsHttp.*(rror|ail)|OnCacheEntryAvailable|AwaitingCacheCallbacks|DoConnect|MaybeStartCacheWaitTimer' \
+            "$log" 2>/dev/null | head -n 300 | cut -c1-240 | sed 's/^/MOZLOG /'
+    done
 else
     wait "$pid"
     echo "FIREFOX SMOKE DEAD after=${alive}s status=$?"
