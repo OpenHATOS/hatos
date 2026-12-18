@@ -185,12 +185,12 @@ This story does not need Firefox and starts in parallel with Phase 2.
 - [ ] T069 [US3] Move the controller-independent playback logic of `kernel/crates/hatos-kernel/src/drivers/usb_audio.rs` behind a transport trait so that DWC2 and xHCI share it; keep the Pi build and its smoke passing
 - [X] T070 [US3] Add `kernel/crates/hatos-kernel/src/x86_64/usb_audio.rs`: probe audio streaming interfaces on xHCI, select the alternate setting, feed PCM from the shared logic (done without T069: the file depends only on kernel-core logic, `select_uac1_alt` and `IsoCadence`; the shared transport trait is not done)
 - [X] T071 [US3] Add a QEMU smoke for USB audio (`-device usb-audio`) in `scripts/smoke-x86-rust-uefi.py` with a waveform check, and a `just` recipe in `justfile` (`just smoke-x86-rust-usb-audio`)
-- [ ] T072 [US3] Make HDMI audio audible on hardware in `kernel/crates/hatos-kernel/src/x86_64/hda.rs`, starting from the T019 findings (sink detection, pin and converter programming, stream format)
-- [ ] T073 [US3] If T019 shows that the display side sends no audio without a GPU driver, record the finding on #390, add the display-side work as new tasks in this phase, and tell the maintainer before continuing (research R16, main schedule risk)
-- [ ] T074 [US3] Add output listing and selection to the PCM endpoint in `kernel/crates/hatos-kernel/src/x86_64/pcm.rs`, default to the front jack when present, and document the switch in `docs/user-guide.md`; write an ADR in `docs/adr/` if the PCM interface changes
+- [-] T072 [US3] (2026-12-18: out of scope by the maintainer, HDMI audio deferred to #560) Make HDMI audio audible on hardware in `kernel/crates/hatos-kernel/src/x86_64/hda.rs`, starting from the T019 findings (sink detection, pin and converter programming, stream format)
+- [-] T073 [US3] (2026-12-18: done, finding recorded on #390 and the maintainer decided HDMI audio is out of scope, #560) If T019 shows that the display side sends no audio without a GPU driver, record the finding on #390, add the display-side work as new tasks in this phase, and tell the maintainer before continuing (research R16, main schedule risk)
+- [ ] T074 [US3] (2026-12-18: USB front jack only; no HDMI output to choose) Add output listing and selection to the PCM endpoint in `kernel/crates/hatos-kernel/src/x86_64/pcm.rs`, default to the front jack when present, and document the switch in `docs/user-guide.md`; write an ADR in `docs/adr/` if the PCM interface changes
 - [ ] T075 [US3] Add delay and free-space queries to `kernel/crates/hatos-kernel/src/x86_64/pcm.rs` for the audio bridge, with a UEFI fixture `tests/x86-pcm-queries.rs`
-- [ ] T076 [US3] On the mini PC: play a tone on each output; confirm with the Flint capture (HDMI) and the webcam microphone (both speaker sets); record levels in `docs/x86-mini-pc.md`, reporting controller playback and audible output separately
-- [ ] T077 [US3] Update issue #390's checklist and `docs/x86-mini-pc.md` with the verified state of both outputs
+- [ ] T076 [US3] (2026-12-18: front jack only, HDMI deferred to #560) On the mini PC: play a tone on the front jack; confirm with the Flint capture (HDMI) and the webcam microphone (both speaker sets); record levels in `docs/x86-mini-pc.md`, reporting controller playback and audible output separately
+- [ ] T077 [US3] Update issue #390's checklist and `docs/x86-mini-pc.md` with the verified state of the front jack and the HDMI deferral
 
 ### Everyday use
 
@@ -376,7 +376,7 @@ SC-002 on the mini PC.
 
 ### Known risks to watch
 
-- **HDMI audio** may need display-side work (T073). It is the main schedule risk in
+- **HDMI audio** needs display-side work (T073) and is out of scope for Increment 1 (maintainer, 2026-12-18; #560). It was the main schedule risk in
   Increment 1.
 - **Package size** (T014) sets the new Hat Rack limits and whether 8 GiB of data
   volume is enough.

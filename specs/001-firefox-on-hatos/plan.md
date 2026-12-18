@@ -26,7 +26,7 @@ Decisions that shape the plan, all from the maintainer on 2026-12-15:
 | Publish Alpine's unmodified, Firefox-branded binary | No host build pipeline in Increment 1; the package build verifies the binary's checksum. HATOS-built builds are unbranded. | R8 |
 | Updates within 14 days of Alpine, manual procedure | A documented runbook, no automation. | R7 |
 | Install from a terminal; launcher entry required | Rack publishes a desktop entry for COSMIC. The graphical store (#356) is not a dependency. | R14 |
-| Sound on the mini PC through both the front USB jack and HDMI | Isochronous transfers in the xHCI driver with the existing USB Audio Class logic reused, and HDMI audio made audible on hardware, both in Increment 1. | R16 |
+| Sound on the mini PC through the front USB jack (HDMI deferred to #560, 2026-12-18) | Isochronous transfers in the xHCI driver with the existing USB Audio Class logic reused, and HDMI audio made audible on hardware, both in Increment 1. | R16 |
 | Every success criterion is measured on the mini PC | Mini PC sound, the size of its data volume and a hardware validation run per milestone are in scope. QEMU is for regression. | R15, R16 |
 | No content sandbox in this feature | Recorded as a limitation. | R13 |
 
