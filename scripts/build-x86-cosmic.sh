@@ -61,6 +61,19 @@ if [[ ${HATOS_FIREFOX_THROWAWAY:-0} == 1 ]]; then
     stage_args+=(--firefox-payload "$root/build/firefox/payload" --syscall-log --firefox-probe)
     image=boot-firefox-throwaway.efi
 fi
+if [[ ${HATOS_FIREFOX_SMOKE:-0} == 1 ]]; then
+    # SMOKE (specs/001-firefox-on-hatos, T061): a test image, never shipped. It needs the data
+    # volume, because rack keeps the package under /var on it. It has no Firefox file.
+    if [[ ${HATOS_X86_RUST_DATA:-0} != 1 || ${HATOS_X86_INSTALLER:-0} == 1 ||
+          ${HATOS_X86_WIFI:-0} == 1 || ${HATOS_X86_HARDWARE:-0} == 1 ||
+          ${HATOS_FIREFOX_THROWAWAY:-0} == 1 || -n ${HATOS_COSMIC_STORE_BIN:-} ]]; then
+        echo 'The Firefox smoke image needs HATOS_X86_RUST_DATA=1 and no other image option.' >&2
+        exit 1
+    fi
+    # The kernel's refused-request log (contract K8) is on, so a failed run shows what Firefox asked for.
+    stage_args+=(--firefox-smoke --syscall-log)
+    image=boot-data-firefox-smoke.efi
+fi
 if [[ ${HATOS_COSMIC_EDITOR_PROOF:-0} == 1 ]]; then
     binaries+=(verify-editor)
     stage_args+=(--editor-proof)

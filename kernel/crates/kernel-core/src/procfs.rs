@@ -234,6 +234,12 @@ pub fn cpuinfo_text(cpus: usize) -> String {
     out
 }
 
+/// The text of `/proc/self/comm`: the thread name, then a newline.
+#[must_use]
+pub fn comm_text(comm: &str) -> String {
+    format!("{comm}\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +468,16 @@ mod proc_path_tests {
         assert_eq!(task_id("/proc/self/task/4x/stat", 42), None);
         assert_eq!(task_id("/proc/9/task/9/stat", 42), None);
         assert_eq!(task_id("/proc/cpuinfo", 42), None);
+    }
+}
+
+#[cfg(test)]
+mod k21_tests {
+    use super::*;
+
+    #[test]
+    fn comm_file_is_the_name_and_a_newline() {
+        assert_eq!(comm_text("fx"), "fx\n");
+        assert_eq!(comm_text("init"), "init\n");
     }
 }

@@ -220,7 +220,77 @@ CONTRACT_FIXTURES = {
     "k18": ("tests/x86-k18-sigsuspend.rs", "HATOS K18 sigsuspend: PASS", []),
     "k19": ("tests/x86-k19-pwritev2.rs", "HATOS K19 pwritev2: PASS", []),
     "k20": ("tests/x86-k20-fork-zombies.rs", "HATOS K20 fork zombies: PASS", []),
+    "k21": ("tests/x86-k21-process-state.rs", "HATOS K21 process state: PASS", []),
+    "k22": ("tests/x86-k22-wait-epoll.rs", "HATOS K22 wait epoll: PASS", []),
+    "k23": ("tests/x86-k23-device-paths.rs", "HATOS K23 device paths: PASS", []),
+    "k24": ("tests/x86-k24-interp-fallback.rs", "HATOS K24 interp fallback: PASS", []),
+    "k25": ("tests/x86-k25-ipc-sockets.rs", "HATOS K25 IPC sockets: PASS", []),
 }
+# K24 (ADR 0008): helper programs and the directory layout the fixture execs. The programs'
+# PT_INTERP is K24_MISSING_INTERP, which is never created, or K24_PRESENT_INTERP, which the
+# fixture's case C creates as a poison loader. K24_ROLES are the --cfg roles of the helper source.
+K24_MISSING_INTERP = "/k24/missing/ld-k24.so.1"
+K24_PRESENT_INTERP = "/k24/abs/ld-k24.so.1"
+K24_ROLES = ("k24_program", "k24_loader", "k24_poison")
+K24_DIRS = ("k24", "k24/a", "k24/b", "k24/b/bin", "k24/b/lib", "k24/c", "k24/abs", "k24/d",
+            "k24/e", "k24/f", "k24/f/x", "k24/f/x/y", "k24/f/lib")
+
+
+def build_k24_helpers(work):
+    """Compile tests/x86-k24-interp-helpers.rs once per role and link each program with ld.
+
+    Returns (program with a missing PT_INTERP, program with a present PT_INTERP, good loader,
+    poison loader) as paths under `work`. No C runtime is linked, so each PT_INTERP is exact.
+    """
+    objects = {}
+    for role in K24_ROLES:
+        objects[role] = work / f"{role}.o"
+        run("rustc", "--edition=2024", "--target=x86_64-unknown-linux-musl", "--crate-type=bin",
+            "--emit=obj", "-C", "panic=abort", "-C", "relocation-model=pic", "-C", "opt-level=2",
+            "-D", "warnings", "--check-cfg=cfg(k24_program,k24_loader,k24_poison)", "--cfg", role,
+            "-o", objects[role], "tests/x86-k24-interp-helpers.rs")
+
+    def link(name, role, interpreter=None):
+        image = work / name
+        # A loader has no PT_INTERP. ld would otherwise name its own host dynamic linker.
+        options = ["--dynamic-linker", interpreter] if interpreter else ["--no-dynamic-linker"]
+        run("ld", "-pie", "-z", "noexecstack", "-e", "_start", "--gc-sections", *options,
+            "-o", image, objects[role])
+        return image
+
+    return (link("k24-prog-missing", "k24_program", K24_MISSING_INTERP),
+            link("k24-prog-present", "k24_program", K24_PRESENT_INTERP),
+            link("k24-loader", "k24_loader"),
+            link("k24-poison", "k24_poison"))
+
+
+def k24_manifest_lines(work):
+    """The initramfs entries for K24: directories first, then the files and one symbolic link."""
+    prog_missing, prog_present, loader, poison = build_k24_helpers(work)
+
+    def rel(path):
+        return path.relative_to(ROOT)
+
+    lines = [f"dir /{name} 755 0 0\n" for name in K24_DIRS]
+    files = (
+        ("/k24/a/prog", prog_missing, "755"),
+        ("/k24/a/ld-k24.so.1", loader, "755"),
+        ("/k24/b/bin/prog", prog_missing, "755"),
+        ("/k24/b/lib/ld-k24.so.1", loader, "755"),
+        ("/k24/c/prog-abs", prog_present, "755"),
+        ("/k24/c/ld-k24.so.1", loader, "755"),
+        ("/k24/abs/ld-k24.so.1", poison, "755"),
+        ("/k24/d/prog", prog_missing, "755"),
+        ("/k24/e/prog", prog_missing, "755"),
+        ("/k24/f/x/y/prog", prog_missing, "755"),
+        ("/k24/f/lib/ld-k24.so.1", loader, "755"),
+    )
+    lines += [f"file {name} {rel(source)} {mode} 0 0\n" for name, source, mode in files]
+    # Case E: a symbolic link beside the program is not followed (ADR 0008, rule 3).
+    lines.append("slink /k24/e/ld-k24.so.1 /k24/c/ld-k24.so.1 777 0 0\n")
+    return "".join(lines)
+
+
 # Contracts that map a file from the ext4 data volume. Such a run attaches the volume (as
 # HATOS_X86_SMOKE_NVME=1 does) and holds the file the fixture maps: `/data/shared/large.bin`.
 DATA_CONTRACTS = {"shared-file-map"}
@@ -398,6 +468,9 @@ def main():
             cmdline.write_text(" ".join(options) + "\n")
             with manifest.open("a") as entries:
                 entries.write(f"file /etc/hatos/x86-cmdline {cmdline.relative_to(ROOT)} 644 0 0\n")
+        if contract == "k24":
+            with manifest.open("a") as entries:
+                entries.write(k24_manifest_lines(work))
         run("python3", "scripts/pack-initramfs.py", manifest, archive)
         target = work / "target"
         env = os.environ | {

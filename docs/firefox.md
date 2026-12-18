@@ -37,11 +37,20 @@ Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-
   kernel (T016). It is a stand-in for a Rack store, because Rack refuses the payload. The
   results are in [Relocation](#relocation-on-the-linux-fallback-kernel-t016).
 
-Not done: any run of the package on a guest or on the mini PC. The launcher has never started
-Firefox, and the install has been checked only in an Alpine container (see
-[What was tested](#what-was-tested-and-where)). The `just` recipes `smoke-x86-firefox`,
+- The guest smoke harness (T061): `just smoke-x86-firefox`, and the smoke image that it boots,
+  `just build-firefox-smoke-image`. In the COSMIC VM on the Rust kernel, rack imports, installs and
+  verifies the package on the data volume, and the launcher starts Firefox. The smoke does not pass
+  yet. Its SIGSEGV at address 0 ([#487](https://github.com/OpenHATOS/hatos/issues/487)) is fixed:
+  the launcher sets `ICU_DATA`, and Firefox stays alive for 60 seconds. Its content processes now
+  start ([#491](https://github.com/OpenHATOS/hatos/issues/491)): the kernel finds the package's
+  loader beside the binary (ADR 0008, contract K24), and the launcher runs the binary directly. Firefox
+  still loads no page, because the IPC channels between its processes fail. See
+  [Guest smoke (T061)](#guest-smoke-t061).
+
+Not done: a passing guest smoke, on the COSMIC session or headless. The `just` recipes
 `smoke-x86-firefox-crash` and `smoke-x86-firefox-lifecycle` are still stubs that fail with
-"not implemented" (T061 to T063). T015 and T016 are not checked off in
+"not implemented" (T062 and T063, and Story 5). Nothing has run on the mini PC (T065). T015 and
+T016 are not checked off in
 [tasks.md](../specs/001-firefox-on-hatos/tasks.md): the Linux fallback kernel has no gap log, so
 it cannot produce gap lines, and Rack refused the payload when T016 ran.
 
@@ -59,7 +68,8 @@ Requires `podman`, `jq`, `wget`, `openssl`, `rustc` and `cargo` with the
    which fetches each archive named in [packages.lock](../config/firefox/packages.lock) from its
    Alpine repository URL, checks its SHA-256, and copies the files it lists. The tree is written
    to `build/firefox/payload/`.
-2. It adds the musl loader beside `libxul.so`, the defaults file
+2. It adds the musl loader beside `firefox-esr/firefox-esr` (the kernel uses that copy as the binary's
+   interpreter when `/lib/ld-musl-x86_64.so.1` is missing, ADR 0008 and K24), beside `libxul.so`, the defaults file
    (`browser/defaults/preferences/hatos.js`) and the licence records
    (`share/licenses/packages.spdx`).
 3. **The payload gate** (`scripts/firefox_payload_check.py`) refuses the build when a binary
@@ -163,8 +173,8 @@ The full analysis, with the before and after runs, is in
 [research.md R14](../specs/001-firefox-on-hatos/research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr),
 under "Re-measurement".
 
-**Current result (run `firefox-esr-153.8.0-r0-rust-headless-k20-after-20261216T080306Z`, after K20;
-the before run is `...k20-before-20261216T075619Z`, see [research.md R14](../specs/001-firefox-on-hatos/research.md#re-measurement-after-the-k20-fix-481)).**
+**Current result (run `firefox-esr-153.8.0-r0-rust-headless-k21-after-20261216T085637Z`, after K21 to K23;
+the before run is `...k20-after-20261216T080306Z`, see [research.md R14](../specs/001-firefox-on-hatos/research.md#re-measurement-after-k21-to-k23-469-470)).**
 The probe ends normally after 60 seconds (status 143 is its own SIGTERM). Firefox prints
 `*** You are running in headless mode.`, uses its profile directory and loads `about:blank`.
 This run does not show a window or a page load. No process fails: there are no `HATOS failure`
@@ -181,15 +191,25 @@ was refused by the process-slot limit: unreaped exited children counted against 
 | option | `setsockopt(SO_PASSCRED)` on AF_UNIX, `54:1:16` | was `ENOTSOCK`, aborting the crash reporter | implemented (K13) |
 | option | `prctl` option 22, `PR_SET_SECCOMP` | was `ENOSYS` | `EINVAL` (K11, K7) |
 | path | `/proc/self/stat` | was `ENOENT` | resolved (K12) |
-| syscall | `ENOSYS` for 7, 24, 60, 86, 88, 93, 95, 99, 140, 202, 229, 328 | `ENOSYS` | measured, not triaged (K17) |
-| option | `prctl` option 15 (`PR_SET_NAME`), `PR_SET_VMA`, `PR_SET_PTRACER`, option 23 | `ENOSYS` | measured (K17) |
-| path | `/proc/<pid>/statm`, `smaps`, `oom_score_adj`, `/proc/self/cgroup`, `/dev/urandom`, `/sys` paths | `ENOENT` | measured (K16) |
+| syscall | `umask` (95), `getrusage` (98), `getpriority` and `setpriority` (140, 141), `clock_getres` (229), `fchown` (93) | `ENOSYS`, 597, 66, 381, 209 and 61 times before | implemented (K21, K23) |
+| syscall | `waitid` (247), `epoll_pwait` (281) | `ENOSYS`, 299 and 230 times before | implemented (K22) |
+| syscall | `link` (86), `symlink` (88), `gettimeofday` (96), syscall 252 | `ENOSYS`, 6, 2, 1 and 1 times after K21 to K23 | open (K17, outside K21 to K23) |
+| syscall | 7, 24, 60, 99, 202, 228 | `ENOSYS` in earlier runs (K17) | not in the K21 run; 202, 24, 60 and 228 were in the K20 run. Not claimed as fixed (R14) |
+| option | `prctl` option 15 (`PR_SET_NAME`) and `PR_SET_VMA` | `ENOSYS`, 4,605 and 194 times | implemented (K21) |
+| option | `prctl` `PR_SET_PTRACER` (`1499557217`) | `ENOSYS`, 1 time after K21 to K23 | open (K17) |
+| path | `/proc/self/cgroup`, `/proc/sys/crypto/fips_enabled`, `/dev/random`, `/dev/urandom` | `ENOENT` | implemented (K23): empty cgroup file, `0` for FIPS, character devices 1:8 and 1:9 on devtmpfs |
+| path | `/proc/<pid>/statm`, `smaps`, `maps`, `oom_score_adj`, `stat` for another pid; `/sys/devices` paths | `ENOENT` | kept as `ENOENT`: procfs serves the calling process only, and there is no sysfs device tree (K16 limits) |
 | path | library search misses under `/lib`, `/usr/local/lib` and `/usr/lib/firefox-esr` | `ENOENT` | loader search order, not gaps |
 
 Before and after, for `firefox-esr` keys: the first run had 128 keys (the cap, which hid the
 rest); the uncapped run had 243 keys; the run at `b77c933` (K10 to K15) had 1025 keys and timed out;
 the run at `b30713e` (K18) had 1021 keys, and the run after K19 had 1023. The limits of the measurement
-are in research R14. The after-K20 run has 1022 `firefox-esr` keys and 480 `firefox-esr` processes
+are in research R14. After K21 to K23 (run `...k21-after-20261216T085637Z`), `firefox-esr` has 1020 keys (907 with pids
+normalised, the same as before) and 576 processes (480 before), with no failure or `MOZ_CRASH` lines.
+The `option` refusals fell from 4,800 to 1, and the `syscall` refusals from 1,893 to 10. The table
+above shows what remains. Before and after numbers and the limits are in research R14.
+
+The after-K20 run had 1022 `firefox-esr` keys and 480 `firefox-esr` processes
 (pids up to 2999), against 92 processes before the fix, when the run stopped at the refused fork.
 The fork, clone and execve refusals are now logged (`kind=process`, K8), so the process limits are
 measured. The descriptor limit (`EMFILE` from `open`) is not logged, so this run cannot show whether
@@ -222,11 +242,196 @@ The measured run is `firefox-esr-153.8.0-r0-linux-relocated-20261215T233242Z`:
 - The guest's shell gave an empty pid for the background job, so the 60-second stop did nothing,
   and the headless runs ended at guest poweroff. That is a limit of the harness.
 
+A later run, `firefox-esr-153.8.0-r0-linux-relocated-20261216T100728Z`, used the current payload.
+Its headless variants ran 60 seconds, were stopped with `SIGTERM` and exited `status=0`. They
+reached the GPU helper step and did not crash. Its environment is the three settings above, with no
+`ICU_DATA`. So the Linux fallback does not abort on the missing ICU data file, which is why the
+HATOS abort is not explained by the file alone (see [Guest smoke (T061)](#guest-smoke-t061)). On
+HATOS the same `SIGTERM` gives `status=143`, so Firefox's shutdown handler is not running there. That
+is not investigated.
+
 The full list of requirements is in [research R14](../specs/001-firefox-on-hatos/research.md).
+
+## Guest smoke (T061)
+
+```sh
+just smoke-x86-firefox
+```
+
+The recipe builds the package and the smoke image, then runs
+[scripts/smoke-x86-firefox.py](../scripts/smoke-x86-firefox.py) in QEMU on the Rust kernel with KVM and
+OVMF. One run takes about 6 minutes. It does the following:
+
+1. Reads the names in the base archive that the smoke image embeds, and checks that no Firefox file
+   is there (FR-028). The archive is found by its cpio entries; the smoke image has 2,206 entries and
+   no Firefox file. The harness's own two files are excluded by name. The guest checks the base again.
+2. Builds a data volume (`hatos-image build-volume --installed-volume data`) and writes the signed
+   catalog `hatos-firefox.tar`, `trust.json`, the page URL and the alive time to it.
+3. Serves a test page on the host's loopback interface. The page loads one script, so a successful load
+   makes two requests, `/` and `/app.js`. The guest reaches the host at `10.0.2.2` through QEMU's user
+   network.
+4. The guest probe (`config/firefox/smoke/hatos-firefox-smoke.sh`, unit `firefox-smoke.service`, staged
+   only into the smoke image) imports the catalog, installs Firefox with `rack`, verifies it, and runs
+   `rack run firefox --headless` against the page. The store is `/var/lib/hatos/rack`, which is
+   `/data/var` on the data volume (see [config/fstab](../config/fstab)).
+5. Passes only if every check in the summary passes. It writes `build/firefox/smoke/<run>/serial.log`,
+   `server.log` (one line per request) and `summary.json`. A failing run keeps its data volume under
+   `build/firefox/smoke/vm-<pid>/`.
+
+`python3 scripts/smoke-x86-firefox.py --url about:blank` is a diagnostic run. It loads another URL, so
+the request checks fail by design. It shows whether a fault depends on the page load.
+
+Results, 2026-12-16 (the image with the kernel's refused-request log, `hatos.syscall-log=1`, from the
+third run on):
+
+| Check | Page `…091553Z` | Page, gap log `…093219Z` | Diagnostic `about:blank` `…092403Z` |
+|---|---|---|---|
+| Base image has no Firefox file (host) | pass | pass | pass |
+| Base has no Firefox file (guest, FR-028) | pass | pass | pass |
+| `rack import` of the signed catalog | pass | pass | pass |
+| `rack install firefox`, `rack verify firefox` | pass | pass | pass |
+| Firefox starts from `rack run` | pass (pid 69) | pass (pid 69) | pass (pid 69) |
+| Firefox alive after 60 s | fail: dead, `status=139` | fail: dead, `status=139` | fail: dead, `status=139` |
+| Page requests / script requests | 0 / 0 | 0 / 0 | 0 / 0 |
+| Probe end status | 1 | 1 | 1 |
+| No kernel exception line | pass | pass | pass |
+
+What the logs show, in order:
+
+- Firefox prints `*** You are running in headless mode.` and creates its profile under
+  `/data/firefox-smoke-profile`. At the fault, `.startup-incomplete` is still there.
+- A crash-reporter child starts. `prctl(PR_SET_PTRACER)` and `symlink` return `ENOSYS`, the open K17
+  gaps in [#470](https://github.com/OpenHATOS/hatos/issues/470).
+- The GPU helper `glxtest` cannot load `libXrandr.so.2`, and its `XRR*` and `gdk` symbols do not
+  resolve. The libraries are in the package but outside its loader search. See
+  [#488](https://github.com/OpenHATOS/hatos/issues/488).
+- The main process takes `SIGSEGV` at address 0 (the failure record's PC is `0x1001719e1c7`). The module
+  base is `0x10012f00000`, so the PC is libxul VA `0x429e1c7`. The earlier figure `0x429d1c7` is one page
+  off: it falls inside an instruction. The fault map region starts at base + `0x263f000`, the first page
+  of libxul's read-execute segment. The instruction at `0x429e1c7` stores `0x7a` (122) to address 0.
+  That is how `MOZ_CRASH` ends, so this is a deliberate abort. The function at VA `0x429e2a0` is
+  SpiderMonkey's start-up. It returns the message of the step that failed, and its caller passes that
+  message to `MOZ_CRASH`. The message itself is not printed (the crash reporter is disabled), so which
+  step failed is not captured directly.
+- The last two refused lookups before the fault are `/usr/share/icu/78.3/icudt78l/cnvalias.icu` and
+  `/usr/share/icu/78.3/icudt78l.dat` (serial lines 1900 and 1901; the failure record is line 1902). The
+  package ships the ICU data file at `share/icu/78.3/icudt78l.dat`, but ICU looks in its compiled-in
+  directory, and the launcher did not set `ICU_DATA`. The throwaway probe lays the payload out under `/usr`,
+  so its `icudt78l.dat` lookup succeeds (the probe's gap log has no refusal for that file). The fault also
+  happens with `about:blank`, so it does not depend on the page load or the network.
+- The fix (this change): the launcher sets `ICU_DATA=<payload>/share/icu/78.3`, and the payload gate
+  requires `share/icu/78.3/icudt78l.dat`. See [#487](https://github.com/OpenHATOS/hatos/issues/487).
+  It is distinct from the child-thread fault in [#482](https://github.com/OpenHATOS/hatos/issues/482).
+- The store is on the data volume: after the diagnostic run, the volume holds `/var/lib/hatos/rack`
+  with `catalogs`, `archives`, `objects`, `generations` and `active.json`.
+
+### After the `ICU_DATA` fix (2026-12-16)
+
+Two fixed-build runs with the launcher's `ICU_DATA` set reached the 60-second check:
+`firefox-esr-153.8.0-r0-cosmic-smoke-20261216T095749Z` (`build/firefox/smoke/vm-2718635/`) and
+`…102757Z` (`vm-3002848/`). A third run, `…101551Z` (`vm-2914737/`), timed out in `rack install`
+while the host load average was about 30 (another project's QEMU and builds were running). It never
+reached the Firefox start, so it says nothing about Firefox. Only the launcher changed from the
+runs above; the package was rebuilt from the same payload lock.
+
+| Check | Runs `…095749Z` and `…102757Z` |
+|---|---|
+| Base image and base guest (FR-028), `rack import`, `rack install`, `rack verify` | pass |
+| Firefox starts from `rack run` | pass (pid 69) |
+| Firefox alive after 60 s | pass. No `SIGSEGV` and no kernel exception line |
+| Probe end status | pass (`status=0`) |
+| Page requests / script requests | **fail: 0 / 0** |
+| Overall | **fail** (T061 stays open) |
+
+What still blocks the page load:
+
+- Resolved by [#491](https://github.com/OpenHATOS/hatos/issues/491) (see the next section): the
+  content processes started through `/proc/self/exe`, which was the musl loader. The kernel now finds
+  the loader beside the binary, and the launcher runs the binary directly.
+- The GPU helper still cannot load its libraries ([#488](https://github.com/OpenHATOS/hatos/issues/488)).
+  The compositor also reports `RenderCompositorSWGL failed mapping default framebuffer` (a crash
+  annotation at 33 s). Not investigated.
+
+What is not established: why a missing ICU data file is fatal here. The Linux fallback relocation
+runs (`…20261215T233242Z` and `…20261216T100728Z`) ran headless for 60 s without `ICU_DATA`, with the
+same payload and without a crash. So the missing file alone does not abort Firefox on the Linux
+fallback, and the HATOS-specific step that turns it into the abort has not been measured. The
+`ICU_DATA` setting is still needed on its own: the package ships the file and must say where it is.
+
+Not checked yet: a window in the COSMIC session (the smoke is headless and has no screendump),
+Firefox running as the COSMIC user (uid 1001; the probe runs it as root), and the desktop launcher
+entry.
+
+### After the interpreter fallback and the direct launch (#491, 2026-12-16)
+
+One run, `firefox-esr-153.8.0-r0-cosmic-smoke-20261216T105729Z` (serial and summary in
+`build/firefox/smoke/firefox-esr-153.8.0-r0-cosmic-smoke-20261216T105729Z/`, data volume kept in
+`build/firefox/smoke/vm-3198983/`). `just smoke-x86-firefox` rebuilt the package with the new launcher
+and built the smoke image on the kernel that passes K24. The payload binary `firefox-esr` and its loader
+are byte-identical to the previous package, and the launcher is the only change.
+
+| Check | Result |
+|---|---|
+| Base image and base guest (FR-028), `rack import`, `rack install`, `rack verify` | pass |
+| Firefox starts from `rack run` | pass (pid 69) |
+| Firefox alive after 60 s | pass (was `status=139` before) |
+| Probe end status, no kernel exception line | pass |
+| Page requests / script requests | **fail: 0 / 0** (`server.log` is empty) |
+| Overall | **fail** (T061 stays open) |
+
+Measured against the runs above:
+
+- Content processes: before, the loader printed `ld-musl-x86_64.so.1: cannot load -contentproc` (17 times
+  in one run) and Firefox printed `Failed to launch tab subprocess` for each tab. Now neither appears. The serial log has 24 `firefox-esr` processes: the
+  main process (pid 69) and 23 others, which are content and IPC children.
+- No SIGSEGV, no `HATOS failure` record and no `MOZ_CRASH` line.
+- The only `59:load` refusals (`execve` `ENOENT`) in the run are from `cosmic-greeter` and `dbus`, not from Firefox.
+
+What still blocks the page load: the IPC channel fails, and no page is requested.
+
+- Content processes exit with `Exiting due to channel error` (11 lines). The parent logs
+  `pipe error: Not supported` (`ipc/chromium/src/chrome/common/ipc_channel_posix.cc:644`), and the parent and
+  the children log `Unable to determine pipe buffer size: Protocol not available` (`…ipc_channel_posix.cc:123`).
+  The GPU process then reports `VideoBridgeParent receives IPC close with reason=AbnormalShutdown` (10 lines).
+- The failing call is not identified. The gap log records `ENOSYS` for syscalls and `ENOPROTOOPT` for
+  options, but not the errno of an `fcntl` or a `sendmsg` that succeeds or fails with another errno. So
+  the two `ipc_channel_posix.cc` messages cannot yet be tied to a kernel call. This is the next thing to
+  measure, and it is not a hypothesis to act on yet.
+- The `firefox-esr` processes also see these refusals, all `ENOSYS` unless stated: `link` (86),
+  `symlink` (88), `fadvise64` (221), `utimes` (235), `futimesat` (261), `utimensat` (280) and `fallocate`
+  (285), `setsockopt` level 6 option 4 (`ENOPROTOOPT`), and `prctl` `PR_SET_PTRACER` (`1499557217`).
+- `glxtest` and the GPU helper's libraries ([#488](https://github.com/OpenHATOS/hatos/issues/488)) were not
+  re-checked in this run.
+
+What this run does not show: a page load, a window, a crash of the content process (none happened), or
+which of the refusals above matters for the IPC channel.
+
+### After the K25 socket fix (#492, 2026-12-16)
+
+Runs in `build/firefox/smoke/`. Each is one `just smoke-x86-firefox`.
+
+| Run | Kernel state | Result |
+|---|---|---|
+| `firefox-esr-153.8.0-r0-cosmic-smoke-20261216T111644Z` | before K25 | Socket buffer reads refused (`getsockopt(SO_SNDBUF)`, `ENOPROTOOPT`), and `sendmsg` refused descriptors of `SOCK_SEQPACKET` sockets. Page requests: 0. |
+| `firefox-esr-153.8.0-r0-cosmic-smoke-20261216T112759Z` | K25 | Base image, base guest, import, install, firefox-start (pid 69), alive 60 s, and page request PASS. Script request FAIL (0). **Overall FAIL**, so T061 stays open. |
+| `firefox-esr-153.8.0-r0-cosmic-smoke-20261216T113916Z` | K25 and the thread-aware gap-log check | Did not finish cleanly. The host load average was 15 to 24 (other projects' builds), and the probe hit its 600 s timeout. Alive FAIL (no ALIVE marker), page request 1, script request 0. |
+
+Measured in the clean run (`...112759Z`):
+
+- The IPC errors are gone: no `pipe error`, no `Unable to determine pipe buffer size`, and no refused
+  `sendmsg` or `getsockopt`.
+- Firefox reaches the test server. `server.log` has one request, `{"path": "/"}`.
+- The test page loads one script, `/app.js`, and Firefox does not request it. The cause is not established.
+  It is filed as [#493](https://github.com/OpenHATOS/hatos/issues/493). The page-load umbrella is #446.
+- Four `Exiting due to channel error.` lines remain after the alive check. Their cause is not established.
+
+The `recvmsg` lines that looked like refusals in the earlier runs were logger artifacts, and the K8 check now
+compares thread ids. See contract K25 in `specs/001-firefox-on-hatos/contracts/kernel-abi.md`.
 
 ## Install
 
-*Not yet run on a guest.* Firefox is installed from a terminal with Hat Rack, from the signed,
+*Run in the guest by the T061 smoke on 2026-12-16: import, install and verify pass, and the browser
+then fails (see [Guest smoke (T061)](#guest-smoke-t061)).* Firefox is installed from a terminal with Hat Rack, from the signed,
 offline catalog that the build writes. It is not part of the base image, so it does not change
 the base system. The CLI name is `firefox`, and the launcher entry appears in COSMIC after install
 (FR-009, T093). The steps, in a guest, are:
@@ -245,8 +450,10 @@ A release key is needed before a catalog is published. The build uses a developm
 
 The launcher `bin/firefox` finds the payload from its own path. It checks the files in
 `share/hatos/required-files.txt`, and if one is missing it prints the missing names and says to
-reinstall. The profile is kept. Then it sets the environment and runs the payload's loader on
-Firefox (see [config/firefox/launcher.rs](../config/firefox/launcher.rs)).
+reinstall. The profile is kept. Then it sets the environment, including `LD_LIBRARY_PATH` for the
+payload's `firefox-esr` and `lib` directories, and `exec`s `firefox-esr/firefox-esr` directly (see
+[config/firefox/launcher.rs](../config/firefox/launcher.rs)). The kernel runs the binary through the copy
+of the loader beside it, so `/proc/self/exe` is the binary (#491).
 
 ## Update
 
@@ -264,24 +471,30 @@ replaces a pinned archive; an update then means regenerating the lock.
 - No content sandbox. This is a maintainer decision recorded in the feature plan.
 - Software rendering only. The defaults turn off the GPU buffer path and hardware video decoding
   (see [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)).
+- Firefox does not load pages from the package yet. Its content processes start (#491), but their IPC
+  channels fail, and no page is requested (see [Guest smoke (T061)](#guest-smoke-t061)). The cause is not
+  identified, and no GitHub issue is filed for it yet.
 - Firefox follows Alpine 3.25's ESR build, which can lag upstream ESR.
 - The measured gap list is not proven complete. The kernel keeps up to 1024 keys per process
   and does not count drops (K8; see [Measured gap list](#measured-gap-list-t015-rust-kernel)).
-- Firefox starts its GPU probe (`glxtest`) with an interpreter at `/lib/ld-musl-x86_64.so.1`,
-  which the guest does not have. The probe's spawn fails with `ENOENT` (research R14, item 3).
-  The launcher cannot change that path. The probe is not expected to affect software rendering,
-  but this is not yet confirmed on a guest. Whether the base should provide that loader is open
-  (research R14, unknowns table).
+- Firefox starts its GPU probe (`glxtest`) with an interpreter at `/lib/ld-musl-x86_64.so.1`, which the
+  guest does not have. The kernel finds the package's loader beside the probe (K24), so the probe starts
+  (research R14, item 3). In the run of 2026-12-16 the probe logged no load error, and its libraries are
+  found through `LD_LIBRARY_PATH`. The probe's own result is not logged, so this is not a proof that it
+  works. Whether the base should provide that loader is open (research R14, unknowns table).
 - The licence records name each package's SPDX expression. They do not yet ship the licence
   texts (T097).
 - The package is built with a development signing key by default. A release catalog needs a
   release key (T108).
-- The launcher has not started Firefox on a guest. The unit tests cover its paths, its messages
-  and its environment, not a running browser (T061 and T065).
+- On a guest, Firefox starts from `rack run` but takes SIGSEGV at address 0 before its first
+  request ([#487](https://github.com/OpenHATOS/hatos/issues/487)). The GPU helper cannot load its
+  libraries ([#488](https://github.com/OpenHATOS/hatos/issues/488)). Until both are fixed, the browser
+  does not load a page in the guest (T061, T065).
+- The smoke is headless and runs Firefox as root. It has no COSMIC window and no screendump yet.
 
 ## What was tested and where
 
-*Not yet run on HATOS.* Results are recorded here with the command that produced each one.
+Results are recorded here with the command that produced each one. Guest results are in [Guest smoke (T061)](#guest-smoke-t061).
 Hardware results (the mini PC) and QEMU regression results are reported separately.
 
 | Check | Command | Result (2026-12-15) |
@@ -309,3 +522,12 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Relocation on the Linux fallback kernel | `just firefox-relocate-linux` | Ran; headless start with `FONTCONFIG_FILE` and the loader beside `libxul.so` |
 | Rack packaging of the payload | `rack-pack.py` (run by the relocation) | Refused: `libexec/glycin-loaders/2+` |
 | Bring-up QEMU smokes, mini PC | not yet | Not run |
+| Smoke harness: markers, request counts, archive names, checks, page server, arguments, volume commands, 37 cases | `python3 -m unittest tests/test_smoke_x86_firefox.py` | Pass (2026-12-16) |
+| Python suite, including the smoke tests | `just check-python` | 278 tests pass (2026-12-16) |
+| Smoke image, without a Firefox file in the base | `just build-firefox-smoke-image` | Built (2026-12-16); 0 Firefox files in its base archive |
+| Guest smoke, page load, before the `ICU_DATA` fix | `just smoke-x86-firefox` | Fail (2026-12-16): Firefox dies of SIGSEGV at address 0 before any request ([#487](https://github.com/OpenHATOS/hatos/issues/487)) |
+| Guest smoke, `about:blank` diagnostic, before the fix | `python3 scripts/smoke-x86-firefox.py --url about:blank` | Fail (2026-12-16): the same fault at the same PC |
+| Guest smoke, page load, after the `ICU_DATA` fix | `just smoke-x86-firefox` (run `…095749Z`) | Fail (2026-12-16): no SIGSEGV, Firefox alive 60 s, 0 page requests; content processes cannot start (see [Guest smoke (T061)](#guest-smoke-t061)) |
+| Payload gate with the ICU data file | `python3 -m unittest tests.test_firefox_package` | Pass (7 tests, fixture now includes `share/icu/78.3/icudt78l.dat`) |
+| Linux fallback relocation, current payload | `just firefox-relocate-linux` (`…100728Z`) | Ran; headless 60 s, status 0, no crash, without `ICU_DATA` |
+| UEFI regression, after the smoke changes to `boot()` and the build script | `just smoke-x86-rust-uefi` | Pass (2026-12-16): exit 0, 55 PASS lines |

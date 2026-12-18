@@ -31,6 +31,7 @@ use kernel_core::{
         walk_with_search,
     },
     pty::{PTY_COUNT_MAX, PtyPair},
+    socket_buffer::{DEFAULT_SIZE, stored_size},
     vfs::{DirEntry, MemFs, parse_tmpfs_size},
 };
 
@@ -84,6 +85,42 @@ struct DatagramSocket {
     flags: u32,
     // HATOS: SO_PASSCRED (contract K13). Kept and read back; no credential record is delivered.
     pass_credentials: bool,
+    // HATOS: SO_SNDBUF and SO_RCVBUF (contract K25).
+    buffers: Buffers,
+}
+
+/// The stored send and receive buffer sizes of an AF_UNIX socket (contract K25). They are the
+/// values `getsockopt` returns, already doubled as Linux stores them (`stored_size`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Buffers {
+    send: u32,
+    receive: u32,
+}
+
+impl Buffers {
+    const DEFAULT: Self = Self {
+        send: DEFAULT_SIZE,
+        receive: DEFAULT_SIZE,
+    };
+
+    /// The stored size for `option`, or `None` when `option` is not a buffer size.
+    fn get(self, level: u64, option: u64) -> Option<u32> {
+        match (level, option) {
+            (sock::SOL_SOCKET, sock::SO_SNDBUF) => Some(self.send),
+            (sock::SOL_SOCKET, sock::SO_RCVBUF) => Some(self.receive),
+            _ => None,
+        }
+    }
+
+    /// Stores a request for `level`/`option`. Returns `false` when `option` is not a buffer size.
+    fn set(&mut self, level: u64, option: u64, requested: u32) -> bool {
+        match (level, option) {
+            (sock::SOL_SOCKET, sock::SO_SNDBUF) => self.send = stored_size(requested),
+            (sock::SOL_SOCKET, sock::SO_RCVBUF) => self.receive = stored_size(requested),
+            _ => return false,
+        }
+        true
+    }
 }
 
 impl DatagramSocket {
@@ -229,6 +266,11 @@ enum File {
     Null {
         access: u32,
     },
+    /// `/dev/random` (1:8) and `/dev/urandom` (1:9). HATOS has one RDRAND-backed source for both.
+    Random {
+        access: u32,
+        rdev: u64,
+    },
     Stream {
         shutdown: u8,
         peer: Option<u64>,
@@ -240,6 +282,8 @@ enum File {
         // HATOS: SO_PASSCRED (contract K13). The flag is kept and read back; credential
         // records are not delivered (see kernel-build.md, socket options).
         pass_credentials: bool,
+        // HATOS: SO_SNDBUF and SO_RCVBUF (contract K25).
+        buffers: Buffers,
     },
     Inet(RefCell<Socket>, u32),
     Datagram(DatagramSocket),
@@ -250,6 +294,8 @@ enum File {
         backlog: Option<usize>,
         pending: VecDeque<u64>,
         flags: u32,
+        // HATOS: SO_SNDBUF and SO_RCVBUF (contract K25).
+        buffers: Buffers,
     },
     Directory {
         location: Loc,
@@ -742,6 +788,21 @@ impl Namespace {
         self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)
     }
 
+    fn chown_inode(&mut self, filesystem: FsId, inode: u64, uid: u32, gid: u32) -> Result<(), i64> {
+        // Same read-only rule as `chmod_inode`: no writable alias of a read-only mount.
+        if self.tree.mounts_of(filesystem).into_iter().any(|mount| {
+            self.tree
+                .spec(mount)
+                .is_some_and(|spec| spec.flags.bits() & mount_flags::MS_RDONLY != 0)
+        }) {
+            return Err(-errno::EROFS);
+        }
+        self.volumes
+            .get_mut(filesystem)
+            .ok_or(-errno::ENOENT)?
+            .chown(inode, uid, gid, &super::user::current_credentials())
+    }
+
     fn stat_inode(&self, filesystem: FsId, inode: u64) -> Result<Stat, i64> {
         let volume = self.volumes.get(filesystem).ok_or(-errno::ENOENT)?;
         // Bind mounts share the same filesystem, even under another mount ID.
@@ -796,6 +857,12 @@ impl Namespace {
                 st_mode: file_mode::S_IFCHR | 0o666,
                 st_nlink: 1,
                 st_rdev: (1 << 8) | 3,
+                ..Stat::default()
+            }),
+            File::Random { rdev, .. } => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o666,
+                st_nlink: 1,
+                st_rdev: *rdev,
                 ..Stat::default()
             }),
             File::Input(input, _) => Ok(Stat {
@@ -893,6 +960,12 @@ impl Namespace {
                 volume.create_file("/self/stat", 0o444, false)?;
                 volume.create_file("/self/status", 0o444, false)?;
                 volume.create_file("/self/maps", 0o444, false)?;
+                volume.create_file("/self/comm", 0o444, false)?;
+                // HATOS has no cgroups, so the membership file is empty (contract K16).
+                volume.create_file("/self/cgroup", 0o444, false)?;
+                // `/proc/sys/crypto/fips_enabled`: the kernel has no FIPS mode (contract K16).
+                volume.mkdir_all("/sys/crypto", 0o555)?;
+                volume.create_file("/sys/crypto/fips_enabled", 0o444, false)?;
                 volume.create_file("/cpuinfo", 0o444, false)?;
                 volume.create_file("/meminfo", 0o444, false)?;
                 volume.mkdir_all("/net", 0o555)?;
@@ -918,6 +991,8 @@ impl Namespace {
                 volume.create_char_dev("/tty1", 0o600, 4, 1)?;
                 volume.create_char_dev("/ttyS0", 0o600, 4, 64)?;
                 volume.create_char_dev("/null", 0o666, 1, 3)?;
+                volume.create_char_dev("/random", 0o666, 1, 8)?;
+                volume.create_char_dev("/urandom", 0o666, 1, 9)?;
                 #[cfg(feature = "x86-installed")]
                 if let Some(updates) = &self.updates {
                     volume.create_char_dev("/hatos-bootenv", 0o600, 240, 0)?;
@@ -1309,6 +1384,7 @@ impl Namespace {
                 incoming: VecDeque::new(),
                 flags: open_flags::O_RDWR,
                 pass_credentials: false,
+                buffers: Buffers::DEFAULT,
             },
         );
         self.files.insert(
@@ -1322,6 +1398,7 @@ impl Namespace {
                 incoming: VecDeque::new(),
                 flags: flags | open_flags::O_RDWR,
                 pass_credentials: false,
+                buffers: Buffers::DEFAULT,
             },
         );
         Ok(())
@@ -1371,6 +1448,10 @@ impl Namespace {
             -errno::ECONNREFUSED
         };
         let peer = socket.peer.ok_or(-89)?;
+        // HATOS: rights in a packet may not reach its receiver, as for a stream (K25).
+        if !files.is_empty() && self.queued_rights_reach(&files, peer) {
+            return Err(-errno::ETOOMANYREFS);
+        }
         let Some(File::Datagram(target)) = self.files.get_mut(&peer) else {
             return Err(missing_peer);
         };
@@ -1609,6 +1690,7 @@ impl Namespace {
                 let rdev = volume.stat(inode)?.st_rdev;
                 match rdev {
                     0x0500 => self.open_controlling_terminal(flags)?,
+                    0x0108 | 0x0109 => File::Random { access, rdev },
                     #[cfg(feature = "x86-installed")]
                     0xf000 | 0xf001 => {
                         const { assert!(!matches!(super::pcm::RDEV, 0xf000 | 0xf001)) };
@@ -1760,6 +1842,12 @@ impl Namespace {
             {
                 Err(-errno::EBADF)
             }
+            File::Random { access, .. } => {
+                if *access == open_flags::O_WRONLY {
+                    return Err(-errno::EBADF);
+                }
+                super::random::fill(output)
+            }
             #[cfg(feature = "x86-installed")]
             File::Update(file) => {
                 let count = file.read_at(file.offset, output)?;
@@ -1906,19 +1994,24 @@ impl Namespace {
         for &fd in descriptors {
             let fd = u64::try_from(fd).map_err(|_| -errno::EBADF)?;
             let descriptor = self.descriptors.get(&fd).ok_or(-errno::EBADF)?;
+            let file = self.files.get(&descriptor.file);
             if !matches!(
-                self.files.get(&descriptor.file),
+                file,
                 Some(
                     File::Regular { .. }
                         | File::Null { .. }
+                        | File::Random { .. }
                         | File::DrmCard(_)
                         | File::Input(..)
                         | File::DmaBuf { .. }
                         | File::Memfd(_)
                         | File::Listener { .. }
                         | File::Stream { .. }
+                        | File::Datagram(_)
                 )
             ) {
+                // HATOS: K25 measures which kind of descriptor a sendmsg cannot pass.
+                super::gap_log::rights_refused(file_kind(file), fd);
                 return Err(-errno::EOPNOTSUPP);
             }
             files.push(descriptor.file);
@@ -1948,6 +2041,10 @@ impl Namespace {
                 }
                 Some(File::Stream { rights, .. }) if visited.insert(id) => {
                     pending.extend(rights.iter().flat_map(|message| &message.files));
+                }
+                // HATOS: K25 lets datagram sockets carry descriptors, so their packets count too.
+                Some(File::Datagram(socket)) if visited.insert(id) => {
+                    pending.extend(socket.queue.iter().flat_map(|packet| &packet.files));
                 }
                 _ => {}
             }
@@ -2088,6 +2185,13 @@ impl Namespace {
             // write, including when the counter was already readable.
             self.retain_delivered_edges(id, !epoll::EPOLLIN);
             return Ok(written);
+        }
+        if let Some(File::Random { access, .. }) = self.files.get(&id) {
+            return if *access == open_flags::O_RDONLY {
+                Err(-errno::EBADF)
+            } else {
+                Ok(input.len())
+            };
         }
         if let Some(File::Null { access }) = self.files.get(&id) {
             return if *access == open_flags::O_RDONLY {
@@ -2345,10 +2449,26 @@ pub(super) struct Executable {
     pub set_group: Option<u32>,
 }
 
+/// The executable at `path`, a symbolic link followed. This is the absolute `PT_INTERP` path and
+/// every program's own path.
 pub(super) fn executable(path: &str, limit: usize) -> Result<Executable, i64> {
+    executable_at(path, limit, true)
+}
+
+/// An interpreter found beside a program (ADR 0008, contract K24). The final component is not
+/// followed. A symbolic link, or anything that is not a regular file, is `ENOENT`, so the search
+/// goes on to the next candidate, and the link is never read.
+pub(super) fn interpreter_candidate(path: &str, limit: usize) -> Result<Executable, i64> {
+    executable_at(path, limit, false)
+}
+
+fn executable_at(path: &str, limit: usize, follow: bool) -> Result<Executable, i64> {
     with_root(|ns| {
-        let location = ns.lookup(path)?;
+        let location = ns.lookup_path(path, follow)?;
         let stat = ns.stat_location(&location)?;
+        if !follow && stat.st_mode & file_mode::S_IFMT != file_mode::S_IFREG {
+            return Err(-errno::ENOENT);
+        }
         if stat.st_mode & file_mode::S_IFMT != file_mode::S_IFREG || stat.st_mode & 0o111 == 0 {
             return Err(-errno::EACCES);
         }
@@ -2705,6 +2825,28 @@ pub(super) fn set_times(
     })
 }
 
+/// `fchown(2)` on a regular file or directory descriptor (contract K23). `ID_UNCHANGED` (-1)
+/// leaves that id as it is; the volume checks the caller's privilege.
+pub(super) fn fchown(fd: u64, uid: u32, gid: u32) -> i64 {
+    with_root(|ns| {
+        let (fs, inode) = match ns.file(fd)? {
+            File::Regular {
+                filesystem, inode, ..
+            } => (*filesystem, *inode),
+            File::Directory { location, .. } => {
+                let fs = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+                let VnodeKey::Ino(inode) = location.vnode else {
+                    return Err(-errno::EINVAL);
+                };
+                (fs, inode)
+            }
+            _ => return Err(-errno::EINVAL),
+        };
+        ns.chown_inode(fs, inode, uid, gid)
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
 pub(super) fn unlink(fd: Option<u64>, path: &str, directory: bool) -> i64 {
     with_root(|ns| ns.unlink(fd, path, directory)).map_or_else(|error| error, |()| 0)
 }
@@ -2894,6 +3036,7 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
         | File::Regular { .. }
         | File::Memfd(_)
         | File::Null { .. }
+        | File::Random { .. }
         | File::Framebuffer { .. } => POLLIN | POLLOUT,
     };
     Ok(ready & (events | POLLERR | POLLHUP))
@@ -3902,6 +4045,7 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
             queue: VecDeque::new(),
             flags,
             pass_credentials: false,
+            buffers: Buffers::DEFAULT,
         }),
         sock::SOCK_STREAM => File::Listener {
             bound: None,
@@ -3910,6 +4054,7 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
             backlog: None,
             pending: VecDeque::new(),
             flags,
+            buffers: Buffers::DEFAULT,
         },
         _ => return -93,
     };
@@ -3919,6 +4064,38 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
         i64::try_from(fd).map_err(|_| -errno::EINVAL)
     })
     .unwrap_or_else(|error| error)
+}
+
+/// The kind of an open file, for the `HATOS rights refusal:` detail line (contract K25).
+fn file_kind(file: Option<&File>) -> &'static str {
+    match file {
+        None => "none",
+        Some(File::Epoll(_)) => "epoll",
+        Some(File::UeventMonitor { .. }) => "uevent",
+        Some(File::Inotify(..)) => "inotify",
+        Some(File::Signal { .. }) => "signalfd",
+        Some(File::EventCounter { .. }) => "eventfd",
+        Some(File::Timer { .. }) => "timerfd",
+        Some(File::Input(..)) => "input",
+        Some(File::Console { .. }) => "console",
+        Some(File::Framebuffer { .. }) => "framebuffer",
+        Some(File::DrmCard(_)) => "drm",
+        Some(File::Playback(_)) => "playback",
+        #[cfg(feature = "x86-installed")]
+        Some(File::Update(_)) => "update",
+        Some(File::Memfd(_)) => "memfd",
+        Some(File::DmaBuf { .. }) => "dmabuf",
+        Some(File::Null { .. }) => "null",
+        Some(File::Random { .. }) => "random",
+        Some(File::Stream { .. }) => "stream",
+        Some(File::Inet(..)) => "inet",
+        Some(File::Datagram(socket)) if socket.seqpacket => "seqpacket",
+        Some(File::Datagram(_)) => "dgram",
+        Some(File::Listener { .. }) => "listener",
+        Some(File::Directory { .. }) => "directory",
+        Some(File::Regular { .. }) => "regular",
+        Some(File::Terminal { .. }) => "terminal",
+    }
 }
 
 fn socket_status(kind: u64) -> u32 {
@@ -3969,10 +4146,25 @@ pub(super) fn socket_option(fd: u64, level: u64, option: u64, value: u32) -> Res
                 _ => return Err(-errno::ENOPROTOOPT),
             },
             File::Stream {
-                pass_credentials, ..
-            } => set_pass_credentials(pass_credentials, level, option, value)?,
+                pass_credentials,
+                buffers,
+                ..
+            } => {
+                if !buffers.set(level, option, value) {
+                    set_pass_credentials(pass_credentials, level, option, value)?;
+                }
+            }
             File::Datagram(socket) => {
-                set_pass_credentials(&mut socket.pass_credentials, level, option, value)?;
+                if !socket.buffers.set(level, option, value) {
+                    set_pass_credentials(&mut socket.pass_credentials, level, option, value)?;
+                }
+            }
+            // HATOS: an unbound stream socket takes the buffer options (contract K25); its other
+            // options stay ENOTSOCK, as before.
+            File::Listener { buffers, .. } => {
+                if !buffers.set(level, option, value) {
+                    return Err(-errno::ENOTSOCK);
+                }
             }
             _ => return Err(-errno::ENOTSOCK),
         }
@@ -3986,6 +4178,24 @@ fn set_pass_credentials(flag: &mut bool, level: u64, option: u64, value: u32) ->
     }
     *flag = value != 0;
     Ok(())
+}
+
+/// The stored `SO_SNDBUF` or `SO_RCVBUF` of a socket, for `getsockopt` (contract K25). Any other
+/// option is `ENOPROTOOPT`. A descriptor that is not a socket is `ENOTSOCK`.
+pub(super) fn socket_buffer_size(fd: u64, level: u64, option: u64) -> Result<u32, i64> {
+    with_root(|ns| {
+        let buffers = match ns.file(fd)? {
+            File::Stream { buffers, .. }
+            | File::Listener { buffers, .. }
+            | File::Datagram(DatagramSocket { buffers, .. }) => *buffers,
+            File::UeventMonitor { buffer_size, .. } => Buffers {
+                send: *buffer_size,
+                receive: *buffer_size,
+            },
+            _ => return Err(-errno::ENOTSOCK),
+        };
+        buffers.get(level, option).ok_or(-errno::ENOPROTOOPT)
+    })
 }
 
 /// The `SO_PASSCRED` flag of a socket, for `getsockopt`. Only the socket kinds that
@@ -4300,6 +4510,7 @@ fn datagram_pair(kind: u64, peer_cred: Option<UCred>) -> Result<[i32; 2], i64> {
                     queue: VecDeque::new(),
                     flags: socket_status(kind),
                     pass_credentials: false,
+                    buffers: Buffers::DEFAULT,
                 }),
                 kind & sock::SOCK_CLOEXEC != 0,
             );
@@ -4350,6 +4561,7 @@ fn stream_pair(
                     incoming: VecDeque::new(),
                     flags: flags | access,
                     pass_credentials: false,
+                    buffers: Buffers::DEFAULT,
                 },
                 close_on_exec,
             );
@@ -4412,7 +4624,9 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
             File::Terminal { access, status, .. } | File::Console { access, status, .. } => {
                 (status, *access)
             }
-            File::DmaBuf { access, .. } | File::Null { access } if command == fd_cmd::F_GETFL => {
+            File::DmaBuf { access, .. } | File::Null { access } | File::Random { access, .. }
+                if command == fd_cmd::F_GETFL =>
+            {
                 return Ok(i64::from(*access));
             }
             #[cfg(feature = "x86-installed")]

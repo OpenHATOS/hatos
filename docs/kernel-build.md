@@ -645,6 +645,14 @@ HATOS gap: kind=syscall name=9999 result=ENOSYS pid=1 comm=init
 - `kind=option`: `prctl` refused with `ENOSYS` or `EOPNOTSUPP`, named `157:0:<option>`
   (prctl has no level, so the level is 0).
 - `kind=option` for `setsockopt` refused with `ENOPROTOOPT`, named `54:<level>:<option>`.
+- `kind=option` for `sendmsg` (46) and `recvmsg` (47) refused with any errno, named
+  `46:0:<flags>` and `47:0:<flags>` (no level, so 0; the flags are the call's third argument). For
+  example `46:0:64` is `MSG_DONTWAIT`. `EAGAIN` from `recvmsg` on an empty non-blocking socket is
+  logged too, as a refusal.
+- `kind=option` for `getsockopt` (55) refused with `ENOPROTOOPT`, named `55:<level>:<option>`. The
+  Firefox IPC channel's `getsockopt(SOL_SOCKET, SO_SNDBUF)` is `55:1:7` before K25.
+- `kind=option` for `fcntl` (72) refused with any errno, named `72:<command>:<argument>` (no level,
+  so the command goes in the level slot).
 - `kind=option` for `arch_prctl` refused with `EINVAL`, named `158:0:<code>` (the same
   level-0 convention as prctl). Before K15, Firefox's WebAssembly runtime logged `158:0:4097`
   (ARCH_SET_GS). That code is implemented now, so it no longer appears.
@@ -659,12 +667,21 @@ HATOS gap: kind=syscall name=9999 result=ENOSYS pid=1 comm=init
   unreaped exits and the parents holding them (`exited_by_parent=<pid>:<count>,...`), whether a vfork
   child is pending, and the frame pool. That line is not a gap line.
 
-The first refusal of each (pid, kind, name) prints its line. Later repeats are counted,
-and when the process ends each repeated key prints the same line with ` count=<n>`.
+The first refusal of each (pid, kind, name, errno) prints its line. Later repeats are counted,
+and when the process ends each repeated key prints the same line with ` count=<n>`. A request
+that fails with two errnos is two keys, each counted apart.
+
+A call that waits and is resumed on another thread returns that thread's saved result. Only a call that
+returns on its own thread is recorded (K25: the check compares thread ids, not process ids). A blocking
+`recvmsg` that waited in an earlier build logged another thread's result under its own name.
+
+The `sendmsg` refusal for a descriptor the kernel cannot pass (K25) also writes a diagnostic
+`HATOS rights refusal: pid=<n> fd=<n> file=<kind>` line for its first 64 occurrences. That line is
+not a gap line.
 PID 1's count lines appear before `HATOS x86 kernel: /init exit=`. Without the option
 the kernel writes no gap lines, and the existing `syscall unimplemented=` line is unchanged.
 
-Limits: `ioctl` and `fcntl` option refusals and `kind=fault` are not logged yet; a process
+Limits: `ioctl` option refusals and `kind=fault` are not logged yet; a process
 tracks at most 1024 distinct keys (raised from 128 by #455, after the Firefox run reached
 128 and hid the rest) and does not count the keys beyond that; paths that are not valid UTF-8
 are not logged.
@@ -1098,6 +1115,80 @@ against `PROCESS_SLOTS` only, and `EXITED_CHILDREN` is a `Vec` of unreaped exits
 slots, so a few unreaped exits refused a fork that the live processes did not. The fixture is
 `tests/x86-k20-fork-zombies.rs`, registered as contract `k20` in `scripts/smoke-x86-rust-uefi.py`.
 Clause, measurement and limits: [K20](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k20-a-fork-is-refused-only-when-the-live-process-or-task-limit-is-reached).
+
+### Process state, waiting, device and procfs paths (contracts K21 to K23)
+
+These contracts cover the calls and paths that Firefox reaches after K20. Clauses:
+[K21](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k21-thread-names-umask-priority-resource-usage-and-clock-resolution),
+[K22](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k22-waitid-reports-exited-children-in-siginfo_t-epoll_pwait-takes-a-sigmask),
+[K23](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k23-devrandom-devurandom-procfs-entries-firefox-reads-and-fchown).
+
+- Fixtures: `tests/x86-k21-process-state.rs`, `tests/x86-k22-wait-epoll.rs` and
+  `tests/x86-k23-device-paths.rs`, registered as `k21`, `k22` and `k23` in
+  `scripts/smoke-x86-rust-uefi.py`. `HATOS_X86_SMOKE_CONTRACT=k21` (or `k22`, `k23`) boots one.
+  The plain `just smoke-x86-rust-uefi` boots each of them.
+- Pure logic is in `kernel-core` with unit tests, run by `just check-kernel`: `task_name.rs` (names
+  and `PR_SET_VMA` argument checks), `resource.rs` (umask, `RUSAGE_*`, priority `which`), `jobctl.rs`
+  (waitid selectors and options) and `procfs.rs` (`/proc/self/comm` text).
+- Glue is in `x86_64/user.rs` (per-task `Identity` fields `umask` and `nice`, the `prctl`, `umask`,
+  `getrusage`, `getpriority`, `setpriority`, `clock_getres`, `waitid` and `epoll_pwait` arms),
+  `x86_64/clock.rs` (`clock_getres`), `x86_64/fs.rs` (procfs entries, `/dev/random` and
+  `/dev/urandom` as `File::Random` on devtmpfs, `fchown`) and `x86_64/procself.rs` (text of
+  `/proc/self/comm` and `/sys/crypto/fips_enabled`).
+- The `epoll_pwait` and signal checks of K22 run in a forked child. `kill` refuses every signal to
+  pid 1, and a contract fixture is pid 1.
+- Limits: `umask` and `nice` are per task, copied on fork and clone, and are not shared by threads
+  of one process. `getrusage` is zero-filled. `WSTOPPED` and `WCONTINUED` never report. `fchownat`
+  (260) is not routed. Futex operations are reported in the Firefox measurement (research R14).
+
+### Interpreter lookup beside the program (contract K24)
+
+A program whose `PT_INTERP` file is missing in the guest runs with the interpreter beside it.
+This is for relocated packages such as Firefox, whose binary is unmodified and names
+`/lib/ld-musl-x86_64.so.1` (ADR 0008). Clause:
+[K24](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k24-a-missing-pt_interp-is-looked-up-beside-the-program).
+
+- The absolute `PT_INTERP` path is tried first and wins when it exists. Only `ENOENT` starts the
+  search. The search tries `<program dir>/<basename>`, then `<program dir>/../lib/<basename>`, and
+  accepts a regular file only (a final symbolic link is not followed).
+- This is the one deliberate difference from Linux for `execve` (K24). Linux refuses the same
+  program with `ENOENT`.
+- Pure candidate logic is in `kernel/crates/kernel-core/src/interp_search.rs` (host unit tests, run
+  by `just check-kernel`). The kernel uses it in `load_interpreter` and `beside_program` in
+  `kernel/crates/hatos-kernel/src/x86_64/user.rs`, and `interpreter_candidate` in
+  `kernel/crates/hatos-kernel/src/x86_64/fs.rs`.
+- Fixture: `tests/x86-k24-interp-fallback.rs`, registered as `k24` in
+  `scripts/smoke-x86-rust-uefi.py`. The harness compiles the helper programs in
+  `tests/x86-k24-interp-helpers.rs` once per role (`--cfg k24_program`, `k24_loader`,
+  `k24_poison`), links them with `ld` (no C runtime, exact `PT_INTERP`) and adds them to the
+  initramfs. The helpers need `ld` (GNU binutils) as well as `rustc`.
+  `HATOS_X86_SMOKE_CONTRACT=k24 python3 scripts/smoke-x86-rust-uefi.py` boots it alone.
+  The plain `just smoke-x86-rust-uefi` boots it with the other fixtures.
+- The Linux fallback kernel does not run this fixture.
+
+### Socket buffers and descriptor passing (contract K25)
+
+Firefox's IPC channels (Chromium's `ipc_channel_posix`) are AF_UNIX socket pairs that read their
+buffer sizes and send descriptors over them. Two measured refusals broke them
+(`docs/firefox.md`, T061). Clause:
+[K25](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k25-socket-buffer-options-and-descriptors-that-are-sock_seqpacket-or-sock_dgram-sockets).
+
+- `getsockopt` and `setsockopt` for `SO_SNDBUF` and `SO_RCVBUF` on AF_UNIX sockets store and return
+  the Linux value (`kernel_core::socket_buffer`): the request is capped at `212992`, doubled, and
+  not below `4608`. A new socket reports `212992`. The stored size lives in the socket
+  (`Buffers` in `kernel/crates/hatos-kernel/src/x86_64/fs.rs`).
+- `sendmsg` with `SCM_RIGHTS` passes a descriptor of a `SOCK_SEQPACKET` or `SOCK_DGRAM` AF_UNIX
+  socket (`files_for_rights`). A packet whose rights would reach its receiver is refused with
+  `ETOOMANYREFS`, as a stream is (`queued_rights_reach` follows datagram queues too).
+- Fixture: `tests/x86-k25-ipc-sockets.rs`, registered as `k25` in `scripts/smoke-x86-rust-uefi.py`.
+  `HATOS_X86_SMOKE_CONTRACT=k25 python3 scripts/smoke-x86-rust-uefi.py` boots it alone. The plain
+  `just smoke-x86-rust-uefi` boots it with the other fixtures.
+- Limits: other descriptor kinds still return `EOPNOTSUPP` from `sendmsg`. `SO_SNDBUFFORCE` and
+  `SO_RCVBUFFORCE` are not implemented. The `recvmsg` lines with `MSG_CMSG_CLOEXEC` that looked like
+  refusals in the first measured runs were logger artifacts; the K8 check now compares thread ids
+  (see the refused-request log above).
+- Result: the Firefox run after this change (`...112759Z`) logs no socket-buffer or descriptor refusal.
+  The page is still not finished loading: its script is not requested ([#493](https://github.com/OpenHATOS/hatos/issues/493)).
 
 ### Process, task and descriptor limits (T053)
 

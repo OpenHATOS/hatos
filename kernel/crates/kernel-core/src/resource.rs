@@ -2,7 +2,7 @@
 //! `getrusage`, `CLOCK_*_CPUTIME_ID`), `nice` scheduling weights, and `sched_*`
 //! policy validation.
 
-use crate::abi::{RLimit64, RUsage, Timeval, Tms, errno, prio, rlimit, sched_policy};
+use crate::abi::{RLimit64, RUsage, Timeval, Tms, errno, prio, rlimit, rusage, sched_policy};
 
 /// Default soft stack size (`RLIMIT_STACK` `rlim_cur` = 8 MiB).
 pub const DEFAULT_STACK_SOFT: u64 = 8 * 1024 * 1024;
@@ -284,6 +284,39 @@ pub const fn sched_priority_bounds(policy: u32) -> Result<(i32, i32), i64> {
     }
 }
 
+/// The `who` argument of `getrusage`: `Some(true)` for the children's total, `Some(false)` for the
+/// caller (`RUSAGE_SELF` and `RUSAGE_THREAD`), and `None` for a value Linux rejects with `EINVAL`.
+#[must_use]
+pub const fn rusage_who(who: i32) -> Option<bool> {
+    match who {
+        rusage::RUSAGE_SELF | rusage::RUSAGE_THREAD => Some(false),
+        rusage::RUSAGE_CHILDREN => Some(true),
+        _ => None,
+    }
+}
+
+/// The mask that `umask` keeps from a request: its low nine permission bits.
+#[must_use]
+pub const fn umask_from_request(requested: u64) -> u32 {
+    (requested & 0o777) as u32
+}
+
+/// The mode a new file or directory gets: the requested mode without the bits of the mask.
+#[must_use]
+pub const fn creation_mode(mode: u64, umask: u32) -> u64 {
+    mode & !(umask as u64)
+}
+
+/// Whether `which` is a kind that `getpriority` and `setpriority` accept: `PRIO_PROCESS`,
+/// `PRIO_PGRP` or `PRIO_USER`. Any other value returns `-EINVAL`.
+#[must_use]
+pub const fn priority_which_valid(which: u64) -> bool {
+    matches!(
+        which,
+        prio::PRIO_PROCESS | prio::PRIO_PGRP | prio::PRIO_USER
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +524,47 @@ mod tests {
         assert_eq!(sched_priority_bounds(sched_policy::SCHED_OTHER), Ok((0, 0)));
         assert_eq!(sched_priority_bounds(sched_policy::SCHED_RR), Ok((1, 99)));
         assert_eq!(sched_priority_bounds(99), Err(-errno::EINVAL));
+    }
+}
+
+#[cfg(test)]
+mod k21_tests {
+    use super::*;
+    use crate::abi::{RUsage, prio, rusage};
+
+    #[test]
+    fn rusage_who_accepts_self_children_and_thread() {
+        assert_eq!(rusage_who(rusage::RUSAGE_SELF), Some(false));
+        assert_eq!(rusage_who(rusage::RUSAGE_THREAD), Some(false));
+        assert_eq!(rusage_who(rusage::RUSAGE_CHILDREN), Some(true));
+        assert_eq!(rusage_who(2), None);
+        assert_eq!(rusage_who(-2), None);
+    }
+
+    #[test]
+    fn struct_rusage_is_144_bytes() {
+        assert_eq!(core::mem::size_of::<RUsage>(), 144);
+    }
+
+    #[test]
+    fn umask_keeps_only_the_permission_bits() {
+        assert_eq!(umask_from_request(0o027), 0o027);
+        assert_eq!(umask_from_request(0o7777), 0o777);
+        assert_eq!(umask_from_request(0), 0);
+    }
+
+    #[test]
+    fn umask_removes_its_bits_from_a_creation_mode() {
+        assert_eq!(creation_mode(0o666, 0o027), 0o640);
+        assert_eq!(creation_mode(0o777, 0o027), 0o750);
+        assert_eq!(creation_mode(0o777, 0), 0o777);
+    }
+
+    #[test]
+    fn priority_which_accepts_the_three_linux_kinds() {
+        assert!(priority_which_valid(prio::PRIO_PROCESS));
+        assert!(priority_which_valid(prio::PRIO_PGRP));
+        assert!(priority_which_valid(prio::PRIO_USER));
+        assert!(!priority_which_valid(3));
     }
 }

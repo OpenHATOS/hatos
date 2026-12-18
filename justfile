@@ -805,10 +805,13 @@ build-firefox-throwaway:
     @test -f build/firefox/payload/bin/firefox-esr || { echo "build-firefox-throwaway: run just build-firefox-package first" >&2; exit 1; }
     openssl rand -base64 24 | HATOS_FIREFOX_THROWAWAY=1 HATOS_COSMIC_ROOT="${HATOS_COSMIC_ROOT:-build/cosmic-payload-pinned}" bash scripts/build-x86-cosmic.sh
 
-# In QEMU, install Firefox with rack, start it in COSMIC and load a local test page (not implemented).
-smoke-x86-firefox:
-    @echo "smoke-x86-firefox: not implemented (specs/001-firefox-on-hatos, T003)" >&2
-    @exit 1
+# SMOKE (T061, never shipped): build build/x86-cosmic/boot-data-firefox-smoke.efi, the COSMIC VM image with the data volume and the Firefox smoke probe. It holds no Firefox file: the package comes from the data volume at run time. The guest password is random and discarded. Needs HATOS_COSMIC_ROOT (default: the pinned COSMIC payload).
+build-firefox-smoke-image:
+    openssl rand -base64 24 | HATOS_X86_RUST_DATA=1 HATOS_FIREFOX_SMOKE=1 HATOS_COSMIC_ROOT="${HATOS_COSMIC_ROOT:-build/cosmic-payload-pinned}" bash scripts/build-x86-cosmic.sh
+
+# In QEMU on the Rust kernel: import the signed Firefox catalog from the data volume, install it with rack, start Firefox headless against a local test page that the host serves, and check the two server requests, the base (FR-028) and that Firefox is still running after 60 s. Writes build/firefox/smoke/<run>/. Needs KVM and OVMF. Not yet passing: see docs/firefox.md.
+smoke-x86-firefox: build-firefox-package build-firefox-smoke-image
+    python3 scripts/smoke-x86-firefox.py
 
 # In QEMU, force a content-process failure and a whole-browser failure (not implemented).
 smoke-x86-firefox-crash:
