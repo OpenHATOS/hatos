@@ -24,6 +24,16 @@ Scenarios (`--scenario`, default `page`):
   killed. The other documents must still send a heartbeat after it fails.
 - `crash` (T062): the probe sends SIGSEGV to one content process, then SIGKILL to the browser. After
   each failure a second application (`rack list`) answers, and Firefox starts again.
+- `tls` (T082): Firefox loads a page over HTTPS from a host server whose certificate a throwaway test
+  CA signed; the CA is trusted in the smoke profile only, and the package's own trust store is not
+  changed. A second URL, on a server whose self-signed certificate no store trusts, must be refused:
+  its handshake fails and no request reaches it. The guest's name lookup (`localhost`, through the
+  resolver that DHCP gave) is measured with the package's own busybox.
+
+Every scenario runs on an isolated user network (QEMU `restrict=on`): the guest reaches only the test
+servers, through `guestfwd`, so no public address is reachable. The package's fonts (T079) are checked
+in the page and tls scenarios: the package's own fontconfig maps each generic family to its DejaVu face,
+and the page measures text in each family.
 
 Outputs, all under build/firefox/smoke/:
     <run>/serial.log       the serial console of the run
@@ -49,12 +59,14 @@ import mmap
 import os
 from pathlib import Path
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from collections import namedtuple
+from contextlib import ExitStack
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -68,10 +80,12 @@ LOCK = ROOT / "config/firefox/packages.lock"
 DATA_LAYOUT = ROOT / "config/data-layout"
 OUTPUT = ROOT / "build/firefox/smoke"
 MAX_ALIVE = 300  # seconds. The guest run must stay well inside the 15-minute budget.
-SCENARIOS = ("page", "tabs", "crash")
+SCENARIOS = ("page", "tabs", "crash", "tls")
 PAGE_PATH = "/"
 SCRIPT_PATH = "/app.js"
 TABS_PATH = "/tabs"
+# Probe-only path: the guest probe fetches it to test the network. The page checks ignore it.
+DIAG_PATH = "/diag"
 TABS_SCRIPT_PATH = "/tabs.js"
 TAB_PATHS = ("/tab/one", "/tab/fail", "/window/two")
 REPORT_PATH = "/report"
@@ -79,18 +93,65 @@ TAB_ROLES = ("main", "tab-one", "tab-fail", "window-two")
 # The documents that must still be open after the failing tab fails (their heartbeats).
 STAYED_OPEN = ("main", "tab-one", "window-two")
 RESTART_ALIVE = 20  # seconds the restarted browser must stay up; the probe's restart_alive
+# The guest reaches the test servers only through QEMU's isolated user network (T082). These guest
+# addresses are forwarded to the host's loopback servers, and nothing else in the network is reachable.
+GUEST_SERVICE = "10.0.2.100"
+GUEST_HTTP_PORT = 8080
+GUEST_TLS_PORT = 8443
+# HATOS: QEMU names each guestfwd device by its guest port, so two forwards to port 8443 on different
+# addresses fail with "duplicate yank instance". The untrusted server therefore has its own port.
+GUEST_TLS_BAD_PORT = 8444
+BAD_TLS_ADDR = "10.0.2.101"  # The HTTPS server whose certificate nothing trusts (T082).
+# The test names (T082). The probe maps them in /etc/hosts to the two guest addresses above, because the
+# isolated network answers no DNS query. Certificates carry the names, so a name check is exercised.
+TLS_NAME = "hatos-smoke.test"
+BAD_TLS_NAME = "hatos-untrusted.test"
 PAGE = (
     b"<!DOCTYPE html>\n"
     b"<html lang=\"en\"><head><meta charset=\"utf-8\"><title>HATOS Firefox smoke</title></head>\n"
     b"<body><h1>HATOS Firefox smoke test</h1><p id=\"status\">Waiting for the script.</p>\n"
     b"<script src=\"/app.js\"></script></body></html>\n"
 )
-SCRIPT = b'document.getElementById("status").textContent = "Script ran on HATOS.";\n'
+# T079: the page's script measures one sample in each generic family, in the DejaVu face each family is
+# mapped to, and in a face that is not installed. Equal widths for a generic family and its face mean that
+# Firefox resolves the family to that face. The missing face must measure differently, or the sample
+# would measure the fallback face and prove nothing.
+FONT_SAMPLE = "Hamburgefonstiv 0123456789 \u0391\u0392\u0393 \u0410\u0411\u0412 \u05d0\u05d1\u05d2"
+GENERIC_FACES = {"sans-serif": "DejaVu Sans", "serif": "DejaVu Serif", "monospace": "DejaVu Sans Mono"}
+NO_FACE = "HATOS-NoSuchFace"
+
+
+def font_script() -> bytes:
+    families = [[name, name in GENERIC_FACES] for name in (*GENERIC_FACES, *GENERIC_FACES.values(), NO_FACE)]
+    return (
+        'document.getElementById("status").textContent = "Script ran on HATOS.";\n'
+        "(function () {\n"
+        f"  var sample = {json.dumps(FONT_SAMPLE)};\n"
+        f"  var families = {json.dumps(families)};\n"
+        '  var context = document.createElement("canvas").getContext("2d");\n'
+        "  var widths = {};\n"
+        "  families.forEach(function (entry) {\n"
+        "    var name = entry[0], generic = entry[1];\n"
+        '    context.font = "64px " + (generic ? name : JSON.stringify(name));\n'
+        "    widths[name] = context.measureText(sample).width;\n"
+        "  });\n"
+        '  fetch("/report", {method: "POST", headers: {"Content-Type": "application/json"},\n'
+        '    body: JSON.stringify({event: "fonts", widths: widths})}).catch(function () {});\n'
+        "})();\n"
+    ).encode("utf-8")
+
+
+SCRIPT = font_script()
 TABS_PAGE = (
     b"<!DOCTYPE html>\n"
     b"<html lang=\"en\"><head><meta charset=\"utf-8\"><title>HATOS Firefox tabs smoke</title></head>\n"
     b"<body><h1>HATOS Firefox tabs smoke test</h1><p id=\"status\">Waiting for the script.</p>\n"
     b"<script src=\"/tabs.js\"></script></body></html>\n"
+)
+TLS_PAGE = (
+    b"<!DOCTYPE html>\n"
+    b"<html lang=\"en\"><head><meta charset=\"utf-8\"><title>HATOS Firefox TLS smoke</title></head>\n"
+    b"<body><h1>HATOS Firefox TLS smoke test</h1></body></html>\n"
 )
 TABS_SCRIPT_FILE = ROOT / "config/firefox/smoke/tabs.js"
 # Files of the test harness. They are staged only into the smoke image, so they are not Firefox files.
@@ -219,6 +280,7 @@ class PageServer:
             SCRIPT_PATH: (SCRIPT, javascript),
             TABS_PATH: (TABS_PAGE, html),
             TABS_SCRIPT_PATH: (TABS_SCRIPT, javascript),
+            DIAG_PATH: (b"ok\n", "text/plain; charset=utf-8"),
         }
         for tab in TAB_PATHS:
             routes[tab] = (TABS_PAGE, html)
@@ -267,7 +329,7 @@ class PageServer:
         self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self._server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}/"
-        self.guest_url = f"http://10.0.2.2:{self.port}/"
+        self.guest_url = f"http://{GUEST_SERVICE}:{GUEST_HTTP_PORT}/"
         self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05},
                                         daemon=True)
 
@@ -291,6 +353,110 @@ class PageServer:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)
+
+
+class TlsServer:
+    """A test HTTPS server on the host's loopback (T082). Each connection is logged: a handshake that
+    completed, a handshake the client refused (a TLS alert, because the certificate was not trusted),
+    and each request that got through. The guest reaches it through the isolated network's forward."""
+
+    def __init__(self, certificate: Path, key: Path) -> None:
+        self._lock = threading.Lock()
+        self._events: list[dict] = []
+        events, lock = self._events, self._lock
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, key)
+
+        class Server(http.server.ThreadingHTTPServer):
+            def get_request(self):
+                sock, address = self.socket.accept()
+                sock.settimeout(10)
+                try:
+                    conn = context.wrap_socket(sock, server_side=True)
+                except OSError as error:
+                    with lock:
+                        events.append({"event": "handshake-failed", "detail": str(error)[:200]})
+                    sock.close()
+                    raise
+                with lock:
+                    events.append({"event": "handshake-ok"})
+                return conn, address
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                with lock:
+                    events.append({"event": "request", "path": self.path})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(TLS_PAGE)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(TLS_PAGE)
+
+            def log_message(self, format, *args) -> None:  # Keep the console quiet.
+                return
+
+        self._server = Server(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+        self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05},
+                                        daemon=True)
+
+    def events(self) -> list[dict]:
+        with self._lock:
+            return list(self._events)
+
+    def __enter__(self) -> "TlsServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+TlsPki = namedtuple("TlsPki", "good_cert good_key bad_cert bad_key profile_cert9 profile_key4")
+
+
+def make_test_pki(directory: Path) -> TlsPki:
+    """A throwaway test CA, a server certificate it signs for GUEST_SERVICE, and a self-signed certificate
+    for BAD_TLS_ADDR that no store trusts (T082). The CA is trusted only in a new smoke profile, which the
+    probe copies into place. Every file is new and lives in `directory`, and nothing is contacted."""
+    not_before, not_after = "20000101000000Z", "20991231000000Z"
+    ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+    ca_key, ca_cert = directory / "ca.key", directory / "ca.pem"
+    good_key, good_csr, good_cert = directory / "good.key", directory / "good.csr", directory / "good.pem"
+    bad_key, bad_cert = directory / "bad.key", directory / "bad.pem"
+    extensions = directory / "server.ext"
+    extensions.write_text(f"subjectAltName=IP:{GUEST_SERVICE},DNS:{TLS_NAME}\nbasicConstraints=CA:FALSE\n"
+                          "keyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n"
+                          "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
+
+    def openssl(*arguments: str) -> None:
+        subprocess.run(["openssl", *arguments], cwd=directory, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    openssl("req", "-x509", *ec, "-keyout", str(ca_key), "-out", str(ca_cert),
+            "-subj", "/CN=HATOS smoke test CA", "-not_before", not_before, "-not_after", not_after,
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash")
+    openssl("req", "-new", *ec, "-keyout", str(good_key), "-out", str(good_csr),
+            "-subj", "/CN=HATOS smoke test server")
+    openssl("x509", "-req", "-in", str(good_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
+            "-CAcreateserial", "-out", str(good_cert), "-extfile", str(extensions),
+            "-not_before", not_before, "-not_after", not_after)
+    openssl("req", "-x509", *ec, "-keyout", str(bad_key), "-out", str(bad_cert),
+            "-subj", f"/CN={BAD_TLS_NAME}", "-not_before", not_before, "-not_after", not_after,
+            "-addext", f"subjectAltName=IP:{BAD_TLS_ADDR},DNS:{BAD_TLS_NAME}",
+            "-addext", "basicConstraints=critical,CA:FALSE")
+    profile = directory / "profile"
+    profile.mkdir()
+    profile_db = f"sql:{profile}"
+    subprocess.run(["certutil", "-N", "-d", profile_db, "--empty-password"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["certutil", "-A", "-d", profile_db, "-n", "HATOS smoke test CA", "-t", "CT,C,C",
+                    "-i", str(ca_cert)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return TlsPki(good_cert, good_key, bad_cert, bad_key, profile / "cert9.db", profile / "key4.db")
 
 
 TABS_SCRIPT = TABS_SCRIPT_FILE.read_bytes()
@@ -381,6 +547,81 @@ def evaluate(serial: str, requests: list[str], base_firefox: list[str], *, expec
         Check("page-request", counts["page"], f"page requests: {counts['counts'].get(PAGE_PATH, 0)}"),
         Check("subresource-request", counts["subresource"],
               f"script requests: {counts['counts'].get(SCRIPT_PATH, 0)}"),
+        Check("end", status == 0, f"probe end status {status}"),
+        Check("kernel", not faults, "no kernel exception line" if not faults
+              else f"kernel exception lines: {len(faults)}"),
+    ]
+
+
+FONT_LINE = re.compile(r"^FIREFOX SMOKE FONTCONFIG generic=(\S+) match=(.*?)\s*$", re.MULTILINE)
+NAME_LINE = re.compile(r"^FIREFOX SMOKE NAME host=(\S+) status=([0-9]+) via=(\S+) ", re.MULTILINE)
+
+
+def font_checks(serial: str) -> list[Check]:
+    """T079: the package's own fontconfig (the probe's fc-match, with the launcher's environment) maps
+    each generic family to its DejaVu face, and that face file is in the package (/share/fonts)."""
+    matches = dict(FONT_LINE.findall(serial))
+    checks = []
+    for generic, face in GENERIC_FACES.items():
+        family, _, path = matches.get(generic, "|").partition("|")
+        in_package = path.startswith("/var/lib/hatos/rack/objects/") and "/payload/share/fonts/" in path
+        checks.append(Check(f"font-{generic}", family == face and in_package,
+                            f"package fontconfig: {generic} -> {family or 'no family'} {path}".rstrip()))
+    return checks
+
+
+def page_font_checks(reports: list[dict]) -> list[Check]:
+    """T079: the text Firefox measures in each generic family matches the family's DejaVu face, and the
+    missing face measures differently, so the comparison is not the fallback face against itself."""
+    widths = [report["widths"] for report in reports
+              if report.get("event") == "fonts" and isinstance(report.get("widths"), dict)]
+    if not widths:
+        return [Check("font-page", False, "the page reported no text widths")]
+    measured = widths[-1]
+    same = all(measured.get(generic) == measured.get(face) for generic, face in GENERIC_FACES.items())
+    distinct = NO_FACE in measured and measured[NO_FACE] != measured.get("DejaVu Sans")
+    shown = ", ".join(f"{name} {measured.get(name)}" for name in (*GENERIC_FACES, *GENERIC_FACES.values(), NO_FACE))
+    return [Check("font-page", same and distinct, f"text widths in the page: {shown}")]
+
+
+def name_check(serial: str) -> Check:
+    """T082: the package's own libc (musl) resolves the test name, and the test page is fetched by that name."""
+    found = last_match(NAME_LINE, serial)
+    if found is None:
+        return Check("name-resolution", False, "the probe measured no name lookup")
+    host, status, via = found
+    return Check("name-resolution", status == "0" and via == "package-libc-hosts",
+                 f"{host} through the package's libc ({via}): status {status}")
+
+
+def tls_checks(good: list[dict], bad: list[dict]) -> list[Check]:
+    """T082: Firefox accepts the certificate the test CA signed (the page is requested over that handshake),
+    and refuses the one nothing trusts: no request reaches that server and no handshake completes."""
+    good_requests = sum(1 for event in good if event.get("event") == "request")
+    good_handshakes = sum(1 for event in good if event.get("event") == "handshake-ok")
+    bad_requests = sum(1 for event in bad if event.get("event") == "request")
+    bad_accepted = sum(1 for event in bad if event.get("event") == "handshake-ok")
+    # HATOS: a refusal is a handshake that failed for a reason other than a timeout. The 2026-12-19 run
+    # had both handshakes time out (no ClientHello arrived), and counting those as refusals passed the check.
+    bad_refused = sum(1 for event in bad if event.get("event") == "handshake-failed"
+                      and "timed out" not in str(event.get("detail", "")))
+    return [
+        Check("tls-trusted", good_handshakes >= 1 and good_requests >= 1,
+              f"CA-signed server: {good_handshakes} handshakes completed, {good_requests} requests"),
+        Check("tls-untrusted-refused", bad_accepted == 0 and bad_requests == 0 and bad_refused >= 1,
+              f"untrusted server: {bad_refused} handshakes refused, {bad_accepted} completed, "
+              f"{bad_requests} requests"),
+    ]
+
+
+def evaluate_tls(serial: str, good: list[dict], bad: list[dict], base_firefox: list[str], *,
+                 expected_alive: int) -> list[Check]:
+    """The checks of the tls scenario (T082): the shared checks, the name lookup, and the two handshakes."""
+    faults = kernel_faults(serial)
+    status = end_status(serial)
+    return common_checks(serial, base_firefox, expected_alive) + [
+        name_check(serial),
+        *tls_checks(good, bad),
         Check("end", status == 0, f"probe end status {status}"),
         Check("kernel", not faults, "no kernel exception line" if not faults
               else f"kernel exception lines: {len(faults)}"),
@@ -529,7 +770,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--catalog", type=Path, default=CATALOG, help="signed offline catalog to import")
     parser.add_argument("--trust", type=Path, default=TRUST, help="trust file that verifies the catalog")
     parser.add_argument("--scenario", choices=SCENARIOS, default="page",
-                        help="page (T061), tabs (T063) or crash (T062); see the module documentation")
+                        help="page (T061), tabs (T063), crash (T062) or tls (T082); see the module documentation")
     parser.add_argument("--alive", type=int, default=120, help="seconds Firefox must still run (1 to %d)" % MAX_ALIVE)
     # 3600 s: on 2026-12-18 the import, install and verify took 1500 to 2300 guest seconds at host
     # load 20 to 40 (issue #567). The old 600 s default ended the probe during the install.
@@ -547,6 +788,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     # Not a substitute for the default run: the default run installs from the catalog.
     parser.add_argument("--reuse-volume", type=Path, metavar="DATA_EXT4",
                         help="DIAGNOSTIC: start from this kept data volume, which already has Firefox installed")
+    parser.add_argument("--net-capture", action="store_true",
+                        help="diagnostic: write every frame of the guest NIC to guest-net.pcap (QEMU filter-dump)")
     parser.add_argument("--user-js", type=Path, metavar="FILE",
                         help="DIAGNOSTIC: this file becomes the test profile's user.js (prefs for an experiment)")
     args = parser.parse_args(argv)
@@ -554,6 +797,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         parser.error(f"--user-js: no file at {args.user_js}")
     if args.reuse_volume is not None and not args.reuse_volume.is_file():
         parser.error(f"--reuse-volume: no data volume at {args.reuse_volume}")
+    if args.reuse_volume is not None and args.scenario == "tls":
+        parser.error("--reuse-volume cannot run the tls scenario: its certificate files go only into a new data volume")
     if args.moz_log is not None and not re.fullmatch(r"[A-Za-z0-9_]+:[0-9](,[A-Za-z0-9_]+:[0-9])*", args.moz_log):
         parser.error("--moz-log must be module:level pairs separated by commas, for example cache2:5,nsHttp:5")
     if not 1 <= args.alive <= MAX_ALIVE:
@@ -575,7 +820,8 @@ def build_volume_command(disk: Path) -> list[str]:
 
 def debugfs_writes(catalog: Path, trust: Path, url: str, alive: int, scratch: Path,
                    scenario: str = "page", moz_log: Optional[str] = None,
-                   user_js: Optional[Path] = None) -> list[str]:
+                   user_js: Optional[Path] = None, bad_url: Optional[str] = None,
+                   tls_files: tuple = ()) -> list[str]:
     """debugfs commands that put the inputs at the guest paths the probe reads.
 
     The URL, the alive time, the scenario and the Gecko log modules are small files written into
@@ -603,6 +849,14 @@ def debugfs_writes(catalog: Path, trust: Path, url: str, alive: int, scratch: Pa
         writes.append(f"write {moz_file} /smoke-moz-log.txt")
     if user_js is not None:
         writes.append(f"write {user_js} /smoke-user.js")
+    if bad_url is not None:
+        bad_file = scratch / "smoke-url-bad.txt"
+        bad_file.write_text(bad_url + "\n")
+        writes.append(f"write {bad_file} /smoke-url-bad.txt")
+    for host_path, guest_path in tls_files:
+        if any(char.isspace() for char in str(host_path)):
+            raise ValueError(f"path with a space cannot be given to debugfs: {host_path}")
+        writes.append(f"write {host_path} {guest_path}")
     return writes
 
 
@@ -654,11 +908,12 @@ def load_desktop_boot():
 
 def make_data_volume(disk: Path, catalog: Path, trust: Path, url: str, alive: int, scratch: Path,
                      scenario: str = "page", moz_log: Optional[str] = None,
-                     user_js: Optional[Path] = None) -> None:
+                     user_js: Optional[Path] = None, bad_url: Optional[str] = None,
+                     tls_files: tuple = ()) -> None:
     subprocess.run(build_volume_command(disk), cwd=ROOT, check=True)
     script = scratch / "debugfs.txt"
     script.write_text("\n".join(debugfs_writes(catalog, trust, url, alive, scratch, scenario, moz_log,
-                                                user_js)) + "\n")
+                                                user_js, bad_url, tls_files)) + "\n")
     subprocess.run(["debugfs", "-w", "-f", str(script), str(disk)], check=True,
                    stdout=subprocess.DEVNULL)
 
@@ -717,6 +972,7 @@ SUCCESS = {
     "page": "Firefox installed with rack, started in the COSMIC VM and loaded the test page",
     "tabs": "Firefox in the COSMIC VM ran JavaScript and WebAssembly in three tabs and a second window, and one tab failed without closing the others",
     "crash": "Firefox in the COSMIC VM survived a content-process failure, a browser failure answered by a second application, and started again",
+    "tls": "Firefox in the COSMIC VM loaded a page over HTTPS from a server the test CA signed, and refused a server whose certificate nothing trusts",
 }
 
 
@@ -740,20 +996,35 @@ def main(argv: Optional[list[str]] = None) -> int:
     scratch.mkdir(parents=True)
     disk = directory / "data.ext4"
     outcome = "not-run"
-    with PageServer() as server, tempfile.TemporaryDirectory(dir=scratch) as inputs:
+    tls_good = tls_bad = None
+    with PageServer() as server, tempfile.TemporaryDirectory(dir=scratch) as inputs, ExitStack() as stack:
+        inputs_dir = Path(inputs)
+        forwards = [(GUEST_SERVICE, GUEST_HTTP_PORT, server.port)]
+        bad_url, tls_files = None, ()
         if scenario == "tabs":
             url = server.guest_url + TABS_PATH.lstrip("/")
         else:
             url = args.url or server.guest_url
+        if scenario == "tls":
+            pki = make_test_pki(inputs_dir)
+            tls_good = stack.enter_context(TlsServer(pki.good_cert, pki.good_key))
+            tls_bad = stack.enter_context(TlsServer(pki.bad_cert, pki.bad_key))
+            url = f"https://{TLS_NAME}:{GUEST_TLS_PORT}/"
+            bad_url = f"https://{BAD_TLS_NAME}:{GUEST_TLS_BAD_PORT}/"
+            forwards += [(GUEST_SERVICE, GUEST_TLS_PORT, tls_good.port),
+                         (BAD_TLS_ADDR, GUEST_TLS_BAD_PORT, tls_bad.port)]
+            tls_files = ((pki.profile_cert9, "/tls-cert9.db"), (pki.profile_key4, "/tls-key4.db"))
         if args.reuse_volume is not None:
-            make_reused_volume(disk, args.reuse_volume, url, args.alive, Path(inputs), scenario, args.moz_log,
+            make_reused_volume(disk, args.reuse_volume, url, args.alive, inputs_dir, scenario, args.moz_log,
                                args.user_js)
         else:
-            make_data_volume(disk, catalog, trust, url, args.alive, Path(inputs), scenario, args.moz_log,
-                             args.user_js)
+            make_data_volume(disk, catalog, trust, url, args.alive, inputs_dir, scenario, args.moz_log,
+                             args.user_js, bad_url, tls_files)
         boot = load_desktop_boot()
+        # HATOS diagnostic: --net-capture writes the guest NIC's frames to guest-net.pcap in the run's VM directory.
+        capture = directory / "guest-net.pcap" if args.net_capture else None
         vm = boot(directory, scratch, graphical=False, kernel=image, cosmic=True,
-                  data_disk=disk, network=True)
+                  data_disk=disk, isolated=forwards, capture=capture)
         try:
             outcome = wait_for_end(vm, directory / "serial.log", args.timeout)
             time.sleep(1)  # Let the last request reach the server log.
@@ -765,8 +1036,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     reports = server.reports()
     (run_dir / "server.log").write_text(
         "".join(json.dumps(entry) + "\n" for entry in server.entries()), encoding="utf-8")
+    good_events = tls_good.events() if tls_good else []
+    bad_events = tls_bad.events() if tls_bad else []
+    if scenario == "tls":
+        (run_dir / "tls.log").write_text(
+            "".join(json.dumps({"server": name, **event}) + "\n"
+                    for name, events in (("trusted", good_events), ("untrusted", bad_events))
+                    for event in events), encoding="utf-8")
     if scenario == "page":
-        checks = evaluate(serial_text, requests, base_firefox, expected_alive=args.alive)
+        checks = (evaluate(serial_text, requests, base_firefox, expected_alive=args.alive)
+                  + font_checks(serial_text) + page_font_checks(reports))
+    elif scenario == "tls":
+        checks = evaluate_tls(serial_text, good_events, bad_events, base_firefox, expected_alive=args.alive)
+        checks += font_checks(serial_text)
     elif scenario == "crash":
         checks = evaluate_crash(serial_text, requests, base_firefox, expected_alive=args.alive)
     else:
@@ -786,8 +1068,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         "alive_seconds": args.alive,
         "probe_outcome": outcome,
         "wall_seconds": round(time.time() - started, 1),
+        "bad_url": bad_url,
         "requests": requests,
         "reports": reports,
+        "tls": {"trusted": good_events, "untrusted": bad_events} if scenario == "tls" else None,
         "checks": [check._asdict() for check in checks],
         "passed": passed,
         "serial_log": relative(run_dir / "serial.log"),

@@ -21,10 +21,12 @@ package cairo 1.18.4-r1 https://cdn.alpinelinux.org/v3.25/main c88bd511e52fd611d
 package cairo-gobject 1.18.4-r1 https://cdn.alpinelinux.org/v3.25/main eec68231e11f79188e08e5a9311eadd3b9dc817eb7387088b7bd72431fff62c6 LGPL-2.1-or-later OR MPL-1.1
 package cups-libs 2.4.21-r0 https://cdn.alpinelinux.org/v3.25/main ffbbd2fb2c3ceacade6a91325729403478792bcedb191b94549d5aee364f7a5c Apache-2.0
 package dbus-libs 1.16.6-r0 https://cdn.alpinelinux.org/v3.25/main 41fa189a17d46879003cdebc02ac881c9c86ad95a89f2ab25d587783eb677304 AFL-2.1 OR GPL-2.0-or-later
+package encodings 1.1.0-r0 https://cdn.alpinelinux.org/v3.25/main 9e862860dfacf21d0456e073f4efb451f2fc969dbb7fd562bebf7b4b92c50da7 Public Domain
 package ffmpeg7-libavcodec 7.1.5-r3 https://cdn.alpinelinux.org/v3.25/community 94368af2985614b880025e639d6d96256849a0174f155c9637a370549abe3312 GPL-2.0-or-later AND LGPL-2.1-or-later
 package ffmpeg7-libavutil 7.1.5-r3 https://cdn.alpinelinux.org/v3.25/community d4848d227db2942663b260f8a47429faa52e1628e894ff55906b2c0e0347c739 GPL-2.0-or-later AND LGPL-2.1-or-later
 package ffmpeg7-libswresample 7.1.5-r3 https://cdn.alpinelinux.org/v3.25/community cfebf79cc8845655dfc14eba092c33f50fd3fe7e7f15e6a40f828498f777bc47 GPL-2.0-or-later AND LGPL-2.1-or-later
 package firefox-esr 153.8.0-r0 https://cdn.alpinelinux.org/v3.25/community dc0f150c541c58377f675b84c4abee8a8ceb16363490004039240cbba63afc7c GPL-3.0-only AND LGPL-2.1-only AND LGPL-3.0-only AND MPL-2.0
+package font-dejavu 2.37-r6 https://cdn.alpinelinux.org/v3.25/main bfafb59f29904c0661076f784788ef5d9e6dc0f6d1e70ac5e5f3627e847a0ca2 Bitstream-Vera
 package fontconfig 2.18.4-r0 https://cdn.alpinelinux.org/v3.25/main 8c9a6ba86895c11d7f85ec4f98347eb2e5565ff342fd46bb43d37d8018ab7d2d MIT
 package freetype 2.14.3-r0 https://cdn.alpinelinux.org/v3.25/main 3b29df0c081fce1ecab6841801cc188a5b0135b4aa9b9998baa811200f63304a FTL OR GPL-2.0-or-later
 package fribidi 1.0.18-r1 https://cdn.alpinelinux.org/v3.25/main 276dc95a682a1a1b485d44e6f7ad268eb3630b1080416ff695a38c3ac56d7640 LGPL-2.1-or-later
@@ -58,6 +60,7 @@ package libepoxy 1.5.10-r1 https://cdn.alpinelinux.org/v3.25/main 1fb796a9f959bb
 package libevent 2.1.13-r0 https://cdn.alpinelinux.org/v3.25/main f7318c096784be4f8ceffee8e223fa74119a5261143dc591c95bd4eaed8d4d0c BSD-3-Clause
 package libexpat 2.11.0-r0 https://cdn.alpinelinux.org/v3.25/main 1d397c489b4790fd35ff5d697882d5dfb3b91dc8d28b214812db36f7505760f6 MIT
 package libffi 3.8.3-r0 https://cdn.alpinelinux.org/v3.25/main 85f6ea7727424c3f9102b5f5809c8b191e211471ff60c765877427c44f38ec36 MIT
+package libfontenc 1.1.10-r0 https://cdn.alpinelinux.org/v3.25/main 345fe092f780397ededb5ad851179dfefc3acf09f0853c5b1c9462e392ed3caf MIT
 package libgcc 15.2.0-r9 https://cdn.alpinelinux.org/v3.25/main fa47fc50c5b1e8d99a4419203b64042d8c022e2d51d53c3770e3931a0ee68c16 GPL-2.0-or-later AND LGPL-2.1-or-later
 package libglycin 2.2.6-r0 https://cdn.alpinelinux.org/v3.25/community 81485a6aaf46cae61214505fc45de1cebc8115887547949d349d195041794f72 MPL-2.0 OR LGPL-2.0-or-later
 package libgomp 15.2.0-r9 https://cdn.alpinelinux.org/v3.25/main 4a97a9ebf8d0f54cbfd7cd135367f4bd45f10350b52a8df0239864565177cab1 GPL-2.0-or-later AND LGPL-2.1-or-later
@@ -104,6 +107,7 @@ package libxml2 2.13.9-r5 https://cdn.alpinelinux.org/v3.25/main 2d12b169bf6ad8f
 package libxrandr 1.5.5-r0 https://cdn.alpinelinux.org/v3.25/main 798c88e7a901a41baa941564d53528a7398a4f8707f13a4afee29b59648d5bdd MIT
 package libxrender 0.9.13-r0 https://cdn.alpinelinux.org/v3.25/main ef3ca637ecc00b6956a5e34d85e39bbbfe435c668f555a00ce7180952edaacaf MIT
 package libxtst 1.2.6-r0 https://cdn.alpinelinux.org/v3.25/main 395f72ec79dc526dd1368f68f6054e86e1b77c2270842d13597ffdc7fbc38dc6 MIT
+package mkfontscale 1.2.4-r0 https://cdn.alpinelinux.org/v3.25/main 2dbfa6c55e37f9b56662c1d9161f44720accace3ebb042657721b4d5e5c959bd MIT
 package musl 1.2.6-r7 https://cdn.alpinelinux.org/v3.25/main 0edad905e671af26699520066eef10cb49d07345fe4d9752c16aa1219f9cd664 MIT
 package nettle 3.10.2-r0 https://cdn.alpinelinux.org/v3.25/main 93c350f70de46842e31c885547d795436f1a651005e5381593669a5fcfed6c3b GPL-2.0-or-later OR LGPL-3.0-or-later
 package nspr 4.38.2-r0 https://cdn.alpinelinux.org/v3.25/main bfa3fd28fa10e9063c7c1065384d5d651c6f49ffb5757623989620f75ee4a567 MPL-2.0
@@ -162,6 +166,8 @@ file usr/bin/glib-compile-schemas bin/glib-compile-schemas glib 755 yes
 file usr/bin/gsettings bin/gsettings glib 755 yes
 file usr/bin/gtk-launch bin/gtk-launch gtk+3.0 755 yes
 file usr/bin/gtk-query-immodules-3.0 bin/gtk-query-immodules-3.0 gtk+3.0 755 yes
+file usr/bin/mkfontdir bin/mkfontdir mkfontscale 755 yes
+file usr/bin/mkfontscale bin/mkfontscale mkfontscale 755 yes
 file usr/bin/p11-kit bin/p11-kit p11-kit 755 yes
 file usr/bin/pccritic bin/pccritic pkgconf 755 yes
 link usr/bin/pkg-config bin/pkg-config pkgconf bin/pkgconf yes
@@ -172,6 +178,20 @@ file usr/bin/spdxtool bin/spdxtool pkgconf 755 yes
 file usr/bin/ssl_client bin/ssl_client ssl_client 755 yes
 file usr/bin/update-mime-database bin/update-mime-database shared-mime-info 755 yes
 file etc/busybox-paths.d/busybox etc/busybox-paths.d/busybox busybox 644 yes
+file etc/fonts/conf.avail/20-unhint-small-dejavu-lgc-sans-mono.conf etc/fonts/conf.avail/20-unhint-small-dejavu-lgc-sans-mono.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/20-unhint-small-dejavu-lgc-sans.conf etc/fonts/conf.avail/20-unhint-small-dejavu-lgc-sans.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/20-unhint-small-dejavu-lgc-serif.conf etc/fonts/conf.avail/20-unhint-small-dejavu-lgc-serif.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/20-unhint-small-dejavu-sans-mono.conf etc/fonts/conf.avail/20-unhint-small-dejavu-sans-mono.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/20-unhint-small-dejavu-sans.conf etc/fonts/conf.avail/20-unhint-small-dejavu-sans.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/20-unhint-small-dejavu-serif.conf etc/fonts/conf.avail/20-unhint-small-dejavu-serif.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/45-dejavu.conf etc/fonts/conf.avail/45-dejavu.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/57-dejavu-sans-mono.conf etc/fonts/conf.avail/57-dejavu-sans-mono.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/57-dejavu-sans.conf etc/fonts/conf.avail/57-dejavu-sans.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/57-dejavu-serif.conf etc/fonts/conf.avail/57-dejavu-serif.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/58-dejavu-lgc-sans-mono.conf etc/fonts/conf.avail/58-dejavu-lgc-sans-mono.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/58-dejavu-lgc-sans.conf etc/fonts/conf.avail/58-dejavu-lgc-sans.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/58-dejavu-lgc-serif.conf etc/fonts/conf.avail/58-dejavu-lgc-serif.conf font-dejavu 644 yes
+file etc/fonts/conf.avail/90-tt-dejavu.conf etc/fonts/conf.avail/90-tt-dejavu.conf font-dejavu 644 yes
 link etc/fonts/conf.d/10-hinting-slight.conf etc/fonts/conf.d/10-hinting-slight.conf fontconfig share/fontconfig/conf.avail/10-hinting-slight.conf yes
 link etc/fonts/conf.d/10-scale-bitmap-fonts.conf etc/fonts/conf.d/10-scale-bitmap-fonts.conf fontconfig share/fontconfig/conf.avail/10-scale-bitmap-fonts.conf yes
 link etc/fonts/conf.d/10-sub-pixel-none.conf etc/fonts/conf.d/10-sub-pixel-none.conf fontconfig share/fontconfig/conf.avail/10-sub-pixel-none.conf yes
@@ -180,6 +200,7 @@ link etc/fonts/conf.d/11-lcdfilter-default.conf etc/fonts/conf.d/11-lcdfilter-de
 link etc/fonts/conf.d/20-unhint-small-vera.conf etc/fonts/conf.d/20-unhint-small-vera.conf fontconfig share/fontconfig/conf.avail/20-unhint-small-vera.conf yes
 link etc/fonts/conf.d/30-metric-aliases.conf etc/fonts/conf.d/30-metric-aliases.conf fontconfig share/fontconfig/conf.avail/30-metric-aliases.conf yes
 link etc/fonts/conf.d/40-nonlatin.conf etc/fonts/conf.d/40-nonlatin.conf fontconfig share/fontconfig/conf.avail/40-nonlatin.conf yes
+link etc/fonts/conf.d/45-dejavu.conf etc/fonts/conf.d/45-dejavu.conf font-dejavu etc/fonts/conf.avail/45-dejavu.conf yes
 link etc/fonts/conf.d/45-generic.conf etc/fonts/conf.d/45-generic.conf fontconfig share/fontconfig/conf.avail/45-generic.conf yes
 link etc/fonts/conf.d/45-latin.conf etc/fonts/conf.d/45-latin.conf fontconfig share/fontconfig/conf.avail/45-latin.conf yes
 link etc/fonts/conf.d/48-guessfamily.conf etc/fonts/conf.d/48-guessfamily.conf fontconfig share/fontconfig/conf.avail/48-guessfamily.conf yes
@@ -195,6 +216,7 @@ link etc/fonts/conf.d/69-unifont.conf etc/fonts/conf.d/69-unifont.conf fontconfi
 link etc/fonts/conf.d/70-no-bitmaps-except-emoji.conf etc/fonts/conf.d/70-no-bitmaps-except-emoji.conf fontconfig share/fontconfig/conf.avail/70-no-bitmaps-except-emoji.conf yes
 link etc/fonts/conf.d/80-delicious.conf etc/fonts/conf.d/80-delicious.conf fontconfig share/fontconfig/conf.avail/80-delicious.conf yes
 link etc/fonts/conf.d/90-synthetic.conf etc/fonts/conf.d/90-synthetic.conf fontconfig share/fontconfig/conf.avail/90-synthetic.conf yes
+link etc/fonts/conf.d/90-tt-dejavu.conf etc/fonts/conf.d/90-tt-dejavu.conf font-dejavu etc/fonts/conf.avail/90-tt-dejavu.conf yes
 file etc/fonts/conf.d/README etc/fonts/conf.d/README fontconfig 644 yes
 file etc/fonts/fonts.conf etc/fonts/fonts.conf fontconfig 644 yes
 file etc/gtk-3.0/im-multipress.conf etc/gtk-3.0/im-multipress.conf gtk+3.0 644 yes
@@ -430,6 +452,8 @@ link usr/lib/libffi.so.8 lib/libffi.so.8 libffi lib/libffi.so.8.5.3 no
 file usr/lib/libffi.so.8.5.3 lib/libffi.so.8.5.3 libffi 755 no
 link usr/lib/libfontconfig.so.1 lib/libfontconfig.so.1 fontconfig lib/libfontconfig.so.1.16.1 no
 file usr/lib/libfontconfig.so.1.16.1 lib/libfontconfig.so.1.16.1 fontconfig 755 no
+link usr/lib/libfontenc.so.1 lib/libfontenc.so.1 libfontenc lib/libfontenc.so.1.0.0 yes
+file usr/lib/libfontenc.so.1.0.0 lib/libfontenc.so.1.0.0 libfontenc 755 yes
 link usr/lib/libfreebl3.so lib/libfreebl3.so nss lib/libfreebl3.so.134 yes
 file usr/lib/libfreebl3.so.134 lib/libfreebl3.so.134 nss 755 yes
 link usr/lib/libfreeblpriv3.so lib/libfreeblpriv3.so nss lib/libfreeblpriv3.so.134 yes
@@ -1314,6 +1338,80 @@ file usr/share/fontconfig/conf.avail/70-no-bitmaps.conf share/fontconfig/conf.av
 file usr/share/fontconfig/conf.avail/70-yes-bitmaps.conf share/fontconfig/conf.avail/70-yes-bitmaps.conf fontconfig 644 yes
 file usr/share/fontconfig/conf.avail/80-delicious.conf share/fontconfig/conf.avail/80-delicious.conf fontconfig 644 yes
 file usr/share/fontconfig/conf.avail/90-synthetic.conf share/fontconfig/conf.avail/90-synthetic.conf fontconfig 644 yes
+file usr/share/fonts/dejavu/DejaVuMathTeXGyre.ttf share/fonts/dejavu/DejaVuMathTeXGyre.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSans-Bold.ttf share/fonts/dejavu/DejaVuSans-Bold.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSans-BoldOblique.ttf share/fonts/dejavu/DejaVuSans-BoldOblique.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSans-ExtraLight.ttf share/fonts/dejavu/DejaVuSans-ExtraLight.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSans-Oblique.ttf share/fonts/dejavu/DejaVuSans-Oblique.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSans.ttf share/fonts/dejavu/DejaVuSans.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSansCondensed-Bold.ttf share/fonts/dejavu/DejaVuSansCondensed-Bold.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSansCondensed-BoldOblique.ttf share/fonts/dejavu/DejaVuSansCondensed-BoldOblique.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSansCondensed-Oblique.ttf share/fonts/dejavu/DejaVuSansCondensed-Oblique.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSansCondensed.ttf share/fonts/dejavu/DejaVuSansCondensed.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf share/fonts/dejavu/DejaVuSansMono-Bold.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSansMono-BoldOblique.ttf share/fonts/dejavu/DejaVuSansMono-BoldOblique.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSansMono-Oblique.ttf share/fonts/dejavu/DejaVuSansMono-Oblique.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSansMono.ttf share/fonts/dejavu/DejaVuSansMono.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSerif-Bold.ttf share/fonts/dejavu/DejaVuSerif-Bold.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSerif-BoldItalic.ttf share/fonts/dejavu/DejaVuSerif-BoldItalic.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSerif-Italic.ttf share/fonts/dejavu/DejaVuSerif-Italic.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSerif.ttf share/fonts/dejavu/DejaVuSerif.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSerifCondensed-Bold.ttf share/fonts/dejavu/DejaVuSerifCondensed-Bold.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSerifCondensed-BoldItalic.ttf share/fonts/dejavu/DejaVuSerifCondensed-BoldItalic.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSerifCondensed-Italic.ttf share/fonts/dejavu/DejaVuSerifCondensed-Italic.ttf font-dejavu 644 yes
+file usr/share/fonts/dejavu/DejaVuSerifCondensed.ttf share/fonts/dejavu/DejaVuSerifCondensed.ttf font-dejavu 644 yes
+file usr/share/fonts/encodings/adobe-dingbats.enc.gz share/fonts/encodings/adobe-dingbats.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/adobe-standard.enc.gz share/fonts/encodings/adobe-standard.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/adobe-symbol.enc.gz share/fonts/encodings/adobe-symbol.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/armscii-8.enc.gz share/fonts/encodings/armscii-8.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/ascii-0.enc.gz share/fonts/encodings/ascii-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/dec-special.enc.gz share/fonts/encodings/dec-special.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/encodings.dir share/fonts/encodings/encodings.dir encodings 644 yes
+file usr/share/fonts/encodings/ibm-cp437.enc.gz share/fonts/encodings/ibm-cp437.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/ibm-cp850.enc.gz share/fonts/encodings/ibm-cp850.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/ibm-cp852.enc.gz share/fonts/encodings/ibm-cp852.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/ibm-cp866.enc.gz share/fonts/encodings/ibm-cp866.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/iso8859-11.enc.gz share/fonts/encodings/iso8859-11.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/iso8859-13.enc.gz share/fonts/encodings/iso8859-13.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/iso8859-14.enc.gz share/fonts/encodings/iso8859-14.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/iso8859-16.enc.gz share/fonts/encodings/iso8859-16.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/iso8859-6.16.enc.gz share/fonts/encodings/iso8859-6.16.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/iso8859-6.8x.enc.gz share/fonts/encodings/iso8859-6.8x.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/big5.eten-0.enc.gz share/fonts/encodings/large/big5.eten-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/big5hkscs-0.enc.gz share/fonts/encodings/large/big5hkscs-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/cns11643-1.enc.gz share/fonts/encodings/large/cns11643-1.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/cns11643-2.enc.gz share/fonts/encodings/large/cns11643-2.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/cns11643-3.enc.gz share/fonts/encodings/large/cns11643-3.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/encodings.dir share/fonts/encodings/large/encodings.dir encodings 644 yes
+file usr/share/fonts/encodings/large/gb18030-0.enc.gz share/fonts/encodings/large/gb18030-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/gb18030.2000-0.enc.gz share/fonts/encodings/large/gb18030.2000-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/gb18030.2000-1.enc.gz share/fonts/encodings/large/gb18030.2000-1.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/gb2312.1980-0.enc.gz share/fonts/encodings/large/gb2312.1980-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/gbk-0.enc.gz share/fonts/encodings/large/gbk-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/jisx0201.1976-0.enc.gz share/fonts/encodings/large/jisx0201.1976-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/jisx0208.1990-0.enc.gz share/fonts/encodings/large/jisx0208.1990-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/jisx0212.1990-0.enc.gz share/fonts/encodings/large/jisx0212.1990-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/ksc5601.1987-0.enc.gz share/fonts/encodings/large/ksc5601.1987-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/ksc5601.1992-3.enc.gz share/fonts/encodings/large/ksc5601.1992-3.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/large/sun.unicode.india-0.enc.gz share/fonts/encodings/large/sun.unicode.india-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/microsoft-cp1250.enc.gz share/fonts/encodings/microsoft-cp1250.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/microsoft-cp1251.enc.gz share/fonts/encodings/microsoft-cp1251.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/microsoft-cp1252.enc.gz share/fonts/encodings/microsoft-cp1252.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/microsoft-cp1253.enc.gz share/fonts/encodings/microsoft-cp1253.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/microsoft-cp1254.enc.gz share/fonts/encodings/microsoft-cp1254.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/microsoft-cp1255.enc.gz share/fonts/encodings/microsoft-cp1255.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/microsoft-cp1256.enc.gz share/fonts/encodings/microsoft-cp1256.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/microsoft-cp1257.enc.gz share/fonts/encodings/microsoft-cp1257.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/microsoft-cp1258.enc.gz share/fonts/encodings/microsoft-cp1258.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/microsoft-win3.1.enc.gz share/fonts/encodings/microsoft-win3.1.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/mulearabic-0.enc.gz share/fonts/encodings/mulearabic-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/mulearabic-1.enc.gz share/fonts/encodings/mulearabic-1.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/mulearabic-2.enc.gz share/fonts/encodings/mulearabic-2.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/mulelao-1.enc.gz share/fonts/encodings/mulelao-1.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/suneu-greek.enc.gz share/fonts/encodings/suneu-greek.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/tcvn-0.enc.gz share/fonts/encodings/tcvn-0.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/tis620-2.enc.gz share/fonts/encodings/tis620-2.enc.gz encodings 644 yes
+file usr/share/fonts/encodings/viscii1.1-1.enc.gz share/fonts/encodings/viscii1.1-1.enc.gz encodings 644 yes
 file usr/share/gettext/its/shared-mime-info.its share/gettext/its/shared-mime-info.its shared-mime-info 644 yes
 file usr/share/gettext/its/shared-mime-info.loc share/gettext/its/shared-mime-info.loc shared-mime-info 644 yes
 file usr/share/glib-2.0/schemas/org.gtk.Settings.ColorChooser.gschema.xml share/glib-2.0/schemas/org.gtk.Settings.ColorChooser.gschema.xml gtk+3.0 644 yes

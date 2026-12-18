@@ -31,8 +31,29 @@ def firmware_images():
     raise FileNotFoundError(f"no matching OVMF code and variables images in {OVMF}")
 
 
+def netdev_arguments(network=False, isolated=None, capture=None):
+    """The QEMU arguments of the guest's NIC.
+
+    `network` attaches user-mode networking: the guest reaches the host through 10.0.2.2. `isolated`
+    is a list of (guest_address, guest_port, host_port) for an isolated user network (T082): the
+    guest reaches only those forwarded services, so no other host or internet address is reachable.
+    """
+    if isolated is None and not network:
+        return ["-nic", "none"]
+    netdev = "user,id=net0"
+    if isolated is not None:
+        netdev += ",restrict=on"
+        for guest_address, guest_port, host_port in isolated:
+            netdev += f",guestfwd=tcp:{guest_address}:{guest_port}-tcp:127.0.0.1:{host_port}"
+    args = ["-netdev", netdev, "-device", "virtio-net-pci,disable-legacy=on,netdev=net0"]
+    if capture is not None:
+        # HATOS diagnostic (T082): every frame the guest's NIC sends or receives, in a pcap file.
+        args += ["-object", f"filter-dump,id=capture0,netdev=net0,file={capture}"]
+    return args
+
+
 def boot(directory, scratch, graphical, *, kernel=None, cosmic=False,
-         data_disk=None, desktop_memory=False, audio=None, network=False):
+         data_disk=None, desktop_memory=False, audio=None, network=False, isolated=None, capture=None):
     if kernel is None:
         kernel = BUILD / "boot.efi"
     machine = "q35,accel=kvm,max-ram-below-4g=3328M" if cosmic else "q35,accel=tcg,max-ram-below-4g=3328M" if desktop_memory else "q35,accel=tcg"
@@ -56,9 +77,7 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False,
             "-drive", f"if=none,id=data,format=raw,cache=writeback,file={qemu_path(data_disk)}",
             "-device", "virtio-blk-pci,drive=data,disable-legacy=on",
         ))
-    nic = ["-nic", "none"]
-    if network:
-        nic = ["-netdev", "user,id=net0", "-device", "virtio-net-pci,disable-legacy=on,netdev=net0"]
+    nic = netdev_arguments(network, isolated, capture)
     audio_args = []
     if audio == "wav":
         recording = qemu_path(directory / "virtio-sound.wav")

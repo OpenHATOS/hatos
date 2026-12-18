@@ -1,0 +1,18 @@
+HATOS licence file for encodings 1.1.0-r0
+Source: https://cdn.alpinelinux.org/v3.25/main/x86_64/encodings-1.1.0-r0.apk (SHA-256 9e862860dfacf21d0456e073f4efb451f2fc969dbb7fd562bebf7b4b92c50da7)
+Licence (config/firefox/packages.lock): Public Domain
+
+This file holds the standard SPDX text of each licence the expression names. The
+Alpine APK for this package ships no licence file and no upstream copyright notice,
+and this file does not add them. Where a text below carries a placeholder such as
+'<year> <copyright holders>', the notice is missing. Tracked in issue #535.
+
+========================================================================
+Licence: Public
+========================================================================
+No standard SPDX text exists for 'Public'. The upstream licence text is missing; see issue #535.
+
+========================================================================
+Licence: Domain
+========================================================================
+No standard SPDX text exists for 'Domain'. The upstream licence text is missing; see issue #535.

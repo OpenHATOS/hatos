@@ -768,6 +768,27 @@ Full table and method in [docs/firefox.md](../../docs/firefox.md#guest-smoke-t06
   again, and `just firefox-lock-check` finds all 123 archives. T061 stays unchecked until `just smoke-x86-firefox`
   passes on the re-pinned package.
 
+### Fonts, certificates and name resolution in the guest (T079, T082, 2026-12-18)
+
+- **Fonts (T079, verified in QEMU)**: `font-dejavu` 2.37-r6 is in the package. In the guest the package's
+  fontconfig maps `sans-serif`, `serif` and `monospace` to DejaVu Sans, DejaVu Serif and DejaVu Sans Mono, each
+  under the package's `share/fonts/dejavu/` (run `...161830Z`: `font-sans-serif`, `font-serif`,
+  `font-monospace` PASS). The base COSMIC image has 24 DejaVu files; the package does not read them.
+- **Sysroot rejected**: `FONTCONFIG_SYSROOT` moved fontconfig's cache into the read-only package, and Firefox
+  segfaulted about 0.3 s after `Failed to initialize shared font list`. The launcher instead writes an
+  absolute-path copy of the template into the user's cache at each start.
+- **Certificates (T082, not verified)**: the TLS scenario did not reach a page load in any run, so no certificate
+  decision is verified. The package's NSS has the built-in roots module `libnssckbi`, which lists about 167 roots
+  (measured with `certutil` in the Alpine container, nss 3.134-r0). No CA bundle is added yet; this needs the TLS run.
+- **Name resolution (T082, partly verified)**: in the container with `--network none`, the package's libc resolves
+  a name written to `/etc/hosts`. In the isolated guest the package's busybox and the base busybox both fail the
+  name fetch (status 2), and the resolver at `10.0.2.3` answers nothing. So a DNS lookup has not been verified.
+- **Network (measured)**: the isolated network has no default route in the guest, because the VirtIO DHCP path
+  installs none (#554), and the first fetches to the forwarded address stall (#555). See
+  [docs/firefox.md](../../docs/firefox.md#fonts-certificates-and-name-resolution-t079-t082).
+- **Background lookups (measured)**: with Firefox's own background services turned off in the test profile,
+  the page channel still gets no response in the 60 s window (see #512).
+
 ## R15. Acceptance is on the physical mini PC
 
 - **Decision** (maintainer, 2026-12-15): every success criterion of Increment 1 is

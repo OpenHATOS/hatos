@@ -82,7 +82,7 @@ class ParseTests(unittest.TestCase):
         archives = check.parse_archives(text)
 
         self.assertEqual(len(archives), len(package_lines))
-        self.assertEqual(len(archives), 123)
+        self.assertEqual(len(archives), 127)
         self.assertIn(f"{COMMUNITY}/x86_64/firefox-esr-153.8.0-r0.apk",
                       [archive.url for archive in archives])
 

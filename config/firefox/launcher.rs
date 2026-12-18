@@ -27,6 +27,10 @@ use std::{
 const BINARY: &str = "firefox-esr/firefox-esr";
 /// Written by the payload gate: one payload-relative path per line.
 const REQUIRED_FILES: &str = "share/hatos/required-files.txt";
+/// The fontconfig template the package carries (T079). The launcher writes a copy for this install.
+const FONTCONFIG_TEMPLATE: &str = "etc/fonts/hatos-fonts.conf";
+/// The placeholder in the template for the package root.
+const PAYLOAD_PLACEHOLDER: &str = "@PAYLOAD@";
 /// How many missing files the message names. The rest are counted.
 const NAMED_MISSING: usize = 5;
 
@@ -55,10 +59,67 @@ fn missing_files(root: &Path, list: &str) -> Vec<String> {
         .collect()
 }
 
-/// The variables HATOS sets for every start. Each path is inside the payload, so the package
-/// never reads a base file (FR-024a). `XDG_DATA_DIRS` keeps the caller's directories after
-/// the payload's own.
-fn environment(root: &Path, inherited_data_dirs: Option<&OsStr>) -> Vec<(OsString, OsString)> {
+/// The directory for the fontconfig copy: `$XDG_CACHE_HOME`, or `$HOME/.cache`, when either is an
+/// absolute path (the XDG base directory rule). `None` when neither is.
+fn cache_home(xdg_cache: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    match (xdg_cache, home) {
+        (Some(xdg), _) if Path::new(xdg).is_absolute() => Some(PathBuf::from(xdg)),
+        (_, Some(home)) if Path::new(home).is_absolute() => Some(Path::new(home).join(".cache")),
+        _ => None,
+    }
+}
+
+/// The template with the package root in place of its placeholder. The root is XML-escaped, so a
+/// path with an ampersand or a quote still gives a well-formed file.
+fn fontconfig_text(template: &str, root: &Path) -> Result<String, String> {
+    let root = root.to_str().ok_or_else(|| {
+        format!(
+            "Firefox cannot start: the package path {} is not text, so its font configuration cannot be written",
+            root.display()
+        )
+    })?;
+    let escaped: String = root
+        .chars()
+        .map(|character| match character {
+            '&' => "&amp;".to_owned(),
+            '<' => "&lt;".to_owned(),
+            '>' => "&gt;".to_owned(),
+            '"' => "&quot;".to_owned(),
+            '\'' => "&apos;".to_owned(),
+            other => other.to_string(),
+        })
+        .collect();
+    Ok(template.replace(PAYLOAD_PLACEHOLDER, &escaped))
+}
+
+/// Writes the fontconfig copy for the package under `root` into `cache` and returns its path (T079).
+/// The copy is written under a temporary name and renamed into place, so Firefox never reads a
+/// partly written file. Fontconfig then reads the package's fonts and its own cache, and nothing else.
+fn write_fontconfig(root: &Path, cache: &Path) -> Result<PathBuf, String> {
+    let template = fs::read_to_string(root.join(FONTCONFIG_TEMPLATE)).map_err(|error| {
+        format!("Firefox cannot start: the font configuration of the package cannot be read ({error}). Reinstall Firefox with rack.")
+    })?;
+    let text = fontconfig_text(&template, root)?;
+    let directory = cache.join("hatos-firefox");
+    let fail = |step: &str, error: io::Error| {
+        format!("Firefox cannot start: the font configuration cannot be {step} in {} ({error})", directory.display())
+    };
+    fs::create_dir_all(&directory).map_err(|error| fail("prepared", error))?;
+    let target = directory.join("fonts.conf");
+    let partial = directory.join(format!("fonts.conf.{}", std::process::id()));
+    fs::write(&partial, text).map_err(|error| fail("written", error))?;
+    fs::rename(&partial, &target).map_err(|error| fail("installed", error))?;
+    Ok(target)
+}
+
+/// The variables HATOS sets for every start. Each path is inside the payload, or is the fontconfig
+/// copy written for this start, so the package never reads a base file (FR-024a). `XDG_DATA_DIRS`
+/// keeps the caller's directories after the payload's own.
+fn environment(
+    root: &Path,
+    inherited_data_dirs: Option<&OsStr>,
+    fontconfig: &Path,
+) -> Vec<(OsString, OsString)> {
     let share = root.join("share");
     let mut data_dirs = share.as_os_str().to_owned();
     data_dirs.push(":");
@@ -67,11 +128,11 @@ fn environment(root: &Path, inherited_data_dirs: Option<&OsStr>) -> Vec<(OsStrin
         _ => data_dirs.push("/usr/local/share:/usr/share"),
     }
     vec![
-        // Fontconfig cannot find its default file on the guest; the payload carries one (R14, item 6).
-        (
-            "FONTCONFIG_FILE".into(),
-            root.join("etc/fonts/fonts.conf").into_os_string(),
-        ),
+        // Fontconfig cannot find its default file on the guest, and Alpine's would read the base's
+        // /usr/share/fonts. HATOS: the copy written for this start from the package's template, which
+        // maps the generic families to DejaVu (R14, item 6; T079, FR-024a). Not FONTCONFIG_SYSROOT: it
+        // moved the cache into the package and Firefox crashed (docs/firefox.md).
+        ("FONTCONFIG_FILE".into(), fontconfig.as_os_str().to_owned()),
         // ICU reads its data file from /usr/share/icu/<version> unless ICU_DATA says otherwise. The
         // guest has no /usr/share/icu, so Firefox's date and locale data fails to load. The payload
         // carries the file under share/icu/78.3 (icu-data-en 78.3-r0 in packages.lock). HATOS: issue #487.
@@ -157,12 +218,20 @@ fn run() -> Result<(), String> {
         )
     })?;
     check_payload(&root)?;
+    let cache = cache_home(
+        env::var_os("XDG_CACHE_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+    )
+    .ok_or_else(|| {
+        "Firefox cannot start: neither XDG_CACHE_HOME nor HOME is an absolute path, so the font configuration has no directory".to_owned()
+    })?;
+    let fontconfig = write_fontconfig(&root, &cache)?;
 
     let (program, arguments) = command_line(&root, env::args_os().skip(1).collect());
     let inherited = env::var_os("XDG_DATA_DIRS");
     let mut command = Command::new(&program);
     command.args(&arguments);
-    for (name, value) in environment(&root, inherited.as_deref()) {
+    for (name, value) in environment(&root, inherited.as_deref(), &fontconfig) {
         command.env(name, value);
     }
     // `exec` replaces this process, so signals and the exit status reach Firefox directly.
@@ -237,17 +306,20 @@ mod tests {
     #[test]
     fn environment_points_at_the_payload_and_keeps_inherited_data_dirs() {
         let root = Path::new("/p");
-        let env = environment(root, Some(OsStr::new("/home/u/.local/share")));
+        let fontconfig = Path::new("/home/u/.cache/hatos-firefox/fonts.conf");
+        let env = environment(root, Some(OsStr::new("/home/u/.local/share")), fontconfig);
         let get = |name: &str| {
             env.iter()
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.clone())
                 .unwrap()
         };
+        // The copy written for this start, not the template and not a sysroot (see environment).
         assert_eq!(
             get("FONTCONFIG_FILE"),
-            OsString::from("/p/etc/fonts/fonts.conf")
+            OsString::from("/home/u/.cache/hatos-firefox/fonts.conf")
         );
+        assert!(env.iter().all(|(key, _)| key != "FONTCONFIG_SYSROOT"));
         assert_eq!(
             get("XDG_DATA_DIRS"),
             OsString::from("/p/share:/home/u/.local/share")
@@ -268,13 +340,78 @@ mod tests {
 
     #[test]
     fn data_dirs_fall_back_to_the_system_directories_when_unset() {
-        let env = environment(Path::new("/p"), None);
+        let env = environment(Path::new("/p"), None, Path::new("/c/fonts.conf"));
         let data = env
             .iter()
             .find(|(key, _)| key == "XDG_DATA_DIRS")
             .map(|(_, value)| value.clone())
             .unwrap();
         assert_eq!(data, OsString::from("/p/share:/usr/local/share:/usr/share"));
+    }
+
+    #[test]
+    fn the_cache_is_xdg_cache_home_then_home_when_they_are_absolute() {
+        assert_eq!(
+            cache_home(Some(OsStr::new("/c")), Some(OsStr::new("/h"))),
+            Some(PathBuf::from("/c"))
+        );
+        assert_eq!(
+            cache_home(Some(OsStr::new("relative")), Some(OsStr::new("/h"))),
+            Some(PathBuf::from("/h/.cache"))
+        );
+        assert_eq!(
+            cache_home(None, Some(OsStr::new("/h"))),
+            Some(PathBuf::from("/h/.cache"))
+        );
+        assert_eq!(cache_home(None, Some(OsStr::new("h"))), None);
+        assert_eq!(cache_home(None, None), None);
+    }
+
+    #[test]
+    fn the_template_gets_the_package_root_and_the_root_is_escaped() {
+        let template = "<dir>@PAYLOAD@/share/fonts</dir><include>@PAYLOAD@/etc/fonts/conf.d</include>";
+        let text = fontconfig_text(template, Path::new("/var/a&b/<root>")).unwrap();
+        assert_eq!(
+            text,
+            "<dir>/var/a&amp;b/&lt;root&gt;/share/fonts</dir>\
+             <include>/var/a&amp;b/&lt;root&gt;/etc/fonts/conf.d</include>"
+        );
+        assert_eq!(fontconfig_text("<fontconfig/>", Path::new("/p")).unwrap(), "<fontconfig/>");
+    }
+
+    #[test]
+    fn the_copy_is_written_into_the_cache_and_replaces_any_earlier_copy() {
+        let root = scratch("fontconfig-root");
+        let cache = scratch("fontconfig-cache");
+        fs::create_dir_all(root.join("etc/fonts")).unwrap();
+        fs::write(
+            root.join(FONTCONFIG_TEMPLATE),
+            "<fontconfig><dir>@PAYLOAD@/share/fonts</dir></fontconfig>",
+        )
+        .unwrap();
+        let first = write_fontconfig(&root, &cache).unwrap();
+        assert_eq!(first, cache.join("hatos-firefox/fonts.conf"));
+        assert_eq!(
+            fs::read_to_string(&first).unwrap(),
+            format!("<fontconfig><dir>{}/share/fonts</dir></fontconfig>", root.display())
+        );
+        let second = write_fontconfig(&root, &cache).unwrap();
+        assert_eq!(second, first);
+        let leftovers = fs::read_dir(cache.join("hatos-firefox"))
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().file_name() != "fonts.conf")
+            .count();
+        assert_eq!(leftovers, 0, "no temporary copy is left behind");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn a_missing_template_is_a_clear_start_failure() {
+        let root = scratch("fontconfig-missing");
+        let error = write_fontconfig(&root, &root).unwrap_err();
+        assert!(error.starts_with("Firefox cannot start: the font configuration of the package"), "{error}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -316,7 +453,7 @@ mod tests {
         let listed = [
             "firefox-esr/firefox-esr",
             "lib/libc.musl-x86_64.so.1",
-            "etc/fonts/fonts.conf",
+            "etc/fonts/hatos-fonts.conf",
         ];
         fs::create_dir_all(root.join("share/hatos")).unwrap();
         fs::write(root.join(REQUIRED_FILES), listed.join("\n") + "\n").unwrap();

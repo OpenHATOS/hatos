@@ -846,6 +846,11 @@ build-firefox-smoke-base-image:
 smoke-x86-firefox-lifecycle: build-firefox-package build-firefox-smoke-image build-firefox-smoke-base-image
     python3 scripts/smoke-x86-firefox-lifecycle.py
 
+# In QEMU (T082), install and start Firefox on the HTTPS test pages: one from a server whose certificate the throwaway test CA signed (trusted in the smoke profile only), and one from a server whose self-signed certificate nothing trusts, which Firefox must refuse. The guest's name lookup and the package's fontconfig are checked too. The guest is on an isolated network: only the two test servers are reachable. Writes build/firefox/smoke/<run>/. Needs KVM and OVMF. Not yet passing: see docs/firefox.md.
+smoke-x86-firefox-tls: build-firefox-package build-firefox-smoke-image
+    python3 scripts/smoke-x86-firefox.py --scenario tls --timeout 900
+
+
 # Boot the throwaway image on the Rust kernel with hatos.syscall-log=1, wait for the 60 s headless Firefox probe (runner timeout 600 s, stops at a kernel exception) and write build/firefox/gaps/<run>.json, or <run>.partial.json when the probe did not end (T015). Needs KVM and OVMF. The Linux fallback has no gap log option, so it is not run here.
 firefox-gaps: build-firefox-throwaway
     python3 scripts/firefox_gaps_run.py
