@@ -177,7 +177,7 @@ This story does not need Firefox and starts in parallel with Phase 2.
 
 ### Mini PC sound (FR-026b, issue #390)
 
-- [ ] T066 [P] [US3] Unit tests for isochronous transfer scheduling (frame and microframe intervals, packet sizing for the sample rate) in `kernel/crates/kernel-core/src/usb_class.rs`
+- [X] T066 [P] [US3] Unit tests for isochronous transfer scheduling (frame and microframe intervals, packet sizing for the sample rate) in `kernel/crates/kernel-core/src/usb_class.rs`
 - [ ] T067 [P] [US3] If T018 shows a USB Audio Class 2.0 device, add class 2.0 descriptor parsing with unit tests in `kernel/crates/kernel-core/src/usb_class.rs` and a fuzz target `fuzz/fuzz_targets/usb_audio_descriptors.rs`; otherwise record "class 1.0, existing parser" in `docs/x86-mini-pc.md` and close this task
 - [ ] T068 [US3] Add isochronous OUT endpoints (endpoint context, transfer rings, isoch TRBs, missed-service handling) to `kernel/crates/hatos-kernel/src/x86_64/xhci.rs`
 - [ ] T069 [US3] Move the controller-independent playback logic of `kernel/crates/hatos-kernel/src/drivers/usb_audio.rs` behind a transport trait so that DWC2 and xHCI share it; keep the Pi build and its smoke passing

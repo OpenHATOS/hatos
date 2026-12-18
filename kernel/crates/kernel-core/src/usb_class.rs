@@ -157,6 +157,342 @@ pub fn parse_uac1_config(cfg_desc: &[u8]) -> Option<UacStreamInfo> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Isochronous scheduling for UAC1 streaming (issue #390, T066).
+//
+// Pure arithmetic shared by the DWC2 and xHCI transports: the service interval
+// from bInterval, the samples per packet for a sample rate, the bytes per packet
+// for a frame layout, the wMaxPacketSize bound, and the choice of an
+// AudioStreaming alternate setting for a requested format.
+// ---------------------------------------------------------------------------
+
+/// Bus speed as far as isochronous scheduling is concerned (low speed has none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsoSpeed {
+    /// 12 Mb/s: the schedule runs in 1 ms frames.
+    Full,
+    /// 480 Mb/s: the schedule runs in 125 µs microframes.
+    High,
+}
+
+/// Largest sample rate that the 3-byte UAC1 `tSamFreq` field can carry.
+pub const UAC1_MAX_SAMPLE_RATE: u32 = 0x00ff_ffff;
+
+/// Typed refusals from the isochronous scheduling helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsoError {
+    /// bInterval is outside the 1..=16 exponent range for an isochronous endpoint.
+    IntervalOutOfRange { b_interval: u8 },
+    /// Sample rate is zero or does not fit the 24-bit UAC1 field.
+    RateOutOfRange { rate: u32 },
+    /// Channel count is zero.
+    ZeroChannels,
+    /// Subframe size is outside 1..=4 bytes (UAC1 Type I).
+    SubframeOutOfRange { bytes: u8 },
+    /// A packet is larger than the endpoint's wMaxPacketSize.
+    ExceedsMaxPacket { bytes: usize, max: u16 },
+    /// No `AudioStreaming` alternate setting carries the requested format with an
+    /// isochronous OUT endpoint large enough for it.
+    NoMatchingAlternate,
+}
+
+impl IsoSpeed {
+    /// Scheduling ticks per second: 1000 full-speed frames or 8000 microframes.
+    #[must_use]
+    pub fn ticks_per_sec(self) -> u32 {
+        match self {
+            Self::Full => 1_000,
+            Self::High => 8_000,
+        }
+    }
+}
+
+/// Service interval in scheduling ticks: `2^(bInterval - 1)` for bInterval 1..=16.
+///
+/// # Errors
+/// Returns [`IsoError::IntervalOutOfRange`] for any other bInterval.
+pub fn service_interval_ticks(speed: IsoSpeed, b_interval: u8) -> Result<u32, IsoError> {
+    // Both speeds use the same exponent; only the length of a tick differs.
+    let _ = speed;
+    if !(1..=16).contains(&b_interval) {
+        return Err(IsoError::IntervalOutOfRange { b_interval });
+    }
+    Ok(1u32 << (b_interval - 1))
+}
+
+/// Service interval in microseconds (1000 µs per full-speed frame, 125 µs per microframe).
+///
+/// # Errors
+/// Returns [`IsoError::IntervalOutOfRange`] for a bInterval outside 1..=16.
+pub fn service_interval_us(speed: IsoSpeed, b_interval: u8) -> Result<u32, IsoError> {
+    let ticks = service_interval_ticks(speed, b_interval)?;
+    // One tick is 1000 µs (full speed) or 125 µs (high speed). At most 2^15 ticks,
+    // so the product fits in u32.
+    Ok(ticks * (1_000_000 / speed.ticks_per_sec()))
+}
+
+/// Exact sample schedule for one isochronous OUT endpoint.
+///
+/// Each call to [`IsoCadence::next_samples`] returns the number of sample frames
+/// for the next service interval. A fractional accumulator carries the remainder,
+/// so the running total after `n` packets is exactly `n * rate * interval / ticks`
+/// (rounded down), with no drift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsoCadence {
+    rate: u32,
+    ticks_per_sec: u32,
+    interval_ticks: u32,
+    remainder: u64,
+}
+
+impl IsoCadence {
+    /// Schedule `rate` sample frames per second on an endpoint with `b_interval`.
+    ///
+    /// # Errors
+    /// Returns [`IsoError::RateOutOfRange`] for a zero or 24-bit-overflowing rate,
+    /// or [`IsoError::IntervalOutOfRange`] for a bad bInterval.
+    pub fn new(speed: IsoSpeed, b_interval: u8, rate: u32) -> Result<Self, IsoError> {
+        if rate == 0 || rate > UAC1_MAX_SAMPLE_RATE {
+            return Err(IsoError::RateOutOfRange { rate });
+        }
+        let interval_ticks = service_interval_ticks(speed, b_interval)?;
+        Ok(Self {
+            rate,
+            ticks_per_sec: speed.ticks_per_sec(),
+            interval_ticks,
+            remainder: 0,
+        })
+    }
+
+    /// Sample frames to send in the next service interval.
+    pub fn next_samples(&mut self) -> u32 {
+        // Bresenham-style accumulator: the carried remainder is always below
+        // `ticks_per_sec`, so the running total equals floor(n * rate * interval / ticks).
+        let total = self.remainder + u64::from(self.rate) * u64::from(self.interval_ticks);
+        let tps = u64::from(self.ticks_per_sec);
+        self.remainder = total % tps;
+        // rate <= 2^24 and interval_ticks <= 2^15 keep the count far below u32::MAX.
+        u32::try_from(total / tps).unwrap_or(u32::MAX)
+    }
+
+    /// Largest value [`IsoCadence::next_samples`] can return, for sizing wMaxPacketSize.
+    #[must_use]
+    pub fn max_samples(&self) -> u32 {
+        let per_interval = u64::from(self.rate) * u64::from(self.interval_ticks);
+        let tps = u64::from(self.ticks_per_sec);
+        u32::try_from(per_interval.div_ceil(tps)).unwrap_or(u32::MAX)
+    }
+}
+
+/// PCM frame layout of a UAC1 Type I format: channels and bytes per subslot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmFrameLayout {
+    pub channels: u8,
+    pub subframe_bytes: u8,
+}
+
+impl PcmFrameLayout {
+    /// Validate a layout.
+    ///
+    /// # Errors
+    /// Returns [`IsoError::ZeroChannels`] or [`IsoError::SubframeOutOfRange`].
+    pub fn new(channels: u8, subframe_bytes: u8) -> Result<Self, IsoError> {
+        if channels == 0 {
+            return Err(IsoError::ZeroChannels);
+        }
+        if !(1..=4).contains(&subframe_bytes) {
+            return Err(IsoError::SubframeOutOfRange {
+                bytes: subframe_bytes,
+            });
+        }
+        Ok(Self {
+            channels,
+            subframe_bytes,
+        })
+    }
+
+    /// Bytes in one sample frame (all channels).
+    #[must_use]
+    pub fn frame_bytes(self) -> usize {
+        usize::from(self.channels) * usize::from(self.subframe_bytes)
+    }
+}
+
+/// Bytes in a packet of `samples` sample frames.
+#[must_use]
+pub fn packet_bytes(samples: u32, layout: PcmFrameLayout) -> usize {
+    usize::try_from(samples)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(layout.frame_bytes())
+}
+
+/// Accept a packet only if it fits the endpoint's wMaxPacketSize.
+///
+/// # Errors
+/// Returns [`IsoError::ExceedsMaxPacket`] when `bytes` is larger than `max_packet`.
+pub fn check_packet_fits(bytes: usize, max_packet: u16) -> Result<usize, IsoError> {
+    if bytes > usize::from(max_packet) {
+        Err(IsoError::ExceedsMaxPacket {
+            bytes,
+            max: max_packet,
+        })
+    } else {
+        Ok(bytes)
+    }
+}
+
+/// wMaxPacketSize that covers the largest packet the cadence can produce.
+///
+/// # Errors
+/// Propagates the errors of [`IsoCadence::new`].
+pub fn required_max_packet(
+    speed: IsoSpeed,
+    b_interval: u8,
+    layout: PcmFrameLayout,
+    rate: u32,
+) -> Result<usize, IsoError> {
+    let cadence = IsoCadence::new(speed, b_interval, rate)?;
+    Ok(packet_bytes(cadence.max_samples(), layout))
+}
+
+/// A requested PCM format for alternate setting selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UacRequest {
+    pub rate: u32,
+    pub layout: PcmFrameLayout,
+}
+
+/// An `AudioStreaming` alternate setting chosen for a [`UacRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UacSelection {
+    pub stream: UacStreamInfo,
+    pub b_interval: u8,
+}
+
+/// Choose the first `AudioStreaming` alternate setting (alt > 0) whose Type I format
+/// accepts `req` and whose isochronous OUT endpoint has a wMaxPacketSize that covers
+/// the largest packet for `req`.
+///
+/// The class-specific format descriptor must precede the endpoint descriptor, as
+/// UAC1 lays them out. Malformed or truncated descriptors are skipped, never panicked on.
+///
+/// # Errors
+/// Returns [`IsoError::NoMatchingAlternate`] when no alternate setting qualifies.
+pub fn select_uac1_alt(
+    cfg_desc: &[u8],
+    speed: IsoSpeed,
+    req: UacRequest,
+) -> Result<UacSelection, IsoError> {
+    const DESC_INTERFACE: u8 = 4;
+    const DESC_ENDPOINT: u8 = 5;
+    const DESC_CS_INTERFACE: u8 = 0x24;
+    const AS_FORMAT_TYPE: u8 = 0x02;
+
+    // (interface, alt, whether its Type I format accepts the request)
+    let mut current: Option<(u8, u8, bool)> = None;
+    for desc in cfg_descriptors(cfg_desc) {
+        match desc[1] {
+            DESC_INTERFACE => {
+                current = None;
+                if desc.len() >= 9
+                    && desc[3] > 0
+                    && desc[5] == USB_CLASS_AUDIO
+                    && desc[6] == USB_SUBCLASS_AUDIOSTREAMING
+                {
+                    current = Some((desc[2], desc[3], false));
+                }
+            }
+            DESC_CS_INTERFACE if desc.len() >= 4 && desc[2] == AS_FORMAT_TYPE => {
+                if let Some((_, _, accepts)) = current.as_mut() {
+                    *accepts = format_type_i_accepts(desc, req);
+                }
+            }
+            DESC_ENDPOINT if desc.len() >= 7 => {
+                let Some((iface, alt, true)) = current else {
+                    continue;
+                };
+                let addr = desc[2];
+                let attrs = desc[3] & 0x03;
+                let mps = u16::from_le_bytes([desc[4], desc[5]]) & 0x7ff;
+                let b_interval = desc[6];
+                if addr & 0x80 != 0 || attrs != 1 || mps == 0 {
+                    continue;
+                }
+                let Ok(need) = required_max_packet(speed, b_interval, req.layout, req.rate) else {
+                    continue;
+                };
+                if check_packet_fits(need, mps).is_ok() {
+                    return Ok(UacSelection {
+                        stream: UacStreamInfo {
+                            iface,
+                            alt,
+                            ep_out: addr & 0x0f,
+                            mps,
+                        },
+                        b_interval,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(IsoError::NoMatchingAlternate)
+}
+
+/// Walk the descriptors of a configuration blob. Stops at the first malformed length.
+fn cfg_descriptors(cfg: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut pos = 0usize;
+    core::iter::from_fn(move || {
+        let len = usize::from(*cfg.get(pos)?);
+        if len < 2 || pos + len > cfg.len() {
+            pos = cfg.len();
+            return None;
+        }
+        let desc = &cfg[pos..pos + len];
+        pos += len;
+        Some(desc)
+    })
+}
+
+/// Little-endian 24-bit value, as UAC1 stores `tSamFreq`.
+fn le24(b: &[u8]) -> u32 {
+    u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16)
+}
+
+/// Whether a UAC1 `FORMAT_TYPE` descriptor is Type I and accepts the request's
+/// channel count, subslot size and sample rate. Bit resolution is not compared: the
+/// subslot size fixes how samples are packed on the wire.
+fn format_type_i_accepts(desc: &[u8], req: UacRequest) -> bool {
+    // [len, 0x24, 0x02, bFormatType, bNrChannels, bSubframeSize, bBitResolution,
+    //  bSamFreqType, tSamFreq...]
+    if desc.len() < 8
+        || desc[3] != 1
+        || desc[4] != req.layout.channels
+        || desc[5] != req.layout.subframe_bytes
+    {
+        return false;
+    }
+    let freq_type = desc[7];
+    if freq_type == 0 {
+        // Continuous range: tLowerSamFreq then tUpperSamFreq.
+        if desc.len() < 14 {
+            return false;
+        }
+        let lower = le24(&desc[8..11]);
+        let upper = le24(&desc[11..14]);
+        (lower..=upper).contains(&req.rate)
+    } else {
+        let n = usize::from(freq_type);
+        if desc.len() < 8 + 3 * n {
+            return false;
+        }
+        (0..n).any(|i| {
+            let at = 8 + 3 * i;
+            le24(&desc[at..at + 3]) == req.rate
+        })
+    }
+}
+
 /// Parsed field extracted from a non-boot USB HID report descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HidFieldKind {
@@ -465,5 +801,335 @@ mod tests {
         assert_eq!(evs[2].code, BTN_GAMEPAD + 1);
         assert_eq!(evs[2].value, 1);
         assert_eq!(evs[3].kind, ev_type::EV_SYN);
+    }
+}
+
+#[cfg(test)]
+mod iso_tests {
+    use super::*;
+
+    const STEREO_16: PcmFrameLayout = PcmFrameLayout {
+        channels: 2,
+        subframe_bytes: 2,
+    };
+
+    /// Config: one `AudioStreaming` interface 1 with alt 0 (zero bandwidth), alt 1
+    /// (44100 and 48000 Hz, stereo 16-bit, mps 192), alt 2 (96000 Hz, stereo 16-bit,
+    /// mps 384). Every endpoint is isochronous OUT at ep 3, bInterval 1.
+    #[rustfmt::skip]
+    const CFG_THREE_ALTS: &[u8] = &[
+        9, 2, 0, 0, 2, 1, 0, 0x80, 50, // configuration
+        9, 4, 1, 0, 0, 1, 2, 0, 0, // AudioStreaming iface 1 alt 0
+        9, 4, 1, 1, 1, 1, 2, 0, 0, // AudioStreaming iface 1 alt 1
+        7, 0x24, 1, 1, 0, 1, 0, // AS_GENERAL
+        14, 0x24, 2, 1, 2, 2, 16, 2, 0x44, 0xac, 0x00, 0x80, 0xbb, 0x00, // Type I: 44100, 48000
+        7, 5, 0x03, 0x01, 0xc0, 0x00, 1, // iso OUT ep 3, mps 192, bInterval 1
+        9, 4, 1, 2, 1, 1, 2, 0, 0, // AudioStreaming iface 1 alt 2
+        7, 0x24, 1, 1, 0, 1, 0, // AS_GENERAL
+        11, 0x24, 2, 1, 2, 2, 16, 1, 0x00, 0x77, 0x01, // Type I: 96000
+        7, 5, 0x03, 0x01, 0x80, 0x01, 1, // iso OUT ep 3, mps 384, bInterval 1
+    ];
+
+    /// Alt 1 is stereo 16-bit at 44100 and 48000 Hz with mps 176, which is too small
+    /// for either rate (44100 needs 180 bytes per packet, 48000 needs 192).
+    #[rustfmt::skip]
+    const CFG_SMALL_MPS: &[u8] = &[
+        9, 2, 0, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 1, 1, 1, 1, 2, 0, 0,
+        7, 0x24, 1, 1, 0, 1, 0,
+        14, 0x24, 2, 1, 2, 2, 16, 2, 0x44, 0xac, 0x00, 0x80, 0xbb, 0x00,
+        7, 5, 0x03, 0x01, 0xb0, 0x00, 1, // mps 176
+    ];
+
+    /// Alt 1 is stereo 16-bit with a continuous rate range 8000..=48000 Hz.
+    #[rustfmt::skip]
+    const CFG_CONTINUOUS: &[u8] = &[
+        9, 2, 0, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 1, 1, 1, 1, 2, 0, 0,
+        7, 0x24, 1, 1, 0, 1, 0,
+        14, 0x24, 2, 1, 2, 2, 16, 0, 0x40, 0x1f, 0x00, 0x80, 0xbb, 0x00,
+        7, 5, 0x03, 0x01, 0xc0, 0x00, 1,
+    ];
+
+    /// The only alternate setting declares a Type II format, which is not accepted.
+    #[rustfmt::skip]
+    const CFG_TYPE_II: &[u8] = &[
+        9, 2, 0, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 1, 1, 1, 1, 2, 0, 0,
+        7, 0x24, 1, 1, 0, 1, 0,
+        14, 0x24, 2, 2, 2, 2, 16, 2, 0x44, 0xac, 0x00, 0x80, 0xbb, 0x00,
+        7, 5, 0x03, 0x01, 0xc0, 0x00, 1,
+    ];
+
+    fn request(rate: u32, channels: u8, subframe_bytes: u8) -> UacRequest {
+        UacRequest {
+            rate,
+            layout: PcmFrameLayout {
+                channels,
+                subframe_bytes,
+            },
+        }
+    }
+
+    fn first_packets(cadence: &mut IsoCadence, n: usize) -> Vec<u32> {
+        (0..n).map(|_| cadence.next_samples()).collect()
+    }
+
+    #[test]
+    fn full_speed_service_interval_is_a_power_of_two_of_1ms_frames() {
+        assert_eq!(service_interval_ticks(IsoSpeed::Full, 1), Ok(1));
+        assert_eq!(service_interval_us(IsoSpeed::Full, 1), Ok(1_000));
+        assert_eq!(service_interval_ticks(IsoSpeed::Full, 4), Ok(8));
+        assert_eq!(service_interval_us(IsoSpeed::Full, 4), Ok(8_000));
+        assert_eq!(service_interval_ticks(IsoSpeed::Full, 16), Ok(32_768));
+    }
+
+    #[test]
+    fn high_speed_service_interval_is_a_power_of_two_of_125us_microframes() {
+        assert_eq!(service_interval_ticks(IsoSpeed::High, 1), Ok(1));
+        assert_eq!(service_interval_us(IsoSpeed::High, 1), Ok(125));
+        assert_eq!(service_interval_ticks(IsoSpeed::High, 4), Ok(8));
+        assert_eq!(service_interval_us(IsoSpeed::High, 4), Ok(1_000));
+        assert_eq!(service_interval_us(IsoSpeed::High, 8), Ok(16_000));
+    }
+
+    #[test]
+    fn b_interval_outside_one_to_sixteen_is_refused_on_both_speeds() {
+        for speed in [IsoSpeed::Full, IsoSpeed::High] {
+            for b in [0u8, 17, 255] {
+                assert_eq!(
+                    service_interval_ticks(speed, b),
+                    Err(IsoError::IntervalOutOfRange { b_interval: b })
+                );
+                assert_eq!(
+                    service_interval_us(speed, b),
+                    Err(IsoError::IntervalOutOfRange { b_interval: b })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ticks_per_second_are_frames_and_microframes() {
+        assert_eq!(IsoSpeed::Full.ticks_per_sec(), 1_000);
+        assert_eq!(IsoSpeed::High.ticks_per_sec(), 8_000);
+    }
+
+    #[test]
+    fn full_speed_44100_is_44_or_45_samples_in_a_nine_to_one_pattern() {
+        let mut cadence = IsoCadence::new(IsoSpeed::Full, 1, 44_100).unwrap();
+        let got = first_packets(&mut cadence, 10);
+        assert_eq!(got, [44, 44, 44, 44, 44, 44, 44, 44, 44, 45]);
+        assert_eq!(got.iter().sum::<u32>(), 441);
+    }
+
+    #[test]
+    fn full_speed_48000_and_96000_are_constant_per_frame() {
+        let mut c48 = IsoCadence::new(IsoSpeed::Full, 1, 48_000).unwrap();
+        assert!(first_packets(&mut c48, 1_000).iter().all(|&n| n == 48));
+        let mut c96 = IsoCadence::new(IsoSpeed::Full, 1, 96_000).unwrap();
+        assert!(first_packets(&mut c96, 1_000).iter().all(|&n| n == 96));
+    }
+
+    #[test]
+    fn running_total_is_exact_for_every_packet_with_no_drift() {
+        for speed in [IsoSpeed::Full, IsoSpeed::High] {
+            for b in 1u8..=4 {
+                for rate in [8_000u32, 22_050, 44_100, 48_000, 88_200, 96_000] {
+                    let interval = u64::from(service_interval_ticks(speed, b).unwrap());
+                    let tps = u64::from(speed.ticks_per_sec());
+                    let mut cadence = IsoCadence::new(speed, b, rate).unwrap();
+                    let mut total = 0u64;
+                    for n in 1u64..=20_000 {
+                        total += u64::from(cadence.next_samples());
+                        assert_eq!(
+                            total,
+                            n * u64::from(rate) * interval / tps,
+                            "speed {speed:?} bInterval {b} rate {rate} after {n} packets"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_speed_44100_microframes_are_five_or_six_and_sum_to_the_rate_per_second() {
+        let mut cadence = IsoCadence::new(IsoSpeed::High, 1, 44_100).unwrap();
+        let got = first_packets(&mut cadence, 8_000);
+        assert!(got.iter().all(|&n| n == 5 || n == 6));
+        assert_eq!(got.iter().map(|&n| u64::from(n)).sum::<u64>(), 44_100);
+    }
+
+    #[test]
+    fn high_speed_one_millisecond_interval_gives_the_same_44_or_45_pattern() {
+        // bInterval 4 on high speed is 8 microframes, which is 1 ms.
+        let mut cadence = IsoCadence::new(IsoSpeed::High, 4, 44_100).unwrap();
+        let got = first_packets(&mut cadence, 10);
+        assert_eq!(got, [44, 44, 44, 44, 44, 44, 44, 44, 44, 45]);
+    }
+
+    #[test]
+    fn max_samples_bounds_every_packet_and_is_the_ceiling_of_the_average() {
+        let cases = [
+            (IsoSpeed::Full, 1u8, 44_100u32, 45u32),
+            (IsoSpeed::Full, 1, 48_000, 48),
+            (IsoSpeed::Full, 1, 96_000, 96),
+            (IsoSpeed::High, 1, 44_100, 6),
+            (IsoSpeed::High, 4, 44_100, 45),
+        ];
+        for (speed, b, rate, max) in cases {
+            let mut cadence = IsoCadence::new(speed, b, rate).unwrap();
+            assert_eq!(cadence.max_samples(), max, "{speed:?} b{b} {rate}");
+            assert!(first_packets(&mut cadence, 2_000).iter().all(|&n| n <= max));
+        }
+    }
+
+    #[test]
+    fn cadence_refuses_zero_and_24_bit_overflowing_rates() {
+        assert_eq!(
+            IsoCadence::new(IsoSpeed::Full, 1, 0),
+            Err(IsoError::RateOutOfRange { rate: 0 })
+        );
+        assert_eq!(
+            IsoCadence::new(IsoSpeed::Full, 1, UAC1_MAX_SAMPLE_RATE + 1),
+            Err(IsoError::RateOutOfRange {
+                rate: UAC1_MAX_SAMPLE_RATE + 1
+            })
+        );
+        assert!(IsoCadence::new(IsoSpeed::Full, 1, UAC1_MAX_SAMPLE_RATE).is_ok());
+        assert_eq!(
+            IsoCadence::new(IsoSpeed::High, 0, 48_000),
+            Err(IsoError::IntervalOutOfRange { b_interval: 0 })
+        );
+    }
+
+    #[test]
+    fn packet_bytes_follow_channels_and_subslot_size() {
+        assert_eq!(packet_bytes(44, STEREO_16), 176);
+        assert_eq!(packet_bytes(45, STEREO_16), 180);
+        let mono_24_in_3 = PcmFrameLayout {
+            channels: 1,
+            subframe_bytes: 3,
+        };
+        assert_eq!(packet_bytes(48, mono_24_in_3), 144);
+        let stereo_24_in_4 = PcmFrameLayout {
+            channels: 2,
+            subframe_bytes: 4,
+        };
+        assert_eq!(packet_bytes(96, stereo_24_in_4), 768);
+    }
+
+    #[test]
+    fn frame_layout_refuses_zero_channels_and_bad_subslot_sizes() {
+        assert_eq!(PcmFrameLayout::new(0, 2), Err(IsoError::ZeroChannels));
+        assert_eq!(
+            PcmFrameLayout::new(2, 0),
+            Err(IsoError::SubframeOutOfRange { bytes: 0 })
+        );
+        assert_eq!(
+            PcmFrameLayout::new(2, 5),
+            Err(IsoError::SubframeOutOfRange { bytes: 5 })
+        );
+        assert_eq!(PcmFrameLayout::new(2, 4).unwrap().frame_bytes(), 8);
+    }
+
+    #[test]
+    fn required_max_packet_covers_the_largest_packet_for_each_rate() {
+        assert_eq!(
+            required_max_packet(IsoSpeed::Full, 1, STEREO_16, 44_100),
+            Ok(180)
+        );
+        assert_eq!(
+            required_max_packet(IsoSpeed::Full, 1, STEREO_16, 48_000),
+            Ok(192)
+        );
+        assert_eq!(
+            required_max_packet(IsoSpeed::Full, 1, STEREO_16, 96_000),
+            Ok(384)
+        );
+        assert_eq!(
+            required_max_packet(IsoSpeed::High, 1, STEREO_16, 44_100),
+            Ok(24)
+        );
+    }
+
+    #[test]
+    fn packet_larger_than_wmaxpacketsize_is_refused_with_a_typed_error() {
+        assert_eq!(
+            check_packet_fits(180, 176),
+            Err(IsoError::ExceedsMaxPacket {
+                bytes: 180,
+                max: 176
+            })
+        );
+        assert_eq!(check_packet_fits(176, 176), Ok(176));
+        assert_eq!(check_packet_fits(0, 0), Ok(0));
+    }
+
+    #[test]
+    fn alt_selection_picks_the_alternate_for_the_requested_rate() {
+        assert_eq!(
+            select_uac1_alt(CFG_THREE_ALTS, IsoSpeed::Full, request(96_000, 2, 2)),
+            Ok(UacSelection {
+                stream: UacStreamInfo {
+                    iface: 1,
+                    alt: 2,
+                    ep_out: 3,
+                    mps: 384,
+                },
+                b_interval: 1,
+            })
+        );
+        let sel = select_uac1_alt(CFG_THREE_ALTS, IsoSpeed::Full, request(44_100, 2, 2)).unwrap();
+        assert_eq!(sel.stream.alt, 1);
+        assert_eq!(sel.stream.mps, 192);
+        let sel = select_uac1_alt(CFG_THREE_ALTS, IsoSpeed::Full, request(48_000, 2, 2)).unwrap();
+        assert_eq!(sel.stream.alt, 1);
+    }
+
+    #[test]
+    fn alt_selection_uses_a_continuous_rate_range() {
+        let sel = select_uac1_alt(CFG_CONTINUOUS, IsoSpeed::Full, request(32_000, 2, 2)).unwrap();
+        assert_eq!(sel.stream.alt, 1);
+        assert_eq!(
+            select_uac1_alt(CFG_CONTINUOUS, IsoSpeed::Full, request(96_000, 2, 2)),
+            Err(IsoError::NoMatchingAlternate)
+        );
+    }
+
+    #[test]
+    fn alt_selection_refuses_an_endpoint_too_small_for_the_packet() {
+        for rate in [44_100u32, 48_000] {
+            assert_eq!(
+                select_uac1_alt(CFG_SMALL_MPS, IsoSpeed::Full, request(rate, 2, 2)),
+                Err(IsoError::NoMatchingAlternate),
+                "rate {rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn alt_selection_refuses_a_channel_count_the_config_does_not_offer() {
+        assert_eq!(
+            select_uac1_alt(CFG_THREE_ALTS, IsoSpeed::Full, request(44_100, 1, 2)),
+            Err(IsoError::NoMatchingAlternate)
+        );
+    }
+
+    #[test]
+    fn alt_selection_refuses_a_type_ii_format() {
+        assert_eq!(
+            select_uac1_alt(CFG_TYPE_II, IsoSpeed::Full, request(44_100, 2, 2)),
+            Err(IsoError::NoMatchingAlternate)
+        );
+    }
+
+    #[test]
+    fn alt_selection_survives_every_truncation_of_a_config() {
+        for n in 0..=CFG_THREE_ALTS.len() {
+            let _ = select_uac1_alt(&CFG_THREE_ALTS[..n], IsoSpeed::Full, request(96_000, 2, 2));
+        }
+        assert!(select_uac1_alt(CFG_THREE_ALTS, IsoSpeed::Full, request(96_000, 2, 2)).is_ok());
     }
 }
