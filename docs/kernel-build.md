@@ -1692,6 +1692,20 @@ include:
     (`kernel-core/src/usb_class.rs`) add BBB/SCSI mass storage (`/dev/sda`,
     `/proc/usb`), UAC1 USB audio (`/dev/audio-usb` + `/proc/audio`), and
     non-boot HID report-descriptor decoding.
+  - Isochronous scheduling for UAC1 streaming (issue #390, T066) is pure logic in
+    the same `kernel-core/src/usb_class.rs`, with host unit tests run by
+    `just check-kernel`: the service interval from bInterval (`2^(bInterval-1)`
+    in 1 ms frames at full speed, or 125 µs microframes at high speed), the
+    samples per packet for a rate (an exact fractional accumulator, so the
+    44100 Hz full-speed pattern is nine 44-sample packets then one 45), the bytes
+    per packet for channels and subslot size, the wMaxPacketSize check with
+    `IsoError::ExceedsMaxPacket`, and the choice of an AudioStreaming alternate
+    setting for a requested rate and format. No driver calls these yet. The DWC2
+    path still picks the first isochronous OUT alternate without matching the
+    format, and it sends PCM with bulk transfers. The xHCI isochronous path
+    (T068 to T070) has not started. No captured configuration descriptor for the
+    C-Media device (`0d8c:0014`) exists yet, so these tests use synthetic bytes
+    from the UAC1 layout.
   - `drivers/v3d.rs` (`kernel-core/src/v3d.rs`) enables QPUs via
     `TAG_ENABLE_QPU` (`0x0003_0012`) before probing `0x3fc0_0000` (`/dev/v3d`,
     `/proc/v3d`), and `drivers/camera.rs` probes `ril.camera` over `VCHIQ`
