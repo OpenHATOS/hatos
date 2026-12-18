@@ -74,12 +74,14 @@ Requires `podman`, `jq`, `wget`, `openssl`, `rustc` and `cargo` with the
    to `build/firefox/payload/`.
 2. It adds the musl loader beside `firefox-esr/firefox-esr` (the kernel uses that copy as the binary's
    interpreter when `/lib/ld-musl-x86_64.so.1` is missing, ADR 0008 and K24), beside `libxul.so`, the defaults file
-   (`browser/defaults/preferences/hatos.js`) and the licence records
-   (`share/licenses/packages.spdx`).
+   (`browser/defaults/preferences/hatos.js`), the licence records
+   (`share/licenses/packages.spdx`), and one licence file per locked package in
+   `share/licenses/firefox-packages/` (T097, from `config/licenses/firefox/`).
 3. **The payload gate** (`scripts/firefox_payload_check.py`) refuses the build when a binary
-   needs a library the payload does not contain, or when a locked package has no licence record
-   in [config/licenses/firefox-packages.spdx](../config/licenses/firefox-packages.spdx). It
-   writes the list of files the launcher needs at run time.
+   needs a library the payload does not contain, when a locked package has no licence record
+   in [config/licenses/firefox-packages.spdx](../config/licenses/firefox-packages.spdx), or when
+   a locked package has no licence file in the payload. It writes the list of files the launcher
+   needs at run time.
 4. It fetches the pinned `firefox-esr` archive (cached in `build/firefox/apk/`), checks its
    SHA-256 against the lock, and requires the payload's `firefox-esr` binary to be the one inside
    it (T060).
@@ -146,6 +148,13 @@ closure (88 files, 211 MB decoded) and the runtime-only files are in
 
 ### Packaging decisions
 
+- Reproducible bytes (FR-024c, T090, T094). Paths are sorted, every ustar entry has mtime, uid, gid
+  and names set to zero, and gzip runs with mtime zero and no file name. The catalog is signed with
+  Ed25519, which is deterministic, so two builds with the same key give the same catalog. A build
+  that creates a new development key gives a different catalog, because `trust.json` carries the key.
+  `tests/test_firefox_package.py` runs two clean builds with one key and compares them. It found one
+  real fault: the verification step built its volume path from the working directory, so an absolute
+  `HATOS_FIREFOX_BUILD_DIR` failed. That is fixed.
 - Six paths contain `+`: `lib/libstdc++.so.6` (two files) and the glycin loaders under `2+/`.
   Hat Rack now accepts `+` in path components (T055). The upstream names are kept.
 - Symbolic links are copied as files, so some libraries appear twice in the package. Hat Rack
@@ -153,8 +162,11 @@ closure (88 files, 211 MB decoded) and the runtime-only files are in
   [ADR 0004](adr/0004-firefox-as-a-hat-rack-package-outside-the-atomic-base.md). The copies add
   about 116 MB of decoded bytes, and the raised limits absorb them.
 - Licence records: `config/licenses/firefox-packages.spdx` has one line per locked package,
-  with its SPDX expression from the lock. **It is not the licence texts.** The texts are
-  shipped in the package only after T097.
+  with its SPDX expression from the lock. Each package also has a licence file in
+  `config/licenses/firefox/` (T097), written by `just firefox-licences`, and the build copies it to
+  `share/licenses/firefox-packages/`. The file holds the standard SPDX text of each licence. **It is
+  not the upstream copyright notice**: the Alpine APKs carry none (see
+  [licence-texts](#licence-texts), issue [#535](https://github.com/OpenHATOS/hatos/issues/535)).
 - `bin/firefox-esr` is Alpine's `/bin/sh` wrapper, which runs `/usr/lib/firefox-esr/firefox-esr`.
   The package keeps it because the lock lists it, but nothing runs it, and the path does not exist
   in the package. The launcher `bin/firefox` is the entry point.
@@ -578,54 +590,200 @@ The first line is `installed: <version>-r<revision>, package date <YYYY-MM-DD>` 
 and each `available:` line is a release in the catalog. `rack --json info firefox` gives the same fields,
 with `package_date` (see [Hat Rack commands](hat-rack-format.md#application-generation-commands)).
 
-*Not yet available:* the update procedure in `config/firefox/UPDATING.md` (T098). That file does not
-exist yet. The lock pins each archive by URL and SHA-256, so the build fails if Alpine replaces a
-pinned archive; an update then means regenerating the lock. Hat Rack keeps retained generations, so
-`rack rollback` returns to an earlier package once a newer one is installed.
+The update procedure, within 14 days of an Alpine security release, is in
+[config/firefox/UPDATING.md](../config/firefox/UPDATING.md) (FR-017, T098). It regenerates the lock,
+builds and checks the package, and ends with the catalog. **Publishing the catalog is blocked**: no
+publish destination or release key exists yet ([#532](https://github.com/OpenHATOS/hatos/issues/532)).
+The lock pins each archive by URL and SHA-256, so the build fails if Alpine replaces a pinned archive;
+an update then means regenerating the lock. Hat Rack keeps retained generations, so `rack rollback`
+returns to an earlier package once a newer one is installed.
 
 ## Limits
 
-*To be completed.* Each limit will be listed here with its tracking issue, and
-`README.md` will be kept in step. Known so far:
+Each limit has a record in the first table below, in the form of the Limitation record in
+[data-model.md](../specs/001-firefox-on-hatos/data-model.md): a one-sentence `summary`, the tracking
+`issue`, the `doc_anchor` of its detail, and the `workaround_default`. Every limit has a GitHub issue
+with the `limitation` label (FR-016, SC-009). A limit is something Firefox on HATOS does not do, or
+does not do yet. Planned work is not listed here. `just check-python` checks the table
+(`tests/test_firefox_limits.py`).
 
-- The COSMIC launcher may not show a Hat Rack entry until the session restarts. The session exports
-  `XDG_DATA_DIRS` with the Hat Rack share directory first, so the path does not depend on the
-  directory existing at login. Whether a running launcher rescans the directory is not measured
-  ([#522](https://github.com/OpenHATOS/hatos/issues/522)). If the entry is missing after
-  `rack install firefox`, log out and back in, then check
-  `ls /var/lib/hatos/rack/share/applications`.
-- COSMIC's handling of an absolute `Icon=` path to a store file is not measured
+### Limitation records
+
+| summary | issue | doc_anchor | workaround_default |
+|---|---|---|---|
+| Firefox runs without its web-content sandbox, so a web page that exploits it has more room; do not use it for sensitive accounts or untrusted sites. | [#526](https://github.com/OpenHATOS/hatos/issues/526) | [no-sandbox](#no-sandbox) | none: Firefox starts without the sandbox and needs no user step (FR-015) |
+| Firefox renders in software only, with no GPU acceleration and no hardware video decoding. | [#527](https://github.com/OpenHATOS/hatos/issues/527) | [software-rendering](#software-rendering) | `config/firefox/hatos-prefs.js` turns off the GPU buffer path and hardware video decoding |
+| Firefox has no camera or microphone input. | [#528](https://github.com/OpenHATOS/hatos/issues/528) | [no-camera-microphone](#no-camera-microphone) | none |
+| Protected media (DRM) does not play in Firefox. | [#529](https://github.com/OpenHATOS/hatos/issues/529) | [no-protected-media](#no-protected-media) | none |
+| Firefox cannot print, because HATOS has no printing subsystem. | [#530](https://github.com/OpenHATOS/hatos/issues/530) | [no-printing](#no-printing) | none |
+| Firefox is not tested over IPv6 on HATOS. | [#531](https://github.com/OpenHATOS/hatos/issues/531) | [no-ipv6](#no-ipv6) | none |
+| The Firefox catalog is signed with a development key by default, and it has no publish destination yet. | [#532](https://github.com/OpenHATOS/hatos/issues/532) | [signing-key](#signing-key) | the build creates a development key under `build/firefox/keys`; a catalog signed with it is not a release |
+| Firefox follows Alpine's ESR build, which can lag upstream and so miss a fix that Mozilla has shipped. | [#533](https://github.com/OpenHATOS/hatos/issues/533) | [alpine-esr-lag](#alpine-esr-lag) | updates follow Alpine's releases (FR-017a); the procedure is in [UPDATING.md](../config/firefox/UPDATING.md) |
+| The guest smoke runs Firefox headless and as root, with no COSMIC window, so it does not show what a user sees. | [#534](https://github.com/OpenHATOS/hatos/issues/534) | [smoke-headless-root](#smoke-headless-root) | none |
+| The licence files hold standard SPDX texts, not the upstream copyright notices, and some texts carry placeholders. | [#535](https://github.com/OpenHATOS/hatos/issues/535) | [licence-texts](#licence-texts) | each licence file's header says which notice is missing |
+| The COSMIC launcher may not list the Firefox entry until the session restarts. | [#522](https://github.com/OpenHATOS/hatos/issues/522) | [cosmic-launcher-restart](#cosmic-launcher-restart) | log out and back in |
+| COSMIC's handling of an absolute `Icon` path to a store file is not measured. | [#523](https://github.com/OpenHATOS/hatos/issues/523) | [cosmic-icon](#cosmic-icon) | none |
+| The Firefox profile location is Firefox's default, and it is not measured on the guest. | [#524](https://github.com/OpenHATOS/hatos/issues/524) | [profile-location](#profile-location) | the steps in [Removing Firefox and its profile](#removing-firefox-and-its-profile) |
+| Firefox can request the smoke page after the 60-second window, because its start-up requests queue behind its cache. | [#512](https://github.com/OpenHATOS/hatos/issues/512) | [page-late](#page-late) | none |
+| Alpine can stop serving a pinned archive, which stops the package build until the lock is regenerated. | [#513](https://github.com/OpenHATOS/hatos/issues/513) | [pinned-archives](#pinned-archives) | `just firefox-lock-check`, then the lock regeneration in [UPDATING.md](../config/firefox/UPDATING.md) |
+| The measured syscall gap list is not proven complete, because the kernel keeps up to 1024 keys per process and does not count drops. | [#455](https://github.com/OpenHATOS/hatos/issues/455) | [gap-list-incomplete](#gap-list-incomplete) | none |
+| The GPU helper cannot load its libraries on HATOS, so GPU detection fails and Firefox renders in software. | [#488](https://github.com/OpenHATOS/hatos/issues/488) | [gpu-helper-libraries](#gpu-helper-libraries) | the software rendering defaults (see [software-rendering](#software-rendering)) |
+| The Firefox package includes C and C++ code, which HATOS does not allow yet. | [#452](https://github.com/OpenHATOS/hatos/issues/452) | [c-and-cpp](#c-and-cpp) | none; `just check-no-c` keeps its current scope |
+| A process that ends from a signal gets no HATOS failure record yet, so a Firefox crash record can be incomplete (FR-012). | [#516](https://github.com/OpenHATOS/hatos/issues/516) | [failure-record-signal](#failure-record-signal) | none |
+| Other processes cannot be read through `/proc` yet, so a tool cannot find a Firefox content process. | [#517](https://github.com/OpenHATOS/hatos/issues/517) | [procfs-other-processes](#procfs-other-processes) | none |
+| The file page cache can serve stale data after an inode is reused, and a failed read ends the process with SIGSEGV instead of returning an error. | [#465](https://github.com/OpenHATOS/hatos/issues/465) | [page-cache](#page-cache) | none |
+| Some syscalls and options that Firefox uses, including `PR_SET_NAME`, are not implemented on the x86-64 kernel. | [#470](https://github.com/OpenHATOS/hatos/issues/470) | [unimplemented-syscalls](#unimplemented-syscalls) | none |
+| Some `/proc`, `/sys` and `/dev` paths that Firefox reads are missing on the x86-64 kernel. | [#469](https://github.com/OpenHATOS/hatos/issues/469) | [missing-paths](#missing-paths) | none |
+| Ignored signals interrupt sleeps and waits with EINTR, and `kill` reports the wrong signal source. | [#478](https://github.com/OpenHATOS/hatos/issues/478) | [signal-eintr](#signal-eintr) | none |
+| A Firefox child process once took SIGSEGV in libxul at address 0x1b8, and its cause is not known. | [#482](https://github.com/OpenHATOS/hatos/issues/482) | [sigsegv-libxul](#sigsegv-libxul) | none |
+| Per-thread GS base is not proven on application processors, so per-thread state there is unverified. | [#473](https://github.com/OpenHATOS/hatos/issues/473) | [per-thread-gs](#per-thread-gs) | none |
+
+### Details
+
+<a id="no-sandbox"></a>
+
+- **No content sandbox.** This is a maintainer decision recorded in the feature plan (FR-015).
+  Firefox detects that the sandbox is unavailable and starts without it. Do not use this Firefox
+  for sensitive accounts or untrusted sites until the sandbox works (FR-016).
+
+<a id="software-rendering"></a>
+
+- **Software rendering only.** The defaults turn off the GPU buffer path and hardware video
+  decoding (see [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)). The GPU helper
+  cannot load its libraries: see [gpu-helper-libraries](#gpu-helper-libraries).
+
+<a id="no-camera-microphone"></a>
+
+- **No camera or microphone input.** Known from the start (data-model.md, Limitation record). Not
+  measured.
+
+<a id="no-protected-media"></a>
+
+- **No protected media.** Known from the start (data-model.md, Limitation record). Not measured.
+
+<a id="no-printing"></a>
+
+- **No printing.** Known from the start (data-model.md, Limitation record). HATOS has no printing
+  subsystem (`lp` in [docs/posix-utilities.md](posix-utilities.md)).
+
+<a id="no-ipv6"></a>
+
+- **No IPv6 testing.** Known from the start (data-model.md, Limitation record). The networking smoke
+  does not cover IPv6 ([docs/networking-ssh.md](networking-ssh.md)).
+
+<a id="signing-key"></a>
+
+- **Development signing key.** The package is built with a development signing key by default. A
+  release catalog needs a release key (T108). No publish destination exists yet, so the publish step
+  in [UPDATING.md](../config/firefox/UPDATING.md) is blocked.
+
+<a id="alpine-esr-lag"></a>
+
+- **Alpine's ESR build.** Firefox follows Alpine 3.25's ESR build, which can lag upstream ESR. Updates
+  follow Alpine's releases (FR-017a).
+
+<a id="smoke-headless-root"></a>
+
+- **Headless smoke, run as root.** The smoke is headless and runs Firefox as root. It has no COSMIC
+  window and no screendump yet.
+
+<a id="licence-texts"></a>
+
+- **Licence texts.** Each package's licence file in `config/licenses/firefox/` holds the standard SPDX
+  text of its licence. The Alpine APKs carry no licence file and no upstream copyright notice: all
+  123 archives were checked on 2026-12-18. Where a text carries a placeholder such as
+  `<year> <copyright holders>`, the notice is missing (T097).
+
+<a id="cosmic-launcher-restart"></a>
+
+- **COSMIC launcher entry.** The COSMIC launcher may not show a Hat Rack entry until the session
+  restarts. The session exports `XDG_DATA_DIRS` with the Hat Rack share directory first, so the path
+  does not depend on the directory existing at login. Whether a running launcher rescans the directory
+  is not measured ([#522](https://github.com/OpenHATOS/hatos/issues/522)). If the entry is missing after
+  `rack install firefox`, log out and back in, then check `ls /var/lib/hatos/rack/share/applications`.
+
+<a id="cosmic-icon"></a>
+
+- **COSMIC icon path.** COSMIC's handling of an absolute `Icon=` path to a store file is not measured
   ([#523](https://github.com/OpenHATOS/hatos/issues/523)).
-- The Firefox profile location is Firefox's default, not measured on the guest
+
+<a id="profile-location"></a>
+
+- **Profile location.** The Firefox profile location is Firefox's default, not measured on the guest
   ([#524](https://github.com/OpenHATOS/hatos/issues/524)). The steps in
   [Removing Firefox and its profile](#removing-firefox-and-its-profile) must be checked there.
-- No content sandbox. This is a maintainer decision recorded in the feature plan.
-- Software rendering only. The defaults turn off the GPU buffer path and hardware video decoding
-  (see [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)).
-- Firefox loads the smoke page only once its start-up requests have cleared the cache queue. On the K25
-  tree the page was late in the 60 s window in the measured runs
+
+<a id="page-late"></a>
+
+- **Late page request.** Firefox loads the smoke page only once its start-up requests have cleared the
+  cache queue. On the K25 tree the page was late in the 60 s window in the measured runs
   ([#512](https://github.com/OpenHATOS/hatos/issues/512)); the cause in the cache I/O path is not
   measured. See [Guest smoke (T061)](#guest-smoke-t061).
-- Alpine can stop serving a pinned archive. Five archives in `config/firefox/packages.lock` returned
-  404 until the lock was regenerated on 2026-12-18 ([#513](https://github.com/OpenHATOS/hatos/issues/513)).
-  `just firefox-lock-check` reports any pinned archive that is no longer served.
-- Firefox follows Alpine 3.25's ESR build, which can lag upstream ESR.
-- The measured gap list is not proven complete. The kernel keeps up to 1024 keys per process
-  and does not count drops (K8; see [Measured gap list](#measured-gap-list-t015-rust-kernel)).
-- Firefox starts its GPU probe (`glxtest`) with an interpreter at `/lib/ld-musl-x86_64.so.1`, which the
-  guest does not have. The kernel finds the package's loader beside the probe (K24), so the probe starts
-  (research R14, item 3). In the run of 2026-12-16 the probe logged no load error, and its libraries are
-  found through `LD_LIBRARY_PATH`. The probe's own result is not logged, so this is not a proof that it
-  works. Whether the base should provide that loader is open (research R14, unknowns table).
-- The licence records name each package's SPDX expression. They do not yet ship the licence
-  texts (T097).
-- The package is built with a development signing key by default. A release catalog needs a
-  release key (T108).
-- On a guest, Firefox starts from `rack run` but takes SIGSEGV at address 0 before its first
-  request ([#487](https://github.com/OpenHATOS/hatos/issues/487)). The GPU helper cannot load its
-  libraries ([#488](https://github.com/OpenHATOS/hatos/issues/488)). Until both are fixed, the browser
-  does not load a page in the guest (T061, T065).
-- The smoke is headless and runs Firefox as root. It has no COSMIC window and no screendump yet.
+
+<a id="pinned-archives"></a>
+
+- **Pinned archives.** Alpine can stop serving a pinned archive. Five archives in
+  `config/firefox/packages.lock` returned 404 until the lock was regenerated on 2026-12-18
+  ([#513](https://github.com/OpenHATOS/hatos/issues/513)). `just firefox-lock-check` reports any pinned
+  archive that is no longer served.
+
+<a id="gap-list-incomplete"></a>
+
+- **Gap list.** The measured gap list is not proven complete. The kernel keeps up to 1024 keys per
+  process and does not count drops (K8; see [Measured gap list](#measured-gap-list-t015-rust-kernel)).
+
+<a id="gpu-helper-libraries"></a>
+
+- **GPU helper.** Firefox starts its GPU probe (`glxtest`) with an interpreter at
+  `/lib/ld-musl-x86_64.so.1`, which the guest does not have. The kernel finds the package's loader
+  beside the probe (K24), so the probe starts (research R14, item 3). The GPU helper still cannot load
+  its libraries ([#488](https://github.com/OpenHATOS/hatos/issues/488)).
+
+<a id="c-and-cpp"></a>
+
+- **C and C++.** The Firefox package adds C and C++ code. The list of it is in
+  [#452](https://github.com/OpenHATOS/hatos/issues/452).
+
+<a id="failure-record-signal"></a>
+
+- **Failure record for a signal.** A process ended by a signal gets no HATOS failure record yet
+  ([#516](https://github.com/OpenHATOS/hatos/issues/516)).
+
+<a id="procfs-other-processes"></a>
+
+- **Other processes in `/proc`.** Other processes cannot be read through `/proc` yet
+  ([#517](https://github.com/OpenHATOS/hatos/issues/517)).
+
+<a id="page-cache"></a>
+
+- **File page cache.** The file page cache can serve stale pages after an inode is reused, and a read
+  error gives SIGSEGV, not SIGBUS ([#465](https://github.com/OpenHATOS/hatos/issues/465)).
+
+<a id="unimplemented-syscalls"></a>
+
+- **Unimplemented syscalls and options.** Some syscalls and options that Firefox uses are not
+  implemented, including `PR_SET_NAME` ([#470](https://github.com/OpenHATOS/hatos/issues/470)).
+
+<a id="missing-paths"></a>
+
+- **Missing paths.** Some `/proc`, `/sys` and `/dev` paths that Firefox reads are missing
+  ([#469](https://github.com/OpenHATOS/hatos/issues/469)).
+
+<a id="signal-eintr"></a>
+
+- **Signals and EINTR.** Ignored unblocked signals interrupt `nanosleep` and `futex` waits with EINTR,
+  and `kill` reports `SI_KERNEL`, not `SI_USER` ([#478](https://github.com/OpenHATOS/hatos/issues/478)).
+
+<a id="sigsegv-libxul"></a>
+
+- **One SIGSEGV in libxul.** A Firefox child process took SIGSEGV at address 0x1b8 in libxul, seen
+  once. The cause is not known ([#482](https://github.com/OpenHATOS/hatos/issues/482)).
+
+<a id="per-thread-gs"></a>
+
+- **Per-thread GS base.** The per-thread GS base is not proven on application processors
+  ([#473](https://github.com/OpenHATOS/hatos/issues/473)).
+
 
 ## What was tested and where
 
@@ -648,7 +806,13 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Desktop entry and origin build date rules in the Python publishers | `python3 -m unittest tests/test_rack_pack.py tests/test_apk_build_date.py tests/test_firefox_desktop.py tests/test_cosmic_session.py` | Pass (2026-12-18) |
 | Build date of the pinned archive | `python3 scripts/apk_build_date.py build/firefox/apk/firefox-esr-153.8.0-r0.apk` | Pass: `1795540815` (2026-11-24 UTC), the same value recorded as `origin.built` |
 | Firefox package with the desktop entry and build date | `just build-firefox-package` | Pass (2026-12-18): 219,099,042 bytes; payload 1,518 files; `origin.built` 1795540815; `share/applications/hatos-firefox.desktop` present and Alpine's entry absent; import, install (publishes the entry) and verify in the pinned Alpine container |
-| Payload gate: fixture ELF closure, licence records, required list, build gate | `python3 -m unittest tests.test_firefox_package` (7 tests) | Pass |
+| Payload gate: fixture ELF closure, licence records and licence files, required list, build gate | `python3 -m unittest tests/test_firefox_package.py` (PayloadCheckTests, PackageBuildGateTests, LauncherStartFailureTests) | Pass (2026-12-18) |
+| Package bytes do not depend on file times or creation order | `python3 -m unittest tests/test_firefox_package.py` (PackageBytesIgnoreFileTimesTests) | Pass (2026-12-18); a guard, it passed before the T094 change |
+| Two package builds from one revision are byte-identical (package and catalog) | `python3 -m unittest tests/test_firefox_package.py` (PackageDeterminismTests, 2 clean builds, one shared test key) | Pass (2026-12-18, 60 s); it failed before the verify-path fix, see Build the package |
+| Two `just build-firefox-package` runs in one build directory give identical bytes | `just build-firefox-package` twice, then `cmp` on the package, the catalog and `release.json` | Pass (2026-12-18): both runs exit 0; `cmp` exit 0 for the package (219,476,377 bytes, SHA-256 `4de905609b3a67c33bf5526f79bec78dfb114f8ff14a0831c9987cedd304ed24`), the catalog (SHA-256 `806c146fa4450011c96dc2a6b4547cee2d683f7f309afd783a66a42005cae73f`) and `release.json`; 1,641 payload files |
+| Licence file per locked package; committed files and records match the generator (7 tests) | `python3 -m unittest tests/test_firefox_licences.py` | Pass (2026-12-18) |
+| Limitation records: issue format, anchors, one issue per record (6 tests) | `python3 -m unittest tests/test_firefox_limits.py` | Pass (2026-12-18) |
+| All Python tests, including the determinism, licence and limitation tests | `just check-python` | Pass (2026-12-18): 372 tests, 71.5 s, the byte-identity test ran and was not skipped |
 | Launcher: root, missing files, environment, arguments, messages | `rustc --edition 2024 --test config/firefox/launcher.rs` (9 tests), run by the build | Pass |
 | Launcher lints | `clippy-driver --edition 2024 -D warnings -W clippy::pedantic --test config/firefox/launcher.rs` | Pass |
 | Firefox binary matches the pinned archive | the build, step 4 | Pass: `binary_sha256` in `release.json` |

@@ -1,0 +1,30 @@
+HATOS licence file for pixman 0.46.4-r0
+Source: https://cdn.alpinelinux.org/v3.25/main/x86_64/pixman-0.46.4-r0.apk (SHA-256 821b1678eb356644615e25ba4306dc70caa57620064e77d1e2b7358299fdb492)
+Licence (config/firefox/packages.lock): MIT
+
+This file holds the standard SPDX text of each licence the expression names. The
+Alpine APK for this package ships no licence file and no upstream copyright notice,
+and this file does not add them. Where a text below carries a placeholder such as
+'<year> <copyright holders>', the notice is missing. Tracked in issue #535.
+
+========================================================================
+Licence: MIT
+========================================================================
+MIT License
+
+Copyright (c) <year> <copyright holders>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.

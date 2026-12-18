@@ -572,6 +572,12 @@ The [SSH VM diagnostics](docs/telemetry.md#ssh-vm-diagnostics) can export child 
 
 ## ⚠️ Limits
 
+- Firefox (planned as an optional Hat Rack package, not yet working as a user feature) runs without
+  its web-content sandbox and renders in software only. Do not use it for sensitive accounts or
+  untrusted sites. Every Firefox limit has a record and a `limitation` issue; see
+  [Firefox on HATOS, Limits](docs/firefox.md#limits). Its update procedure is in
+  [config/firefox/UPDATING.md](config/firefox/UPDATING.md); publishing the catalog is blocked
+  ([#532](https://github.com/OpenHATOS/hatos/issues/532)).
 - Firefox, as a Hat Rack package, publishes its COSMIC launcher entry from the package. Whether a running COSMIC lists the entry without a session restart, and whether it accepts the absolute icon path, is not measured yet ([#522](https://github.com/OpenHATOS/hatos/issues/522), [#523](https://github.com/OpenHATOS/hatos/issues/523)). See [Firefox on HATOS](docs/firefox.md#limits).
 - Hat Rack has an x86-64 musl host package builder and offline catalog publisher.
   The x86-64 staging workflow includes `rack`. Signed import, installation,

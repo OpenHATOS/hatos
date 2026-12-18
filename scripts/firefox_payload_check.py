@@ -8,6 +8,9 @@ Two rules must hold for the payload tree:
    not contain would fail on the guest, so it is refused.
 2. Every package in `packages.lock` has a licence record in the licence file, with the same
    version and SPDX expression (FR-026, data-model.md Supporting file set).
+3. Every package in `packages.lock` has its licence file in the payload, at
+   share/licenses/firefox-packages/NAME-VERSION.txt (T097). The build copies these from
+   config/licenses/firefox/, which scripts/firefox_licences.py writes.
 
 The check also computes the files the launcher needs at run time (the closure of DT_NEEDED from
 the Firefox binary, `libxul.so` and the loader copy, plus the data files in DATA_FILES). It
@@ -26,6 +29,8 @@ ROOTS = ("firefox-esr/firefox-esr", "firefox-esr/libxul.so", "firefox-esr/ld-mus
 # share/icu/78.3/icudt78l.dat is ICU's data file. The launcher points ICU_DATA at its directory
 # (issue #487); without it Firefox aborts during JavaScript start-up.
 DATA_FILES = ("etc/fonts/fonts.conf", "share/icu/78.3/icudt78l.dat")
+# The per-package licence files, one for each locked package (T097).
+LICENCE_DIR = "share/licenses/firefox-packages"
 PT_LOAD, PT_DYNAMIC, PT_INTERP = 1, 2, 3
 DT_NULL, DT_NEEDED, DT_STRTAB, DT_SONAME = 0, 1, 5, 14
 
@@ -146,6 +151,14 @@ def check_licences(lock, licences):
                 f"licence record for {name} {version} says '{recorded}', packages.lock says '{licence}'")
 
 
+def check_licence_files(payload, lock):
+    """Refuse a payload that lacks the licence file of a locked package (T097)."""
+    for name, version, _licence in lock_packages(lock):
+        relative = f"{LICENCE_DIR}/{name}-{version}.txt"
+        if not (payload / relative).is_file():
+            raise PayloadError(f"no licence file for {name} {version} at {relative}")
+
+
 def check_libraries(elves, names):
     provided_sonames = {elf.soname for elf in elves.values() if elf.soname}
     available = names | provided_sonames
@@ -183,6 +196,7 @@ def check_payload(payload, lock, licences, roots=ROOTS, data_files=DATA_FILES):
     elves, names = payload_elves(payload)
     check_libraries(elves, names)
     check_licences(lock, licences)
+    check_licence_files(payload, lock)
     for root in roots:
         if root not in elves:
             raise PayloadError(f"{root} is missing from the payload")

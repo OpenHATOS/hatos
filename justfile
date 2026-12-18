@@ -805,6 +805,10 @@ check-wincompat:
 build-firefox-package:
     bash scripts/build-firefox-package.sh
 
+# Write the licence records and the per-package licence files from config/firefox/packages.lock (T097). Run after every lock change; `just check-python` fails while they are stale.
+firefox-licences:
+    python3 scripts/firefox_licences.py
+
 # Check that every archive pinned in config/firefox/packages.lock is still served: a HEAD request per archive, exit 1 on any 404 or failed request (issue #513). Needs network, so it is not in `just check`. Run it before a package build.
 firefox-lock-check:
     python3 scripts/firefox_lock_check.py
