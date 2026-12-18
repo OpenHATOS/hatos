@@ -671,6 +671,15 @@ impl<D: BlockDevice> Ext2Fs<D> {
         if let Some(byte) = imap.get_mut(in_grp / 8)
             && (*byte & (1u8 << (in_grp % 8))) != 0
         {
+            // A freed inode must not retain a live mode and block pointers:
+            // e2fsck otherwise finds an unallocated but apparently live file.
+            let inode_offset = self.inode_byte_offset(ino)?;
+            write_sectors(
+                &mut self.dev,
+                self.part_lba,
+                inode_offset,
+                &[0u8; EXT2_INODE_SIZE],
+            )?;
             *byte &= !(1u8 << (in_grp % 8));
             self.write_block(imap_blk, &imap)?;
             self.groups[grp_idx].free_inodes_count =
@@ -1004,10 +1013,48 @@ impl<D: BlockDevice> Ext2Fs<D> {
     }
 
     fn check_dir_writable(&mut self, ino: u32) -> Result<(), i64> {
-        if self.read_inode(ino)?.flags & EXT2_INDEX_FL != 0 {
+        let mut dir = self.read_inode(ino)?;
+        if dir.flags & EXT2_INDEX_FL == 0 {
+            return Ok(());
+        }
+        let bsz = self.sb.block_size;
+        let size = dir.size as usize;
+        if !dir.is_dir() || size == 0 || !size.is_multiple_of(bsz) || size / bsz > 12 + bsz / 4 {
             return Err(-errno::EROFS);
         }
-        Ok(())
+        let mut block = vec![0u8; bsz];
+        for logical in 0..size / bsz {
+            let physical = self.data_block_get(&dir, logical)?;
+            if physical == 0 {
+                return Err(-errno::EROFS);
+            }
+            self.read_block(physical, &mut block)?;
+            let mut pos = 0;
+            while pos < bsz {
+                if pos + 8 > bsz {
+                    return Err(-errno::EROFS);
+                }
+                let entry_ino =
+                    u32::from_le_bytes(block[pos..pos + 4].try_into().unwrap_or_default());
+                let len = usize::from(u16::from_le_bytes(
+                    block[pos + 4..pos + 6].try_into().unwrap_or_default(),
+                ));
+                let name_len = usize::from(block[pos + 6]);
+                if len < 8
+                    || !len.is_multiple_of(4)
+                    || len > bsz - pos
+                    || (entry_ino != 0 && name_len > len - 8)
+                {
+                    return Err(-errno::EROFS);
+                }
+                pos += len;
+            }
+        }
+        // HTree metadata occupies ext2 directory-entry slack or unused entries,
+        // so the same blocks are a valid linear directory once the flag is clear.
+        // Clear it before any entry is changed, so Linux never trusts a stale tree.
+        dir.flags &= !EXT2_INDEX_FL;
+        self.write_inode(ino, &dir)
     }
 
     /// Create an empty regular file with `mode` and `(uid, gid)`.
@@ -1379,12 +1426,10 @@ impl<D: BlockDevice> Ext2Fs<D> {
         }
         self.check_dir_writable(parent_ino)?;
         if node.is_dir() {
-            if node.flags & EXT2_INDEX_FL != 0 {
-                return Err(-errno::EROFS);
-            }
             if !self.list_dir(rel_path)?.is_empty() {
                 return Err(-errno::ENOTEMPTY);
             }
+            self.check_dir_writable(child_ino)?;
         }
         let _ = self.remove_dir_entry(parent_ino, &leaf)?;
         if !node.is_dir() && node.links_count > 1 {
@@ -1395,11 +1440,7 @@ impl<D: BlockDevice> Ext2Fs<D> {
         if !(node.is_dir() || node.is_symlink() && node.blocks_512 == 0) {
             self.truncate_file_inode(child_ino)?;
         } else if node.is_dir() {
-            for blk in node.direct {
-                if blk != 0 {
-                    self.free_block(blk)?;
-                }
-            }
+            self.truncate_file_inode(child_ino)?;
             let mut pnode = self.read_inode(parent_ino)?;
             pnode.links_count = pnode.links_count.saturating_sub(1);
             self.write_inode(parent_ino, &pnode)?;
@@ -1619,7 +1660,16 @@ mod tests {
     }
 
     #[test]
-    fn indexed_directory_rejects_entry_mutations_before_writing() {
+    fn indexed_directory_mutations_preserve_a_clean_linear_directory() {
+        check_indexed_directory_mutations("1024", "1");
+        check_indexed_directory_mutations("4096", "0");
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "real image setup, mutation and independent fsck validation"
+    )]
+    fn check_indexed_directory_mutations(block_size: &str, indirect_levels: &str) {
         use std::{fs, io::Write, process::Command};
 
         struct Cleanup(std::path::PathBuf);
@@ -1661,11 +1711,11 @@ mod tests {
                 "-t",
                 "ext2",
                 "-b",
-                "1024",
+                block_size,
                 "-O",
                 "none,filetype,sparse_super,large_file,dir_index",
                 "card.img",
-                "4096",
+                "8192",
             ],
             false,
         );
@@ -1677,12 +1727,28 @@ mod tests {
             "write payload /outside\nwrite payload /indexed/file"
         )
         .unwrap();
-        for n in 0..200 {
-            writeln!(commands, "write payload /indexed/filler-{n:03}").unwrap();
+        for n in 0..1800 {
+            writeln!(
+                commands,
+                "write payload /indexed/filler-{n:04}-{}",
+                "x".repeat(70)
+            )
+            .unwrap();
         }
         drop(commands);
         run("debugfs", &["-w", "-f", "populate", "card.img"], false);
         run("e2fsck", &["-fyD", "card.img"], true);
+        let tree = Command::new("debugfs")
+            .current_dir(&fixture)
+            .args(["-R", "htree_dump /indexed", "card.img"])
+            .output()
+            .unwrap();
+        assert!(tree.status.success());
+        let tree = String::from_utf8_lossy(&tree.stdout);
+        assert!(
+            tree.contains(&format!("Indirect levels: {indirect_levels}")),
+            "{tree}"
+        );
 
         let bytes = fs::read(&image).unwrap();
         let (sectors, tail) = bytes.as_chunks::<SECTOR_SIZE>();
@@ -1696,24 +1762,37 @@ mod tests {
         .unwrap();
         let ino = fs.resolve_path("indexed").unwrap();
         assert_ne!(fs.read_inode(ino).unwrap().flags & EXT2_INDEX_FL, 0);
+        let original = fs.read_inode(ino).unwrap();
+        let mut unsupported = original;
+        unsupported.size = ((13 + fs.sb.block_size / 4) * fs.sb.block_size) as u32;
+        fs.write_inode(ino, &unsupported).unwrap();
         let before = fs.dev.sectors.clone();
-
-        for result in [
-            fs.create_file("indexed/new", true),
-            fs.mkdir("indexed/new"),
-            fs.symlink("indexed/link", "file"),
-            fs.unlink("indexed/file", false),
-            fs.unlink("indexed/empty", true),
-            fs.rename("indexed/file", "outside"),
-            fs.rename("outside", "indexed/file"),
-        ] {
-            assert_eq!(result, Err(-errno::EROFS));
-        }
+        assert_eq!(fs.check_dir_writable(ino), Err(-errno::EROFS));
         assert_eq!(fs.dev.sectors, before);
-        assert_eq!(fs.list_dir("indexed").unwrap().len(), 202);
-        assert_eq!(fs.write_file("indexed/file", 0, b"x"), Ok(1));
+        fs.write_inode(ino, &original).unwrap();
+
+        let root_block = original.direct[0];
+        let mut block = vec![0; fs.sb.block_size];
+        fs.read_block(root_block, &mut block).unwrap();
+        let good_block = block.clone();
+        block[4..6].copy_from_slice(&0u16.to_le_bytes());
+        fs.write_block(root_block, &block).unwrap();
+        let before = fs.dev.sectors.clone();
+        assert_eq!(fs.check_dir_writable(ino), Err(-errno::EROFS));
+        assert_eq!(fs.dev.sectors, before);
+        fs.write_block(root_block, &good_block).unwrap();
+
+        fs.create_file("indexed/new", true).unwrap();
+        assert_eq!(fs.read_inode(ino).unwrap().flags & EXT2_INDEX_FL, 0);
+        fs.mkdir("indexed/new-dir").unwrap();
+        fs.symlink("indexed/link", "file").unwrap();
+        fs.unlink("indexed/file", false).unwrap();
+        fs.unlink("indexed/empty", true).unwrap();
+        fs.rename("indexed/new", "moved").unwrap();
+        fs.rename("outside", "indexed/moved-in").unwrap();
+        assert_eq!(fs.list_dir("indexed").unwrap().len(), 1803);
+        assert_eq!(fs.write_file("indexed/moved-in", 0, b"x"), Ok(1));
         fs.create_file("linear", true).unwrap();
-        assert_ne!(fs.read_inode(ino).unwrap().flags & EXT2_INDEX_FL, 0);
         fs::write(&image, fs.dev.sectors.as_flattened()).unwrap();
         run("e2fsck", &["-fn", "card.img"], false);
     }
