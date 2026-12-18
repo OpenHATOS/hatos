@@ -1,9 +1,9 @@
 # Firefox package recipe
 
-Status: **the signed Hat Rack package and offline catalog are built. The guest smoke test
-(`just smoke-x86-firefox`, T061) runs the package in the COSMIC VM; it does not pass yet. Firefox
-starts and stays alive, and its content processes start (#491), but the IPC channels between its
-processes fail, so no page is loaded (see [docs/firefox.md](../../docs/firefox.md#guest-smoke-t061)).** This directory holds the recipe for the Firefox Hat Rack package described in
+Status: **the signed Hat Rack package and offline catalog are built, and the guest smoke test
+(`just smoke-x86-firefox`, T061) passed in full on the re-pinned package on 2026-12-18.** Firefox
+starts and stays alive, loads the smoke page and its script, and its content processes start (see
+[docs/firefox.md](../../docs/firefox.md#guest-smoke-t061)). This directory holds the recipe for the Firefox Hat Rack package described in
 [specs/001-firefox-on-hatos](../../specs/001-firefox-on-hatos/plan.md) (Increment 1). No file here
 is built into a shipped system image. `just build-firefox-package` builds the payload, the package
 and the catalog under `build/firefox/`. `just build-firefox-throwaway` and `just firefox-gaps` use
@@ -106,7 +106,16 @@ Alpine records the `firefox-esr` package as
 package's own licence, as apk reports it. Each library in the private set needs its own file
 in [config/licenses/](../licenses/). `firefox-packages.spdx` there holds one record per locked
 package, with its SPDX expression, and the build fails if a locked package has no record (T045).
-The full licence texts are not shipped yet (T097).
+`config/licenses/firefox/` holds one licence file per locked package (T097), written by
+`just firefox-licences` from the lock and the standard SPDX texts in `config/licenses/spdx/`. The
+build copies them to `share/licenses/firefox-packages/` in the package, and the payload gate
+refuses a payload without one. They are not the upstream copyright notices, which the Alpine
+packages do not carry (issue [#535](https://github.com/OpenHATOS/hatos/issues/535)).
+
+## Updating
+
+The update procedure for a Firefox security release, with the commands, is in
+[UPDATING.md](UPDATING.md) (FR-017, SC-010).
 
 ## Not part of the base payload
 

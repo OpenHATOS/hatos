@@ -1,0 +1,17 @@
+HATOS licence file for sqlite-libs 3.54.1-r1
+Source: https://cdn.alpinelinux.org/v3.25/main/x86_64/sqlite-libs-3.54.1-r1.apk (SHA-256 043c7afb6f3397f4d21f11cb5ddcd00de36a9b2d82477c73dee37b46b9bad236)
+Licence (config/firefox/packages.lock): blessing
+
+This file holds the standard SPDX text of each licence the expression names. The
+Alpine APK for this package ships no licence file and no upstream copyright notice,
+and this file does not add them. Where a text below carries a placeholder such as
+'<year> <copyright holders>', the notice is missing. Tracked in issue #535.
+
+========================================================================
+Licence: blessing
+========================================================================
+The author disclaims copyright to this source code. In place of a legal notice, here is a blessing:
+
+May you do good and not evil.
+May you find forgiveness for yourself and forgive others.
+May you share freely, never taking more than you give.

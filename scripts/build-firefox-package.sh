@@ -5,10 +5,12 @@
 # Steps, in order. Each stops the build on failure, and nothing is packaged before the payload gate:
 #   1. Payload tree: podman builds config/firefox/Containerfile from packages.lock, or
 #      HATOS_FIREFOX_PAYLOAD_TREE is copied in (tests use this).
-#   2. HATOS files: the loader copy beside libxul.so, the defaults file, the licence record, and
-#      the launcher entry that replaces Alpine's (config/firefox/hatos-firefox.desktop).
+#   2. HATOS files: the loader copy beside libxul.so, the defaults file, the licence records (the
+#      index and one file per package from config/licenses/firefox/), and the launcher entry that
+#      replaces Alpine's (config/firefox/hatos-firefox.desktop).
 #   3. Payload gate (scripts/firefox_payload_check.py): every binary's libraries are in the
-#      payload, every locked package has a licence record, and the run-time file list is written.
+#      payload, every locked package has a licence record and a licence file, and the run-time
+#      file list is written.
 #   4. Firefox binary (T060): the pinned firefox-esr archive is fetched (or read from the cache),
 #      its SHA-256 is checked against packages.lock, and the payload's binary must match the
 #      file inside it. The archive's build date is recorded as origin.built (T099).
@@ -78,6 +80,9 @@ fi
 cp -p "$payload/lib/ld-musl-x86_64.so.1" "$payload/firefox-esr/ld-musl-x86_64.so.1"
 install -D -m 0644 config/firefox/hatos-prefs.js "$payload/firefox-esr/browser/defaults/preferences/hatos.js"
 install -D -m 0644 "$licences" "$payload/share/licenses/packages.spdx"
+# The per-package licence files (T097, FR-026): one for each locked package, checked by the gate in step 3.
+install -d "$payload/share/licenses/firefox-packages"
+install -m 0644 -t "$payload/share/licenses/firefox-packages" config/licenses/firefox/*.txt
 # The launcher entry (FR-009, T093). Alpine's entry runs firefox-esr, which this package does not run,
 # and Hat Rack refuses an entry that names a command. Rack writes the launch line itself.
 rm -f "$payload/share/applications/org.mozilla.firefox-esr.desktop"
@@ -172,7 +177,9 @@ CARGO_TARGET_DIR="$build_dir/cargo" cargo build --locked -q -p hatos-rack --bin 
     --target x86_64-unknown-linux-musl
 rm -rf "$build_dir/verify-store"
 command -v podman >/dev/null 2>&1 || fail "podman is required for the verification step"
-podman run --rm --volume "$PWD/$build_dir:/hatos-build:Z" "$alpine" sh -eu -c '
+# The volume needs an absolute host path: HATOS_FIREFOX_BUILD_DIR may be absolute (the determinism test uses one).
+build_abs=$(cd "$build_dir" && pwd)
+podman run --rm --volume "$build_abs:/hatos-build:Z" "$alpine" sh -eu -c '
     rack=/hatos-build/cargo/x86_64-unknown-linux-musl/debug/rack
     rack_args="--store /hatos-build/verify-store --trust /hatos-build/catalog/trust.json --base-api-file /hatos-build/app-api"
     $rack $rack_args import /hatos-build/catalog/hatos-firefox.tar

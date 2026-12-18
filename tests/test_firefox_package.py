@@ -10,6 +10,7 @@ PT_INTERP, a PT_DYNAMIC and DT_NEEDED entries. They are never executed.
 """
 from pathlib import Path
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -90,8 +91,17 @@ def complete_licence_records(skip=None):
     return "\n".join(lines) + "\n"
 
 
-def make_payload(root, *, provide_missing_library):
-    """A fixture payload: a Firefox-like binary that needs libmissing.so.1."""
+def add_licence_files(root, skip=None):
+    """Write a licence file for every locked package, except the one whose name is `skip`."""
+    for name, version, _licence in lock_packages():
+        if name != skip:
+            path = root / "share" / "licenses" / "firefox-packages" / f"{name}-{version}.txt"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"licence file for {name} {version}\n")
+
+
+def make_payload(root, *, provide_missing_library, skip_licence_file=None):
+    """A fixture payload: a Firefox-like binary that needs libmissing.so.1, with the licence files."""
     files = {
         "firefox-esr/firefox-esr": elf(
             needed=["libc.musl-x86_64.so.1", "libmissing.so.1"],
@@ -110,6 +120,7 @@ def make_payload(root, *, provide_missing_library):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(contents)
         path.chmod(0o755 if relative.endswith((".so.1", "firefox-esr")) else 0o644)
+    add_licence_files(root, skip=skip_licence_file)
     return root
 
 
@@ -162,6 +173,16 @@ class PayloadCheckTests(unittest.TestCase):
             check.check_payload(payload, LOCK, self.licences)
 
         self.assertIn(name, str(raised.exception))
+
+    def test_refuses_a_locked_package_whose_licence_file_is_missing_from_the_payload(self):
+        skipped = lock_packages()[0][0]
+        payload = make_payload(self.root / "payload", provide_missing_library=True,
+                               skip_licence_file=skipped)
+
+        with self.assertRaises(check.PayloadError) as raised:
+            check.check_payload(payload, LOCK, self.licences)
+
+        self.assertIn(f"no licence file for {skipped}", str(raised.exception))
 
     def test_refuses_a_payload_with_no_firefox_binary(self):
         payload = make_payload(self.root / "payload", provide_missing_library=True)
@@ -283,6 +304,99 @@ class PackageBuildGateTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(f"no licence record for {skipped}", result.stderr)
         self.assert_nothing_packaged()
+
+
+class PackageBytesIgnoreFileTimesTests(unittest.TestCase):
+    """rack-pack writes the same bytes whatever the file times and creation order (FR-024c, T094).
+
+    Owner and group are fixed by the archive writer; they cannot be changed without root, so only
+    the times and the order are varied here.
+    """
+
+    def build_package(self, root, files, times):
+        payload = root / "payload"
+        for relative in files:
+            path = payload / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(elf(soname=None) if relative == "bin/firefox" else b"data " + relative.encode())
+            path.chmod(0o755 if relative == "bin/firefox" else 0o644)
+            os.utime(path, (times, times))
+        output = root / "package.tar.gz"
+        subprocess.run(
+            [sys.executable, str(SCRIPTS / "rack-pack.py"), "--id", "firefox", "--version", "1.0.0",
+             "--base-min", "1", "--base-max", "1", "--licenses", "MIT",
+             "--source-revision", "fixture", "--cli", "firefox", "bin/firefox",
+             "--payload", str(payload), "--output", str(output)],
+            check=True, capture_output=True, text=True)
+        return output.read_bytes()
+
+    def test_file_times_and_creation_order_do_not_change_the_package(self):
+        names = ["bin/firefox", "share/a.txt", "share/b.txt", "etc/z.conf"]
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            one = self.build_package(Path(first), names, 1_700_000_000)
+            two = self.build_package(Path(second), list(reversed(names)), 1_900_000_000)
+
+        self.assertEqual(one, two)
+
+
+def missing_build_prerequisites():
+    """Return the names of the tools or the musl target that the real package build needs."""
+    missing = [tool for tool in ("bash", "podman", "wget", "jq", "openssl", "cargo", "rustc", "git")
+               if shutil.which(tool) is None]
+    if not missing:
+        sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True,
+                                 check=False).stdout.strip()
+        if not (Path(sysroot) / "lib" / "rustlib" / "x86_64-unknown-linux-musl").is_dir():
+            missing.append("the x86_64-unknown-linux-musl Rust target")
+    return missing
+
+
+class PackageDeterminismTests(unittest.TestCase):
+    """Two package builds from one revision give identical bytes (FR-024c, SC-008, T090).
+
+    The test runs the real build twice, each time in a new build directory. Both runs use one
+    Ed25519 key that the test creates, because the catalog is signed and a new key would change
+    its bytes. The build fetches the pinned Firefox archive or reads it from the cache, builds
+    the payload with podman and verifies the package in the pinned Alpine image, so the test
+    needs all of them. Without them it is skipped and names what is missing.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        missing = missing_build_prerequisites()
+        if missing:
+            raise unittest.SkipTest("the Firefox package build needs " + ", ".join(missing))
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.key = self.root / "publisher-ed25519.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", str(self.key)],
+                       check=True, capture_output=True)
+
+    def build_once(self, name):
+        build_dir = self.root / name
+        environment = dict(os.environ)
+        environment.update({
+            "HATOS_FIREFOX_BUILD_DIR": str(build_dir),
+            "HATOS_FIREFOX_SIGNING_KEY": str(self.key),
+        })
+        result = subprocess.run(["bash", str(BUILD_SCRIPT)], cwd=ROOT, env=environment,
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr[-4000:])
+        package = sorted((build_dir / "package").glob("*.tar.gz"))
+        self.assertEqual(len(package), 1, f"expected one package in {build_dir}/package")
+        catalog = build_dir / "catalog" / "hatos-firefox.tar"
+        return {"package": package[0].read_bytes(), "catalog": catalog.read_bytes()}
+
+    def test_two_builds_from_one_revision_are_byte_identical(self):
+        first = self.build_once("first")
+        second = self.build_once("second")
+
+        self.assertEqual(len(first["package"]), len(second["package"]))
+        self.assertTrue(first["package"] == second["package"], "the package bytes differ")
+        self.assertTrue(first["catalog"] == second["catalog"], "the catalog bytes differ")
 
 
 if __name__ == "__main__":

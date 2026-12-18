@@ -1,7 +1,9 @@
 # Licence records for the Firefox payload (specs/001-firefox-on-hatos, FR-026, T045).
 # One line per package in config/firefox/packages.lock: NAME VERSION SPDX-EXPRESSION.
-# The SPDX expression is copied from the lock. The build fails if a locked package has no
-# matching line. Full licence texts are not shipped yet (T097); this file is the record.
+# Written by scripts/firefox_licences.py (just firefox-licences) from the lock. Do not edit by hand.
+# The build fails if a locked package has no matching line. The per-package licence files are
+# config/licenses/firefox/ (T097); they hold the standard SPDX texts, not the upstream notices
+# (issue #535).
 alsa-lib 1.2.16.1-r0 LGPL-2.1-or-later
 aom-libs 3.15.3-r0 BSD-2-Clause AND custom
 at-spi2-core 2.62.2-r0 LGPL-2.1-or-later
