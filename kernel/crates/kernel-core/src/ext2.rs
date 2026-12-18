@@ -757,7 +757,7 @@ impl<D: BlockDevice> Ext2Fs<D> {
             .map(ToString::to_string)
             .collect();
         let leaf = comps.last().ok_or(-errno::EINVAL)?.clone();
-        if leaf == ".." {
+        if leaf == ".." || leaf.len() > 255 {
             return Err(-errno::EINVAL);
         }
         Ok((comps[..comps.len() - 1].to_vec(), leaf))
@@ -1048,7 +1048,9 @@ impl<D: BlockDevice> Ext2Fs<D> {
                 }
                 if entry_ino != 0 {
                     let name = &block[pos + 8..pos + 8 + name_len];
-                    if name != b"." && name != b".." {
+                    let leading_dot = logical == 0
+                        && ((pos == 0 && name == b".") || (pos == 12 && name == b".."));
+                    if !leading_dot {
                         empty = false;
                     }
                 }
@@ -1802,6 +1804,18 @@ mod tests {
         let ino = fs.resolve_path("indexed").unwrap();
         assert_ne!(fs.read_inode(ino).unwrap().flags & EXT2_INDEX_FL, 0);
         let before = fs.dev.sectors.clone();
+        let oversized = format!("indexed/{}", "n".repeat(256));
+        for result in [
+            fs.create_file(&oversized, true),
+            fs.mkdir(&oversized),
+            fs.symlink(&oversized, "target"),
+            fs.create_fifo(&oversized, 0o600),
+            fs.link("indexed/file", &oversized),
+            fs.rename("indexed/file", &oversized),
+        ] {
+            assert_eq!(result, Err(-errno::EINVAL));
+        }
+        assert_eq!(fs.dev.sectors, before);
         assert_eq!(fs.rename("indexed/file", "indexed/file"), Ok(()));
         assert_eq!(
             fs.rename("indexed/empty", "moved-dir"),
@@ -1828,6 +1842,17 @@ mod tests {
             fs.rename("indexed/empty-src", "indexed/empty"),
             Err(-errno::ENOTEMPTY)
         );
+        assert_eq!(fs.dev.sectors, before);
+        empty_block[32] = b'.';
+        fs.write_block(empty.direct[0], &empty_block).unwrap();
+        let before = fs.dev.sectors.clone();
+        assert_eq!(fs.unlink("indexed/empty", true), Err(-errno::ENOTEMPTY));
+        assert_eq!(fs.dev.sectors, before);
+        empty_block[30] = 2;
+        empty_block[32..34].copy_from_slice(b"..");
+        fs.write_block(empty.direct[0], &empty_block).unwrap();
+        let before = fs.dev.sectors.clone();
+        assert_eq!(fs.unlink("indexed/empty", true), Err(-errno::ENOTEMPTY));
         assert_eq!(fs.dev.sectors, before);
         fs.write_block(empty.direct[0], &original_empty).unwrap();
 
@@ -1869,6 +1894,9 @@ mod tests {
 
         fs.create_file("indexed/new", true).unwrap();
         assert_eq!(fs.read_inode(ino).unwrap().flags & EXT2_INDEX_FL, 0);
+        let maximum_name = format!("indexed/{}", "m".repeat(255));
+        fs.create_file(&maximum_name, true).unwrap();
+        fs.unlink(&maximum_name, false).unwrap();
         fs.mkdir("indexed/new-dir").unwrap();
         fs.symlink("indexed/link", "file").unwrap();
         fs.unlink("indexed/file", false).unwrap();

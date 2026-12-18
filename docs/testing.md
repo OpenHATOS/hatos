@@ -1193,9 +1193,9 @@ the block device types, sysfs attributes, root label, partition-end
 short read, write refusal, and absence of a legacy mount.
 The ext2 tests in `just check-kernel` also use `mke2fs`, `debugfs`, and
 `e2fsck` from e2fsprogs to validate conversion and mutations of a real HTree
-directory, including refusal of invalid records, oversized layouts, nonempty
-directories with non-UTF-8 names, and unsupported cross-parent directory moves.
-The QEMU
+directory, including refusal of invalid records, oversized layouts, overlong
+names, nonempty directories with non-UTF-8 or duplicate dot names, and
+unsupported cross-parent directory moves. The QEMU
 storage smoke populates an indexed ext2 directory, changes entries through the
 guest, and checks the resulting partition with `e2fsck -fn`.
 `just smoke-pi3-storage` runs the same script against a live Raspberry Pi 3 B
