@@ -1141,8 +1141,9 @@ These contracts cover the calls and paths that Firefox reaches after K20. Clause
 - The `epoll_pwait` and signal checks of K22 run in a forked child. `kill` refuses every signal to
   pid 1, and a contract fixture is pid 1.
 - Limits: `umask` and `nice` are per task, copied on fork and clone, and are not shared by threads
-  of one process. `getrusage` is zero-filled. `WSTOPPED` and `WCONTINUED` never report. `fchownat`
-  (260) is not routed. Futex operations are reported in the Firefox measurement (research R14).
+  of one process. `getrusage` is zero-filled. `WSTOPPED` and `WCONTINUED` never report. Futex
+  operations are reported in the Firefox measurement (research R14). `fchownat` (260) is routed in
+  K28, below.
 
 ### Interpreter lookup beside the program (contract K24)
 
@@ -1251,6 +1252,30 @@ changes, so the content-process pid is not yet read through this path in a real 
 Checks: `HATOS_X86_SMOKE_CONTRACT=k26 python3 scripts/smoke-x86-rust-uefi.py` and the same with
 `k27`. The plain `just smoke-x86-rust-uefi` runs every fixture. The host tests
 (`signal_death_tests`, `other_process_tests`) run in `just check-kernel`.
+
+### File operations, clock and process calls (contract K28)
+
+Clause: [K28](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k28-file-operations-clock-and-process-calls-firefox-makes).
+
+- Pure logic in `kernel-core`, with unit tests (`just check-kernel`): `fallocate.rs` (the
+  `fallocate` checks in Linux's order, the largest file, the allocation range), `ioprio.rs` (the
+  `which` values and their defaults), `ptracer.rs` (the `PR_SET_PTRACER` pid rule), `timeofday.rs`
+  (the `timeval` from a clock reading, and the zero timezone), and `cred::fchownat_flags` (the
+  `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` flags).
+- Kernel side, in `x86_64/fs.rs` and `x86_64/user.rs`: `fs::fallocate` extends a regular file or a
+  memfd through the volume's `truncate` (the new bytes read as zeros) and never reserves blocks; `fs::chown`
+  takes the directory descriptor of `fchownat`; `gettimeofday`, `ioprio_get` and `fchownat` are
+  dispatch functions in `user.rs`; `clone(SIGCHLD, stack)` calls `fork_child` with the child's stack.
+- Fixtures: `tests/x86-k28-fileops.rs` (contract `k28`) runs on the NVMe data volume, so the
+  harness attaches it (`DATA_CONTRACTS` in `scripts/smoke-x86-rust-uefi.py`). It mounts devtmpfs on
+  `/dev` for the cross-mount `EXDEV` check. `tests/x86-k28-process.rs` (contract `k28-process`) checks
+  the clock, `ioprio_get`, `PR_SET_PTRACER` and the fork through `clone`.
+- Checks: `HATOS_X86_SMOKE_CONTRACT=k28 python3 scripts/smoke-x86-rust-uefi.py` and the same with
+  `k28-process`. The plain `just smoke-x86-rust-uefi` runs every fixture.
+- Limits: no blocks are reserved, so `fallocate` never reports `ENOSPC` and `st_blocks` does not
+  change; `PUNCH_HOLE` and `ZERO_RANGE` are `EOPNOTSUPP`; `ioprio_set` is `ENOSYS`; `PGRP` and
+  `USER` in `ioprio_get` report the default of every process, not an aggregate; `PR_SET_PTRACER`
+  checks the pid only. `futex` (202) and `PR_CAPBSET_READ` (23) are open.
 
 ### Process, task and descriptor limits (T053)
 

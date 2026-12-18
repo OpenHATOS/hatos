@@ -194,7 +194,7 @@ This story does not need Firefox and starts in parallel with Phase 2.
 
 - [ ] T078 [P] [US3] Write `config/firefox/alsa-hatos-pcm.c` (permitted by constitution v1.2.0; alsa-lib I/O plug-in to `/dev/hatos-pcm`, research R10) and ship it with `etc/asound.conf` inside the package from `config/firefox/Containerfile`
 - [ ] T079 [P] [US3] Add the fonts Firefox needs that the base lacks, with fontconfig settings, to the package in `config/firefox/Containerfile`, with licence records in `config/licenses/` (FR-007)
-- [ ] T080 [US3] Implement the remaining file and timestamp operations Firefox's profile needs (hard links, symlinks, `utimensat`, `fallocate`) in `kernel/crates/hatos-kernel/src/x86_64/fs.rs`, with fixtures under `tests/` (#410)
+- [X] T080 [US3] Implement the remaining file and timestamp operations Firefox's profile needs (hard links, symlinks, `utimensat`, `fallocate`) in `kernel/crates/hatos-kernel/src/x86_64/fs.rs`, with fixtures under `tests/` (#410)
 - [ ] T081 [US3] Make downloads and uploads work through the portal file chooser set in `config/firefox/hatos-prefs.js`; add what the gap list shows is missing to `config/cosmic-vm/` (FR-006)
 - [ ] T082 [US3] Verify HTTPS certificate checks and name resolution from the package's private runtime; fix gaps in `config/firefox/Containerfile` or the kernel (#411, FR-002)
 - [ ] T083 [US3] Extend `scripts/smoke-x86-firefox.py` with: profile survives a restart; profile survives an unclean power-off; a download reaches the user's folder; the profile is in the user's home on the data volume (`data-model.md` Browser profile.Location, Browser profile.Durability) (FR-005, FR-006, SC-006)

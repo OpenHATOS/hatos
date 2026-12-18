@@ -2776,9 +2776,17 @@ pub(super) fn fstatfs(fd: u64) -> Result<StatFs, i64> {
     })
 }
 
-pub(super) fn chown(path: &str, uid: u32, gid: u32, follow: bool) -> Result<(), i64> {
+/// `chown` and `fchownat` (contract K28 for the directory-relative form): `dir` is the directory
+/// descriptor a relative `path` starts from, or None for the working directory.
+pub(super) fn chown(
+    dir: Option<u64>,
+    path: &str,
+    uid: u32,
+    gid: u32,
+    follow: bool,
+) -> Result<(), i64> {
     with_root(|ns| {
-        let location = ns.lookup_path(path, follow)?;
+        let location = ns.lookup_at(dir, path, follow)?;
         let mounted = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
         if mounted.flags.bits() & mount_flags::MS_RDONLY != 0 {
             return Err(-errno::EROFS);
@@ -3580,6 +3588,62 @@ pub(super) fn ftruncate(fd: u64, length: usize) -> i64 {
             .ok_or(-errno::ENOENT)?
             .truncate(inode, length)
             .map(|()| false)
+    })
+    .map_or_else(
+        |error| error,
+        |refresh| {
+            if refresh {
+                super::user::refresh_shared_pages();
+            }
+            0
+        },
+    )
+}
+
+/// `fallocate(2)` with mode 0 or `FALLOC_FL_KEEP_SIZE` (contract K28). HATOS reserves no blocks:
+/// mode 0 extends the file to `offset + length`, and the new bytes read as zeros. The argument
+/// checks, in Linux's order, are in `kernel_core::fallocate`.
+pub(super) fn fallocate(fd: u64, mode: u32, offset: i64, length: i64) -> i64 {
+    use kernel_core::fallocate::{Target, check};
+    with_root(|ns| {
+        let (target, writable) = match ns.file(fd)? {
+            File::Regular { flags, .. } => (
+                Target::Regular,
+                flags & open_flags::O_ACCMODE != open_flags::O_RDONLY,
+            ),
+            File::Memfd(file) => (Target::Regular, file.writable()),
+            File::Directory { .. } => (Target::Directory, false),
+            File::Stream { flags, .. } => (
+                // A socket is read and written at once (O_RDWR); a pipe end is one or the other.
+                if flags & open_flags::O_ACCMODE == open_flags::O_RDWR {
+                    Target::Other
+                } else {
+                    Target::Fifo
+                },
+                flags & open_flags::O_ACCMODE != open_flags::O_RDONLY,
+            ),
+            _ => (Target::Other, true),
+        };
+        let allocation = check(mode, offset, length, target, writable)?;
+        if let File::Memfd(file) = ns.file_mut(fd)? {
+            let size = i64::try_from(file.length()).unwrap_or(i64::MAX);
+            if allocation.keep_size || allocation.end <= size {
+                return Ok(false);
+            }
+            return file.resize(usize::try_from(allocation.end).unwrap_or(usize::MAX), false);
+        }
+        let File::Regular {
+            filesystem, inode, ..
+        } = *ns.file(fd)?
+        else {
+            return Err(-errno::ENODEV);
+        };
+        let volume = ns.writable_volume(filesystem)?;
+        let size = volume.stat(inode)?.st_size;
+        if !allocation.keep_size && allocation.end > size {
+            volume.truncate(inode, usize::try_from(allocation.end).unwrap_or(usize::MAX))?;
+        }
+        Ok(false)
     })
     .map_or_else(
         |error| error,

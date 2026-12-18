@@ -1224,32 +1224,43 @@ fn census(runnable: &VecDeque<Task>) -> String {
     )
 }
 
-fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
+/// `fork` (57), and `clone(SIGCHLD, stack)` (56, contract K28). `number` names the call for the
+/// refusal log. A non-zero `stack` is the child's stack pointer, as Linux's `clone` gives it.
+fn fork_child(frame: &SyscallFrame, number: u64, stack: Option<u64>) -> Result<i64, i64> {
     // SAFETY: The dispatcher owns the task records and address space on this CPU.
     unsafe {
         let runnable = &mut *addr_of_mut!(RUNNABLE);
         if (*addr_of_mut!(VFORK_PARENT)).is_some() {
-            return Err(refuse(57, reason::VFORK_PENDING, -errno::EAGAIN, runnable));
+            return Err(refuse(
+                number,
+                reason::VFORK_PENDING,
+                -errno::EAGAIN,
+                runnable,
+            ));
         }
         if let Some(class) = slot_refusal(runnable) {
-            return Err(refuse(57, class, -errno::EAGAIN, runnable));
+            return Err(refuse(number, class, -errno::EAGAIN, runnable));
         }
         let Some(next) = NEXT_PID.checked_add(1) else {
-            return Err(refuse(57, reason::PID_SPACE, -errno::EAGAIN, runnable));
+            return Err(refuse(number, reason::PID_SPACE, -errno::EAGAIN, runnable));
         };
         runnable
             .try_reserve(1)
-            .map_err(|_| refuse(57, reason::RESERVE, -errno::ENOMEM, runnable))?;
-        let mut image = new_image().map_err(|error| refuse(57, reason::SPACE, error, runnable))?;
+            .map_err(|_| refuse(number, reason::RESERVE, -errno::ENOMEM, runnable))?;
+        let mut image =
+            new_image().map_err(|error| refuse(number, reason::SPACE, error, runnable))?;
         image
             .space
             .copy_from(active())
-            .map_err(|error| refuse(57, reason::COPY, error, runnable))?;
+            .map_err(|error| refuse(number, reason::COPY, error, runnable))?;
         image.shared.clone_from(&*addr_of_mut!(SHARED_MAPPINGS));
         image.handlers = HANDLERS;
 
         let pid = NEXT_PID;
         let mut context = save_context(frame, 0);
+        if let Some(stack) = stack {
+            context.frame.stack = stack;
+        }
         context.id.pid = pid;
         context.id.parent_death_signal = 0;
         context.signals.deadline = None;
@@ -1263,8 +1274,9 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         context.futex = None;
         context.wait_deadline = None;
         inherit_command_line(ACTIVE.tgid, pid)
-            .map_err(|error| refuse(57, reason::RESERVE, error, runnable))?;
-        super::fs::queue_child(pid).map_err(|error| refuse(57, reason::FILES, error, runnable))?;
+            .map_err(|error| refuse(number, reason::RESERVE, error, runnable))?;
+        super::fs::queue_child(pid)
+            .map_err(|error| refuse(number, reason::FILES, error, runnable))?;
         runnable.push_back(Task {
             context,
             image: Some(image),
@@ -1345,6 +1357,12 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
     let [flags, stack, ..] = frame.args;
     if flags & !CLONE_DETACHED == PTHREAD_FLAGS {
         return clone_thread(frame).unwrap_or_else(|error| error);
+    }
+    // `clone(SIGCHLD, stack)` is `fork` (contract K28): the child is a copy, on `stack` if one is
+    // given. The vfork form below keeps its own checks.
+    if flags == u64::from(proc::SIGCHLD) {
+        let stack = (stack != 0).then_some(stack);
+        return fork_child(frame, 56, stack).unwrap_or_else(|error| error);
     }
     // SAFETY: These globals are private to the synchronous dispatcher on one CPU. The refusals
     // read the run queue only, and no mutable reference to it is live here.
@@ -2312,6 +2330,97 @@ fn read_path(address: u64) -> Result<alloc::string::String, i64> {
         bytes.push(byte);
     }
     Err(-36)
+}
+
+/// `gettimeofday` (96): the realtime clock as a `timeval`, and the zero timezone (contract K28).
+/// Either pointer may be NULL; a bad pointer is `EFAULT`.
+fn gettimeofday(tv: u64, tz: u64) -> Result<i64, i64> {
+    use kernel_core::timeofday;
+    if tv != 0 {
+        let output = user_buffer(tv, size_of::<[i64; 2]>(), true).ok_or(-errno::EFAULT)?;
+        let [seconds, nanoseconds] = super::clock::gettime(0)?;
+        // SAFETY: user_buffer checked that the 16 bytes at `tv` are writable user memory, and the
+        // write is unaligned, so the buffer needs no alignment.
+        unsafe {
+            output
+                .cast::<[i64; 2]>()
+                .write_unaligned(timeofday::timeval(seconds, nanoseconds))
+        };
+    }
+    if tz != 0 {
+        let output = user_buffer(tz, size_of::<[i32; 2]>(), true).ok_or(-errno::EFAULT)?;
+        // SAFETY: user_buffer checked that the 8 bytes at `tz` are writable user memory, and the
+        // write is unaligned.
+        unsafe {
+            output
+                .cast::<[i32; 2]>()
+                .write_unaligned(timeofday::UTC_ZONE)
+        };
+    }
+    Ok(0)
+}
+
+/// `ioprio_get` (252): the I/O priority of a process, group or user (contract K28). HATOS keeps
+/// no priority per task, so a live target reports its default (`kernel_core::ioprio`). A target
+/// with no live process is `ESRCH`; a zero `who` names the caller.
+fn ioprio_get(which: u64, who: u64) -> i64 {
+    use kernel_core::ioprio::{IOPRIO_WHO_PGRP, IOPRIO_WHO_PROCESS, default_for};
+    let which = pid_arg(which);
+    let default = match default_for(which) {
+        Ok(default) => default,
+        Err(error) => return error,
+    };
+    let who = pid_arg(who);
+    // SAFETY: The dispatcher owns the active identity, and this call only copies it.
+    let caller = unsafe { ACTIVE };
+    let live = live_identities();
+    let found = match which {
+        IOPRIO_WHO_PROCESS => {
+            let pid = if who == 0 { caller.pid } else { who };
+            live.iter().any(|id| id.pid == pid)
+        }
+        IOPRIO_WHO_PGRP => {
+            let group = if who == 0 { caller.group } else { who };
+            live.iter().any(|id| id.group == group)
+        }
+        _ => {
+            let uid = if who == 0 {
+                caller.credentials.uid
+            } else {
+                who.cast_unsigned()
+            };
+            live.iter().any(|id| id.credentials.uid == uid)
+        }
+    };
+    if found { default } else { -errno::ESRCH }
+}
+
+/// `fchownat` (260): the owner and group of a name relative to a directory descriptor (contract
+/// K28). `AT_SYMLINK_NOFOLLOW` changes a final symbolic link itself. An empty name is allowed only
+/// with `AT_EMPTY_PATH`, and then names the object the descriptor refers to.
+fn fchownat([dir, path, uid, gid, flags, ..]: [u64; 6]) -> i64 {
+    let (follow, empty_path) = match kernel_core::cred::fchownat_flags(flags) {
+        Ok(flags) => flags,
+        Err(error) => return error,
+    };
+    let uid = pid_arg(uid).cast_unsigned();
+    let gid = pid_arg(gid).cast_unsigned();
+    let name = match read_path(path) {
+        Ok(name) => name,
+        Err(error) => return error,
+    };
+    if name.is_empty() {
+        if !empty_path {
+            return -errno::ENOENT;
+        }
+        return match dirfd(dir) {
+            Some(fd) => super::fs::fchown(fd, uid, gid),
+            None => {
+                super::fs::chown(None, ".", uid, gid, follow).map_or_else(|error| error, |()| 0)
+            }
+        };
+    }
+    super::fs::chown(dirfd(dir), &name, uid, gid, follow).map_or_else(|error| error, |()| 0)
 }
 
 fn link_call(number: u64, [a, b, c, d, flags, ..]: [u64; 6]) -> Result<(), i64> {
@@ -4117,6 +4226,12 @@ fn process_prctl([option, value, third, fourth, fifth, _]: [u64; 6]) -> Result<i
             let length = usize::try_from(fourth).map_err(|_| -errno::ENOMEM)?;
             user_buffer(third, length, false).ok_or(-errno::ENOMEM)?;
         }
+        // PR_SET_PTRACER names the process that may trace the caller. HATOS has no ptrace, so only
+        // the pid is checked, with Yama's rule (contract K28).
+        kernel_core::ptracer::PR_SET_PTRACER => {
+            let live = live_process_ids();
+            kernel_core::ptracer::check(pid_arg(value), |pid| live.binary_search(&pid).is_ok())?;
+        }
         // PR_SET_SECCOMP: no filter mode exists, so the call is refused (contract K7).
         22 => return Err(-errno::EINVAL),
         _ => return Err(-errno::ENOSYS),
@@ -5441,6 +5556,10 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         82 | 264 => rename_call(number, args),
         86 | 88 | 265 | 266 => link_call(number, args).map_or_else(|e| e, |()| 0),
         95 => super::fs::umask(args[0]),
+        96 => gettimeofday(args[0], args[1]).unwrap_or_else(|error| error),
+        252 => ioprio_get(args[0], args[1]),
+        260 => fchownat(args),
+        285 => super::fs::fallocate(args[0], args[1] as u32, args[2] as i64, args[3] as i64),
         280 => utimensat(args).map_or_else(|e| e, |()| 0),
         84 | 87 | 263 => unlink_call(number, args),
         90 => read_path(args[0]).map_or_else(
@@ -5495,7 +5614,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         // SAFETY: Parent identity changes only at a syscall boundary.
         110 => i64::from(unsafe { ACTIVE.parent }),
         56 => clone_child(frame),
-        57 => fork_child(frame).unwrap_or_else(|error| error),
+        57 => fork_child(frame, 57, None).unwrap_or_else(|error| error),
         59 => exec_child(frame).unwrap_or_else(|error| error),
         61 => wait_child(frame),
         62 => kill_task(pid_arg(args[0]), None, pid_arg(args[1])).unwrap_or_else(|error| error),
@@ -5885,6 +6004,7 @@ fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
     let result = match number {
         92 | 94 => read_path(args[0]).and_then(|path| {
             super::fs::chown(
+                None,
                 &path,
                 pid_arg(args[1]).cast_unsigned(),
                 pid_arg(args[2]).cast_unsigned(),
