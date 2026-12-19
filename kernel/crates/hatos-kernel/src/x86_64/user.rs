@@ -11,10 +11,11 @@ use core::{
     fmt::Write as _,
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
-use kernel_core::abi::{RUsage, SigInfo, auxv, clock_id, prio};
+use kernel_core::abi::{ITimerVal, RUsage, SigInfo, auxv, clock_id, prio};
 use kernel_core::advisory;
 use kernel_core::gap_log::reason;
 use kernel_core::interp_search;
+use kernel_core::itimer::RealItimer;
 use kernel_core::sigmask;
 use kernel_core::thread_base;
 use kernel_core::vmspace::{Placement, Prot};
@@ -537,7 +538,6 @@ const SIGALRM: u8 = 14;
 const SIGCHLD: u8 = 17;
 const CHILD_MASK: u64 = 1 << (SIGCHLD - 1);
 const ALARM_MASK: u64 = 1 << (SIGALRM - 1);
-const SECONDS_NS: i128 = 1_000_000_000;
 
 const SS_ONSTACK: u32 = 1;
 pub(super) const SS_DISABLE: u32 = 2;
@@ -579,7 +579,8 @@ struct UserSignals {
     child_action: [u64; 4],
     control_actions: [[u64; 4]; CONTROL_SIGNALS.len()],
     child_exit: Option<ChildNotification>,
-    deadline: Option<i128>,
+    /// `ITIMER_REAL` of this task (contract K29): `setitimer`, `getitimer` and `alarm`.
+    itimer: RealItimer,
     handler_depth: u32,
     stack: SignalStack,
     /// The mask a thread had when it entered `rt_sigsuspend`, while that call waits (contract
@@ -599,7 +600,7 @@ static mut SIGNALS: UserSignals = UserSignals {
     child_action: [0; 4],
     control_actions: [[0; 4]; CONTROL_SIGNALS.len()],
     child_exit: None,
-    deadline: None,
+    itimer: RealItimer::DISARMED,
     handler_depth: 0,
     stack: SignalStack::DISABLED,
     suspended_mask: None,
@@ -763,6 +764,7 @@ fn reset_exec_address_space() {
             }
         }
         SIGNALS.handler_depth = 0;
+        // K29: an interval timer is preserved across exec, as on Linux.
         SIGNALS.stack = SignalStack::DISABLED;
         // A caught signal returns to its default disposition at exec; ignored ones stay ignored.
         for action in &mut *addr_of_mut!(HANDLERS) {
@@ -1280,7 +1282,7 @@ fn fork_child(frame: &SyscallFrame, number: u64, stack: Option<u64>) -> Result<i
         }
         context.id.pid = pid;
         context.id.parent_death_signal = 0;
-        context.signals.deadline = None;
+        context.signals.itimer = RealItimer::DISARMED;
         context.signals.child_exit = None;
         context.signals.suspended_mask = None;
         context.id.pending_control = 0;
@@ -1348,7 +1350,7 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
         let mut context = save_context(frame, 0);
         context.id.pid = tid;
         context.id.parent_death_signal = 0;
-        context.signals.deadline = None;
+        context.signals.itimer = RealItimer::DISARMED;
         context.signals.child_exit = None;
         context.signals.stack = SignalStack::DISABLED;
         context.signals.suspended_mask = None;
@@ -1421,7 +1423,7 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             control_senders: [(0, 0); CONTROL_SIGNALS.len()],
             ..previous
         };
-        SIGNALS.deadline = None;
+        SIGNALS.itimer = RealItimer::DISARMED;
         super::gap_log::forked(previous.tgid, ACTIVE.tgid);
         NEXT_PID = next;
         WAIT_DEADLINE = None;
@@ -2724,9 +2726,9 @@ fn pending_control_signal() -> Option<u8> {
 
 pub(super) fn pending_signals(watched: u64) -> u64 {
     // SAFETY: The dispatcher owns the current task's pending signals.
-    let (control, child, deadline) =
-        unsafe { (ACTIVE.pending_control, SIGNALS.child_exit, SIGNALS.deadline) };
-    let alarm = deadline.is_some_and(|end| monotonic_ns().is_ok_and(|now| now >= end));
+    let (control, child, timer) =
+        unsafe { (ACTIVE.pending_control, SIGNALS.child_exit, SIGNALS.itimer) };
+    let alarm = itimer_now().is_ok_and(|now| timer.is_due(now));
     (control | (u64::from(child.is_some()) * CHILD_MASK) | (u64::from(alarm) * ALARM_MASK))
         & watched
 }
@@ -2751,7 +2753,7 @@ pub(super) fn read_signals(watched: u64, output: &mut [u8]) -> Result<usize, i64
                 let info = signal_info(signal, Some(notice));
                 (info[2], info[4], info[5], info[6])
             } else if signal == SIGALRM {
-                SIGNALS.deadline = None;
+                take_alarm();
                 (128, 0, 0, 0)
             } else {
                 ACTIVE.pending_control &= !control_mask(signal);
@@ -2927,24 +2929,98 @@ fn sigaction(args: &[u64; 6]) -> i64 {
     0
 }
 
-fn set_alarm(seconds: u32) -> Result<i64, i64> {
-    let now = monotonic_ns()?;
-    // SAFETY: The dispatcher owns the task's timer.
-    let previous = unsafe {
-        let previous = SIGNALS.deadline;
-        SIGNALS.deadline = (seconds != 0).then_some(now + i128::from(seconds) * SECONDS_NS);
-        previous
-    };
-    let remaining = previous.map_or(0, |deadline| (deadline - now).max(0));
-    i64::try_from((remaining + SECONDS_NS - 1) / SECONDS_NS).map_err(|_| -errno::EOVERFLOW)
+/// Monotonic time for the interval timer, in nanoseconds (contract K29).
+fn itimer_now() -> Result<u64, i64> {
+    u64::try_from(monotonic_ns()?).map_err(|_| -errno::EOVERFLOW)
 }
 
+/// Accepts `ITIMER_REAL` only. `ITIMER_VIRTUAL` and `ITIMER_PROF` are not implemented, so they are
+/// refused with EINVAL, which the gap log names (contract K29).
+fn real_timer(which: u64) -> Result<(), i64> {
+    match usize::try_from(which) {
+        Ok(kernel_core::abi::itimer::ITIMER_REAL) => Ok(()),
+        _ => Err(-errno::EINVAL),
+    }
+}
+
+/// The task's timer at `now`, copied out of the signal state.
+fn itimer_get(now: u64) -> ITimerVal {
+    // SAFETY: The dispatcher owns the active task's timer.
+    let timer = unsafe { SIGNALS.itimer };
+    timer.get(now)
+}
+
+/// `getitimer(which, current)` (36, contract K29).
+fn getitimer_call(which: u64, current: u64) -> Result<i64, i64> {
+    real_timer(which)?;
+    let value = itimer_get(itimer_now()?);
+    write_itimerval(current, value)?;
+    Ok(0)
+}
+
+/// `setitimer(which, new, old)` (38, contract K29). A null `new` is an all-zero value, which
+/// disarms, as Linux accepts it. `new` is read before `which` is checked, as Linux does, and `old`
+/// is written after the timer is set.
+fn setitimer_call(which: u64, new: u64, old: u64) -> Result<i64, i64> {
+    let value = if new == 0 {
+        ITimerVal::default()
+    } else {
+        read_itimerval(new)?
+    };
+    real_timer(which)?;
+    let now = itimer_now()?;
+    // SAFETY: The dispatcher owns the active task's timer, and no reference outlives this call.
+    let previous = unsafe { (*addr_of_mut!(SIGNALS.itimer)).set(now, value)? };
+    if old != 0 {
+        write_itimerval(old, previous)?;
+    }
+    Ok(0)
+}
+
+/// `alarm(seconds)` (37, contract K29): arms `ITIMER_REAL` for `seconds`, or disarms it for zero,
+/// and returns the whole seconds left before, rounded up.
+fn alarm_call(seconds: u32) -> Result<i64, i64> {
+    let now = itimer_now()?;
+    // SAFETY: The dispatcher owns the active task's timer, and no reference outlives this call.
+    let previous = unsafe { (*addr_of_mut!(SIGNALS.itimer)).alarm(now, seconds) };
+    i64::try_from(previous).map_err(|_| -errno::EOVERFLOW)
+}
+
+/// Reads a user `struct itimerval` (32 bytes). An unreadable address is EFAULT.
+fn read_itimerval(address: u64) -> Result<ITimerVal, i64> {
+    let input = user_buffer(address, size_of::<ITimerVal>(), false).ok_or(-errno::EFAULT)?;
+    // SAFETY: user_buffer checked that the 32 bytes at `address` are user memory, and the read is
+    // unaligned, so the buffer needs no alignment.
+    Ok(unsafe { input.cast::<ITimerVal>().read_unaligned() })
+}
+
+/// Writes a user `struct itimerval` (32 bytes). An unwritable address is EFAULT.
+fn write_itimerval(address: u64, value: ITimerVal) -> Result<(), i64> {
+    let output = user_buffer(address, size_of::<ITimerVal>(), true).ok_or(-errno::EFAULT)?;
+    // SAFETY: user_buffer checked that the 32 bytes at `address` are writable user memory, and the
+    // write is unaligned, so the buffer needs no alignment.
+    unsafe { output.cast::<ITimerVal>().write_unaligned(value) };
+    Ok(())
+}
+
+/// Records that the real-time alarm was taken: its signal was delivered or discarded (K29). A
+/// periodic timer moves to the first point on its grid after now. If the clock cannot be read the
+/// timer is disarmed, rather than left due, so a signal is never taken again and again.
+fn take_alarm() {
+    match itimer_now() {
+        // SAFETY: The dispatcher owns the active task's timer.
+        Ok(now) => unsafe { (*addr_of_mut!(SIGNALS.itimer)).expire(now) },
+        // SAFETY: The dispatcher owns the active task's timer.
+        Err(_) => unsafe { SIGNALS.itimer = RealItimer::DISARMED },
+    }
+}
+
+/// Whether SIGALRM is pending for a thread that can take it: its disposition is not blocked, no
+/// handler is running, and the timer is due.
 fn alarm_due() -> bool {
     // SAFETY: The active timer and mask are owned by the syscall dispatcher.
-    let (deadline, mask, depth) = unsafe { (SIGNALS.deadline, SIGNAL_MASK, SIGNALS.handler_depth) };
-    mask & ALARM_MASK == 0
-        && depth == 0
-        && deadline.is_some_and(|end| monotonic_ns().is_ok_and(|now| now >= end))
+    let (timer, mask, depth) = unsafe { (SIGNALS.itimer, SIGNAL_MASK, SIGNALS.handler_depth) };
+    mask & ALARM_MASK == 0 && depth == 0 && itimer_now().is_ok_and(|now| timer.is_due(now))
 }
 
 fn child_signal_due() -> bool {
@@ -3089,7 +3165,7 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             SIGNALS.child_exit = None;
             (SIGNALS.child_action, notice)
         } else if signal == SIGALRM {
-            SIGNALS.deadline = None;
+            take_alarm();
             (SIGNALS.alarm_action, None)
         } else {
             ACTIVE.pending_control &= !control_mask(signal);
@@ -3237,7 +3313,7 @@ fn suspend_wake() -> bool {
             }
         }
         if SIGNALS.alarm_action[0] == 1 && alarm_due() {
-            SIGNALS.deadline = None;
+            take_alarm();
         }
     }
     pending_control_signal().is_some() || alarm_due() || child_signal_due()
@@ -5618,7 +5694,9 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         15 => super::signal::return_from_handler(frame),
         130 => sigsuspend(frame).unwrap_or_else(|error| error),
         131 => sigaltstack(args[0], args[1], frame.stack).unwrap_or_else(|error| error),
-        37 => set_alarm(pid_arg(args[0]).cast_unsigned()).unwrap_or_else(|error| error),
+        36 => getitimer_call(args[0], args[1]).unwrap_or_else(|error| error),
+        37 => alarm_call(pid_arg(args[0]).cast_unsigned()).unwrap_or_else(|error| error),
+        38 => setitimer_call(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         20 => writev(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         328 => pwritev2(&args).unwrap_or_else(|error| error),
         21 | 269 | 439 => access(number, args).unwrap_or_else(|error| error),

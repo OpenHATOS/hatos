@@ -138,6 +138,9 @@ the measured gap list are appended as K9 onwards during implementation.
   `recvmsg` (47, `47:0:<flags>`), `getsockopt` (55, `55:<level>:<option>`, for ENOPROTOOPT) and
   `fcntl` (72, `72:<command>:<argument>`). The name is `kernel_core::gap_log::option_name`.
   The errno is part of the key, so one request that fails with two errnos has two lines.
+- Implemented for K29: `kind=option` for `getitimer` (36) and `setitimer` (38) refused with `EINVAL`
+  for `ITIMER_VIRTUAL` or `ITIMER_PROF`, named `36:0:<which>` or `38:0:<which>`. A bad timeval for
+  `ITIMER_REAL` is `EINVAL` too, and is not logged.
 - Not implemented yet: `kind=option` lines for `ioctl`, and `kind=fault`.
   An `ENOSYS` from one of those calls is logged as `kind=syscall` under the call's
   number, not as an option; any other errno from them is not logged. A `kind=path`
@@ -630,6 +633,51 @@ the measured gap list are appended as K9 onwards during implementation.
   `gettimeofday`, `ioprio_get`, `PR_SET_PTRACER` and `clone(SIGCHLD)` failed, and the hard-link,
   symbolic-link and `utimensat` checks already passed. The pure logic is in `kernel-core`
   (`fallocate`, `ioprio`, `ptracer`, `timeofday`, `cred::fchownat_flags`) with unit tests.
+
+## K29. Interval timers: `setitimer`, `getitimer` and `alarm` for `ITIMER_REAL`
+
+- `setitimer(which, new, old)` (38), `getitimer(which, current)` (36) and `alarm(seconds)` (37)
+  use the process's real-time timer, `ITIMER_REAL` (`which` 0). Busybox `wget -T 10` and other
+  Linux programs call them for timeouts.
+- `setitimer` arms the timer for `it_value` and reloads `it_interval` after each expiry; a zero
+  `it_interval` makes a one-shot timer. A zero `it_value` disarms the timer, and the interval is
+  dropped. The previous value is written to `old` when `old` is not null. A null `new` is an
+  all-zero value, which disarms the timer, as Linux accepts it.
+- `getitimer` writes the time left to the next expiry and the interval. The time left is cut to
+  microseconds.
+- `alarm(seconds)` arms a one-shot timer, and zero cancels it. It returns the time that was left,
+  in whole seconds rounded up: a microsecond part, however small, adds one second, and less than a
+  microsecond is zero.
+- An expiry raises SIGALRM for the process. With its default action the process ends, and wait4
+  reports death by SIGALRM, with one failure record (K26). A handler runs as K2 describes. A blocking
+  call that the signal interrupts returns `EINTR`, as for other signals. An ignored SIGALRM is
+  discarded, and the timer still reloads.
+- A periodic timer that delivers late moves to the next point on its original grid, so the period
+  does not drift. Periods that were missed are not replayed: one expiry is one signal.
+- The timer is not inherited by a `fork` or `vfork` child or by a new thread. It is preserved across
+  `execve`, as `alarm(2)` says (maintainer decision 2026-12-19: Linux wins).
+- `ITIMER_VIRTUAL` (1) and `ITIMER_PROF` (2) are not implemented. `getitimer` and `setitimer` refuse
+  them with `EINVAL`, and each refusal is a gap-log line, `kind=option` named `36:0:<which>` or
+  `38:0:<which>` (K8).
+- `EINVAL` also covers a `tv_usec` outside `0..999999`, a negative `tv_sec` or `tv_usec`, in either
+  `it_value` or `it_interval`. A call with such a value changes nothing and is not logged.
+- `EFAULT` covers an unreadable `new` (or `current`, for `getitimer`) and an unwritable `old`. The
+  write to `old` happens after the timer is set, so a failed write leaves the new value in place.
+- These calls do not return `ENOSYS`.
+- Status (x86-64 Rust kernel): implemented. The state machine is `kernel_core::itimer::RealItimer`,
+  with unit tests for arm, rearm, disarm, the old value, interval reload, catch-up after missed
+  periods, and rounding (`just check-kernel`). The kernel side is in `x86_64/user.rs`: the timer
+  is part of each task's signal state, and a delivered, discarded or signalfd-read SIGALRM takes the
+  expiry. The fixture `tests/x86-k29-itimer.rs` (contract `k29`) checks the delay and the interval,
+  the old values and the `getitimer` remainder, `alarm`, cancel, the EINTR of a blocking `read`, the
+  fork child, the default action, the exec clearing, and the refusals. It does not check the
+  grid and catch-up rules (unit tests do), the ignored-SIGALRM reload, or signalfd. It runs in the
+  plain smoke, and the failure record it expects is SIGALRM.
+- Limits: the timer belongs to the task that armed it, so another thread of the same process does
+  not see it, and SIGALRM goes to that thread. Linux keeps the timer per process and delivers the
+  signal to the process. A process that runs without making a system call takes SIGALRM at its next
+  system call or timer tick, as K18 describes. `pause` (34) is not implemented, so the fixture
+  checks the timer's EINTR on a blocking `read`. The timer is not measured in Firefox yet.
 
 ## Gap-list scope for K9 to K12
 

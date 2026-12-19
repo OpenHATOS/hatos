@@ -224,6 +224,7 @@ was refused by the process-slot limit: unreaped exited children counted against 
 | syscall | `umask` (95), `getrusage` (98), `getpriority` and `setpriority` (140, 141), `clock_getres` (229), `fchown` (93) | `ENOSYS`, 597, 66, 381, 209 and 61 times before | implemented (K21, K23) |
 | syscall | `waitid` (247), `epoll_pwait` (281) | `ENOSYS`, 299 and 230 times before | implemented (K22) |
 | syscall | `link` (86), `symlink` (88), `gettimeofday` (96), syscall 252 | `ENOSYS`, 6, 2, 1 and 1 times after K21 to K23 | implemented (K28): `link` and `symlink` were already routed and are checked by K28; `gettimeofday` and `ioprio_get` (252) are new in K28. Not re-measured in Firefox |
+| syscall | `setitimer` (38), `getitimer` (36) | `ENOSYS`: a busybox `wget -T 10` timeout never fired; not measured in Firefox | implemented (K29) for `ITIMER_REAL`, with `alarm` (37). `ITIMER_VIRTUAL` and `ITIMER_PROF` are `EINVAL` and logged as `36:0:<which>` and `38:0:<which>` |
 | syscall | 7, 24, 60, 99, 202, 228 | `ENOSYS` in earlier runs (K17) | not in the K21 run; 202, 24, 60 and 228 were in the K20 run. Not claimed as fixed (R14) |
 | option | `prctl` option 15 (`PR_SET_NAME`) and `PR_SET_VMA` | `ENOSYS`, 4,605 and 194 times | implemented (K21) |
 | option | `prctl` `PR_SET_PTRACER` (`1499557217`) | `ENOSYS`, 1 time after K21 to K23 | implemented (K28): the pid rule, with no ptrace. Not re-measured in Firefox |
