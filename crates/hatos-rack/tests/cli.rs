@@ -42,6 +42,10 @@ impl Rack {
         })
     }
 
+    fn write_trust(&self, trust: &Value) -> io::Result<()> {
+        fs::write(&self.trust, trust.to_string())
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_rack"))
             .arg("--store")
@@ -217,5 +221,96 @@ fn invalid_invocations_fail_with_usage_or_a_diagnostic() -> io::Result<()> {
     for args in [&["verify", "sample"][..], &["run", "sample"], &["search"]] {
         assert_eq!(rack.run(args).status.code(), Some(1), "{args:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_p256_trust_file_imports_a_catalog_signed_by_the_piv_key() -> io::Result<()> {
+    let rack = Rack::new()?;
+    let key = p256::ecdsa::SigningKey::from_slice(&[9; 32]).map_err(io::Error::other)?;
+    let public = hex::encode(key.verifying_key().to_sec1_point(false).as_bytes());
+    rack.write_trust(&json!({
+        "repository": "test",
+        "p256_public_key": public,
+        "not_before_unix": 1,
+    }))?;
+    let bundle = rack.directory.path().join("piv.tar");
+    fs::write(
+        &bundle,
+        support::p256_bundle(&key, 1, "1.0.0", 253_402_300_799),
+    )?;
+    let path = bundle.to_str().expect("bundle path");
+    assert_eq!(
+        rack.json(&["--json", "import", path])["result"]["repository"],
+        "test"
+    );
+    assert_eq!(rack.success(&["search", "amp"]), "sample\n");
+
+    let other = p256::ecdsa::SigningKey::from_slice(&[10; 32]).map_err(io::Error::other)?;
+    let other_public = hex::encode(other.verifying_key().to_sec1_point(false).as_bytes());
+    rack.write_trust(&json!({
+        "repository": "test",
+        "p256_public_key": other_public,
+        "not_before_unix": 1,
+    }))?;
+    let output = rack.run(&["import", path]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("catalog signature did not verify"));
+    Ok(())
+}
+
+#[test]
+fn a_trust_file_names_exactly_one_public_key() -> io::Result<()> {
+    let rack = Rack::new()?;
+    let key = p256::ecdsa::SigningKey::from_slice(&[9; 32]).map_err(io::Error::other)?;
+    let p256_public = hex::encode(key.verifying_key().to_sec1_point(false).as_bytes());
+    let ed25519_public = hex::encode(SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes());
+    let bundle = rack.directory.path().join("bundle.tar");
+    fs::write(
+        &bundle,
+        support::bundle(
+            &SigningKey::from_bytes(&[7; 32]),
+            1,
+            "1.0.0",
+            253_402_300_799,
+        ),
+    )?;
+    let path = bundle.to_str().expect("bundle path");
+    for trust in [
+        json!({"repository": "test", "not_before_unix": 1}),
+        json!({"repository": "test", "not_before_unix": 1,
+            "ed25519_public_key": ed25519_public, "p256_public_key": p256_public}),
+    ] {
+        rack.write_trust(&trust)?;
+        let output = rack.run(&["import", path]);
+        assert_eq!(output.status.code(), Some(1), "{trust}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("exactly one public key"),
+            "{trust}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_p256_trust_file_refuses_a_point_off_the_curve() -> io::Result<()> {
+    let rack = Rack::new()?;
+    let key = p256::ecdsa::SigningKey::from_slice(&[9; 32]).map_err(io::Error::other)?;
+    let mut point = key.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+    point[40] ^= 1;
+    rack.write_trust(&json!({
+        "repository": "test",
+        "p256_public_key": hex::encode(point),
+        "not_before_unix": 1,
+    }))?;
+    let bundle = rack.directory.path().join("piv.tar");
+    fs::write(
+        &bundle,
+        support::p256_bundle(&key, 1, "1.0.0", 253_402_300_799),
+    )?;
+    let output = rack.run(&["import", bundle.to_str().expect("bundle path")]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid P-256 public key"));
     Ok(())
 }

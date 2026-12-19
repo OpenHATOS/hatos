@@ -2,6 +2,7 @@ use std::io::Write;
 
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::{Compression, write::GzEncoder};
+use p256::ecdsa::signature::Signer as P256Signer;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -69,6 +70,47 @@ pub fn bundle_with_base(
     expires: u64,
     max_base: u32,
 ) -> Vec<u8> {
+    bundle_signed_by(
+        &|message| key.sign(message).to_bytes().to_vec(),
+        revision,
+        version,
+        expires,
+        max_base,
+    )
+}
+
+/// The raw 64-byte `r || s` NIST P-256 ECDSA signature of `message` with SHA-256.
+pub fn p256_signature(key: &p256::ecdsa::SigningKey, message: &[u8]) -> Vec<u8> {
+    let signature: p256::ecdsa::Signature = P256Signer::sign(key, message);
+    signature.to_bytes().to_vec()
+}
+
+/// A bundle whose `catalog.sig` is a NIST P-256 ECDSA (SHA-256) signature over the prefixed catalog.
+pub fn p256_bundle(
+    key: &p256::ecdsa::SigningKey,
+    revision: u64,
+    version: &str,
+    expires: u64,
+) -> Vec<u8> {
+    bundle_signed_by(
+        &|message| p256_signature(key, message),
+        revision,
+        version,
+        expires,
+        1,
+    )
+}
+
+/// A bundle whose `catalog.sig` is whatever `sign` returns for the prefixed catalog bytes.
+///
+/// Tests use this to build bad signatures (wrong message, truncated, wrong key).
+pub fn bundle_signed_by(
+    sign: &dyn Fn(&[u8]) -> Vec<u8>,
+    revision: u64,
+    version: &str,
+    expires: u64,
+    max_base: u32,
+) -> Vec<u8> {
     let mut tar = Vec::new();
     let app = sample_executable();
     let manifest = serde_json::json!({
@@ -101,10 +143,10 @@ pub fn bundle_with_base(
         }]
     })
     .to_string();
-    let signature = key.sign(&[SIGNATURE_PREFIX, catalog.as_bytes()].concat());
+    let signature = sign(&[SIGNATURE_PREFIX, catalog.as_bytes()].concat());
     let mut outer = Vec::new();
     append(&mut outer, "catalog.json", catalog.as_bytes());
-    append(&mut outer, "catalog.sig", &signature.to_bytes());
+    append(&mut outer, "catalog.sig", &signature);
     append(
         &mut outer,
         &format!("packages/{package_digest}.tar.gz"),

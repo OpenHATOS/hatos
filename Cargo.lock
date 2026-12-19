@@ -3004,6 +3004,7 @@ dependencies = [
  "hatos-apps",
  "hatos-xdg",
  "hex",
+ "p256",
  "rustix 1.1.6",
  "semver",
  "serde",

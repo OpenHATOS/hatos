@@ -157,7 +157,8 @@ The offline bundle is an **uncompressed POSIX ustar archive** with these files,
 in order. It has no directory headers or unrelated entries.
 
 1. `catalog.json` — the catalog bytes.
-2. `catalog.sig` — one raw 64-byte Ed25519 signature.
+2. `catalog.sig` — one raw 64-byte signature: Ed25519, or, for a `p256_public_key` trust
+   file, ECDSA over NIST P-256 with SHA-256 as `r || s` (32 bytes each, big-endian).
 3. `packages/<sha256>.tar.gz` — one archive per distinct digest referenced in
    the catalog, ordered by ascending digest. Reject missing files, extra files,
    and duplicate paths. An empty catalog has no packages.
@@ -172,11 +173,14 @@ manifest. The publisher copies it into the release record. The verifier
 requires the manifest's identity, target, base API range, and data schema
 declaration to match the catalog entry. Omission means schema 1 at launch.
 
-The suite is pure Ed25519. The message is the ASCII string
-`HATOS-RACK-CATALOG`, a NUL byte, and the exact contents of `catalog.json`.
-The verifier looks up the repository named in the bounded catalog using
-independently provisioned trust configuration and verifies with that
-repository's configured raw 32-byte public key. The bundle carries no
+The message is the ASCII string `HATOS-RACK-CATALOG`, a NUL byte, and the
+exact contents of `catalog.json`, for either algorithm. The verifier looks up
+the repository named in the bounded catalog using independently provisioned
+trust configuration and verifies with that repository's configured public key:
+a raw 32-byte Ed25519 key (strict verification), or a 65-byte SEC1 uncompressed
+NIST P-256 point (ECDSA with SHA-256; the signature must be exactly 64 bytes).
+A signature of another length, or one that does not verify, is refused. The
+bundle carries no
 authority to introduce a trust anchor. Rotate the key through authenticated
 operator provisioning and continue the repository revision sequence.
 A different key does not reset the local revision floor.
@@ -269,14 +273,26 @@ requires `--third-party` and a `--license-file` for it, and refuses a licence fi
 that is not in the payload.
 
 Combine app archives into an offline bundle with the host catalog publisher.
-Use an Ed25519 PEM key and the desired UTC expiry as Unix seconds. Signing
-runs on the publishing host and is separate from app build automation.
-The publisher uses OpenSSL and supplies the opened key through standard input.
+Use an Ed25519 PEM key, or a NIST P-256 key in a YubiKey PIV slot, and the
+desired UTC expiry as Unix seconds. Signing runs on the publishing host and is
+separate from app build automation. With `--key` the publisher uses OpenSSL and
+supplies the opened key through standard input. With `--piv-slot` and
+`--piv-certificate` it calls `yubico-piv-tool` through
+[scripts/rack_piv.py](../scripts/rack_piv.py); the PIN is typed at the tool's
+prompt, and the signature is checked with OpenSSL before it is written.
 
 ```sh
 just rack-catalog --repository hatos --revision 1 --expires-unix 1893456000 \
   --key /path/to/publisher-key.pem --output build/hatos-apps.tar \
   build/notes-1.2.0.tar.gz
+```
+
+With a PIV slot instead of `--key` (the slot must hold an ECCP256 key):
+
+```sh
+just rack-catalog --repository hatos --revision 1 --expires-unix 1893456000 \
+  --piv-slot 9c --piv-certificate /path/to/slot-public-key.pem \
+  --output build/hatos-apps.tar build/notes-1.2.0.tar.gz
 ```
 
 The publisher writes an uncompressed tar bundle. Both host tools stage
@@ -288,7 +304,7 @@ the staging and destination directories.
 
 The `hatos-rack` crate verifies the signed catalog and streams its package
 archives into temporary files under a manager-owned store. The caller supplies
-the repository ID, independently provisioned raw public key and credible UTC.
+the repository ID, independently provisioned public key and credible UTC.
 The library validates the signature before accepting claims, checks package
 lengths, hashes and manifest identity, and makes the catalog visible only after
 the referenced files have been synchronized. It persists the repository
@@ -308,6 +324,23 @@ bundle, using this JSON shape with your actual key and trusted UTC floor.
   "not_before_unix": 1767225600
 }
 ```
+
+Name exactly one key. `ed25519_public_key` takes the 32-byte Ed25519 key as
+64 hex characters. `p256_public_key` takes the NIST P-256 public key as 130 hex
+characters: the 65-byte SEC1 uncompressed point, which starts with `04`. The
+importer refuses a point that is not uncompressed, not 65 bytes, or not on the
+curve. A file that names both keys, or neither, is refused.
+
+```json
+{
+  "repository": "hatos",
+  "p256_public_key": "<130 lowercase hex characters: 04 followed by X and Y>",
+  "not_before_unix": 1767225600
+}
+```
+
+`python3 scripts/rack_piv.py public-key --certificate FILE` prints the value for
+a PIV slot's certificate or public key PEM.
 
 Set the system clock from a trusted source before importing. The provisioned
 floor rejects obviously unset or older clocks. It does not establish that

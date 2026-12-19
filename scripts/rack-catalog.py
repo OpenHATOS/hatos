@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Assemble and sign a Hat Rack v1 offline catalog from package archives."""
+"""Assemble and sign a Hat Rack v1 offline catalog from package archives.
+
+The signature is Ed25519 with --key, or NIST P-256 from a YubiKey PIV slot with --piv-slot
+(see rack_piv.py). Both sign the same message, HATOS-RACK-CATALOG NUL followed by catalog.json.
+"""
 import argparse
 import gzip
 import hashlib
@@ -13,6 +17,7 @@ import tarfile
 
 from rack_format import MANIFEST_LIMIT, PACKAGE_GZIP_LIMIT, check_provenance
 from rack_output import atomic_output
+import rack_piv
 
 
 MIB = 1024 * 1024
@@ -80,6 +85,14 @@ def sign(key, catalog, directory):
     return signature
 
 
+def sign_catalog(args, catalog, directory):
+    """Sign with the PIV slot (NIST P-256) when one is named, otherwise with the Ed25519 key."""
+    if args.piv_slot is not None:
+        return rack_piv.sign_catalog(args.piv_slot, args.piv_certificate,
+                                     SIGNATURE_PREFIX + catalog, directory)
+    return sign(args.key, catalog, directory)
+
+
 def add(archive, name, size, source):
     entry = tarfile.TarInfo(name)
     entry.size = size
@@ -94,7 +107,10 @@ def build(args):
         raise ValueError("invalid revision or expiry")
     if not 0 < len(args.packages) <= 256:
         raise ValueError("expected 1 to 256 package archives")
-    if args.output.resolve() in {args.key.resolve(), *(p.resolve() for p in args.packages)}:
+    if (args.piv_slot is None) != (args.piv_certificate is None):
+        raise ValueError("--piv-slot and --piv-certificate must be given together")
+    signing_inputs = {p.resolve() for p in (args.key, args.piv_certificate) if p is not None}
+    if args.output.resolve() in {*signing_inputs, *(p.resolve() for p in args.packages)}:
         raise ValueError("output must be distinct from the inputs")
 
     packages = {}
@@ -124,7 +140,7 @@ def build(args):
     if ((tar_size + 10239) // 10240) * 10240 > 1024 * MIB:
         raise ValueError("bundle exceeds 1 GiB")
     with atomic_output(args.output) as bundle:
-        signature = sign(args.key, catalog, bundle.parent)
+        signature = sign_catalog(args, catalog, bundle.parent)
         with tarfile.open(bundle, mode="w|", format=tarfile.USTAR_FORMAT) as archive:
             add(archive, "catalog.json", len(catalog), io.BytesIO(catalog))
             add(archive, "catalog.sig", len(signature), io.BytesIO(signature))
@@ -142,7 +158,12 @@ def main():
     parser.add_argument("--repository", required=True)
     parser.add_argument("--revision", type=int, required=True)
     parser.add_argument("--expires-unix", type=int, required=True)
-    parser.add_argument("--key", type=Path, required=True, help="publisher's Ed25519 PEM key")
+    signer = parser.add_mutually_exclusive_group(required=True)
+    signer.add_argument("--key", type=Path, help="publisher's Ed25519 PEM key")
+    signer.add_argument("--piv-slot", help="sign with this YubiKey PIV slot (9a, 9c, 9d or 9e) "
+                        "using NIST P-256 and SHA-256 instead of an Ed25519 key")
+    parser.add_argument("--piv-certificate", type=Path,
+                        help="PEM certificate or public key of the --piv-slot key")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("packages", type=Path, nargs="+")
     try:

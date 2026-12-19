@@ -11,7 +11,7 @@ mod ustar;
 #[path = "../tests/support/mod.rs"]
 mod support;
 
-pub use catalog::{BaseApi, Catalog, Release, import};
+pub use catalog::{BaseApi, Catalog, PublicKey, Release, import};
 
 pub use package::{CliEntry, EntryPoints, WaylandEntry, extract};
 
