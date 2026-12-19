@@ -1981,6 +1981,8 @@ include:
     indexed ext2 directory, the legacy writer validates its directory blocks
     and clears the index flag, preserving the entries as a linear directory.
     This changes lookup performance; Linux `e2fsck -D` can rebuild the index.
+    An insertion that later fails due to capacity can still leave its parent
+    converted to a linear directory; failure atomicity is tracked in #574.
     Indexed directories with invalid directory records or holes, and those larger
     than the writer's direct and single-indirect block limit, still reject entry
     changes with `EROFS`. This record check is not a full filesystem repair pass.
