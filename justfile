@@ -826,7 +826,7 @@ build-firefox-throwaway:
 build-firefox-smoke-image:
     openssl rand -base64 24 | HATOS_X86_RUST_DATA=1 HATOS_FIREFOX_SMOKE=1 HATOS_COSMIC_ROOT="${HATOS_COSMIC_ROOT:-build/cosmic-payload-pinned}" bash scripts/build-x86-cosmic.sh
 
-# In QEMU on the Rust kernel: import the signed Firefox catalog from the data volume, install it with rack, start Firefox headless against a local test page that the host serves, and check the two server requests, the base (FR-028) and that Firefox is still running after 120 s. Writes build/firefox/smoke/<run>/. Needs KVM and OVMF. Not yet passing: see docs/firefox.md.
+# In QEMU on the Rust kernel: import the signed Firefox catalog from the data volume, install it with rack, start Firefox headless against a local test page that the host serves, and check the two server requests, the base (FR-028) and that Firefox is still running after 120 s. The test server is at 10.0.2.2 in a new network namespace (T082). Writes build/firefox/smoke/<run>/. Needs KVM, OVMF and unshare. Passed in one run on 2026-12-19, before the namespace was added: see docs/firefox.md.
 smoke-x86-firefox: build-firefox-package build-firefox-smoke-image
     python3 scripts/smoke-x86-firefox.py
 
@@ -846,7 +846,7 @@ build-firefox-smoke-base-image:
 smoke-x86-firefox-lifecycle: build-firefox-package build-firefox-smoke-image build-firefox-smoke-base-image
     python3 scripts/smoke-x86-firefox-lifecycle.py
 
-# In QEMU (T082), install and start Firefox on the HTTPS test pages: one from a server whose certificate the throwaway test CA signed (trusted in the smoke profile only), and one from a server whose self-signed certificate nothing trusts, which Firefox must refuse. The guest's name lookup and the package's fontconfig are checked too. The guest is on an isolated network: only the two test servers are reachable. Writes build/firefox/smoke/<run>/. Needs KVM and OVMF. Not yet passing: see docs/firefox.md.
+# In QEMU (T082), install and start Firefox on the HTTPS test pages: one from a server whose certificate the throwaway test CA signed (trusted in the smoke profile only), and one from a server whose self-signed certificate nothing trusts, which Firefox must refuse. The guest's name lookup and the package's fontconfig are checked too. The harness runs in a new network namespace with no route out (unshare -rn), and the test servers are at 10.0.2.2. Writes build/firefox/smoke/<run>/. Needs KVM, OVMF and unshare. Passed on 2026-12-19: see docs/firefox.md.
 smoke-x86-firefox-tls: build-firefox-package build-firefox-smoke-image
     python3 scripts/smoke-x86-firefox.py --scenario tls --timeout 900
 

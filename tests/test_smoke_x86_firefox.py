@@ -262,11 +262,13 @@ class PageServerTests(unittest.TestCase):
             missing.exception.close()
             self.assertEqual(server.paths(), ["/", "/app.js", "/missing"])
 
-    def test_the_guest_url_is_the_isolated_network_service_not_the_host_gateway(self):
-        # The guest reaches the page through a guestfwd of the isolated network (T082), not 10.0.2.2.
+    def test_the_firefox_smoke_page_is_at_the_gateway_and_the_lifecycle_default_is_unchanged(self):
+        # The Firefox smoke's page server is on the host's port 8080, which the guest reaches at 10.0.2.2.
+        with smoke.PageServer(port=0, guest_address=smoke.GUEST_HOST) as server:
+            self.assertEqual(server.guest_url, "http://10.0.2.2:8080/")
+        # The lifecycle smoke keeps the address it has always used.
         with smoke.PageServer() as server:
             self.assertEqual(server.guest_url, f"http://{smoke.GUEST_SERVICE}:{smoke.GUEST_HTTP_PORT}/")
-            self.assertNotIn("10.0.2.2", server.guest_url)
 
 
 class ArgumentTests(unittest.TestCase):
@@ -683,10 +685,10 @@ class TabsPageTests(unittest.TestCase):
 
 
 class IsolatedNetworkTests(unittest.TestCase):
-    """The guest's NIC (T082): a restricted user network forwards only the named test services."""
+    """The guest's NIC (T082): the test servers are at the gateway 10.0.2.2, with no guestfwd."""
 
     @staticmethod
-    def netdev(network=False, isolated=None):
+    def netdev(network=False, restrict=False, capture=None):
         spec = importlib.util.spec_from_file_location("hatos_x86_rust_desktop",
                                                       REPO / "scripts/hatos-x86-rust-desktop.py")
         module = importlib.util.module_from_spec(spec)
@@ -695,7 +697,7 @@ class IsolatedNetworkTests(unittest.TestCase):
             spec.loader.exec_module(module)
         finally:
             sys.path.remove(str(REPO / "scripts"))
-        return module.netdev_arguments(network, isolated)
+        return module.netdev_arguments(network, capture=capture, restrict=restrict)
 
     def test_no_network_attaches_no_nic(self):
         self.assertEqual(self.netdev(), ["-nic", "none"])
@@ -703,19 +705,50 @@ class IsolatedNetworkTests(unittest.TestCase):
     def test_plain_user_networking_is_unchanged_for_other_callers(self):
         self.assertEqual(self.netdev(network=True)[:2], ["-netdev", "user,id=net0"])
 
-    def test_isolated_networking_restricts_the_guest_and_forwards_only_the_services(self):
-        args = self.netdev(isolated=[("10.0.2.100", 8080, 4001), ("10.0.2.101", 8444, 4002)])
-        netdev = args[args.index("-netdev") + 1]
-        self.assertIn("restrict=on", netdev)
-        self.assertIn("guestfwd=tcp:10.0.2.100:8080-tcp:127.0.0.1:4001", netdev)
-        self.assertIn("guestfwd=tcp:10.0.2.101:8444-tcp:127.0.0.1:4002", netdev)
-        self.assertEqual(netdev.count("guestfwd="), 2)
+    def test_restrict_is_the_only_isolation_option_and_no_guestfwd_is_added(self):
+        netdev = self.netdev(network=True, restrict=True)[1]
+        self.assertEqual(netdev, "user,id=net0,restrict=on")
+        self.assertNotIn("guestfwd", netdev)
 
-    def test_tls_forwards_have_distinct_guest_ports(self):
-        # QEMU names each guestfwd device by its guest port (HATOS, the 2026-12-19 TLS run: a second forward
-        # to 8443 was refused with "duplicate yank instance"), so the TLS services must not share a port.
-        self.assertNotEqual(smoke.GUEST_TLS_PORT, smoke.GUEST_TLS_BAD_PORT)
+    def test_the_capture_option_writes_a_filter_dump_of_net0(self):
+        args = self.netdev(network=True, capture="/r/guest-net.pcap")
+        self.assertIn("filter-dump,id=capture0,netdev=net0,file=/r/guest-net.pcap", args)
+
+    def test_the_smoke_uses_the_gateway_and_the_test_server_ports(self):
+        # The guest connects to GUEST_HOST:<port>, and each test server listens on that port of the host.
+        self.assertEqual(smoke.GUEST_HOST, "10.0.2.2")
+        self.assertEqual(smoke.GUEST_HTTP_PORT, 8080)
+        self.assertEqual(smoke.GUEST_TLS_PORT, 8443)
         self.assertEqual(smoke.GUEST_TLS_BAD_PORT, 8444)
+        self.assertNotEqual(smoke.GUEST_TLS_PORT, smoke.GUEST_TLS_BAD_PORT)
+
+
+    def test_the_probe_maps_both_test_names_to_the_gateway_and_uses_no_guestfwd_address(self):
+        probe = (REPO / "config/firefox/smoke/hatos-firefox-smoke.sh").read_text()
+        self.assertIn('echo "10.0.2.2 hatos-smoke.test" >> /etc/hosts', probe)
+        self.assertIn('echo "10.0.2.2 hatos-untrusted.test" >> /etc/hosts', probe)
+        self.assertNotIn("10.0.2.100", probe)
+        self.assertNotIn("10.0.2.101", probe)
+
+    def test_the_probe_never_adds_a_default_route(self):
+        # The base's kernel refuses `ip route add` (AF_NETLINK, #554), and a default route added by the probe would
+        # lead out of the isolated namespace only if it worked: the probe does not add one.
+        probe = (REPO / "config/firefox/smoke/hatos-firefox-smoke.sh").read_text()
+        self.assertNotIn("ip route add default", probe)
+
+    def test_the_probe_measures_the_outside_with_a_documentation_address(self):
+        probe = (REPO / "config/firefox/smoke/hatos-firefox-smoke.sh").read_text()
+        self.assertIn('"http://192.0.2.1/"', probe)
+        self.assertIn("FIREFOX SMOKE NET outside=", probe)
+
+
+class IsolationCommandTests(unittest.TestCase):
+    def test_the_harness_runs_again_in_a_new_user_and_network_namespace(self):
+        command = smoke.isolation_command(["--scenario", "tls"])
+        self.assertEqual(command[:4], ["unshare", "-r", "-n", "sh"])
+        self.assertIn("ip link set lo up", command[5])
+        self.assertEqual(command[6:8], [sys.executable, str(smoke.Path(smoke.__file__).resolve())])
+        self.assertEqual(command[8:], ["--scenario", "tls"])
 
 
 class TlsAndFontCheckTests(unittest.TestCase):
@@ -786,14 +819,14 @@ class TlsAndFontCheckTests(unittest.TestCase):
     def test_the_tls_inputs_are_written_to_fixed_guest_paths(self):
         with tempfile.TemporaryDirectory() as scratch:
             commands = smoke.debugfs_writes(
-                Path("/r/c.tar"), Path("/r/t.json"), "https://10.0.2.100:8443/", 60, Path(scratch), "tls",
-                bad_url="https://10.0.2.101:8444/",
+                Path("/r/c.tar"), Path("/r/t.json"), "https://10.0.2.2:8443/", 60, Path(scratch), "tls",
+                bad_url="https://10.0.2.2:8444/",
                 tls_files=((Path("/r/profile/cert9.db"), "/tls-cert9.db"), (Path("/r/profile/key4.db"), "/tls-key4.db")),
             )
             self.assertIn("write /r/profile/cert9.db /tls-cert9.db", commands)
             self.assertIn("write /r/profile/key4.db /tls-key4.db", commands)
             bad_line = next(line for line in commands if line.endswith(" /smoke-url-bad.txt"))
-            self.assertEqual(Path(bad_line.split()[1]).read_text(), "https://10.0.2.101:8444/\n")
+            self.assertEqual(Path(bad_line.split()[1]).read_text(), "https://10.0.2.2:8444/\n")
 
     @unittest.skipUnless(shutil.which("openssl") and shutil.which("certutil"),
                          "the test CA needs openssl and certutil")

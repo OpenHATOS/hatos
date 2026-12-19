@@ -31,7 +31,7 @@
 # symbolic link names an applet.
 set -u
 
-# The page server's port in the guest: the host forwards it (scripts/smoke-x86-firefox.py GUEST_HTTP_PORT).
+# The test servers are on the host at 10.0.2.2 (the gateway), on this port (scripts/smoke-x86-firefox.py GUEST_HTTP_PORT).
 # HATOS: unset, `set -u` ended the probe at the first fetch, so Firefox never started.
 GUEST_HTTP_PORT=8080
 
@@ -116,7 +116,7 @@ warm_up() {
     while [ "$attempt" -le 5 ]; do
         # HATOS: the status is read straight after the fetch. After an `if` that fails, `$?` is 0, which
         # made every failed try print status=0.
-        /bin/busybox wget -q -O /dev/null -T 5 "http://10.0.2.100:$GUEST_HTTP_PORT/diag" 2>/dev/null
+        /bin/busybox wget -q -O /dev/null -T 5 "http://10.0.2.2:$GUEST_HTTP_PORT/diag" 2>/dev/null
         rc=$?
         if [ "$rc" -eq 0 ]; then
             echo "FIREFOX SMOKE NET warm-up=$attempt status=0"
@@ -407,13 +407,11 @@ for candidate in /var/lib/hatos/rack/objects/*/payload; do
 done
 pkg_loader=$pkg_root/lib/ld-musl-x86_64.so.1
 
-# The isolated test network (QEMU restrict=on) offers no router and no DNS server in its DHCP reply, so the
-# base has neither a default route nor a resolver (the GUEST and eth0 lines above show that). The probe
-# adds them, as the DHCP reply would have. The gateway 10.0.2.2 is reachable only for the forwarded test
-# services, so the default route carries nothing else.
+# The test network (QEMU restrict=off, GUEST_RESTRICT in scripts/smoke-x86-firefox.py) names the gateway 10.0.2.2 as
+# the router in its DHCP reply, so the base installs a default route through the host. The harness runs QEMU in a
+# network namespace with no route out (isolation_command), so that route leads nowhere. The kernel has no SIOCDELRT
+# (`route del` fails), so the route stays. The probe's own `ip route add` is gone: it failed here (AF_NETLINK, #554).
 echo "FIREFOX SMOKE NET table-before=$(echo $(/bin/busybox route -n 2>&1))"
-route_out=$(/bin/busybox ip route add default via 10.0.2.2 dev eth0 2>&1)
-echo "FIREFOX SMOKE NET route=default via=10.0.2.2 status=$? out=$(echo $route_out)"
 echo "FIREFOX SMOKE NET table-after=$(echo $(/bin/busybox route -n 2>&1))"
 mkdir -p /run/hatos
 echo "nameserver 10.0.2.3" > /run/hatos/resolv.conf
@@ -421,11 +419,11 @@ echo "nameserver 10.0.2.3" > /etc/resolv.conf 2>/dev/null
 echo "FIREFOX SMOKE NET resolv=/etc/resolv.conf status=$? nameserver=10.0.2.3"
 
 # The test names (T082). The isolated network answers no DNS query, so each test name is mapped in
-# /etc/hosts to the guest address the forward serves. The package's own libc (musl) reads that file, so
+# /etc/hosts to the gateway 10.0.2.2, where the test servers listen (the port in the URL picks the server). The package's own libc (musl) reads that file, so
 # a lookup of a test name from the package is a real name resolution, and the HTTPS test checks the
 # certificate against the name.
-echo "10.0.2.100 hatos-smoke.test" >> /etc/hosts
-echo "10.0.2.101 hatos-untrusted.test" >> /etc/hosts
+echo "10.0.2.2 hatos-smoke.test" >> /etc/hosts
+echo "10.0.2.2 hatos-untrusted.test" >> /etc/hosts
 
 # T082: the name lookup by the package's own libc: busybox is the package's musl binary, and musl's
 # getaddrinfo reads /etc/hosts. Fetching the test page by name is the check: the name resolves and the
@@ -438,7 +436,7 @@ if [ -n "$pkg_root" ]; then
     # Diagnostics (not checks): the same fetch by address through the package's busybox, and through the base's
     # busybox by name, to separate the name lookup from the package's socket use.
     pkg_ip=$(LD_LIBRARY_PATH="$pkg_root/firefox-esr:$pkg_root/lib" "$pkg_loader" "$pkg_root/bin/busybox" \
-        wget -q -O /dev/null -T 10 "http://10.0.2.100:$GUEST_HTTP_PORT/diag" 2>&1)
+        wget -q -O /dev/null -T 10 "http://10.0.2.2:$GUEST_HTTP_PORT/diag" 2>&1)
     echo "FIREFOX SMOKE NET package-busybox-ip status=$?"
     base_name=$(/bin/busybox wget -q -O /dev/null -T 10 "http://hatos-smoke.test:$GUEST_HTTP_PORT/diag" 2>&1)
     echo "FIREFOX SMOKE NET base-busybox-name status=$?"
@@ -462,10 +460,18 @@ echo "FIREFOX SMOKE DNS server=10.0.2.3 name=localhost status=$dns_status addr=$
 
 # Diagnostic, not a check: whether the isolated network carries a TCP connection to the page server.
 # It fetches /diag, a path the page checks ignore, so the probe's own fetch is never counted as Firefox's page request.
-if /bin/busybox wget -q -O /dev/null -T 10 "http://10.0.2.100:$GUEST_HTTP_PORT/diag"; then
-    echo "FIREFOX SMOKE NET reach=http://10.0.2.100:$GUEST_HTTP_PORT/diag status=0"
+if /bin/busybox wget -q -O /dev/null -T 10 "http://10.0.2.2:$GUEST_HTTP_PORT/diag"; then
+    echo "FIREFOX SMOKE NET reach=http://10.0.2.2:$GUEST_HTTP_PORT/diag status=0"
 else
-    echo "FIREFOX SMOKE NET reach=http://10.0.2.100:$GUEST_HTTP_PORT/diag status=$?"
+    echo "FIREFOX SMOKE NET reach=http://10.0.2.2:$GUEST_HTTP_PORT/diag status=$?"
+fi
+
+# Diagnostic, not a check: the outside is cut off. 192.0.2.1 is a documentation address (RFC 5737), so no real host
+# answers it; a status of 0 would mean a route out of the isolated network.
+if /bin/busybox wget -q -O /dev/null -T 5 "http://192.0.2.1/"; then
+    echo "FIREFOX SMOKE NET outside=http://192.0.2.1/ status=0"
+else
+    echo "FIREFOX SMOKE NET outside=http://192.0.2.1/ status=$?"
 fi
 
 # T079: the fonts the package's own fontconfig resolves the generic families to. The launcher writes

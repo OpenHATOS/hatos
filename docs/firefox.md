@@ -298,9 +298,10 @@ OVMF. One run takes about 6 minutes. It does the following:
    no Firefox file. The harness's own two files are excluded by name. The guest checks the base again.
 2. Builds a data volume (`hatos-image build-volume --installed-volume data`) and writes the signed
    catalog `hatos-firefox.tar`, `trust.json`, the page URL and the alive time to it.
-3. Serves a test page on the host's loopback interface. The page loads one script, so a successful load
-   makes two requests, `/` and `/app.js`. The guest reaches the host at `10.0.2.2` through QEMU's user
-   network.
+3. Serves a test page on the host's loopback interface, on port 8080. The page loads one script, so a successful
+   load makes two requests, `/` and `/app.js`. The guest reaches the host at `10.0.2.2:8080` through QEMU's
+   user network (T082, the third session below). The harness runs in a new user and network namespace
+   (`unshare -rn`) with only loopback, so the outside is not reachable from QEMU.
 4. The guest probe (`config/firefox/smoke/hatos-firefox-smoke.sh`, unit `firefox-smoke.service`, staged
    only into the smoke image) imports the catalog, installs Firefox with `rack`, verifies it, and runs
    `rack run firefox --headless` against the page. The store is `/var/lib/hatos/rack`, which is
@@ -1226,14 +1227,66 @@ The pattern is the same in the page run, the TLS runs and the earlier runs (#555
 
 No kernel gap is on the network path in these runs. The gap log has the usual `ENOSYS` for syscall numbers 221 and 275 (from `cat` at boot and during Firefox's start) and `EINVAL` and `EAGAIN` option gaps from `cat`, `dbus-daemon` and the COSMIC session. None of them is logged in the window of the stall. `setitimer` (38) is not logged.
 
-#### Status
+#### Status (end of the second session; superseded by the third session below)
 
-- T079 stays open. The package, the fontconfig template and the licences are in place, and the three fontconfig checks pass. The page's text-width check (`font-page`) has not passed, because Firefox never loaded the page.
-- T082 stays open. The name lookup passes. The TLS handshakes do not complete, and the untrusted-certificate refusal is unmeasured.
+- T079 stayed open at the end of the second session. The package, the fontconfig template and the licences are in place, and the three fontconfig checks pass. The page's text-width check (`font-page`) had not passed, because Firefox never loaded the page.
+- T082 stayed open at the end of the second session. The name lookup passed. The TLS handshakes did not complete, and the untrusted-certificate refusal was unmeasured.
+
+### Third session of 2026-12-19: the gateway, the namespace and the TLS pass
+
+The test servers are no longer `guestfwd` forwards. The guest connects to `10.0.2.2:<port>`, and the
+harness's servers listen on the same ports on the host's loopback: 8080 (the page, and the probe's
+`/diag`), 8443 (the HTTPS server with a certificate signed by the test CA) and 8444 (the HTTPS server with
+a self-signed certificate that nothing trusts). The probe maps `hatos-smoke.test` and
+`hatos-untrusted.test` to `10.0.2.2` in `/etc/hosts`. The certificates carry `10.0.2.2` and the names.
+
+Two measured results changed the design. The earlier `10.0.2.2` results came from runs before the isolated network (restrict=on), so they do not show that the host is reachable with it:
+
+- **`restrict=on` refuses the host.** The first design kept `restrict=on`. QEMU's man page says it stops
+  the guest from contacting the host, and the run `…101006Z` confirms it: the first fetch to `10.0.2.2:8080`
+  got `Connection refused`, and so did every later try. Firefox requested no page.
+- **`restrict=off` gives the outside too.** With `restrict=off` the DHCP reply names `10.0.2.2` as the
+  router, so the base gets a default route through the host. Run `…102044Z` reached the host and passed
+  every check, but its guest capture (`--net-capture`) has 525 IPv4 packets to public addresses (for
+  example `151.101.17.91`), and DNS queries for Mozilla and Google names through `10.0.2.3`. That broke
+  the isolation the test promised.
+
+The fix that stays: the harness runs itself, and so QEMU and the servers, in `unshare -rn` (a user and a
+network namespace with only loopback; `isolation_command` in `scripts/smoke-x86-firefox.py`). QEMU's
+`10.0.2.2` is the loopback of that namespace, so the servers are still reached at `10.0.2.2`, and the
+namespace has no route out: a connection to a public address fails. Removing the default route in the
+guest (`route del default`, tried in run `…103123Z`) does not work: the kernel has no `SIOCDELRT`
+(`ioctl 0x890c failed: Not a tty`), and the route stayed, with 552 public packets in that run.
+
+Runs of this session (VM directories under `build/firefox/smoke/`):
+
+| Run | Scenario | Network | Result |
+|---|---|---|---|
+| `firefox-esr-153.8.0-r0-cosmic-smoke-20261219T101006Z` | page | `restrict=on`, `10.0.2.2:8080` | FAIL: `page-request` 0, `subresource-request` 0, `font-page` FAIL (no report). `NAME` status 1 (`Connection refused`), and every warm-up try status 1. Alive 120 s, base, import, install, start, end and kernel PASS, and the three fontconfig checks PASS. |
+| `firefox-esr-153.8.0-r0-cosmic-smoke-20261219T102044Z` | page | `restrict=off` (`--net-capture`) | PASS, every check: `NAME` 0 through the package's libc, `page-request` 1, `subresource-request` 1, `font-page` PASS (`sans-serif` 1402.1, `DejaVu Sans` 1402.1, `serif` 1439.8, `DejaVu Serif` 1439.8, `monospace` 1454.8, `DejaVu Sans Mono` 1454.8, and the missing face 1439.8, which is not the sans-serif width). Isolation FAILED: 525 public IPv4 packets. |
+| `firefox-esr-153.8.0-r0-cosmic-smoke-20261219T103123Z` | page | `restrict=off`, `route del default` (`--net-capture`) | PASS, every check (the same numbers as `…102044Z` for `font-page`). The route removal failed: `ioctl 0x890c failed: Not a tty`. Isolation FAILED: 552 public IPv4 packets. |
+| `firefox-esr-153.8.0-r0-cosmic-tls-smoke-20261219T104351Z` | tls | `restrict=off`, in the namespace | PASS, every check. `name-resolution` status 0 through the package's libc. `tls-trusted`: 2 handshakes completed, and Firefox requested `/` and `/favicon.ico`. `tls-untrusted-refused`: 1 handshake refused (`TLS_ALERT_BAD_CERTIFICATE`), 0 completed, 0 requests. The probe's outside fetch to `192.0.2.1` (`outside=… status=1`) failed. The run had no capture. |
+
+Status:
+
+- **T082** (the TLS run, `…104351Z`): the name lookup, the trusted handshake and the refusal of the untrusted
+  certificate pass, in a run of `just smoke-x86-firefox-tls`. Isolation is measured from the guest only
+  (`outside=… status=1`), not by a capture.
+- **T079** (the page run, `…103123Z`): the page's `font-page` check passed in a real run, with the fontconfig
+  checks. That run used the `route del` probe, before the namespace was added. The final configuration of
+  the default scenario has not been run (see the limits).
+
+Nothing was committed. The changes are in the working tree of the branch.
 
 ### Limits
 
-- The page smoke does not pass on this branch: Firefox does not reach the test server after its first connection (above), so the page request, the subresource request, the font text check and the TLS handshakes are unverified.
+- The default scenario has not been run in its final form. The last default run (`…103123Z`) used the namespace-free design (`restrict=off` with the route removal that does not work); the page checks use only `10.0.2.2`, which the TLS run shows works in the namespace, but they are unmeasured with the namespace. The run budget for this session was used up.
+- `unshare` (util-linux) and unprivileged user namespaces are required. The harness fails to start without `unshare`. Measured: `user.max_user_namespaces` is 256106, and `/dev/kvm` is world read-write, so KVM works inside the namespace.
+- The host ports 8080, 8443 and 8444 on `127.0.0.1` must be free: the harness fails to bind them otherwise.
+- The guest's default route stays (the kernel has no `SIOCDELRT`). It leads only to the namespace's missing route, so the outside fails. A kernel `SIOCDELRT` would let the probe remove it.
+- The TLS run has no guest capture: the recipe does not pass `--net-capture`, so the isolation of the TLS run is measured by the probe's outside fetch only.
+- The TLS server does its handshake on the accept thread (`TlsServer.get_request`), so a client that stalls the handshake holds the accept loop for up to 10 s. No run showed this.
+- `smoke-x86-firefox-lifecycle` still uses `PageServer()`'s default address `10.0.2.100`, which is not forwarded by any harness. Its page URL is unchanged by this session and not measured here.
 - No CA bundle is added. The package's NSS has the built-in roots module `libnssckbi`, with about 167 roots, measured with `certutil`. Whether a CA bundle is needed is decided by the TLS run.
 - DNS through the resolver is unverified (#556).
 - The default route is unverified (#554).

@@ -30,8 +30,11 @@ Scenarios (`--scenario`, default `page`):
   its handshake fails and no request reaches it. The guest's name lookup (`localhost`, through the
   resolver that DHCP gave) is measured with the package's own busybox.
 
-Every scenario runs on an isolated user network (QEMU `restrict=on`): the guest reaches only the test
-servers, through `guestfwd`, so no public address is reachable. The package's fonts (T079) are checked
+The guest reaches the test servers at 10.0.2.2, on the ports the servers listen on (8080 for the pages,
+8443 and 8444 for the HTTPS servers). The harness re-runs itself in a new user and network namespace whose
+only interface is loopback (`unshare -rn`, see `isolation_command`): QEMU's 10.0.2.2 is that loopback, and
+the namespace has no route to the outside. QEMU runs with restrict=off (`GUEST_RESTRICT`), because
+restrict=on refuses every connection to the host. The package's fonts (T079) are checked
 in the page and tls scenarios: the package's own fontconfig maps each generic family to its DejaVu face,
 and the page measures text in each family.
 
@@ -59,6 +62,7 @@ import mmap
 import os
 from pathlib import Path
 import re
+import shutil
 import ssl
 import subprocess
 import sys
@@ -93,19 +97,28 @@ TAB_ROLES = ("main", "tab-one", "tab-fail", "window-two")
 # The documents that must still be open after the failing tab fails (their heartbeats).
 STAYED_OPEN = ("main", "tab-one", "window-two")
 RESTART_ALIVE = 20  # seconds the restarted browser must stay up; the probe's restart_alive
-# The guest reaches the test servers only through QEMU's isolated user network (T082). These guest
-# addresses are forwarded to the host's loopback servers, and nothing else in the network is reachable.
+# The guest reaches the test servers at the QEMU gateway address 10.0.2.2, which QEMU maps to the host's
+# loopback interface: a guest connection to 10.0.2.2:<port> is a connection to 127.0.0.1:<port> on the host.
+# So each test server listens on the port the guest uses. GUEST_HOST is the host, not a guestfwd address:
+# the `guestfwd` forwards used before lost every connection after the first (docs/firefox.md, #555).
+GUEST_HOST = "10.0.2.2"
+# The address of the lifecycle smoke's page server (smoke-x86-firefox-lifecycle.py keeps its default).
 GUEST_SERVICE = "10.0.2.100"
 GUEST_HTTP_PORT = 8080
 GUEST_TLS_PORT = 8443
-# HATOS: QEMU names each guestfwd device by its guest port, so two forwards to port 8443 on different
-# addresses fail with "duplicate yank instance". The untrusted server therefore has its own port.
+# The untrusted HTTPS server listens on its own host port, so the two servers can run together.
 GUEST_TLS_BAD_PORT = 8444
-BAD_TLS_ADDR = "10.0.2.101"  # The HTTPS server whose certificate nothing trusts (T082).
-# The test names (T082). The probe maps them in /etc/hosts to the two guest addresses above, because the
-# isolated network answers no DNS query. Certificates carry the names, so a name check is exercised.
+# The test names (T082). The probe maps both names in /etc/hosts to GUEST_HOST, and the certificates carry
+# the names, so a name check is exercised. The port in the URL tells the two servers apart.
 TLS_NAME = "hatos-smoke.test"
 BAD_TLS_NAME = "hatos-untrusted.test"
+# QEMU restrict=on (the guest cannot contact the host). It was the first design of T082, and it is off now:
+# with it the first fetch of the page to 10.0.2.2:8080 got "Connection refused" and so did every later try
+# (run firefox-esr-153.8.0-r0-cosmic-smoke-20261219T101006Z). With restrict=off the guest reaches the host,
+# but the DHCP reply then routes the outside too (525 packets to public addresses in run 102044Z). The
+# namespace of isolation_command cuts the outside off instead. The guest's default route cannot be removed here:
+# the kernel has no SIOCDELRT (run 103123Z). docs/firefox.md has the measurements.
+GUEST_RESTRICT = False
 PAGE = (
     b"<!DOCTYPE html>\n"
     b"<html lang=\"en\"><head><meta charset=\"utf-8\"><title>HATOS Firefox smoke</title></head>\n"
@@ -268,7 +281,9 @@ class PageServer:
     there, and the host checks them.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, port: int = 0, guest_address: str = GUEST_SERVICE) -> None:
+        # `port` 0 picks a free loopback port (the unit tests and the lifecycle smoke). The Firefox smoke
+        # passes GUEST_HTTP_PORT, because the guest connects to that port of GUEST_HOST, the host's loopback.
         self._lock = threading.Lock()
         self._log: list[dict] = []
         self._reports: list[dict] = []
@@ -326,10 +341,10 @@ class PageServer:
             def log_message(self, format, *args) -> None:  # Keep the console quiet.
                 return
 
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.port = self._server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}/"
-        self.guest_url = f"http://{GUEST_SERVICE}:{GUEST_HTTP_PORT}/"
+        self.guest_url = f"http://{guest_address}:{GUEST_HTTP_PORT}/"
         self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05},
                                         daemon=True)
 
@@ -358,9 +373,9 @@ class PageServer:
 class TlsServer:
     """A test HTTPS server on the host's loopback (T082). Each connection is logged: a handshake that
     completed, a handshake the client refused (a TLS alert, because the certificate was not trusted),
-    and each request that got through. The guest reaches it through the isolated network's forward."""
+    and each request that got through. The guest reaches it at GUEST_HOST:<port>, the host's loopback."""
 
-    def __init__(self, certificate: Path, key: Path) -> None:
+    def __init__(self, certificate: Path, key: Path, port: int = 0) -> None:
         self._lock = threading.Lock()
         self._events: list[dict] = []
         events, lock = self._events, self._lock
@@ -396,7 +411,7 @@ class TlsServer:
             def log_message(self, format, *args) -> None:  # Keep the console quiet.
                 return
 
-        self._server = Server(("127.0.0.1", 0), Handler)
+        self._server = Server(("127.0.0.1", port), Handler)
         self.port = self._server.server_address[1]
         self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05},
                                         daemon=True)
@@ -419,16 +434,16 @@ TlsPki = namedtuple("TlsPki", "good_cert good_key bad_cert bad_key profile_cert9
 
 
 def make_test_pki(directory: Path) -> TlsPki:
-    """A throwaway test CA, a server certificate it signs for GUEST_SERVICE, and a self-signed certificate
-    for BAD_TLS_ADDR that no store trusts (T082). The CA is trusted only in a new smoke profile, which the
-    probe copies into place. Every file is new and lives in `directory`, and nothing is contacted."""
+    """A throwaway test CA, a server certificate it signs for GUEST_HOST and TLS_NAME, and a self-signed
+    certificate for BAD_TLS_NAME that no store trusts (T082). The CA is trusted only in a new smoke profile,
+    which the probe copies into place. Every file is new and lives in `directory`, and nothing is contacted."""
     not_before, not_after = "20000101000000Z", "20991231000000Z"
     ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
     ca_key, ca_cert = directory / "ca.key", directory / "ca.pem"
     good_key, good_csr, good_cert = directory / "good.key", directory / "good.csr", directory / "good.pem"
     bad_key, bad_cert = directory / "bad.key", directory / "bad.pem"
     extensions = directory / "server.ext"
-    extensions.write_text(f"subjectAltName=IP:{GUEST_SERVICE},DNS:{TLS_NAME}\nbasicConstraints=CA:FALSE\n"
+    extensions.write_text(f"subjectAltName=IP:{GUEST_HOST},DNS:{TLS_NAME}\nbasicConstraints=CA:FALSE\n"
                           "keyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n"
                           "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
 
@@ -447,7 +462,7 @@ def make_test_pki(directory: Path) -> TlsPki:
             "-not_before", not_before, "-not_after", not_after)
     openssl("req", "-x509", *ec, "-keyout", str(bad_key), "-out", str(bad_cert),
             "-subj", f"/CN={BAD_TLS_NAME}", "-not_before", not_before, "-not_after", not_after,
-            "-addext", f"subjectAltName=IP:{BAD_TLS_ADDR},DNS:{BAD_TLS_NAME}",
+            "-addext", f"subjectAltName=IP:{GUEST_HOST},DNS:{BAD_TLS_NAME}",
             "-addext", "basicConstraints=critical,CA:FALSE")
     profile = directory / "profile"
     profile.mkdir()
@@ -976,6 +991,20 @@ SUCCESS = {
 }
 
 
+# The harness and QEMU run in a new user and network namespace whose only interface is loopback (T082). QEMU's
+# user network maps 10.0.2.2 to the loopback of the namespace it runs in, so the test servers are still reached
+# at 10.0.2.2, and the namespace has no route to the outside: a guest connection to a public address fails.
+# This replaces the isolation that restrict=on gave, and QEMU's restrict=on would also refuse the host itself.
+ISOLATED_MARK = "HATOS_SMOKE_ISOLATED"
+
+
+def isolation_command(argv: list[str]) -> list[str]:
+    """The command that runs this harness again in a new user and network namespace (unshare -r -n)."""
+    script = ('ip link set lo up || { echo "smoke-x86-firefox: cannot bring up loopback in the namespace" >&2; '
+              'exit 2; }; exec "$0" "$@"')
+    return ["unshare", "-r", "-n", "sh", "-c", script, sys.executable, str(Path(__file__).resolve()), *argv]
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     image, catalog, trust = args.image.resolve(), args.catalog.resolve(), args.trust.resolve()
@@ -997,9 +1026,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     disk = directory / "data.ext4"
     outcome = "not-run"
     tls_good = tls_bad = None
-    with PageServer() as server, tempfile.TemporaryDirectory(dir=scratch) as inputs, ExitStack() as stack:
+    with PageServer(port=GUEST_HTTP_PORT, guest_address=GUEST_HOST) as server, \
+            tempfile.TemporaryDirectory(dir=scratch) as inputs, ExitStack() as stack:
         inputs_dir = Path(inputs)
-        forwards = [(GUEST_SERVICE, GUEST_HTTP_PORT, server.port)]
         bad_url, tls_files = None, ()
         if scenario == "tabs":
             url = server.guest_url + TABS_PATH.lstrip("/")
@@ -1007,12 +1036,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             url = args.url or server.guest_url
         if scenario == "tls":
             pki = make_test_pki(inputs_dir)
-            tls_good = stack.enter_context(TlsServer(pki.good_cert, pki.good_key))
-            tls_bad = stack.enter_context(TlsServer(pki.bad_cert, pki.bad_key))
+            tls_good = stack.enter_context(TlsServer(pki.good_cert, pki.good_key, GUEST_TLS_PORT))
+            tls_bad = stack.enter_context(TlsServer(pki.bad_cert, pki.bad_key, GUEST_TLS_BAD_PORT))
             url = f"https://{TLS_NAME}:{GUEST_TLS_PORT}/"
             bad_url = f"https://{BAD_TLS_NAME}:{GUEST_TLS_BAD_PORT}/"
-            forwards += [(GUEST_SERVICE, GUEST_TLS_PORT, tls_good.port),
-                         (BAD_TLS_ADDR, GUEST_TLS_BAD_PORT, tls_bad.port)]
             tls_files = ((pki.profile_cert9, "/tls-cert9.db"), (pki.profile_key4, "/tls-key4.db"))
         if args.reuse_volume is not None:
             make_reused_volume(disk, args.reuse_volume, url, args.alive, inputs_dir, scenario, args.moz_log,
@@ -1024,7 +1051,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         # HATOS diagnostic: --net-capture writes the guest NIC's frames to guest-net.pcap in the run's VM directory.
         capture = directory / "guest-net.pcap" if args.net_capture else None
         vm = boot(directory, scratch, graphical=False, kernel=image, cosmic=True,
-                  data_disk=disk, isolated=forwards, capture=capture)
+                  data_disk=disk, network=True, restrict=GUEST_RESTRICT, capture=capture)
         try:
             outcome = wait_for_end(vm, directory / "serial.log", args.timeout)
             time.sleep(1)  # Let the last request reach the server log.
@@ -1094,4 +1121,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    if os.environ.get(ISOLATED_MARK) != "1":
+        if shutil.which("unshare") is None:
+            print("smoke-x86-firefox: unshare (util-linux) is needed for the isolated network namespace",
+                  file=sys.stderr)
+            sys.exit(2)
+        os.environ[ISOLATED_MARK] = "1"
+        os.execvp("unshare", isolation_command(sys.argv[1:]))  # Does not return.
     sys.exit(main())
