@@ -22,9 +22,17 @@
 # symbolic link names an applet.
 set -u
 
+# Timestamp marker (issue #567): the guest's clock in whole seconds, so the host can time each
+# step from the serial log. The probe reads `FIREFOX SMOKE TIME <step> t=<seconds>` lines.
+mark() {
+    echo "FIREFOX SMOKE TIME $1 t=$(/bin/busybox date +%s 2>/dev/null || echo unknown)"
+}
+
 end() {
     echo "FIREFOX SMOKE END status=$1"
+    mark sync-start
     sync
+    mark sync-end
     exit "$1"
 }
 
@@ -53,6 +61,7 @@ start_firefox() {
 }
 
 echo "FIREFOX SMOKE START"
+mark start
 for file in /data/hatos-firefox.tar /data/trust.json /data/smoke-url.txt /data/smoke-alive.txt; do
     if [ ! -f "$file" ]; then
         echo "FIREFOX SMOKE INPUT FAIL missing=$file"
@@ -80,23 +89,30 @@ if [ "$base" = pass ]; then
     echo "FIREFOX SMOKE BASE PASS"
 fi
 
+mark import-start
 /bin/rack --trust /data/trust.json import /data/hatos-firefox.tar
 rc=$?
+mark import-end
 if [ "$rc" -ne 0 ]; then
     echo "FIREFOX SMOKE IMPORT FAIL status=$rc"
     end 1
 fi
 echo "FIREFOX SMOKE IMPORT PASS"
 
+mark install-start
 /bin/rack --trust /data/trust.json install firefox
 rc=$?
+mark install-end
 if [ "$rc" -ne 0 ]; then
     echo "FIREFOX SMOKE INSTALL FAIL status=$rc"
     end 1
 fi
 /bin/rack list
+mark list-end
+mark verify-start
 /bin/rack verify firefox
 rc=$?
+mark verify-end
 if [ "$rc" -ne 0 ]; then
     echo "FIREFOX SMOKE INSTALL FAIL verify status=$rc"
     end 1

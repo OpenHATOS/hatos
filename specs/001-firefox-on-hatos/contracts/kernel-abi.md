@@ -80,6 +80,16 @@ the measured gap list are appended as K9 onwards during implementation.
   ([results](../../../docs/x86-linux-abi.md#fixture-controls-k1-k2-k5-k7)). The 256-page guard
   gap is not in the fixture, because Linux does not keep the same guard for an unlimited stack.
   The kernel-core unit tests cover it.
+- Heavy fixture: `tests/x86-k5-stack-heavy.rs` (`HATOS_X86_SMOKE_CONTRACT=k5-heavy`, which also
+  runs under `HATOS_X86_SMOKE_COSMIC_MEMORY=1`). It covers a 256 KiB and a 2 MiB frame, 1 MiB of
+  recursion, pipe I/O with buffers below the committed stack, three 2 MiB pthread stacks, a
+  signal raised 24 frames deep, and the same frame and buffer steps after `execve`. It passes on
+  the current tree in the default, COSMIC-memory and hardware profiles. It does not reproduce
+  the Firefox install stall. [#567](https://github.com/OpenHATOS/hatos/issues/567) remains open.
+  Its measurements show no K5 failure. The install is slow because each small read and write
+  waits on the emulated NVMe data disk, so the time follows host load. The pre-#546 commit makes
+  the same syscalls; its per-call costs were lower in a run at lower host load, which the
+  measurements do not separate from load.
 
 ## K6. Process information
 

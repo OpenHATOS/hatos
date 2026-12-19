@@ -277,7 +277,7 @@ class ArgumentTests(unittest.TestCase):
     def test_defaults_are_a_sixty_second_alive_check(self):
         args = self.parse([])
         self.assertEqual(args.alive, 60)
-        self.assertEqual(args.timeout, 600.0)
+        self.assertEqual(args.timeout, 3600.0)
 
     def test_a_diagnostic_url_is_optional_and_recorded_as_one(self):
         self.assertIsNone(self.parse([]).url)

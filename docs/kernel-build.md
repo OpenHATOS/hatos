@@ -456,6 +456,13 @@ stack and `rt_sigaction` refusals), `tests/x86-k5-stack.rs` and `tests/x86-k7-pr
 `just smoke-x86-rust-uefi` runs them all. `HATOS_X86_SMOKE_CONTRACT=k1` (or `k2`, `k5`, `k7`)
 runs one of them. The kernel-core unit tests run in `just check-kernel`.
 
+`HATOS_X86_SMOKE_CONTRACT=k5-heavy` runs `tests/x86-k5-stack-heavy.rs`, the heavier K5 fixture
+written for [#567](https://github.com/OpenHATOS/hatos/issues/567). It is not in the default
+`just smoke-x86-rust-uefi` set. It may run with `HATOS_X86_SMOKE_COSMIC_MEMORY=1`, the profile the
+Firefox smoke boots; no other contract may. The fixture prints `HATOS K5 heavy: step <name>` before
+each step, so a stall shows the step that hangs. `tests/test_smoke_rust_uefi_memory.py` checks
+the memory-profile rule in `just check-python`.
+
 Not covered yet: no fixture rejects a bad `rt_sigreturn` frame, the XSAVE and AVX state is not
 saved in signal frames ([#140](https://github.com/OpenHATOS/hatos/issues/140)), and the
 Linux fallback kernel does not run these fixtures (the UEFI harness boots only the Rust kernel).
