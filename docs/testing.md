@@ -58,11 +58,35 @@ a 16-core host, for both `0f3874d` and the current tree. Install and verify toge
 311,000 small reads and writes (156,160 for the install alone, [#572](https://github.com/OpenHATOS/hatos/issues/572)).
 Since 2026-12-19 the package is read and written in 1 MiB chunks. The run `…20261219T020108Z`
 (host load 18 to 35) took 104 s for import, 891 s for install and 397 s for verify, so the chunk
-size alone did not shorten the install. The guest's disk throughput is the open question. See
+size alone did not shorten the install. The VirtIO driver then moved one 512-byte sector per request; since 2026-12-19 it moves runs of up to 64 KiB ([#512](https://github.com/OpenHATOS/hatos/issues/512)). See
 [Install and verify I/O](firefox.md#install-and-verify-io-572). The probe prints `FIREFOX SMOKE TIME <step> t=<epoch seconds>` for start,
 import, install, list, verify and sync, so the step durations can be read from `serial.log`.
-Outputs go to `build/firefox/smoke/`. The page check still fails at that load: Firefox starts and
-stays alive for 60 s, but no page request reaches the host ([#512](https://github.com/OpenHATOS/hatos/issues/512)).
+Outputs go to `build/firefox/smoke/`. The page check still fails at that load. On 2026-12-19, after the
+batched VirtIO I/O, the default run `firefox-esr-153.8.0-r0-cosmic-smoke-20261219T050852Z` passed import,
+install, start, the 60 s alive check and the page request (at +60.3 s after Firefox started), but
+the script request never arrived within the 60 s window, so the smoke failed. Clean-profile
+runs had the page at +48 to +53 s and the script at +54 to +66 s. See
+[firefox.md](firefox.md#start-up-request-queue-512).
+
+Diagnostic options for [#512](https://github.com/OpenHATOS/hatos/issues/512). They are for
+measurement only, and the default run uses none of them. Each one that changes the data volume needs
+`--reuse-volume` to skip the install:
+
+- `--reuse-volume DATA_EXT4` copies a kept data volume (sparse) and writes the harness inputs onto it.
+  It removes each input before writing it, because debugfs exits 0 even when a write fails. The probe
+  then skips the import and install (`/data/smoke-skip-install.txt`) and clears the Firefox profile
+  and the Gecko log directory.
+- `--moz-log MODULES` (for example `nsHttp:5,DocLoader:4`) writes the module list to
+  `/data/smoke-moz-log.txt`. Gecko then logs one file per process to `/data/firefox-moz-log/` on the
+  data volume. The probe prints `FIREFOX SMOKE LOG SAMPLE t=<epoch> file=<name> bytes=<size>` once a
+  second, so the log can be placed in time. Gecko's log has no timestamps in this build. The volume is
+  kept on pass when this option is set.
+- `--user-js FILE` writes `/data/smoke-user.js`, which the probe installs as the test profile's `user.js`.
+- `/data/smoke-io-bench.txt`, placed on the data volume by hand (the harness has no flag for it), makes
+  the probe read 64 MiB of the catalog at 4 KiB and at 1 MiB and print `FIREFOX SMOKE IO BENCH`.
+
+The probe runs as a minimal guest, so busybox applets without a link in the base are called as
+`/bin/busybox <applet>`.
 Its unit tests are `tests/test_smoke_x86_firefox.py`, run by `just check-python`; they cover the marker
 and request parsing, the base archive reader, the checks, the page server and the argument checks, and
 they do not start QEMU. The status and the blockers are in [firefox](firefox.md#guest-smoke-t061).

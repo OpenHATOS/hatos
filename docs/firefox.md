@@ -504,6 +504,66 @@ The instrumented probe is in the WIP commit `b396fad` (on `phase4-script`), not 
 `sed` were not on the probe's path (`/bin/grep` and `/bin/sed` do not exist), so that probe's in-guest dump
 printed nothing. How the guest should run them is not yet checked.
 
+### Start-up request queue (#512)
+
+Status (2026-12-19): **not fixed**. The default `just smoke-x86-firefox` still fails its script check.
+The change that is in place cuts the VirtIO round trips, and it is measured below.
+
+Root cause of the slow path (measured): the VirtIO block driver moved one 512-byte sector per request,
+and `read_bytes` and `write_bytes` issued one request per sector. The 4 KiB reads of the file cache and
+the cache writes of start-up each cost eight synchronous round trips. Benchmark, 64 MiB of the catalog
+read through the guest's ext4 path:
+
+| Block size | Before (one sector per request) | After (runs of up to 64 KiB) |
+|---|---|---|
+| 4 KiB | 27 s (about 2.4 MB/s) | 2 s |
+| 1 MiB | 12 s (about 5.3 MB/s) | 3 s |
+
+The change (uncommitted in `q9`, branch `fix-512`): `kernel-core`'s `BlockDevice` has `read_sectors` and
+`write_sectors`, with per-sector defaults. `read_bytes` and `write_bytes` batch whole, aligned sectors in
+runs of up to `MAX_RUN_SECTORS` (128). The VirtIO driver takes a run in one request, with a 64 KiB DMA
+buffer, and `disk::Device` dispatches to it. Other devices still move one sector at a time. Tests in
+`kernel-core` count the device calls and compare the bytes with the per-sector path.
+
+Page and script times, measured from the `firefox-start` marker, on the same installed store:
+
+| Run | Tree and probe | Host load | Page | Script |
+|---|---|---|---|---|
+| `…022700Z` (earlier, #512 origin) | Before the change, Gecko log, alive 60 | not recorded | none within 60 s | none |
+| `…031637Z` (earlier) | Before the change, Gecko log, alive 300 | not recorded | +170 s | +217 s (`app.js`) |
+| `…044439Z`, `…045146Z` (earlier, see the table above) | Before the change, default probe, 60 s | 8 | passed | passed |
+| `…042943Z` (clean profile, E) | After the change, alive 120 | 13 to 16 | +53 s | +61 s |
+| `…043431Z` (F, disk cache off) | After the change, alive 120 | 13 to 16 | +52 s | +66 s |
+| `…043918Z` (G, first-run and start-up prefs off) | After the change, alive 120 | 13 to 16 | +48 s | +54 s |
+| `…050852Z` (acceptance, default probe, 60 s, fresh install) | After the change | 15 to 23 | +60 s | none (FAIL) |
+
+The acceptance run passed import, install and verify, start, and the 60 s alive check. The page
+request arrived just outside the window, and the script was never requested.
+
+What the measurements rule out, and what they do not settle:
+
+- Disk cache: with the cache off (F), the page and script times do not move, so the disk cache is not
+  what holds the page back.
+- First-run and start-up network prefs (G): no measurable effect.
+- The Gecko log adds delay: the light-log run `…041712Z` (`nsHttp:5,DocLoader:4,nsDocShell:4`) put the page at +85 s, against +48 to +53 s without it.
+- Remaining wait: after the change, the page arrives roughly 50 to 60 s after Firefox starts. The
+  harness's own probe measured about 33 s from start to the first network connect in the light-log run, and
+  the cache-wait timer (20 s) and the cache index update (about 50 s after start) follow. How much of
+  this is CPU time under the host load, and how much is I/O, is not measured. The VM has 4 vCPUs on a
+  16-core host that was at load 15 to 23 during the failed run.
+- The earlier passing runs were at host load 8. The batching change has not been compared with the
+  previous kernel at the current load. That control is the next measurement.
+
+Probe bug fixed while measuring: the probe's `rm -rf` of the profile was a bare `rm`, which the guest
+does not link, so the skip-install branch never cleared the profile. Runs A to D were on a warm profile
+and are not used above.
+
+Next steps, not done: (1) a control run of the pre-change kernel at the same load, to show whether batching
+alone changes the outcome at load 15 to 23; (2) measure the page-in cost with fault-around or
+readahead for file-backed pages (`x86_64/lazy.rs`, `file_frame` reads one page per fault), which is a
+kernel contract change and needs an ADR if it is kept; (3) decide with the maintainer whether the 60 s window
+should stay the acceptance bound on a loaded host.
+
 ## Install
 
 *Run in the guest by the T061 smoke on 2026-12-16: import, install and verify pass, and the browser

@@ -226,7 +226,8 @@ class PageServer:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 with lock:
-                    log.append({"path": self.path})
+                    # "t": the host's clock when the request arrived (issue #512; the guest's clock is the same).
+                    log.append({"path": self.path, "t": round(time.time(), 1)})
                 route = routes.get(urlsplit(self.path).path)
                 if route is None:
                     self.send_error(404)
@@ -244,7 +245,7 @@ class PageServer:
                 raw = self.rfile.read(length) if length > 0 else b""
                 if urlsplit(self.path).path != REPORT_PATH:
                     with lock:
-                        log.append({"path": self.path})
+                        log.append({"path": self.path, "t": round(time.time(), 1)})
                     self.send_error(404)
                     return
                 try:
@@ -254,7 +255,7 @@ class PageServer:
                 if not isinstance(report, dict):
                     report = {"unparsed": str(report)[:200]}
                 with lock:
-                    log.append({"path": self.path, "report": report})
+                    log.append({"path": self.path, "report": report, "t": round(time.time(), 1)})
                     reports.append(report)
                 self.send_response(204)
                 self.send_header("Content-Length", "0")
@@ -536,7 +537,25 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     # Diagnostic only: load this URL instead of the host's test page, to see whether a crash
     # depends on the page load. A run with --url does not pass the request checks, by design.
     parser.add_argument("--url", help="DIAGNOSTIC: load this URL instead of the test page (for example about:blank)")
+    # Diagnostic only (issue #512): run Firefox with a Gecko log of these MOZ_LOG modules, written to
+    # /firefox-moz-log on the data volume, and keep the data volume whatever the result. The probe
+    # also prints the log's size and the guest clock every second. The request checks still apply.
+    parser.add_argument("--moz-log", metavar="MODULES",
+                        help="DIAGNOSTIC: MOZ_LOG modules for Firefox, for example cache2:5,nsHttp:5")
+    # Diagnostic only (issue #512): start from a kept data volume whose store already holds Firefox
+    # (a run with --moz-log or a failing run keeps it), so the 25-minute import and install are skipped.
+    # Not a substitute for the default run: the default run installs from the catalog.
+    parser.add_argument("--reuse-volume", type=Path, metavar="DATA_EXT4",
+                        help="DIAGNOSTIC: start from this kept data volume, which already has Firefox installed")
+    parser.add_argument("--user-js", type=Path, metavar="FILE",
+                        help="DIAGNOSTIC: this file becomes the test profile's user.js (prefs for an experiment)")
     args = parser.parse_args(argv)
+    if args.user_js is not None and not args.user_js.is_file():
+        parser.error(f"--user-js: no file at {args.user_js}")
+    if args.reuse_volume is not None and not args.reuse_volume.is_file():
+        parser.error(f"--reuse-volume: no data volume at {args.reuse_volume}")
+    if args.moz_log is not None and not re.fullmatch(r"[A-Za-z0-9_]+:[0-9](,[A-Za-z0-9_]+:[0-9])*", args.moz_log):
+        parser.error("--moz-log must be module:level pairs separated by commas, for example cache2:5,nsHttp:5")
     if not 1 <= args.alive <= MAX_ALIVE:
         parser.error(f"--alive must be between 1 and {MAX_ALIVE} seconds")
     if args.timeout <= 0:
@@ -555,11 +574,12 @@ def build_volume_command(disk: Path) -> list[str]:
 
 
 def debugfs_writes(catalog: Path, trust: Path, url: str, alive: int, scratch: Path,
-                   scenario: str = "page") -> list[str]:
+                   scenario: str = "page", moz_log: Optional[str] = None,
+                   user_js: Optional[Path] = None) -> list[str]:
     """debugfs commands that put the inputs at the guest paths the probe reads.
 
-    The URL, the alive time and the scenario are small files written into `scratch`. A path with a
-    space is refused, because debugfs splits its command lines on spaces.
+    The URL, the alive time, the scenario and the Gecko log modules are small files written into
+    `scratch`. A path with a space is refused, because debugfs splits its command lines on spaces.
     """
     for path in (catalog, trust):
         if any(char.isspace() for char in str(path)):
@@ -570,13 +590,20 @@ def debugfs_writes(catalog: Path, trust: Path, url: str, alive: int, scratch: Pa
     url_file.write_text(url + "\n")
     alive_file.write_text(f"{alive}\n")
     scenario_file.write_text(f"{scenario}\n")
-    return [
+    writes = [
         f"write {catalog} /hatos-firefox.tar",
         f"write {trust} /trust.json",
         f"write {url_file} /smoke-url.txt",
         f"write {alive_file} /smoke-alive.txt",
         f"write {scenario_file} /smoke-scenario.txt",
     ]
+    if moz_log is not None:
+        moz_file = scratch / "smoke-moz-log.txt"
+        moz_file.write_text(moz_log + "\n")
+        writes.append(f"write {moz_file} /smoke-moz-log.txt")
+    if user_js is not None:
+        writes.append(f"write {user_js} /smoke-user.js")
+    return writes
 
 
 def firefox_version() -> str:
@@ -626,12 +653,64 @@ def load_desktop_boot():
 
 
 def make_data_volume(disk: Path, catalog: Path, trust: Path, url: str, alive: int, scratch: Path,
-                     scenario: str = "page") -> None:
+                     scenario: str = "page", moz_log: Optional[str] = None,
+                     user_js: Optional[Path] = None) -> None:
     subprocess.run(build_volume_command(disk), cwd=ROOT, check=True)
     script = scratch / "debugfs.txt"
-    script.write_text("\n".join(debugfs_writes(catalog, trust, url, alive, scratch, scenario)) + "\n")
+    script.write_text("\n".join(debugfs_writes(catalog, trust, url, alive, scratch, scenario, moz_log,
+                                                user_js)) + "\n")
     subprocess.run(["debugfs", "-w", "-f", str(script), str(disk)], check=True,
                    stdout=subprocess.DEVNULL)
+
+
+# Names of the smoke inputs the probe reads from the data volume root. A reused volume already holds
+# these from an earlier run, so each is removed before it is written again (debugfs cannot overwrite).
+SMOKE_INPUTS = ("smoke-url.txt", "smoke-alive.txt", "smoke-scenario.txt", "smoke-moz-log.txt",
+                "smoke-skip-install.txt", "smoke-user.js")
+
+
+def reused_volume_writes(url: str, alive: int, scratch: Path, scenario: str = "page",
+                         moz_log: Optional[str] = None, user_js: Optional[Path] = None) -> list[str]:
+    """debugfs commands for a reused data volume: each smoke input is removed, then written again.
+
+    The skip marker tells the probe that the store already holds Firefox (issue #512).
+    """
+    url_file = scratch / "smoke-url.txt"
+    alive_file = scratch / "smoke-alive.txt"
+    scenario_file = scratch / "smoke-scenario.txt"
+    url_file.write_text(url + "\n")
+    alive_file.write_text(f"{alive}\n")
+    scenario_file.write_text(f"{scenario}\n")
+    skip_file = scratch / "smoke-skip-install.txt"
+    skip_file.write_text("skip\n")
+    commands = [f"rm /{name}" for name in SMOKE_INPUTS]
+    commands += [
+        f"write {url_file} /smoke-url.txt",
+        f"write {alive_file} /smoke-alive.txt",
+        f"write {scenario_file} /smoke-scenario.txt",
+        f"write {skip_file} /smoke-skip-install.txt",
+    ]
+    if moz_log is not None:
+        moz_file = scratch / "smoke-moz-log.txt"
+        moz_file.write_text(moz_log + "\n")
+        commands.append(f"write {moz_file} /smoke-moz-log.txt")
+    if user_js is not None:
+        commands.append(f"write {user_js} /smoke-user.js")
+    return commands
+
+
+def make_reused_volume(disk: Path, reused: Path, url: str, alive: int, scratch: Path,
+                       scenario: str = "page", moz_log: Optional[str] = None,
+                       user_js: Optional[Path] = None) -> None:
+    """DIAGNOSTIC (issue #512): a copy of an earlier run's data volume, whose store already holds
+    Firefox, with the smoke inputs replaced. The probe then skips the import and install."""
+    subprocess.run(["cp", "--sparse=always", str(reused), str(disk)], check=True)
+    commands = reused_volume_writes(url, alive, scratch, scenario, moz_log, user_js)
+    script = scratch / "debugfs-reuse.txt"
+    script.write_text("\n".join(commands) + "\n")
+    # debugfs -f goes on after an error and exits 0 even when a `write` fails, so the `rm` before
+    # each write is what keeps every input current. The probe's checks catch a stale input.
+    subprocess.run(["debugfs", "-w", "-f", str(script), str(disk)], check=True, stdout=subprocess.DEVNULL)
 
 
 SUCCESS = {
@@ -666,7 +745,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             url = server.guest_url + TABS_PATH.lstrip("/")
         else:
             url = args.url or server.guest_url
-        make_data_volume(disk, catalog, trust, url, args.alive, Path(inputs), scenario)
+        if args.reuse_volume is not None:
+            make_reused_volume(disk, args.reuse_volume, url, args.alive, Path(inputs), scenario, args.moz_log,
+                               args.user_js)
+        else:
+            make_data_volume(disk, catalog, trust, url, args.alive, Path(inputs), scenario, args.moz_log,
+                             args.user_js)
         boot = load_desktop_boot()
         vm = boot(directory, scratch, graphical=False, kernel=image, cosmic=True,
                   data_disk=disk, network=True)
@@ -693,6 +777,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         "scenario": scenario,
         "url": url,
         "diagnostic": args.url is not None,
+        "moz_log": args.moz_log,
+        "reused_volume": relative(args.reuse_volume) if args.reuse_volume is not None else None,
+        "user_js": relative(args.user_js) if args.user_js is not None else None,
         "image": relative(image),
         "image_sha256": digest(image),
         "catalog_sha256": digest(catalog),
@@ -712,7 +799,10 @@ def main(argv: Optional[list[str]] = None) -> int:
           f"summary {relative(run_dir / 'summary.json')}")
     if passed:
         print(f"PASS: {SUCCESS[scenario]}")
-        disk.unlink(missing_ok=True)
+        if args.moz_log is not None or args.reuse_volume is not None:
+            print("data volume kept:", relative(disk))
+        else:
+            disk.unlink(missing_ok=True)
         return 0
     print("FAIL: Firefox smoke did not pass; the data volume is kept for inspection:", relative(disk),
           file=sys.stderr)

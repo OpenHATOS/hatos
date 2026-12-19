@@ -355,6 +355,21 @@ impl BlockDevice for Device {
         }
     }
 
+    fn read_sectors(&mut self, lba: u32, dst: &mut [u8]) -> Result<(), i64> {
+        // Only the VirtIO device moves a run in one request (issue #512); the others read on.
+        if let Self::Virtio(device) = self {
+            return device.read_sectors(lba, dst);
+        }
+        kernel_core::block::read_sectors_one_by_one(self, lba, dst)
+    }
+
+    fn write_sectors(&mut self, lba: u32, src: &[u8]) -> Result<(), i64> {
+        if let Self::Virtio(device) = self {
+            return device.write_sectors(lba, src);
+        }
+        kernel_core::block::write_sectors_one_by_one(self, lba, src)
+    }
+
     fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
         match self {
             Self::Virtio(device) => device.write_sector(lba, buf),

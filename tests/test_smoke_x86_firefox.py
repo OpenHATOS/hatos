@@ -533,6 +533,47 @@ class ScenarioArgumentTests(unittest.TestCase):
             line = next(line for line in commands if line.endswith(" /smoke-scenario.txt"))
             self.assertEqual(Path(line.split()[1]).read_text(), "tabs\n")
 
+    def test_the_gecko_log_modules_are_written_only_for_a_measurement(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            commands = smoke.debugfs_writes(Path("/r/c.tar"), Path("/r/t.json"), "http://10.0.2.2:1/",
+                                            60, Path(scratch))
+            self.assertFalse(any(line.endswith(" /smoke-moz-log.txt") for line in commands))
+            commands = smoke.debugfs_writes(Path("/r/c.tar"), Path("/r/t.json"), "http://10.0.2.2:1/",
+                                            60, Path(scratch), "page", "cache2:5,nsHttp:5")
+            line = next(line for line in commands if line.endswith(" /smoke-moz-log.txt"))
+            self.assertEqual(Path(line.split()[1]).read_text(), "cache2:5,nsHttp:5\n")
+
+    def test_the_gecko_log_modules_must_be_module_and_level_pairs(self):
+        self.assertEqual(self.parse(["--moz-log", "cache2:5,nsHttp:5"]).moz_log, "cache2:5,nsHttp:5")
+        for bad in ("cache2", "cache2:5;rm", "cache2:55", ""):
+            with self.assertRaises(SystemExit):
+                self.parse(["--moz-log", bad])
+
+    def test_a_reused_volume_removes_each_input_before_writing_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            commands = smoke.reused_volume_writes("http://10.0.2.2:1/", 60, Path(scratch), "page",
+                                                  "cache2:5")
+            for name in smoke.SMOKE_INPUTS:
+                rm_at = commands.index(f"rm /{name}")  # every input is removed, written or not
+                writes = [i for i, line in enumerate(commands)
+                          if line.startswith("write ") and line.endswith(f" /{name}")]
+                for write_at in writes:
+                    self.assertLess(rm_at, write_at, name)
+            self.assertIn("/smoke-skip-install.txt", " ".join(commands))
+            self.assertEqual(Path(next(line.split()[1] for line in commands
+                                       if line.startswith("write ") and line.endswith(" /smoke-moz-log.txt"))
+                                  ).read_text(), "cache2:5\n")
+
+    def test_a_reused_volume_without_a_gecko_log_writes_no_log_modules(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            commands = smoke.reused_volume_writes("http://10.0.2.2:1/", 60, Path(scratch))
+            self.assertFalse(any(line.endswith(" /smoke-moz-log.txt") and line.startswith("write")
+                                 for line in commands))
+
+    def test_reuse_volume_must_name_an_existing_data_volume(self):
+        with self.assertRaises(SystemExit):
+            self.parse(["--reuse-volume", "/nonexistent/data.ext4"])
+
     def test_the_default_scenario_is_written_as_page(self):
         with tempfile.TemporaryDirectory() as scratch:
             commands = smoke.debugfs_writes(Path("/r/c.tar"), Path("/r/t.json"), "http://10.0.2.2:1/",
