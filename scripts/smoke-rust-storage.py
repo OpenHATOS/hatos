@@ -89,7 +89,7 @@ def add_ext_partition(sd_img: Path, ext_img: Path, filesystem: str) -> int:
     size = 32 * 1024 * 1024
     with ext_img.open("wb") as volume:
         volume.truncate(size)
-    features = ["-O", "none,filetype,sparse_super,large_file"] if filesystem == "ext2" else []
+    features = ["-O", "none,filetype,sparse_super,large_file,dir_index"] if filesystem == "ext2" else []
     subprocess.run(["mke2fs", "-q", "-F", "-t", filesystem, *features, str(ext_img)], check=True)
 
     with sd_img.open("r+b") as card, ext_img.open("rb") as volume:
@@ -158,9 +158,26 @@ def check_legacy_ext2_card(image: Path, dtb: Path, fixture: Path) -> None:
     volume = fixture / "ext2.img"
     start = add_ext_partition(card, volume, "ext2")
     size = volume.stat().st_size
+    payload = fixture / "indexed-payload"
+    payload.write_text("indexed fixture\n")
+    commands = fixture / "indexed.debugfs"
+    commands.write_text(
+        "mkdir /indexed\n" + "".join(f"write {payload} /indexed/filler-{n:03}\n" for n in range(200))
+    )
+    subprocess.run(["debugfs", "-w", "-f", commands, volume], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    result = subprocess.run(["e2fsck", "-fyD", volume], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if result.returncode not in (0, 1):
+        raise RuntimeError(f"Could not index the ext2 fixture: e2fsck returned {result.returncode}")
+    indexed = subprocess.check_output(["debugfs", "-R", "stat /indexed", volume], text=True, stderr=subprocess.DEVNULL)
+    if "Flags: 0x1000" not in indexed:
+        raise RuntimeError("Ext2 fixture did not acquire an HTree index")
+    with card.open("r+b") as destination, volume.open("rb") as source:
+        destination.seek(start)
+        shutil.copyfileobj(source, destination)
     out = run_qemu_session(
         image, dtb, card,
-        ["cat /proc/storage", "printf legacy-ext2 > /data/block-smoke"],
+        ["cat /proc/storage", "printf legacy-ext2 > /data/block-smoke",
+         "printf indexed-vm > /data/indexed/new && mv /data/indexed/new /data/indexed/renamed && rm /data/indexed/filler-000"],
     )
     if "mounted=true driver=bcm2835-sdhost mount=/data fs=ext2 part=2" not in out:
         raise RuntimeError(f"Legacy ext2 did not auto-mount:\n{out[-2500:]}")
@@ -173,8 +190,13 @@ def check_legacy_ext2_card(image: Path, dtb: Path, fixture: Path) -> None:
     )
     if marker != "legacy-ext2":
         raise RuntimeError("Legacy ext2 write did not reach the selected partition")
+    marker = subprocess.check_output(
+        ["debugfs", "-R", "cat /indexed/renamed", volume], text=True, stderr=subprocess.PIPE
+    )
+    if marker != "indexed-vm":
+        raise RuntimeError("Indexed ext2 mutation did not persist")
     subprocess.run(["e2fsck", "-fn", volume], check=True, stdout=subprocess.DEVNULL)
-    print("PASS [qemu]: plain ext2 still auto-mounts and writes within its partition")
+    print("PASS [qemu]: ext2 auto-mount, indexed directory mutations and e2fsck")
 
 
 def check_hatos_card(image: Path, dtb: Path, fixture: Path) -> None:

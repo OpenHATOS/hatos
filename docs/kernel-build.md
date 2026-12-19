@@ -1977,9 +1977,17 @@ include:
     The legacy writer refuses journaled volumes, including clean journals,
     incompat features other than `filetype`, and read-only compatibility
     features other than `sparse_super` and `large_file`. The SD probe logs
-    the first unsupported feature and tries FAT32. Ext2 directories carrying
-    an HTree index allow lookup and listing but return `EROFS` on entry
-    changes. File contents and linear directories remain writable.
+    the first unsupported feature and tries FAT32. Before changing an HTree
+    indexed ext2 directory, the legacy writer validates its directory blocks
+    and clears the index flag, preserving the entries as a linear directory.
+    This changes lookup performance; Linux `e2fsck -D` can rebuild the index.
+    An insertion that later fails due to capacity can still leave its parent
+    converted to a linear directory; failure atomicity is tracked in #574.
+    Indexed directories with invalid directory records or holes, and those larger
+    than the writer's direct and single-indirect block limit, still reject entry
+    changes with `EROFS`. This record check is not a full filesystem repair pass.
+    Cross-parent directory renames return `EOPNOTSUPP` until the moved directory's
+    parent entry and both parents' link counts can be updated correctly (#568).
   - `kernel-core/src/oom.rs` and `mm/mod.rs` provide the LRU page cache,
     OOM candidate selection on frame exhaustion, and `/proc/vmstat`.
 
