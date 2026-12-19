@@ -257,6 +257,7 @@ CONTRACT_FIXTURES = {
     "k27": ("tests/x86-k27-proc-other.rs", "HATOS K27 proc other: PASS", [9]),
     "k28": ("tests/x86-k28-fileops.rs", "HATOS K28 file operations: PASS", []),
     "k28-process": ("tests/x86-k28-process.rs", "HATOS K28 process: PASS", []),
+    "k29": ("tests/x86-k29-itimer.rs", "HATOS K29 itimer: PASS", [14]),
 }
 # Contracts that also run under the COSMIC or desktop memory profile, which the Firefox smoke boots
 # (HATOS_X86_SMOKE_COSMIC_MEMORY=1 or HATOS_X86_SMOKE_DESKTOP_MEMORY=1 with the contract).

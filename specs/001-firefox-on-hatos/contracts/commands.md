@@ -92,6 +92,8 @@ HATOS gap: kind=<syscall|option|path|fault|process> name=<name-or-number> result
 - `name` for `kind=option` is `<call>:<level>:<option>` in decimal. For a call with no level the
   level is 0 (`prctl`, `arch_prctl`, `sendmsg` and `recvmsg` name their flags as the option, as in
   `46:0:64`). For `fcntl` the level slot holds the command (`72:<command>:<argument>`).
+  `getitimer` (36) and `setitimer` (38) refused with `EINVAL` for `ITIMER_VIRTUAL` or `ITIMER_PROF`
+  are named `36:0:<which>` and `38:0:<which>` (K29). A bad timeval for `ITIMER_REAL` is not logged.
 - `name` for `kind=process` is `<call>:<reason>`: the call number (56 clone, 57 fork, 59 execve)
   and a reason class from `kernel_core::gap_log::reason` (for example `57:vfork-pending`).
   The `result` is the errno the call returned. Such a line is written for each refusal of

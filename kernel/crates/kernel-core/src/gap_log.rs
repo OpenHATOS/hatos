@@ -160,6 +160,12 @@ pub mod call {
     pub const PRCTL: u64 = 157;
     /// `arch_prctl`. A code the kernel does not implement is named `158:0:<code>`.
     pub const ARCH_PRCTL: u64 = 158;
+    /// getitimer. `ITIMER_VIRTUAL` or `ITIMER_PROF` refused with EINVAL is named `36:0:<which>`
+    /// (K29).
+    pub const GETITIMER: u64 = 36;
+    /// setitimer. `ITIMER_VIRTUAL` or `ITIMER_PROF` refused with EINVAL is named `38:0:<which>`
+    /// (K29).
+    pub const SETITIMER: u64 = 38;
 }
 
 /// The option name for a refused call that K8 and K25 log as `kind=option`, or `None` when the
@@ -176,6 +182,11 @@ pub fn option_name(number: u64, args: [u64; 6], error: i64) -> Option<String> {
             (args[1], args[2])
         }
         (call::SENDMSG | call::RECVMSG, _) => (0, args[2]),
+        // HATOS: K29. Only the timers the kernel does not implement are named. A bad timeval for
+        // ITIMER_REAL is also EINVAL, but that is the rule the caller broke, so it is not a gap.
+        (call::SETITIMER | call::GETITIMER, errno::EINVAL) if matches!(args[0], 1 | 2) => {
+            (0, args[0])
+        }
         _ => return None,
     };
     Some(format!("{number}:{level}:{option}"))
@@ -810,6 +821,36 @@ mod option_name_tests {
         assert_eq!(
             option_name(call::ARCH_PRCTL, [30583, 0, 0, 0, 0, 0], errno::EINVAL).as_deref(),
             Some("158:0:30583")
+        );
+    }
+
+    #[test]
+    fn a_refused_itimer_virtual_or_prof_is_named_by_its_which() {
+        // setitimer(ITIMER_VIRTUAL) and setitimer(ITIMER_PROF) are refused with EINVAL (K29).
+        assert_eq!(
+            option_name(call::SETITIMER, [1, 0, 0, 0, 0, 0], errno::EINVAL).as_deref(),
+            Some("38:0:1")
+        );
+        assert_eq!(
+            option_name(call::SETITIMER, [2, 0, 0, 0, 0, 0], errno::EINVAL).as_deref(),
+            Some("38:0:2")
+        );
+        assert_eq!(
+            option_name(call::GETITIMER, [1, 0, 0, 0, 0, 0], errno::EINVAL).as_deref(),
+            Some("36:0:1")
+        );
+    }
+
+    #[test]
+    fn an_itimer_real_refusal_is_not_an_option_line() {
+        // ITIMER_REAL refused for a bad timeval is an EINVAL the timer rules give, not a gap.
+        assert_eq!(
+            option_name(call::SETITIMER, [0, 0, 0, 0, 0, 0], errno::EINVAL),
+            None
+        );
+        assert_eq!(
+            option_name(call::SETITIMER, [1, 0, 0, 0, 0, 0], errno::ENOSYS),
+            None
         );
     }
 

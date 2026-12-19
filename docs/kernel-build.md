@@ -1311,6 +1311,26 @@ Clause: [K28](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k28-file-ope
   `USER` in `ioprio_get` report the default of every process, not an aggregate; `PR_SET_PTRACER`
   checks the pid only. `futex` (202) and `PR_CAPBSET_READ` (23) are open.
 
+### Interval timers (contract K29)
+
+Clause: [K29](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k29-interval-timers-setitimer-getitimer-and-alarm-for-itimer_real).
+
+- Pure logic in `kernel-core/src/itimer.rs` (`RealItimer`): arm, rearm, disarm, the old value,
+  the interval reload, the catch-up after missed periods, and the `alarm` rounding. The unit tests
+  run in `just check-kernel`. The `EINVAL` names for the unsupported timers are in
+  `kernel-core/src/gap_log.rs` (`option_name`), with their own tests.
+- Kernel side, in `x86_64/user.rs`: `getitimer_call`, `setitimer_call` and `alarm_call` are the
+  dispatch functions for 36, 38 and 37. The timer is `SIGNALS.itimer` in each task's signal
+  state. It is reset by `fork`, `vfork` and a new thread, and by `execve`. A SIGALRM that is
+  delivered, discarded or read through a signalfd calls `take_alarm`, which moves a periodic timer
+  to its next expiry.
+- Fixture: `tests/x86-k29-itimer.rs` (contract `k29`) expects one failure record for SIGALRM, from
+  the child whose SIGALRM has its default action.
+- Check: `HATOS_X86_SMOKE_CONTRACT=k29 python3 scripts/smoke-x86-rust-uefi.py`. The plain
+  `just smoke-x86-rust-uefi` runs every fixture.
+- Limits: the timer is per task, not per process, as the K29 clause describes. `ITIMER_VIRTUAL` and
+  `ITIMER_PROF` are `EINVAL`. `pause` (34) is not implemented. `execve` keeps the timer, as Linux does (see K29).
+
 ### Process, task and descriptor limits (T053)
 
 The limits are compile-time constants. The `x86-cosmic-memory` feature (the COSMIC throwaway and
