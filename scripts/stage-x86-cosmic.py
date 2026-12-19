@@ -36,12 +36,18 @@ def main():
     # the Firefox package from the data volume with rack and starts it against the test page.
     # The base gets no Firefox file; the package is only on the data volume.
     parser.add_argument("--firefox-smoke", action="store_true")
+    # LIFECYCLE (specs/001-firefox-on-hatos, T091): the base after a base update, with /etc/hatos/base-generation
+    # set to N (2 or more). Without it the smoke base is generation 1 and has no such file.
+    parser.add_argument("--firefox-smoke-base-generation", type=int, metavar="N")
     args = parser.parse_args()
     if args.firefox_probe and args.firefox_payload is None:
         parser.error("--firefox-probe needs --firefox-payload")
     if args.firefox_smoke:
         if not args.persistent_data or args.installed or args.wifi or args.firefox_payload or args.firefox_probe:
             parser.error("--firefox-smoke needs --persistent-data and no other Firefox or install option")
+    if args.firefox_smoke_base_generation is not None:
+        if not args.firefox_smoke or not 2 <= args.firefox_smoke_base_generation <= 9:
+            parser.error("--firefox-smoke-base-generation needs --firefox-smoke and a generation from 2 to 9")
     alpine = args.alpine.resolve(strict=True)
     stage = args.stage.resolve(strict=True)
     if (
@@ -299,6 +305,11 @@ def main():
         smoke = ROOT / "config/firefox/smoke"
         file("/usr/bin/hatos-firefox-smoke", smoke / "hatos-firefox-smoke.sh", "755")
         file("/etc/hatos/units/firefox-smoke.service", smoke / "firefox-smoke.service")
+        if args.firefox_smoke_base_generation is not None:
+            # LIFECYCLE (T091): the base update. The probe reads this file to name the base it runs on.
+            generation = stage / "base-generation"
+            generation.write_text(f"{args.firefox_smoke_base_generation}\n")
+            file("/etc/hatos/base-generation", generation)
         target = stage / "cosmic-probe.target"
         target.write_text((config / "cosmic-probe.target").read_text().replace(
             '"sshd.service"', '"sshd.service", "firefox-smoke.service"', 1))

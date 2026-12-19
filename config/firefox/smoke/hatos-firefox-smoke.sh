@@ -8,13 +8,18 @@
 #   page   (T061) load the test page the host serves, keep Firefox alive for the alive time.
 #   tabs   (T063) the same, with the tabs page: its script opens three tabs and a second window.
 #   crash  (T062) forced failures: a content process, then the whole browser, then Firefox again.
+#   lifecycle (T091, T095) two boots on one data volume: install, upgrade, roll back, base update, remove
+#              (see the LIFECYCLE section below; the host reports one marker per step).
 # The package lives under /var/lib/hatos/rack, which is /data/var on the data volume.
 # The data volume holds these files, written by the host before the boot:
 #   /data/hatos-firefox.tar   the signed offline catalog
 #   /data/trust.json          the public key that verifies it
 #   /data/smoke-url.txt       the page URL, one line
 #   /data/smoke-alive.txt     seconds to keep Firefox running after it starts, one number
-#   /data/smoke-scenario.txt  page, tabs or crash, one word (missing means page)
+#   /data/smoke-scenario.txt  page, tabs, crash or lifecycle, one word (missing means page)
+#   /data/smoke-lifecycle-token.txt  lifecycle only: the token the first start writes into the profile
+#   /data/smoke-lifecycle-phase.txt  lifecycle only: first (boot 1) or second (boot 2)
+#   /data/hatos-firefox-update.tar   lifecycle only: the signed catalog 2 (the upgrade target)
 #
 # The probe does not use busybox `timeout`, as the throwaway probe does not: it starts
 # Firefox from rack in the background, and `sleep`, `kill` and `wait` need only fork and exec.
@@ -95,6 +100,148 @@ start_firefox() {
     fi
 }
 
+# LIFECYCLE (specs/001-firefox-on-hatos, T091, T095): scenario `lifecycle`, two boots on one data volume.
+# Boot 1 (phase first, base generation 1): import catalog 1, install A, start, import catalog 2, upgrade
+# to B, start, roll back to A, start. Boot 2 (phase second, base generation 2, the base update): start,
+# remove. Each marker is `FIREFOX LIFECYCLE KIND key=value...`, read by scripts/smoke-x86-firefox-lifecycle.py.
+# A failed rack command ends the run at once, so the host reports the step that failed.
+lc_end() {
+    echo "FIREFOX LIFECYCLE END status=$1"
+    sync
+    exit "$1"
+}
+
+lc_import() {
+    /bin/rack --trust /data/trust.json import "$2"
+    rc=$?
+    echo "FIREFOX LIFECYCLE IMPORT catalog=$1 status=$rc"
+    if [ "$rc" -ne 0 ]; then lc_end 1; fi
+}
+
+# A rack transaction: its step, its verb and the operands after the verb.
+lc_action() {
+    step=$1
+    verb=$2
+    shift 2
+    /bin/rack --trust /data/trust.json "$verb" "$@"
+    rc=$?
+    echo "FIREFOX LIFECYCLE ACTION step=$step verb=$verb status=$rc"
+    if [ "$rc" -ne 0 ]; then lc_end 1; fi
+}
+
+# The installed version of Firefox as `rack list` names it (the package's version and revision), or none.
+lc_version() {
+    step=$1
+    installed=none
+    set -- $(/bin/rack list 2>/dev/null)
+    while [ $# -ge 2 ]; do
+        if [ "$1" = firefox ]; then installed=$2; fi
+        shift 2
+    done
+    echo "FIREFOX LIFECYCLE VERSION step=$step installed=$installed"
+}
+
+# The token the first start wrote into the profile must still be there (data-model.md Browser profile).
+lc_profile() {
+    expected=$(cat /data/smoke-lifecycle-token.txt)
+    found=$(cat /data/firefox-smoke-profile/hatos-lifecycle-token.txt 2>/dev/null)
+    result=fail
+    if [ -n "$expected" ] && [ "$expected" = "$found" ]; then result=pass; fi
+    echo "FIREFOX LIFECYCLE PROFILE step=$1 result=$result"
+}
+
+# Start Firefox from rack, keep it up for the alive time, check the profile, then stop it.
+lc_start() {
+    step=$1
+    start_firefox "$url"
+    echo "FIREFOX LIFECYCLE START step=$step pid=$pid"
+    sleep "$alive"
+    if running "$pid"; then
+        echo "FIREFOX LIFECYCLE ALIVE step=$step after=${alive}s pid=$pid"
+    else
+        wait "$pid"
+        echo "FIREFOX LIFECYCLE DEAD step=$step status=$?"
+        lc_end 1
+    fi
+    lc_profile "$step"
+    kill -TERM "$pid" 2>/dev/null
+    wait "$pid"
+    echo "FIREFOX LIFECYCLE STOP step=$step status=$?"
+}
+
+# A digest of every file in the Rack store, and whether `rack verify` passes. The base update must
+# leave both unchanged. `find`, `sort` and `sha256sum` are called through busybox: the base has no
+# symbolic link for them (as with `ps` above).
+lc_store() {
+    digest=none
+    if [ -d /var/lib/hatos/rack ]; then
+        digest=$(for file in $(/bin/busybox find /var/lib/hatos/rack -type f | /bin/busybox sort); do
+            /bin/busybox sha256sum "$file"
+        done | /bin/busybox sha256sum)
+        digest=${digest%% *}
+    fi
+    /bin/rack --trust /data/trust.json verify >/dev/null 2>&1
+    echo "FIREFOX LIFECYCLE STORE step=$1 digest=$digest verify=$?"
+}
+
+lifecycle_first() {
+    lc_import 1 /data/hatos-firefox.tar
+    lc_action install install firefox
+    lc_version install
+    mkdir -p /data/firefox-smoke-profile
+    cp /data/smoke-lifecycle-token.txt /data/firefox-smoke-profile/hatos-lifecycle-token.txt
+    lc_start start-a
+    lc_import 2 /data/hatos-firefox-update.tar
+    lc_action update upgrade firefox
+    lc_version update
+    lc_start start-b
+    lc_action rollback rollback
+    lc_version rollback
+    lc_start start-a-after-rollback
+    lc_store end-of-first-boot
+    lc_end 0
+}
+
+lifecycle_second() {
+    lc_store start-of-second-boot
+    lc_version base-update
+    lc_start start-after-base
+    lc_action remove remove firefox
+    lc_version remove
+    lc_profile remove
+    lc_end 0
+}
+
+lifecycle_main() {
+    phase=$(cat /data/smoke-lifecycle-phase.txt 2>/dev/null)
+    generation=1
+    if [ -f /etc/hatos/base-generation ]; then
+        generation=$(cat /etc/hatos/base-generation)
+    fi
+    # FR-028 again, as a count: the base must hold no Firefox file in either generation.
+    present=0
+    for path in /usr/bin/firefox-esr /usr/bin/firefox /usr/lib/firefox-esr /usr/lib/firefox \
+            /usr/libexec/firefox /usr/share/applications/firefox-esr.desktop; do
+        if [ -e "$path" ]; then present=$((present + 1)); fi
+    done
+    result=pass
+    if [ "$present" -ne 0 ] || [ "$base" != pass ]; then result=fail; fi
+    echo "FIREFOX LIFECYCLE BASE generation=$generation firefox-files=$present result=$result"
+    if [ "$result" != pass ]; then lc_end 1; fi
+    if [ -z "$(cat /data/smoke-lifecycle-token.txt 2>/dev/null)" ]; then
+        echo "FIREFOX LIFECYCLE INPUT FAIL token"
+        lc_end 2
+    fi
+    case "$phase" in
+    first) lifecycle_first ;;
+    second) lifecycle_second ;;
+    *)
+        echo "FIREFOX LIFECYCLE PHASE FAIL name=$phase"
+        lc_end 2
+        ;;
+    esac
+}
+
 echo "FIREFOX SMOKE START"
 mark start
 for file in /data/hatos-firefox.tar /data/trust.json /data/smoke-url.txt /data/smoke-alive.txt; do
@@ -135,6 +282,11 @@ for path in /usr/bin/firefox-esr /usr/bin/firefox /usr/lib/firefox-esr /usr/lib/
 done
 if [ "$base" = pass ]; then
     echo "FIREFOX SMOKE BASE PASS"
+fi
+
+# LIFECYCLE: the lifecycle scenario runs its own steps (and never returns) instead of the probe's install.
+if [ "$scenario" = lifecycle ]; then
+    lifecycle_main
 fi
 
 # Diagnostic (issue #512): with /data/smoke-skip-install.txt, the harness's --reuse-volume has already

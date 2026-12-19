@@ -54,8 +54,10 @@ Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-
 Latest run (2026-12-19, after the multi-sector VirtIO block change for [#512](https://github.com/OpenHATOS/hatos/issues/512) and a 120 s alive window): `just smoke-x86-firefox` **passes in full**: base has no Firefox file, import, rack install and verify, start, alive 120 s, page request 1, script request 1, probe end status 0, no kernel exception. With the 60 s window the script request arrived at +54 to +66 s, so the default alive window is now 120 s. See [Install and verify I/O](#install-and-verify-io-572).
 
 Done (2026-12-18): `just smoke-x86-firefox` passes in full on the re-pinned package (base has no Firefox file, rack install and verify, start, alive 60 s, page and script each requested, probe status 0, no kernel exception). Not done: a run on the COSMIC session (not headless) and on the mini PC. The `just` recipes
-`smoke-x86-firefox-crash` and `smoke-x86-firefox-lifecycle` are still stubs that fail with
-"not implemented" (T062 and T063, and Story 5). Nothing has run on the mini PC (T065). T015 and
+`smoke-x86-firefox-crash` and `smoke-x86-firefox-tabs` run other scenarios of the same harness
+(T062 and T063; not re-run here). The recipe
+`smoke-x86-firefox-lifecycle` (T091, T095) passes in QEMU (2026-12-19, 22 of 22 checks): see
+[Lifecycle smoke (T091, T095)](#lifecycle-smoke-t091-t095). Nothing has run on the mini PC (T065). T015 and
 T016 are not checked off in
 [tasks.md](../specs/001-firefox-on-hatos/tasks.md): the Linux fallback kernel has no gap log, so
 it cannot produce gap lines, and Rack refused the payload when T016 ran.
@@ -738,6 +740,120 @@ publish destination or release key exists yet ([#532](https://github.com/OpenHAT
 The lock pins each archive by URL and SHA-256, so the build fails if Alpine replaces a pinned archive;
 an update then means regenerating the lock. Hat Rack keeps retained generations, so `rack rollback`
 returns to an earlier package once a newer one is installed.
+
+## Lifecycle smoke (T091, T095)
+
+```sh
+just smoke-x86-firefox-lifecycle
+```
+
+**Status: passes** (run `firefox-esr-153.8.0-r0-cosmic-lifecycle-smoke-20261219T070608Z`, 2026-12-19, exit 0).
+In the COSMIC VM on the Rust kernel, install, start, update to B, start, roll back, start, base update,
+start and remove all pass, with every check in the table below. The 2026-12-18 stall at `rack install`
+([#564](https://github.com/OpenHATOS/hatos/issues/564)) did not recur. Two harness-side problems were
+found on 2026-12-19: a stale update fixture (fixed: it is rebuilt on every run), and the 600 s and 900 s
+per-boot timeouts of 2026-12-18 (now 7200 s). See [Lifecycle results](#lifecycle-results).
+
+The recipe builds the package and both smoke images, then runs
+[scripts/smoke-x86-firefox-lifecycle.py](../scripts/smoke-x86-firefox-lifecycle.py). The host builds
+the update fixture once, then boots the COSMIC VM twice on one data volume (`hatos-image build-volume
+--installed-volume data`, 8 GiB):
+
+| Boot | Base | Steps in the guest (`FIREFOX LIFECYCLE` markers) |
+|---|---|---|
+| 1 | generation 1: `build/x86-cosmic/boot-data-firefox-smoke.efi` | import catalog 1 (A); install A (`install`); start (`start-a`); import catalog 2 (A and B); upgrade to B (`update`); start (`start-b`); roll back (`rollback`); start (`start-a-after-rollback`) |
+| 2 | generation 2: `build/x86-cosmic/boot-data-firefox-smoke-base2.efi`, the base update | start (`start-after-base`); remove (`remove`) |
+
+The guest part is the `lifecycle` scenario of
+[config/firefox/smoke/hatos-firefox-smoke.sh](../config/firefox/smoke/hatos-firefox-smoke.sh). Its
+`start` steps keep Firefox running for the alive time (120 s by default, the probe's window since [#583](https://github.com/OpenHATOS/hatos/issues/583)).
+Each boot may take up to 7200 s (`--timeout`), because boot 1 imports and installs two catalogs. A start passes when Firefox is
+alive after that time and the profile token that the first start wrote is still in the profile. Each Rack step passes when its command exits 0 and `rack list` then shows the
+expected version: A is `153.8.0-r0`, B is `153.8.1-r0`, and nothing after remove. The probe ends the
+run at the first failing Rack command. The test page is not checked per start: the `page-requests` check
+counts its requests over the whole run and needs at least four.
+
+**Version B** is a repack, not an Alpine build. The host copies `build/firefox/payload`, prepends one
+comment line to `firefox-esr/browser/defaults/preferences/hatos.js`, and packs the copy with
+`scripts/rack-pack.py`, using the arguments that `just build-firefox-package` passes. The result has
+version `153.8.1` and revision 0. Its ID and revision match A, and it differs from A in exactly one
+file; the host refuses the fixture otherwise (`fixture_problems`). It is a test fixture: it is never
+published, and its origin still names the upstream archive of A. The update catalog is revision 2, signed
+with the development key, and holds A and B.
+
+**The base update** swaps the smoke image. The generation 2 image has one more file,
+`/etc/hatos/base-generation` (`2`), staged by `--firefox-smoke-base-generation` in
+[scripts/stage-x86-cosmic.py](../scripts/stage-x86-cosmic.py). This shows that the base changed and that
+Firefox survives a boot into it. It is not the shipped update path: HATOS has no signed base update on
+x86-64 yet ([#372](https://github.com/OpenHATOS/hatos/issues/372)), and the base-update rollback is a
+separate check ([hat-rack-format.md](hat-rack-format.md#application-generation-commands)).
+
+The host checks (`evaluate`):
+
+- **Base.** Each base archive has no Firefox file. Each boot's base image and archive are the
+  same after that boot as before it, so Firefox's steps change nothing in the base. The two archives
+  differ, so the base did change. The base archive is read from the EFI image by walking its newc
+  entries (`cpio_entries`). The walk skips the zero padding that `scripts/pack-initramfs.py` puts before
+  files of a page or more. The generation 1 image holds 2,218 entries and no Firefox file; the
+  generation 2 image holds 2,219 entries, including `etc/hatos/base-generation`.
+- **Store.** A digest of every file under `/var/lib/hatos/rack`, with `rack verify`, at the end of
+  boot 1 equals the digest at the start of boot 2. The base update leaves the Rack store unchanged.
+- **Steps.** The command status and the installed version after install, update, rollback and remove.
+- **Profile.** After each start and after remove.
+- **Boots.** The probe's end status is 0 in each boot, and no kernel exception line is logged. The test
+  page is requested at least four times.
+
+Its outputs are `build/firefox/smoke/<run>/`: `serial-first.log`, `serial-second.log`, `server.log` and
+`summary.json` (every check, the base digests, the update package's changed files and the run's inputs).
+A failing run keeps its data volume under `build/firefox/smoke/vm-<pid>-1/`. The data volume can be
+several gigabytes: delete it after inspection.
+
+Its unit tests are [tests/test_smoke_x86_firefox_lifecycle.py](../tests/test_smoke_x86_firefox_lifecycle.py),
+run by `just check-python`. They cover the plan (the state transitions of
+[data-model.md](../specs/001-firefox-on-hatos/data-model.md#firefox-package)), the marker parser, every
+check of the evaluation, the archive walk, the fixture check and the `rack-pack.py` arguments. They do
+not start QEMU.
+
+### Lifecycle results
+
+| Date (UTC) | Run | Result |
+|---|---|---|
+| 2026-12-18 18:58 | `firefox-esr-153.8.0-r0-cosmic-lifecycle-smoke-20261218T185855Z`, `--timeout 600` (wall 636 s) | Fail. Boot 1 timed out after 600 s. Base generation 1 passed (no Firefox file). Catalog 1 imported with status 0. `rack install firefox` printed no action marker. Boot 2 did not run. |
+| 2026-12-18 19:15 | `firefox-esr-153.8.0-r0-cosmic-lifecycle-smoke-20261218T191514Z`, `--timeout 900` (wall 913 s) | Fail. The same step and the same result after 900 s. |
+| 2026-12-19 06:46 | `firefox-esr-153.8.0-r0-cosmic-lifecycle-smoke-20261219T065152Z`, `--timeout 7200`, `--alive 120` (boot 1 ended at 01:59 host time, 8 min) | Fail in the harness, not in the guest. Base generation 1 passed (no Firefox file). Catalog 1 imported (status 0). `rack install firefox` passed (status 0, `153.8.0-r0`), so the 2026-12-18 stall did not recur. `start-a` alive after 120 s, profile PASS. Catalog 2 import failed: `rack: a release identity maps to changed bytes`. The update fixture was cached from 2026-12-18 13:44 and held version A at `e50326…` (219476385 bytes), while the installed A is `e7b9bef…` (219476388 bytes). The update, rollback and start-b steps did not run. Boot 2 ran: base generation 2, start after the base update alive 120 s with profile PASS, remove status 0, profile PASS. The store check failed only because boot 1 ended before its digest. Fix: the update fixture is rebuilt on every run. |
+| 2026-12-19 07:06 | `firefox-esr-153.8.0-r0-cosmic-lifecycle-smoke-20261219T070608Z`, `--timeout 7200`, `--alive 120`, fixture rebuilt | **Pass.** `boot outcomes ['ended', 'ended']`, exit 0, 22 of 22 checks PASS, page requests 4. Boot 1 (guest clock, `FIREFOX SMOKE TIME`): start 1797664000; start-a at 1797664340 (catalog 1 import, install A, 340 s); start-b at 1797664842 (catalog 2 import, upgrade to B); start-a-after-rollback at 1797664965; boot 1 ended with `FIREFOX LIFECYCLE END status=0`. Boot 2: start 1797665213; start-after-base at 1797665340. Kernel exception lines: none on either boot. The store digest before and after the base update is `c8619f1c…` with `verify 0` both times. |
+
+Both runs stopped after the catalog import. The kernel's syscall-gap log for the install shows `rack`
+(pid 68) refused lookups of `/var/lib/hatos/rack/active.json`, of the package object under
+`/var/lib/hatos/rack/objects/`, of `/bin/firefox` and of `/usr/bin/firefox`. Then it logs nothing more from
+`rack`, while the COSMIC session keeps logging. No kernel exception was logged. The earlier
+`just smoke-x86-firefox` run on 2026-12-18 ([Guest smoke (T061)](#guest-smoke-t061)) ran the same
+`rack install` on the same kernel and passed, so the cause is either specific to this sequence or to the
+host. It is not diagnosed. The candidates are a blocking store write (Rack calls `sync_all` during install,
+and the data volume uses virtio-blk with writeback caching) and the COSMIC session starting in the same
+guest. The one-minute load average was about 30 during the first run and 9.2 when the second started, so
+load does not explain it. The package and probe were the same in both runs. The first image's SHA-256
+differed between them (`962583a7179b…` and `3bab67335617…`), so the image file changed between the runs.
+
+**Rehearsal, outside QEMU.** The Rack sequence of the lifecycle was run in the pinned Alpine container,
+with the musl `rack` that `just build-firefox-package` verifies, against the same two catalogs: import
+catalog 1; install → `firefox 153.8.0-r0`; import catalog 2; upgrade → `firefox 153.8.1-r0`; rollback →
+`firefox 153.8.0-r0`; verify; remove → an empty list. Every command exited 0. This shows that the
+Rack side of the lifecycle works. It does not show the guest install, which is the failing step.
+
+**Unit tests.** `tests/test_smoke_x86_firefox_lifecycle.py` has 39 tests, all passing. The full suite
+(`uv run --no-project python3 -m unittest discover -s tests -p "test_*.py"`) ran 444 tests, all OK, on 2026-12-19.
+
+### What is not done
+
+- The run is one passing run on the x86-64 COSMIC VM. It is not repeated, and the timing above is one host's load.
+- The install stall of 2026-12-18 ([#564](https://github.com/OpenHATOS/hatos/issues/564)) did not recur in one run, so it is not proven fixed.
+- The base update is a generation swap of the smoke image. It is not a signed base update
+  ([#372](https://github.com/OpenHATOS/hatos/issues/372)).
+- The COSMIC launcher entry across the update is not checked ([#522](https://github.com/OpenHATOS/hatos/issues/522),
+  [#523](https://github.com/OpenHATOS/hatos/issues/523)). The profile path on a guest is not measured
+  ([#524](https://github.com/OpenHATOS/hatos/issues/524)).
+- The mini PC run (T102) is not done.
 
 ## Limits
 

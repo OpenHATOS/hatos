@@ -91,6 +91,17 @@ Its unit tests are `tests/test_smoke_x86_firefox.py`, run by `just check-python`
 and request parsing, the base archive reader, the checks, the page server and the argument checks, and
 they do not start QEMU. The status and the blockers are in [firefox](firefox.md#guest-smoke-t061).
 
+## Firefox lifecycle smoke (T091, T095)
+
+`just smoke-x86-firefox-lifecycle` runs the lifecycle in the COSMIC VM on the Rust kernel in two boots:
+install A, start, update to B, start, roll back to A, start, then (boot 2, on a second base image)
+start, remove. It checks the base archives and images, the Rack store across the base update, each
+Rack step's version, each start, the profile, the page requests and the kernel log. The two runs on
+2026-12-18 took 636 s and 913 s (both timed out in boot 1), and it is a manual check. Its unit tests are
+`tests/test_smoke_x86_firefox_lifecycle.py`, run by `just check-python`; they cover the plan, the marker
+parser, every check, the archive walk, the update fixture and the `rack-pack.py` arguments, and do not
+start QEMU. It passed in one run on 2026-12-19 (22 of 22 checks). See [firefox](firefox.md#lifecycle-smoke-t091-t095).
+
 ## x86-64 Linux VM
 
 Install the normal build dependencies, the Rust target
