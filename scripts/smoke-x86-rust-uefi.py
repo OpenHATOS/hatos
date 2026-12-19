@@ -235,6 +235,7 @@ CONTRACT_FIXTURES = {
     "k1": ("tests/x86-k1-fault-survive.rs", "HATOS K1 fault survive: PASS", [11, 11, 4, 8, 5]),
     "k2": ("tests/x86-k2-signal-handler.rs", "HATOS K2 signal handler: PASS", [11, 11]),
     "k5": ("tests/x86-k5-stack.rs", "HATOS K5 stack: PASS", [11, 11]),
+    "k5-heavy": ("tests/x86-k5-stack-heavy.rs", "HATOS K5 stack heavy: PASS", []),
     "k7": ("tests/x86-k7-probes.rs", "HATOS K7 probes: PASS", []),
     "k3": ("tests/x86-k3-address-space.rs", "HATOS K3 address space: PASS", [11]),
     "k4": ("tests/x86-k4-shared-memory.rs", "HATOS K4 shared memory: PASS", []),
@@ -257,6 +258,9 @@ CONTRACT_FIXTURES = {
     "k28": ("tests/x86-k28-fileops.rs", "HATOS K28 file operations: PASS", []),
     "k28-process": ("tests/x86-k28-process.rs", "HATOS K28 process: PASS", []),
 }
+# Contracts that also run under the COSMIC or desktop memory profile, which the Firefox smoke boots
+# (HATOS_X86_SMOKE_COSMIC_MEMORY=1 or HATOS_X86_SMOKE_DESKTOP_MEMORY=1 with the contract).
+MEMORY_CONTRACTS = {"k5-heavy"}
 # Contracts whose failure records all end by a signal that `kill` delivered (K26): every
 # record names the cause `killed`.
 KILL_CONTRACTS = {"k18", "k22", "k26", "k27"}
@@ -447,8 +451,9 @@ def main():
     if usb_audio and (hda or virtio_gpu or virtio_block or virtio_sound or gop or nvme_data or nic
                       or cosmic_memory or desktop_memory or syscall_log or contract):
         raise ValueError("HATOS_X86_SMOKE_USB_AUDIO runs alone: unset the other HATOS_X86_SMOKE_ options")
+    memory_profile = (cosmic_memory or desktop_memory) and contract not in MEMORY_CONTRACTS
     if contract is not None and (syscall_log or hda or virtio_gpu or virtio_block or virtio_sound
-                                 or pcm_userspace or nic or nvme_env or gop or cosmic_memory or desktop_memory):
+                                 or pcm_userspace or nic or nvme_env or gop or memory_profile):
         raise ValueError("HATOS_X86_SMOKE_CONTRACT runs alone: unset the other HATOS_X86_SMOKE_ options")
     hardware = hda or usb_audio or os.environ.get("HATOS_X86_SMOKE_HARDWARE") == "1" or nvme_data or nic == "igb" or bool(gop)
     if syscall_log and (hardware or virtio_gpu or virtio_block or virtio_sound or pcm_userspace

@@ -52,7 +52,14 @@ Firefox with `rack`, starts it headless and loads a page that the host serves on
 (the guest reaches it at `10.0.2.2`). The smoke passes only when the base has no Firefox file (FR-028),
 the page and its script are each requested once or more, Firefox is alive after 60 seconds, the probe
 ends with status 0 and the serial log has no kernel exception line. It is a manual check: it needs KVM,
-OVMF and the COSMIC payload, and one run takes about 6 minutes. Outputs go to `build/firefox/smoke/`.
+OVMF and the COSMIC payload. The probe waits up to `--timeout` seconds, 3600 by default. On
+2026-12-18 the import, install and verify took 1500 to 2300 guest seconds at host load 20 to 40 on
+a 16-core host, for both `0f3874d` and the current tree. The install makes about 311,000 small
+syscalls, and each read or write is a round trip to the emulated NVMe data disk, so the run time
+follows host load. The probe prints `FIREFOX SMOKE TIME <step> t=<epoch seconds>` for start,
+import, install, list, verify and sync, so the step durations can be read from `serial.log`.
+Outputs go to `build/firefox/smoke/`. The page check still fails at that load: Firefox starts and
+stays alive for 60 s, but no page request reaches the host ([#512](https://github.com/OpenHATOS/hatos/issues/512)).
 Its unit tests are `tests/test_smoke_x86_firefox.py`, run by `just check-python`; they cover the marker
 and request parsing, the base archive reader, the checks, the page server and the argument checks, and
 they do not start QEMU. The status and the blockers are in [firefox](firefox.md#guest-smoke-t061).
