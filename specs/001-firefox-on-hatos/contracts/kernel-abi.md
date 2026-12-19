@@ -103,7 +103,12 @@ the measured gap list are appended as K9 onwards during implementation.
 
 - `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, NULL)` returns `EINVAL`.
 - `seccomp(2)` returns `ENOSYS`.
-- `socket(AF_NETLINK, ...)` and `socket(AF_INET6, ...)` return `EAFNOSUPPORT`.
+- `socket(AF_INET6, ...)` returns `EAFNOSUPPORT`.
+- `socket(AF_NETLINK, ...)` returns `EAFNOSUPPORT`. This is a documented deviation, not a
+  Linux behaviour: Linux accepts the call. HATOS refuses it because it has no netlink
+  implementation, and Firefox falls back when the call fails. Linux wins in the long run:
+  [#103](https://github.com/OpenHATOS/hatos/issues/103) tracks real netlink support, and
+  this clause is removed when it lands. The Linux control is expected to differ here.
 - Unknown `setsockopt` options return `ENOPROTOOPT`. Options that are safe to ignore
   are accepted; the list is in the implementing change.
 
