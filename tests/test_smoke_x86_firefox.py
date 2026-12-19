@@ -274,9 +274,9 @@ class ArgumentTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             return smoke.parse_args(argv)
 
-    def test_defaults_are_a_sixty_second_alive_check(self):
+    def test_defaults_are_a_two_minute_alive_check(self):
         args = self.parse([])
-        self.assertEqual(args.alive, 60)
+        self.assertEqual(args.alive, 120)
         self.assertEqual(args.timeout, 3600.0)
 
     def test_a_diagnostic_url_is_optional_and_recorded_as_one(self):
