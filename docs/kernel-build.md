@@ -21,7 +21,10 @@ feeds the boot initramfs and the ext4 root volume, including the
 The script writes `boot.efi`,
 `root.ext4`, and `data.ext4` to `build/x86-linux/`. The VM runner packages
 the EFI stub at `EFI/BOOT/BOOTX64.EFI` and attaches the root and data volumes
-on a separate GPT disk through virtio-blk.
+on a separate GPT disk through virtio-blk. The driver moves a run of up to 128 sectors (64 KiB)
+per request. `read_bytes` and `write_bytes` in `kernel-core` batch whole, aligned sectors into
+such runs; partial sectors and short tails still go one sector at a time
+([#512](https://github.com/OpenHATOS/hatos/issues/512)).
 
 ## x86-64 hardware netboot image
 

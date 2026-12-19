@@ -10,6 +10,9 @@ use alloc::{
 
 /// Standard 512-byte sector size for SD/SDHC/SDXC block devices and FAT32.
 pub const SECTOR_SIZE: usize = 512;
+/// Most sectors that `read_bytes` and `write_bytes` ask a device to move in one call (64 KiB).
+/// Issue #512: a request per sector made every page of a file cost eight device round trips.
+pub const MAX_RUN_SECTORS: usize = 128;
 /// A device with 512-byte sectors and 32-bit sector addresses.
 pub trait BlockDevice {
     /// Read one 512-byte sector at logical block address `lba`.
@@ -23,6 +26,26 @@ pub trait BlockDevice {
     /// # Errors
     /// Returns a negative Linux errno (for example `-EIO`).
     fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64>;
+
+    /// Read `dst.len() / SECTOR_SIZE` consecutive sectors starting at `lba`. `dst.len()` must be a
+    /// whole number of sectors. A device may move the run in one request; the default reads one
+    /// sector at a time.
+    ///
+    /// # Errors
+    /// Returns the device error if any sector cannot be read, or `-EINVAL` for a partial sector.
+    fn read_sectors(&mut self, lba: u32, dst: &mut [u8]) -> Result<(), i64> {
+        read_sectors_one_by_one(self, lba, dst)
+    }
+
+    /// Write `src.len() / SECTOR_SIZE` consecutive sectors starting at `lba`. `src.len()` must be a
+    /// whole number of sectors. A device may move the run in one request; the default writes one
+    /// sector at a time.
+    ///
+    /// # Errors
+    /// Returns the device error if any sector cannot be written, or `-EINVAL` for a partial sector.
+    fn write_sectors(&mut self, lba: u32, src: &[u8]) -> Result<(), i64> {
+        write_sectors_one_by_one(self, lba, src)
+    }
 
     /// Flush preceding writes. Devices without write-back complete them before returning.
     ///
@@ -88,6 +111,54 @@ pub fn parse_mbr(sector0: &[u8; SECTOR_SIZE]) -> Vec<MbrPartition> {
     parts
 }
 
+/// Read the sectors of a run one request at a time: the behaviour of `BlockDevice::read_sectors`
+/// for a device that has no batched read.
+///
+/// # Errors
+/// Returns `-EINVAL` for a partial sector, or the device error.
+pub fn read_sectors_one_by_one<D: BlockDevice + ?Sized>(
+    dev: &mut D,
+    lba: u32,
+    dst: &mut [u8],
+) -> Result<(), i64> {
+    if !dst.len().is_multiple_of(SECTOR_SIZE) {
+        return Err(-errno::EINVAL);
+    }
+    let mut sector = [0; SECTOR_SIZE];
+    let (chunks, _) = dst.as_chunks_mut::<SECTOR_SIZE>();
+    for (index, chunk) in chunks.iter_mut().enumerate() {
+        let at = lba
+            .checked_add(u32::try_from(index).map_err(|_| -errno::EIO)?)
+            .ok_or(-errno::EIO)?;
+        dev.read_sector(at, &mut sector)?;
+        chunk.copy_from_slice(&sector);
+    }
+    Ok(())
+}
+
+/// Write the sectors of a run one request at a time: the behaviour of `BlockDevice::write_sectors`
+/// for a device that has no batched write.
+///
+/// # Errors
+/// Returns `-EINVAL` for a partial sector, or the device error.
+pub fn write_sectors_one_by_one<D: BlockDevice + ?Sized>(
+    dev: &mut D,
+    lba: u32,
+    src: &[u8],
+) -> Result<(), i64> {
+    if !src.len().is_multiple_of(SECTOR_SIZE) {
+        return Err(-errno::EINVAL);
+    }
+    let (chunks, _) = src.as_chunks::<SECTOR_SIZE>();
+    for (index, sector) in chunks.iter().enumerate() {
+        let at = lba
+            .checked_add(u32::try_from(index).map_err(|_| -errno::EIO)?)
+            .ok_or(-errno::EIO)?;
+        dev.write_sector(at, sector)?;
+    }
+    Ok(())
+}
+
 /// Read at most `dst.len()` bytes, ending at the device boundary.
 ///
 /// # Errors
@@ -102,6 +173,14 @@ pub fn read_bytes<D: BlockDevice>(dev: &mut D, offset: u64, dst: &mut [u8]) -> R
     while done < count {
         let position = offset + done as u64;
         let (lba, within) = sector_location(position)?;
+        // Whole sectors that start on a boundary move in one device call (issue #512).
+        let run = ((count - done) / SECTOR_SIZE).min(MAX_RUN_SECTORS);
+        if within == 0 && run > 1 {
+            let bytes = run * SECTOR_SIZE;
+            dev.read_sectors(lba, &mut dst[done..done + bytes])?;
+            done += bytes;
+            continue;
+        }
         let chunk = (SECTOR_SIZE - within).min(count - done);
         dev.read_sector(lba, &mut sector)?;
         dst[done..done + chunk].copy_from_slice(&sector[within..within + chunk]);
@@ -128,6 +207,14 @@ pub fn write_bytes<D: BlockDevice>(dev: &mut D, offset: u64, src: &[u8]) -> Resu
     let mut sector = [0; SECTOR_SIZE];
     while done < src.len() {
         let (lba, within) = sector_location(offset + done as u64)?;
+        // Whole sectors that start on a boundary move in one device call (issue #512).
+        let run = ((src.len() - done) / SECTOR_SIZE).min(MAX_RUN_SECTORS);
+        if within == 0 && run > 1 {
+            let bytes = run * SECTOR_SIZE;
+            dev.write_sectors(lba, &src[done..done + bytes])?;
+            done += bytes;
+            continue;
+        }
         let chunk = (SECTOR_SIZE - within).min(src.len() - done);
         if chunk != SECTOR_SIZE {
             dev.read_sector(lba, &mut sector)?;
@@ -355,6 +442,12 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
     fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
         (**self).write_sector(lba, buf)
     }
+    fn read_sectors(&mut self, lba: u32, dst: &mut [u8]) -> Result<(), i64> {
+        (**self).read_sectors(lba, dst)
+    }
+    fn write_sectors(&mut self, lba: u32, src: &[u8]) -> Result<(), i64> {
+        (**self).write_sectors(lba, src)
+    }
     fn flush(&mut self) -> Result<(), i64> {
         (**self).flush()
     }
@@ -450,6 +543,106 @@ mod tests {
         fn sector_count(&self) -> u64 {
             self.sectors.len() as u64
         }
+    }
+
+    /// Counts the run calls, so a test can see that a whole-sector run is one request (issue #512).
+    struct Runs {
+        inner: Memory,
+        run_reads: usize,
+        run_writes: usize,
+    }
+
+    impl BlockDevice for Runs {
+        fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+            self.inner.read_sector(lba, buf)
+        }
+
+        fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+            self.inner.write_sector(lba, buf)
+        }
+
+        fn read_sectors(&mut self, lba: u32, dst: &mut [u8]) -> Result<(), i64> {
+            self.run_reads += 1;
+            read_sectors_one_by_one(&mut self.inner, lba, dst)
+        }
+
+        fn write_sectors(&mut self, lba: u32, src: &[u8]) -> Result<(), i64> {
+            self.run_writes += 1;
+            write_sectors_one_by_one(&mut self.inner, lba, src)
+        }
+
+        fn sector_count(&self) -> u64 {
+            self.inner.sector_count()
+        }
+    }
+
+    #[test]
+    fn a_whole_sector_run_is_one_device_call_and_the_bytes_match_the_sector_path() {
+        let total = 300 * SECTOR_SIZE;
+        let image: alloc::vec::Vec<u8> = (0..total)
+            .map(|i| u8::try_from(i * 7 % 251).expect("below 251"))
+            .collect();
+        let mut device = Runs {
+            inner: Memory::new(300),
+            run_reads: 0,
+            run_writes: 0,
+        };
+        assert_eq!(write_bytes(&mut device, 0, &image), Ok(()));
+        // 300 sectors in runs of at most MAX_RUN_SECTORS: three calls, no per-sector writes.
+        assert_eq!(device.run_writes, 3);
+        // The test device has no batched write of its own, so each run still writes sector by sector.
+        assert_eq!(device.inner.writes, 300);
+        for (offset, len) in [
+            (0, total),
+            (100, 70_000),
+            (511, 1025),
+            (3 * 512, 64 * 1024 + 512),
+        ] {
+            let mut got = alloc::vec![0; len];
+            let before = device.run_reads;
+            assert_eq!(read_bytes(&mut device, offset as u64, &mut got), Ok(len));
+            assert_eq!(
+                got,
+                image[offset..offset + len],
+                "offset {offset} length {len}"
+            );
+            assert!(device.run_reads > before || len < 2 * SECTOR_SIZE);
+        }
+    }
+
+    #[test]
+    fn a_write_with_partial_sectors_keeps_the_bytes_around_it() {
+        let mut device = Runs {
+            inner: Memory::new(20),
+            run_reads: 0,
+            run_writes: 0,
+        };
+        let patch = alloc::vec![0xab; 2000];
+        assert_eq!(write_bytes(&mut device, 100, &patch), Ok(()));
+        let mut got = alloc::vec![0; 20 * SECTOR_SIZE];
+        assert_eq!(read_bytes(&mut device, 0, &mut got), Ok(got.len()));
+        assert_eq!(got[..100], [0x55; 100]);
+        assert_eq!(got[100..2100], patch[..]);
+        assert_eq!(got[2100..], [0x55; 20 * SECTOR_SIZE - 2100][..]);
+        // Head and tail are read-modify-write sectors; the whole sectors between them are one run.
+        assert_eq!(device.run_writes, 1);
+    }
+
+    #[test]
+    fn a_run_must_be_whole_sectors_and_inside_the_device() {
+        let mut memory = Memory::new(4);
+        assert_eq!(
+            read_sectors_one_by_one(&mut memory, 0, &mut [0; 100]),
+            Err(-errno::EINVAL)
+        );
+        assert_eq!(
+            write_sectors_one_by_one(&mut memory, 0, &[0; 100]),
+            Err(-errno::EINVAL)
+        );
+        assert_eq!(
+            read_sectors_one_by_one(&mut memory, 3, &mut [0; 2 * SECTOR_SIZE]),
+            Err(-errno::EIO)
+        );
     }
 
     #[test]

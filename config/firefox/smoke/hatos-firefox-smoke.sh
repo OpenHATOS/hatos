@@ -28,7 +28,37 @@ mark() {
     echo "FIREFOX SMOKE TIME $1 t=$(/bin/busybox date +%s 2>/dev/null || echo unknown)"
 }
 
+# Gecko log (issue #512), opt-in and off by default. A measurement run (the harness's --moz-log)
+# writes the MOZ_LOG module list to /data/smoke-moz-log.txt. Firefox then logs to
+# /data/firefox-moz-log/moz.log on the data volume (one file per process). Gecko's log has no
+# timestamps, so a sampler prints each file's size and the guest clock every second; the host
+# places each log line in time from its byte offset. Without the file, Firefox runs without a log.
+moz_modules=""
+sampler=""
+if [ -f /data/smoke-moz-log.txt ]; then
+    moz_modules=$(cat /data/smoke-moz-log.txt)
+fi
+if [ -n "$moz_modules" ]; then
+    mkdir -p /data/firefox-moz-log
+    export MOZ_LOG="$moz_modules" MOZ_LOG_FILE=/data/firefox-moz-log/moz.log
+fi
+
+sample_log() {
+    while :; do
+        now=$(/bin/busybox date +%s 2>/dev/null || echo unknown)
+        for file in /data/firefox-moz-log/*; do
+            [ -f "$file" ] || continue
+            size=$(/bin/busybox wc -c < "$file")
+            echo "FIREFOX SMOKE LOG SAMPLE t=$now file=${file##*/} bytes=$size"
+        done
+        sleep 1
+    done
+}
+
 end() {
+    if [ -n "$sampler" ]; then
+        kill "$sampler" 2>/dev/null
+    fi
     echo "FIREFOX SMOKE END status=$1"
     mark sync-start
     sync
@@ -54,10 +84,15 @@ find_content() {
 }
 
 start_firefox() {
+    mark firefox-start
     MOZ_HEADLESS=1 MOZ_CRASHREPORTER_DISABLE=1 HOME=/root \
         /bin/rack --trust /data/trust.json run firefox --headless --no-remote \
         --profile /data/firefox-smoke-profile "$1" &
     pid=$!
+    if [ -n "$moz_modules" ] && [ -z "$sampler" ]; then
+        sample_log &
+        sampler=$!
+    fi
 }
 
 echo "FIREFOX SMOKE START"
@@ -75,6 +110,19 @@ if [ -f /data/smoke-scenario.txt ]; then
     scenario=$(cat /data/smoke-scenario.txt)
 fi
 
+# Diagnostic (issue #512): with /data/smoke-io-bench.txt, read 64 MiB of the catalog on the data
+# volume twice, in 4 KiB and in 1 MiB blocks, and print the seconds for each. A 4 KiB read of a cold
+# page is one device round trip, so the 4 KiB time per MiB is the cost Firefox pays per page it faults in.
+if [ -f /data/smoke-io-bench.txt ]; then
+    for bs in 4096 1048576; do
+        count=$((67108864 / bs))
+        t0=$(/bin/busybox date +%s)
+        /bin/busybox dd if=/data/hatos-firefox.tar of=/dev/null bs=$bs count=$count 2>/dev/null
+        t1=$(/bin/busybox date +%s)
+        echo "FIREFOX SMOKE IO BENCH bs=$bs bytes=67108864 seconds=$((t1 - t0)) start=$t0 end=$t1"
+    done
+fi
+
 # FR-028: the base must not hold a Firefox file. The host also reads the base archive, but this
 # checks the file system the guest runs on.
 base=pass
@@ -89,41 +137,55 @@ if [ "$base" = pass ]; then
     echo "FIREFOX SMOKE BASE PASS"
 fi
 
-mark import-start
-/bin/rack --trust /data/trust.json import /data/hatos-firefox.tar
-rc=$?
-mark import-end
-if [ "$rc" -ne 0 ]; then
-    echo "FIREFOX SMOKE IMPORT FAIL status=$rc"
-    end 1
-fi
-echo "FIREFOX SMOKE IMPORT PASS"
+# Diagnostic (issue #512): with /data/smoke-skip-install.txt, the harness's --reuse-volume has already
+# imported and installed Firefox on this data volume, so the probe skips the import, install and verify
+# (about 25 minutes at host load 30) and starts from a fresh profile. The file is absent in a real run.
+if [ -f /data/smoke-skip-install.txt ]; then
+    echo "FIREFOX SMOKE INSTALL SKIPPED (diagnostic: the installed store is reused)"
+    # Busybox applets without a link in the base are called through /bin/busybox (see the header).
+    /bin/busybox rm -rf /data/firefox-smoke-profile /data/firefox-moz-log
+else
+    mark import-start
+    /bin/rack --trust /data/trust.json import /data/hatos-firefox.tar
+    rc=$?
+    mark import-end
+    if [ "$rc" -ne 0 ]; then
+        echo "FIREFOX SMOKE IMPORT FAIL status=$rc"
+        end 1
+    fi
+    echo "FIREFOX SMOKE IMPORT PASS"
 
-mark install-start
-/bin/rack --trust /data/trust.json install firefox
-rc=$?
-mark install-end
-if [ "$rc" -ne 0 ]; then
-    echo "FIREFOX SMOKE INSTALL FAIL status=$rc"
-    end 1
+    mark install-start
+    /bin/rack --trust /data/trust.json install firefox
+    rc=$?
+    mark install-end
+    if [ "$rc" -ne 0 ]; then
+        echo "FIREFOX SMOKE INSTALL FAIL status=$rc"
+        end 1
+    fi
+    /bin/rack list
+    mark list-end
+    mark verify-start
+    /bin/rack verify firefox
+    rc=$?
+    mark verify-end
+    if [ "$rc" -ne 0 ]; then
+        echo "FIREFOX SMOKE INSTALL FAIL verify status=$rc"
+        end 1
+    fi
+    echo "FIREFOX SMOKE INSTALL PASS"
 fi
-/bin/rack list
-mark list-end
-mark verify-start
-/bin/rack verify firefox
-rc=$?
-mark verify-end
-if [ "$rc" -ne 0 ]; then
-    echo "FIREFOX SMOKE INSTALL FAIL verify status=$rc"
-    end 1
-fi
-echo "FIREFOX SMOKE INSTALL PASS"
 
 mkdir -p /data/firefox-smoke-profile
 if [ "$scenario" = tabs ]; then
     # A page's script may open tabs and windows only when this is false (T063). The probe writes it
     # to its own test profile, not to the package, so no shipped default changes.
     echo 'user_pref("dom.disable_open_during_load", false);' >/data/firefox-smoke-profile/user.js
+fi
+# Diagnostic (issue #512): the harness's --user-js writes /data/smoke-user.js, which becomes the test
+# profile's user.js. The file is absent in a real run, so the profile keeps the package's defaults.
+if [ -f /data/smoke-user.js ]; then
+    /bin/busybox cat /data/smoke-user.js > /data/firefox-smoke-profile/user.js
 fi
 
 crash_run() {

@@ -1,4 +1,5 @@
-//! Polled, single-queue `VirtIO` block device with bounded 512-byte requests.
+//! Polled, single-queue `VirtIO` block device. A request moves one run of up to
+//! `MAX_RUN_SECTORS` consecutive sectors through a fixed DMA buffer (issue #512).
 #![expect(
     unsafe_code,
     reason = "device-owned DMA buffers and MMIO queue notification"
@@ -12,7 +13,7 @@ use core::{
 
 use kernel_core::{
     abi::errno,
-    block::{BlockDevice, SECTOR_SIZE},
+    block::{BlockDevice, MAX_RUN_SECTORS, SECTOR_SIZE},
 };
 
 use super::{
@@ -28,6 +29,8 @@ const FLUSH: u32 = 1 << 9;
 const READ_REQUEST: u32 = 0;
 const WRITE_REQUEST: u32 = 1;
 const FLUSH_REQUEST: u32 = 4;
+/// The DMA buffer of one request: the largest run the driver moves at once.
+const RUN_BYTES: usize = MAX_RUN_SECTORS * SECTOR_SIZE;
 
 static mut TABLES: Aperture = Aperture::new();
 static CLAIMED: AtomicBool = AtomicBool::new(false);
@@ -68,7 +71,7 @@ struct Queue {
     available: Available,
     used: Used,
     header: Header,
-    data: [u8; SECTOR_SIZE],
+    data: [u8; RUN_BYTES],
     status: u8,
 }
 
@@ -94,7 +97,7 @@ static mut QUEUE: Queue = Queue {
         reserved: 0,
         sector: 0,
     },
-    data: [0; SECTOR_SIZE],
+    data: [0; RUN_BYTES],
     status: 0,
 };
 
@@ -140,18 +143,26 @@ impl Device {
         })
     }
 
+    /// One request for `sectors` consecutive sectors at `lba`. A read leaves them in the DMA buffer;
+    /// a write takes them from `write_data`, which holds exactly `sectors` sectors.
     fn request(
         &mut self,
         request: u32,
         lba: u32,
-        write_data: Option<&[u8; SECTOR_SIZE]>,
+        sectors: usize,
+        write_data: Option<&[u8]>,
     ) -> Result<(), i64> {
         if self.stalled {
             return Err(-errno::EIO);
         }
-        if request != FLUSH_REQUEST && u64::from(lba) >= self.sectors {
+        if request != FLUSH_REQUEST
+            && (sectors == 0
+                || sectors > MAX_RUN_SECTORS
+                || u64::from(lba) + sectors as u64 > self.sectors)
+        {
             return Err(-errno::EINVAL);
         }
+        let data_bytes = sectors * SECTOR_SIZE;
         let queue = addr_of_mut!(QUEUE);
         let slot = usize::from(self.sequence % QUEUE_SIZE);
         self.sequence = self.sequence.wrapping_add(1);
@@ -163,7 +174,7 @@ impl Device {
             let available = addr_of_mut!((*queue).available);
             let used = addr_of_mut!((*queue).used);
             let header = addr_of_mut!((*queue).header);
-            let data = addr_of_mut!((*queue).data);
+            let data = addr_of_mut!((*queue).data).cast::<u8>();
             let status = addr_of_mut!((*queue).status);
             write_volatile(
                 header,
@@ -186,7 +197,9 @@ impl Device {
             );
             if request != FLUSH_REQUEST {
                 if let Some(bytes) = write_data {
-                    write_volatile(data, *bytes);
+                    // SAFETY: `bytes` holds `data_bytes` bytes, and the DMA buffer is exclusively
+                    // ours until the device completes the request below.
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, data_bytes);
                 }
                 let flags = NEXT
                     | if request == READ_REQUEST {
@@ -198,7 +211,7 @@ impl Device {
                     descriptors.add(1),
                     Descriptor {
                         address: data as u64,
-                        length: 512,
+                        length: u32::try_from(data_bytes).map_err(|_| -errno::EINVAL)?,
                         flags,
                         next: 2,
                     },
@@ -224,7 +237,12 @@ impl Device {
             }
             fence(Ordering::Acquire);
             let [id, length] = read_volatile(addr_of_mut!((*used).entries[slot]));
-            let returned = if request == READ_REQUEST { 513 } else { 1 };
+            // A read returns its data and one status byte; a write or a flush returns the status only.
+            let returned = if request == READ_REQUEST {
+                u32::try_from(data_bytes + 1).map_err(|_| -errno::EINVAL)?
+            } else {
+                1
+            };
             if id != 0 || length != returned || read_volatile(status) != 0 {
                 return Err(-errno::EIO);
             }
@@ -235,24 +253,56 @@ impl Device {
 
 impl BlockDevice for Device {
     fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
-        self.request(READ_REQUEST, lba, None)?;
-        // SAFETY: A successful request returned the entire sector and completed DMA.
-        *buf = unsafe { read_volatile(addr_of_mut!(QUEUE.data)) };
+        self.read_sectors(lba, buf)
+    }
+
+    fn read_sectors(&mut self, lba: u32, dst: &mut [u8]) -> Result<(), i64> {
+        if dst.len() % SECTOR_SIZE != 0 {
+            return Err(-errno::EINVAL);
+        }
+        let mut at = lba;
+        for chunk in dst.chunks_mut(RUN_BYTES) {
+            let sectors = chunk.len() / SECTOR_SIZE;
+            self.request(READ_REQUEST, at, sectors, None)?;
+            // SAFETY: A successful request returned `chunk.len()` bytes into the DMA buffer and
+            // completed DMA, and `chunk` is a separate buffer of the same length.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    addr_of_mut!((*addr_of_mut!(QUEUE)).data).cast::<u8>(),
+                    chunk.as_mut_ptr(),
+                    chunk.len(),
+                );
+            }
+            at = at.checked_add(sectors as u32).ok_or(-errno::EIO)?;
+        }
         Ok(())
     }
 
     fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        self.write_sectors(lba, buf)
+    }
+
+    fn write_sectors(&mut self, lba: u32, src: &[u8]) -> Result<(), i64> {
         if self.read_only {
             return Err(-errno::EROFS);
         }
-        self.request(WRITE_REQUEST, lba, Some(buf))
+        if src.len() % SECTOR_SIZE != 0 {
+            return Err(-errno::EINVAL);
+        }
+        let mut at = lba;
+        for chunk in src.chunks(RUN_BYTES) {
+            let sectors = chunk.len() / SECTOR_SIZE;
+            self.request(WRITE_REQUEST, at, sectors, Some(chunk))?;
+            at = at.checked_add(sectors as u32).ok_or(-errno::EIO)?;
+        }
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<(), i64> {
         if self.read_only {
             return Ok(());
         }
-        self.request(FLUSH_REQUEST, 0, None)
+        self.request(FLUSH_REQUEST, 0, 0, None)
     }
 
     fn read_only(&self) -> bool {
