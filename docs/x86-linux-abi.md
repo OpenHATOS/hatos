@@ -91,11 +91,12 @@ and the command line `console=ttyS0 rdinit=/init quiet panic=-1`.
 | K1 fault survive | PASS | PASS | none |
 | K2 signal handler | PASS | PASS | none |
 | K5 stack | PASS | PASS | none on the clauses kept in the fixture |
-| K7 probes | PASS | FAIL | `socket(AF_NETLINK, ...)` succeeds on Linux; K7 expects `EAFNOSUPPORT` |
+| K7 probes | PASS | FAIL (expected) | `socket(AF_NETLINK, ...)` succeeds on Linux; K7 documents `EAFNOSUPPORT` as a deviation |
 
 - K7: the Linux failure is the `AF_NETLINK` probe alone. The contract's own rule says
-  Linux wins, so the netlink clause of K7 conflicts with Linux. The fixture is unchanged and
-  the conflict is tracked in [#103](https://github.com/OpenHATOS/hatos/issues/103).
+  Linux wins, so the netlink clause of K7 is now written as a documented deviation (maintainer decision,
+  2026-12-18). The fixture is unchanged, the control failure is expected, and real netlink
+  support is tracked in [#103](https://github.com/OpenHATOS/hatos/issues/103).
 - K5: the fixture does not check the 256-page guard gap. With an unlimited soft limit, Linux
   keeps growing the stack past 1 GiB, so the HATOS-only bound fails on the control. The guard
   is covered by the `kernel-core` unit tests, and the limit is tracked in
