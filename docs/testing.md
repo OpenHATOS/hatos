@@ -54,9 +54,12 @@ the page and its script are each requested once or more, Firefox is alive after 
 ends with status 0 and the serial log has no kernel exception line. It is a manual check: it needs KVM,
 OVMF and the COSMIC payload. The probe waits up to `--timeout` seconds, 3600 by default. On
 2026-12-18 the import, install and verify took 1500 to 2300 guest seconds at host load 20 to 40 on
-a 16-core host, for both `0f3874d` and the current tree. The install makes about 311,000 small
-syscalls, and each read or write is a round trip to the emulated NVMe data disk, so the run time
-follows host load. The probe prints `FIREFOX SMOKE TIME <step> t=<epoch seconds>` for start,
+a 16-core host, for both `0f3874d` and the current tree. Install and verify together made about
+311,000 small reads and writes (156,160 for the install alone, [#572](https://github.com/OpenHATOS/hatos/issues/572)).
+Since 2026-12-19 the package is read and written in 1 MiB chunks. The run `…20261219T020108Z`
+(host load 18 to 35) took 104 s for import, 891 s for install and 397 s for verify, so the chunk
+size alone did not shorten the install. The guest's disk throughput is the open question. See
+[Install and verify I/O](firefox.md#install-and-verify-io-572). The probe prints `FIREFOX SMOKE TIME <step> t=<epoch seconds>` for start,
 import, install, list, verify and sync, so the step durations can be read from `serial.log`.
 Outputs go to `build/firefox/smoke/`. The page check still fails at that load: Firefox starts and
 stays alive for 60 s, but no page request reaches the host ([#512](https://github.com/OpenHATOS/hatos/issues/512)).

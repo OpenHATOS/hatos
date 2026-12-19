@@ -1,6 +1,8 @@
 //! Offline catalog verification for Hat Rack.
 
 mod catalog;
+#[cfg(test)]
+mod counting;
 mod date;
 mod desktop;
 mod package;

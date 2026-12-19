@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions, Permissions},
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Seek},
     os::unix::fs::PermissionsExt,
     path::Path,
 };
@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     BaseApi, Release,
     catalog::{HashingWriter, is_digest, is_id},
-    ustar::{Archive, invalid},
+    ustar::{Archive, IO_BUFFER, invalid},
 };
 
 /// HATOS: Hat Rack v1 limits, raised for the measured Firefox package (specs/001-firefox-on-hatos,
@@ -295,12 +295,16 @@ fn check_entry_points(
     Ok(())
 }
 
-fn hash(file: &mut File) -> io::Result<String> {
+fn hash<R: Read>(reader: R) -> io::Result<String> {
     let mut writer = HashingWriter {
         inner: io::sink(),
         hash: Sha256::new(),
     };
-    io::copy(file, &mut writer)?;
+    // HATOS: read in `IO_BUFFER` chunks; the digest is the same as with 8 KiB reads (issue #572).
+    io::copy(
+        &mut BufReader::with_capacity(IO_BUFFER, reader),
+        &mut writer,
+    )?;
     Ok(hex::encode(writer.hash.finalize()))
 }
 
@@ -397,11 +401,12 @@ pub(crate) fn preview(source: &Path, release: &Release) -> io::Result<(EntryPoin
     Ok((manifest.entry_points, bytes))
 }
 
-fn verified_archive(source: &Path, release: &Release) -> io::Result<File> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = File::open(source)?;
+fn verified_archive<R: Read + Seek>(mut file: R, release: &Release) -> io::Result<R> {
+    use std::io::SeekFrom;
+    let length = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(0))?;
     if !(1..=PACKAGE_GZIP_LIMIT).contains(&release.size)
-        || file.metadata()?.len() != release.size
+        || length != release.size
         || hash(&mut file)? != release.sha256
     {
         return Err(invalid("cached package differs from its signed catalog"));
@@ -410,8 +415,12 @@ fn verified_archive(source: &Path, release: &Release) -> io::Result<File> {
     Ok(file)
 }
 
-fn package_archive(file: File) -> Archive<GzDecoder<BufReader<File>>> {
-    Archive::bounded(GzDecoder::new(BufReader::new(file)), DECODED_LIMIT)
+fn package_archive<R: Read>(file: R) -> Archive<GzDecoder<BufReader<R>>> {
+    // HATOS: the decoder's compressed input is read in `IO_BUFFER` chunks (issue #572).
+    Archive::bounded(
+        GzDecoder::new(BufReader::with_capacity(IO_BUFFER, file)),
+        DECODED_LIMIT,
+    )
 }
 
 fn read_manifest(
@@ -432,7 +441,17 @@ fn read_manifest(
 ///
 /// Returns invalid-data errors for format or identity mismatches and propagates I/O errors.
 pub fn extract(source: &Path, release: &Release, stage: &Path) -> io::Result<EntryPoints> {
-    let mut archive = package_archive(verified_archive(source, release)?);
+    extract_package(File::open(source)?, release, stage)
+}
+
+/// Verify the package read from `file`, then stage it. The digest is checked before any byte is
+/// decoded, so a tampered package never reaches the gzip or tar parsers.
+fn extract_package<R: Read + Seek>(
+    file: R,
+    release: &Release,
+    stage: &Path,
+) -> io::Result<EntryPoints> {
+    let mut archive = package_archive(verified_archive(file, release)?);
     let (raw, manifest) = read_manifest(&mut archive, release)?;
     let mut files = BTreeMap::new();
     for entry in &manifest.files {
@@ -477,7 +496,7 @@ pub(crate) fn verify_installed(
         return Err(invalid("expected an installed payload directory"));
     }
     let (raw, manifest) = read_manifest(
-        &mut package_archive(verified_archive(source, release)?),
+        &mut package_archive(verified_archive(File::open(source)?, release)?),
         release,
     )?;
     let saved = object.join("manifest.json");
@@ -520,7 +539,7 @@ pub(crate) fn verify_installed(
             if !kind.is_file()
                 || meta.len() != expected.size
                 || meta.permissions().mode() & 0o7777 != mode(&expected.mode)?
-                || hash(&mut File::open(&path)?)? != expected.sha256
+                || hash(File::open(&path)?)? != expected.sha256
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -547,7 +566,11 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use crate::support::sample_executable;
+    use crate::{
+        counting::{CountingReader, pseudo_random},
+        support::sample_executable,
+        ustar::IO_BUFFER,
+    };
 
     const TARGET: &str = "x86_64-unknown-linux-musl";
 
@@ -813,5 +836,95 @@ mod tests {
         let mut first_party_with_fields = third_party(json!({}));
         first_party_with_fields["origin"]["kind"] = json!("first-party");
         assert!(check_manifest(manifest_with(&files, first_party_with_fields), &files).is_err());
+    }
+
+    type Payload = Vec<(String, u32, Vec<u8>)>;
+
+    /// A package whose data file is 3 MiB of incompressible bytes, so its I/O sizes are real.
+    fn large_package() -> (Vec<u8>, Payload) {
+        let blob = pseudo_random(3 * IO_BUFFER + 17, 0x1572);
+        let files = vec![("data/blob.bin".to_owned(), 0o644, blob), app_file()];
+        let manifest = manifest_with(&files, json!({}));
+        (package(&manifest, &files), files)
+    }
+
+    #[test]
+    fn hash_reads_the_package_in_megabyte_chunks() -> io::Result<()> {
+        let bytes = pseudo_random(3 * IO_BUFFER + 17, 0x1573);
+        let (reader, reads) = CountingReader::new(io::Cursor::new(bytes.clone()));
+        assert_eq!(hash(reader)?, sha(&bytes), "the digest must not change");
+        let calls = reads.calls();
+        assert!(
+            calls.len() <= bytes.len().div_ceil(IO_BUFFER) + 1,
+            "{} reads for {} bytes: {calls:?}",
+            calls.len(),
+            bytes.len()
+        );
+        assert!(
+            calls.iter().any(|(asked, _)| *asked >= IO_BUFFER),
+            "no read asked for a megabyte: {calls:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extract_reads_the_package_twice_in_megabyte_chunks() -> io::Result<()> {
+        let (archive, files) = large_package();
+        let temp = tempfile::tempdir()?;
+        let stage = temp.path().join("stage");
+        fs::create_dir(&stage)?;
+        let (reader, reads) = CountingReader::new(io::Cursor::new(archive.clone()));
+
+        extract_package(reader, &release_for(&archive), &stage)?;
+
+        assert_eq!(fs::read(stage.join("payload/data/blob.bin"))?, files[0].2);
+        assert_eq!(
+            fs::read(stage.join("payload/bin/app"))?,
+            sample_executable()
+        );
+        assert!(stage.join("manifest.json").is_file());
+        // One pass checks the signed digest and one pass decodes. A third pass would be waste.
+        let calls = reads.calls();
+        assert!(
+            reads.bytes() <= 2 * archive.len(),
+            "read {} bytes of a {}-byte package",
+            reads.bytes(),
+            archive.len()
+        );
+        assert!(
+            calls.len() <= 2 * (archive.len().div_ceil(IO_BUFFER) + 1),
+            "{} reads of a {}-byte package",
+            calls.len(),
+            archive.len()
+        );
+        assert!(
+            calls.iter().any(|(asked, _)| *asked >= IO_BUFFER),
+            "no read asked for a megabyte"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tampered_package_is_rejected_before_anything_is_staged() -> io::Result<()> {
+        let (archive, _) = large_package();
+        let release = release_for(&archive);
+        let mut tampered = archive.clone();
+        let middle = tampered.len() / 2;
+        tampered[middle] ^= 0x01;
+        let temp = tempfile::tempdir()?;
+        let stage = temp.path().join("stage");
+        fs::create_dir(&stage)?;
+
+        let error = extract_package(io::Cursor::new(tampered), &release, &stage)
+            .expect_err("a tampered package must not extract");
+
+        assert!(
+            error
+                .to_string()
+                .contains("differs from its signed catalog"),
+            "{error}"
+        );
+        assert!(!stage.join("payload").exists(), "nothing may be unpacked");
+        Ok(())
     }
 }
