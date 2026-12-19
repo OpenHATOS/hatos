@@ -51,6 +51,8 @@ Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-
   in the 60 s window, because Firefox's start-up requests queue on the cache path
   ([#512](https://github.com/OpenHATOS/hatos/issues/512)). See [Guest smoke (T061)](#guest-smoke-t061).
 
+Latest run (2026-12-19, after the 1 MiB package I/O change for [#572](https://github.com/OpenHATOS/hatos/issues/572)): `just smoke-x86-firefox`, run `firefox-esr-153.8.0-r0-cosmic-smoke-20261219T020108Z`. Base, import, install, verify, Firefox start and alive 60 s pass. The page and script requests are 0, so the overall result is **FAIL** (the open page-request problem, [#512](https://github.com/OpenHATOS/hatos/issues/512)). See [Install and verify I/O](#install-and-verify-io-572).
+
 Done (2026-12-18): `just smoke-x86-firefox` passes in full on the re-pinned package (base has no Firefox file, rack install and verify, start, alive 60 s, page and script each requested, probe status 0, no kernel exception). Not done: a run on the COSMIC session (not headless) and on the mini PC. The `just` recipes
 `smoke-x86-firefox-crash` and `smoke-x86-firefox-lifecycle` are still stubs that fail with
 "not implemented" (T062 and T063, and Story 5). Nothing has run on the mini PC (T065). T015 and
@@ -564,6 +566,45 @@ payload's `firefox-esr` and `lib` directories, and `exec`s `firefox-esr/firefox-
 [config/firefox/launcher.rs](../config/firefox/launcher.rs)). The kernel runs the binary through the copy
 of the loader beside it, so `/proc/self/exe` is the binary (#491).
 
+### Install and verify I/O (#572)
+
+`rack install` reads the package twice: once to check its signed SHA-256 (`verified_archive` in
+`crates/hatos-rack/src/package.rs`) and once to decode and unpack it. The digest check comes first,
+so a tampered package is refused before any byte is decoded (the unit test
+`a_tampered_package_is_rejected_before_anything_is_staged`). `rack verify` reads the package once
+for its digest, reads the manifest, then hashes every installed payload file. A third pass would be
+waste, so none was added.
+
+Since #572 the package reads, the copies into the archive and the payload, and the digest passes use
+1 MiB buffers (`IO_BUFFER` in `crates/hatos-rack/src/ustar.rs`), not 8 KiB. The digests are the same
+SHA-256 of the same bytes, so the package hash and signature formats do not change. Every `sync_all`
+is kept: each payload file before the object is published, the staged manifest, and the directories.
+The unit tests in `cargo test -p hatos-rack` count the calls. For a 3 MiB package the 8 KiB code made
+386 reads for one hash pass, and two passes made 772 reads. The 1 MiB code asserts at most
+`ceil(size / 1 MiB) + 1` reads per pass.
+
+Measured, 2026-12-19:
+
+| Measurement | Result |
+|---|---|
+| Guest smoke (`…20261219T020108Z`, host load 18 to 35): import, install, verify | 104 s, 891 s, 397 s (`install-end` minus `install-start`, and so on). Install passes; the issue's figure was about 580 s at load 25 with 8 KiB I/O |
+| Guest, verify throughput | about 795 MB read in 397 s, about 2.0 MB/s |
+| Host, release build, empty `/usr/bin` namespace: `rack install firefox` | 4.1 s wall, 507 reads, 3,009 writes, 1,884 `fsync` calls, `fsync` about 1.6 % of the time |
+| Host: `rack verify firefox` | 1.6 s wall, 3,930 reads (644 of them 1 MiB) |
+
+So the chunk size is not the limit in the guest. The verify rate of about 2 MB/s matches the
+issue's 8 KiB reads at 3.7 to 4.2 ms each, and the 1 MiB install was slower, not faster. The guest
+install still reads about 438 MB, writes about 576 MB, and runs 1,518 per-file `sync_all` calls.
+The likely cause is the emulated data disk's throughput under host load, with the per-file
+`fsync` as a second candidate. One run cannot separate them. Measure the guest's disk throughput
+and per-file `fsync` cost before changing the I/O path again. Do not remove a `sync_all` to save time.
+
+Why `rack verify` looked silent. `verify` in `crates/hatos-rack/src/main.rs` prints `Verified <id>`
+only after `hatos_rack::verify` has checked every installed app, so a verify that is still running
+prints nothing. The guest's verify printed `Verified firefox` when it finished (397 s). The
+hour-long run's silence was therefore a verify still running, not a hang. The 3,600 s probe window
+covered import, install and verify together. This was not reproduced as a hang.
+
 ### Launcher entry
 
 The package ships `share/applications/hatos-firefox.desktop`, built from
@@ -842,7 +883,7 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Payload build and measurement | `just build-firefox-package` | Built; figures above |
 | Hat Rack limits, `+` in paths, third-party origin and licence fields | `cargo nextest run -p hatos-rack`, 18 tests | Pass |
 | Hat Rack publishers: limits, entry count, origin and licence rules | `python3 -m unittest tests/test_rack_pack.py` (15 tests) | Pass |
-| Hat Rack desktop entries (install, upgrade, remove, rollback, refusals, symlinks), origin build date, `rack info` package date, profile kept | `cargo test -p hatos-rack` | Pass (2026-12-18): 40 library tests and 3 CLI tests |
+| Hat Rack desktop entries (install, upgrade, remove, rollback, refusals, symlinks), origin build date, `rack info` package date, profile kept | `cargo test -p hatos-rack` | Pass (2026-12-19): 45 library tests and 3 CLI tests (including the #572 I/O-size tests) |
 | Hat Rack lints and formatting | `cargo clippy -p hatos-rack --all-targets -- -D warnings`; `cargo fmt -p hatos-rack -- --check` | Pass (2026-12-18) |
 | Hat Rack P-256 catalog verification and trust key choice: valid signature, wrong message, truncated signature, wrong key, Ed25519 bundle under a P-256 key, malformed points, exactly one key | `cargo test -p hatos-rack` | Pass (2026-12-18): 46 library tests (6 new) and 6 CLI tests (3 new) |
 | PIV signing helper and catalog built with `--piv-slot`, without hardware: DER to raw r \|\| s, PIN-free command, slot checks, public key from a certificate, bundle verified under OpenSSL | `python3 -m unittest tests/test_rack_piv.py` | Pass (2026-12-18): 18 tests, with a stand-in `yubico-piv-tool` that signs with OpenSSL |

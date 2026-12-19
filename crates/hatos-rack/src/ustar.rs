@@ -4,6 +4,9 @@ use std::io::{self, Read};
 
 const BLOCK: usize = 512;
 const MAX_BUNDLE: u64 = 1 << 30;
+/// HATOS: the size of every package read and write. Synchronous 8 KiB I/O cost about 27,000
+/// `NVMe` commands for each pass over the 219 MB Firefox package (issue #572).
+pub(crate) const IO_BUFFER: usize = 1 << 20;
 
 pub(crate) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -18,6 +21,8 @@ pub(crate) struct Entry {
 
 pub(crate) struct Archive<R> {
     source: io::Take<R>,
+    /// HATOS: one reusable buffer per archive, so entry copies do not allocate per entry.
+    buffer: Vec<u8>,
 }
 
 impl<R: Read> Archive<R> {
@@ -28,6 +33,7 @@ impl<R: Read> Archive<R> {
     pub(crate) fn bounded(reader: R, limit: u64) -> Self {
         Self {
             source: reader.take(limit),
+            buffer: vec![0; IO_BUFFER],
         }
     }
 
@@ -95,7 +101,7 @@ impl<R: Read> Archive<R> {
     }
 
     pub(crate) fn contents(&mut self, output: &mut impl io::Write, size: u64) -> io::Result<()> {
-        let copied = io::copy(&mut (&mut self.source).take(size), output)?;
+        let copied = self.copy_entry(output, size)?;
         if copied != size {
             return Err(invalid("truncated archive entry"));
         }
@@ -107,6 +113,25 @@ impl<R: Read> Archive<R> {
             return Err(invalid("nonzero ustar padding"));
         }
         Ok(())
+    }
+
+    /// HATOS: copies in `IO_BUFFER` reads and writes; `io::copy` would use 8 KiB, and each of
+    /// those is one synchronous read or write in the guest (issue #572).
+    fn copy_entry(&mut self, output: &mut impl io::Write, size: u64) -> io::Result<u64> {
+        let mut copied = 0_u64;
+        while copied < size {
+            let wanted =
+                usize::try_from(size - copied).map_or(IO_BUFFER, |rest| rest.min(IO_BUFFER));
+            let count = match self.source.read(&mut self.buffer[..wanted]) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            output.write_all(&self.buffer[..count])?;
+            copied += count as u64;
+        }
+        Ok(copied)
     }
 
     pub(crate) fn finish(mut self) -> io::Result<R> {
@@ -167,4 +192,61 @@ fn octal(field: &[u8]) -> io::Result<u64> {
             .and_then(|value| value.checked_add(u64::from(byte - b'0')))
             .ok_or_else(|| invalid("ustar numeric field overflow"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::counting::{CountingReader, CountingWriter, pseudo_random};
+
+    #[test]
+    fn contents_copies_an_entry_with_megabyte_reads_and_writes() -> io::Result<()> {
+        let size = 3 * IO_BUFFER + 5;
+        let payload = pseudo_random(size, 0x1572);
+        let mut stored = payload.clone();
+        // The entry is followed by zero padding to the next 512-byte block.
+        stored.resize(size.next_multiple_of(BLOCK), 0);
+        let (reader, read_log) = CountingReader::new(io::Cursor::new(stored));
+        let (mut writer, write_log) = CountingWriter::new(Vec::new());
+        let mut archive = Archive::bounded(reader, u64::MAX);
+
+        archive.contents(&mut writer, size as u64)?;
+
+        assert_eq!(
+            writer.into_inner(),
+            payload,
+            "the entry bytes must be unchanged"
+        );
+        // Four copy reads and writes (three full megabytes and a tail), plus one padding read.
+        let reads = read_log.calls();
+        assert!(
+            reads.len() <= size.div_ceil(IO_BUFFER) + 1,
+            "{} reads for {size} bytes: {:?}",
+            reads.len(),
+            reads.iter().map(|(asked, _)| asked).collect::<Vec<_>>()
+        );
+        assert!(
+            reads.iter().any(|(asked, _)| *asked >= IO_BUFFER),
+            "no read asked for a megabyte: {reads:?}"
+        );
+        let write_lengths = write_log.borrow().clone();
+        assert!(
+            write_lengths.len() <= size.div_ceil(IO_BUFFER),
+            "{} writes for {size} bytes: {write_lengths:?}",
+            write_lengths.len()
+        );
+        assert!(
+            write_lengths.iter().any(|len| *len >= IO_BUFFER),
+            "no write of a megabyte: {write_lengths:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn contents_rejects_a_truncated_entry() {
+        let (reader, _) = CountingReader::new(io::Cursor::new(vec![7_u8; 100]));
+        let mut archive = Archive::bounded(reader, u64::MAX);
+        let mut sink = Vec::new();
+        assert!(archive.contents(&mut sink, 512).is_err());
+    }
 }
