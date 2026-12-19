@@ -7,8 +7,9 @@ releases, which can trail Mozilla's (FR-017a; [docs/firefox.md](../../docs/firef
 **Deadline:** the updated package is published within 14 days of Alpine's security release.
 The procedure should take under two hours (SC-010).
 
-**Status:** the steps below run today, except the last one. The catalog has no publish
-destination and no release signing key yet, so the publish step is blocked
+**Status:** the steps below run today, except the last one. Step 4 can sign with a YubiKey PIV
+slot ([Release signing](../../docs/firefox.md#release-signing)), but no release key has been
+generated, and the catalog has no publish destination, so the publish step is blocked
 ([#532](https://github.com/OpenHATOS/hatos/issues/532)). Until it is, the update ends with the
 signed catalog and its release record attached to the pull request.
 
@@ -67,7 +68,9 @@ The build fetches the pinned archive (or reads it from `build/firefox/apk`), che
 builds the payload with podman, runs the payload gate, packages it, signs the catalog, and
 imports, installs and verifies it in the pinned Alpine container. It writes
 `build/firefox/release.json` with the digests for the release record. Run it a second time and
-compare the outputs, to confirm the build is reproducible (FR-024c, SC-008):
+compare the outputs, to confirm the build is reproducible (FR-024c, SC-008). With a PIV slot the
+package stays the same, but the catalog may differ because ECDSA signatures can differ on each run,
+so compare the package and `catalog.json`, and let the verification step check the signature:
 
 ```sh
 scratch=$(mktemp -d)
@@ -78,9 +81,44 @@ cmp "$scratch/first-package.tar.gz" build/firefox/package/*.tar.gz
 cmp "$scratch/first-catalog.tar" build/firefox/catalog/hatos-firefox.tar
 ```
 
-The signing key is
-`build/firefox/keys/publisher-ed25519.pem` unless `HATOS_FIREFOX_SIGNING_KEY` is set; a
-development key is not a release key (issue #532).
+The signer is a development key, `build/firefox/keys/publisher-ed25519.pem`, unless
+`HATOS_FIREFOX_PIV_SLOT` or `HATOS_FIREFOX_SIGNING_KEY` is set. A development key is not a
+release key (issue #532). For a release, sign with the YubiKey in the next section.
+
+## 4a. Sign the release with the YubiKey
+
+Use this for a release instead of the development key. The slot, touch and PIN policy, and the
+reasons, are in [docs/firefox.md](../../docs/firefox.md#release-signing).
+
+First time only, on the workstation with the token inserted (no script runs this; the maintainer
+runs it):
+
+```text
+ykman piv keys generate --algorithm eccp256 --pin-policy always --touch-policy always 9c build/firefox/keys/piv-9c-public.pem
+```
+
+`ykman` asks for the management key and the PIN. Generating in 9c replaces the key already there,
+and catalogs signed with the old key then fail against a trust file that names the new one. Do
+this only with a plan for the devices' trust files.
+
+For each release, run this in place of the plain build above, after steps 1 to 3. `yubico-piv-tool` asks for the PIN at the terminal, and
+the token waits for a touch:
+
+```sh
+HATOS_FIREFOX_PIV_SLOT=9c \
+HATOS_FIREFOX_PIV_CERTIFICATE=build/firefox/keys/piv-9c-public.pem \
+just build-firefox-package
+```
+
+The build writes `build/firefox/catalog/trust.json` with the key as `p256_public_key`. Give the
+devices a trust file with the same key, printed by:
+
+```sh
+python3 scripts/rack_piv.py public-key --certificate build/firefox/keys/piv-9c-public.pem
+```
+
+The tool needs `yubico-piv-tool` installed. The build checks each signature with OpenSSL before it
+writes the catalog, so a wrong slot or hashing mode stops the build.
 
 ## 5. Run the checks
 
@@ -112,7 +150,7 @@ built, so the 14-day deadline can be checked.
 
 ## 8. Publish the catalog
 
-**Blocked** until a publish destination and a release key exist
+**Blocked** until a publish destination exists and the release key is generated
 ([#532](https://github.com/OpenHATOS/hatos/issues/532)). When they do, publish both
 `build/firefox/package/*.tar.gz` and `build/firefox/catalog/hatos-firefox.tar`, with the release
 record, and record the published location in the pull request. Until then, state in the pull

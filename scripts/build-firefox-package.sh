@@ -16,8 +16,9 @@
 #      file inside it. The archive's build date is recorded as origin.built (T099).
 #   5. Launcher (T057): config/firefox/launcher.rs, built static for musl after its unit tests pass.
 #   6. Package: scripts/rack-pack.py, from config/firefox/manifest.json.in.
-#   7. Catalog: scripts/rack-catalog.py, signed with an Ed25519 key. If no key is given, a
-#      development key is created under build/firefox/keys; it is not a release key.
+#   7. Catalog: scripts/rack-catalog.py, signed with a YubiKey PIV slot (NIST P-256, see
+#      scripts/rack_piv.py) when HATOS_FIREFOX_PIV_SLOT is set, otherwise with an Ed25519 key. If
+#      no key is given, a development key is created under build/firefox/keys; it is not a release key.
 #   8. Verification: in the pinned Alpine container, rack imports the catalog, installs the
 #      package and verifies it. The host is not used: it has its own /usr/bin/firefox.
 #
@@ -27,6 +28,8 @@
 #   HATOS_FIREFOX_LOCK           lock file (default config/firefox/packages.lock)
 #   HATOS_FIREFOX_LICENCES       licence records (default config/licenses/firefox-packages.spdx)
 #   HATOS_FIREFOX_SIGNING_KEY    Ed25519 PEM key for the catalog
+#   HATOS_FIREFOX_PIV_SLOT       sign with this PIV slot (9a, 9c, 9d or 9e) instead of an Ed25519 key
+#   HATOS_FIREFOX_PIV_CERTIFICATE PEM certificate or public key of that slot (required with the slot)
 #   HATOS_FIREFOX_EXPIRES        catalog expiry, Unix seconds (default 2028-01-01T00:00:00Z)
 set -euo pipefail
 
@@ -151,22 +154,36 @@ python3 scripts/rack-pack.py \
     --payload "$payload" --output "$package"
 
 # 7. Signed catalog. The trust file holds the public key for the verification in step 8.
-key=${HATOS_FIREFOX_SIGNING_KEY:-$keys_dir/publisher-ed25519.pem}
-if [[ ! -f "$key" ]]; then
-    mkdir -p "$keys_dir"
-    openssl genpkey -algorithm Ed25519 -out "$key"
-    chmod 600 "$key"
-    echo "build-firefox-package: created a development signing key at $key; it is not a release key" >&2
+piv_slot=${HATOS_FIREFOX_PIV_SLOT:-}
+if [[ -n "$piv_slot" ]]; then
+    piv_certificate=${HATOS_FIREFOX_PIV_CERTIFICATE:-}
+    [[ -f "$piv_certificate" ]] || fail "HATOS_FIREFOX_PIV_CERTIFICATE must name the slot's PEM certificate or public key"
+    public_hex=$(python3 scripts/rack_piv.py public-key --certificate "$piv_certificate") \
+        || fail "$piv_certificate is not a NIST P-256 public key"
+    key_algorithm=ecdsa-p256
+    public_field=p256_public_key
+    signer=(--piv-slot "$piv_slot" --piv-certificate "$piv_certificate")
+else
+    key=${HATOS_FIREFOX_SIGNING_KEY:-$keys_dir/publisher-ed25519.pem}
+    if [[ ! -f "$key" ]]; then
+        mkdir -p "$keys_dir"
+        openssl genpkey -algorithm Ed25519 -out "$key"
+        chmod 600 "$key"
+        echo "build-firefox-package: created a development signing key at $key; it is not a release key" >&2
+    fi
+    public_hex=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+    key_algorithm=ed25519
+    public_field=ed25519_public_key
+    signer=(--key "$key")
 fi
-public_hex=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
 mkdir -p "$catalog_dir"
-jq -n --arg key "$public_hex" --argjson floor "$trust_floor" \
+jq -n --arg key "$public_hex" --arg field "$public_field" --argjson floor "$trust_floor" \
     --arg repository "hatos" \
-    '{repository: $repository, ed25519_public_key: $key, not_before_unix: $floor}' \
+    '{repository: $repository, ($field): $key, not_before_unix: $floor}' \
     >"$catalog_dir/trust.json"
 bundle="$catalog_dir/hatos-firefox.tar"
 python3 scripts/rack-catalog.py --repository hatos --revision 1 --expires-unix "$expires" \
-    --key "$key" --output "$bundle" "$package"
+    "${signer[@]}" --output "$bundle" "$package"
 
 # 8. Verification in a clean Alpine userland. The host is not used: it has its own /usr/bin/firefox,
 # which Hat Rack refuses to shadow. The rack binary is built for musl (static, no C), and the image
@@ -205,6 +222,7 @@ jq -n \
     --argjson expires "$expires" \
     --arg public_key "$public_hex" \
     --argjson built "$apk_built" \
+    --arg key_algorithm "$key_algorithm" \
     '{
         id: $id, version: $version, revision: $revision,
         origin: "prebuilt", upstream_version: $upstream, source: $source, built: $built,
@@ -214,7 +232,7 @@ jq -n \
                   sha256: $package_sha, size: $package_size},
         catalog: {file: "catalog/hatos-firefox.tar", sha256: $bundle_sha, size: $bundle_size,
                   repository: "hatos", revision: 1, expires_unix: $expires},
-        publisher_public_key: $public_key
+        publisher_key_algorithm: $key_algorithm, publisher_public_key: $public_key
     }' >"$build_dir/release.json"
 
 # Payload figures (T014): the entry count Hat Rack sees is the files plus the manifest.

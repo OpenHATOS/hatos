@@ -7,6 +7,7 @@ use std::{
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use flate2::read::GzDecoder;
+use p256::ecdsa::signature::Verifier as _;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,63 @@ const CATALOG_LIMIT: u64 = 1 << 20;
 const TRUST_STATE_LIMIT: u64 = 16 << 20;
 const SIGNATURE_PREFIX: &[u8] = b"HATOS-RACK-CATALOG\0";
 const TARGET: &str = "x86_64-unknown-linux-musl";
+const INVALID_P256: &str =
+    "invalid P-256 public key: expected a 65-byte uncompressed point on the curve";
+
+/// A publisher key that a catalog signature must verify under.
+///
+/// `Ed25519` keys are the raw 32-byte public key. `P256` keys are the SEC1 uncompressed point
+/// (`0x04 || X || Y`, 65 bytes), as held by a PIV slot on a `YubiKey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicKey {
+    Ed25519([u8; 32]),
+    P256([u8; 65]),
+}
+
+impl PublicKey {
+    /// Parse a SEC1 uncompressed NIST P-256 point, refusing any other length, prefix or a point
+    /// that is not on the curve.
+    ///
+    /// # Errors
+    ///
+    /// Reports an invalid P-256 public key.
+    pub fn p256(sec1: &[u8]) -> io::Result<Self> {
+        let bytes = <[u8; 65]>::try_from(sec1).map_err(|_| invalid(INVALID_P256))?;
+        if bytes[0] != 0x04 {
+            return Err(invalid(INVALID_P256));
+        }
+        p256::ecdsa::VerifyingKey::from_sec1_bytes(&bytes).map_err(|_| invalid(INVALID_P256))?;
+        Ok(Self::P256(bytes))
+    }
+
+    /// Verify `signature` over `message`: Ed25519 with strict verification, or ECDSA over
+    /// NIST P-256 with SHA-256 and a raw 64-byte `r || s` signature.
+    fn verify(&self, message: &[u8], signature: &[u8; 64]) -> io::Result<()> {
+        let refused = || invalid("catalog signature did not verify");
+        match self {
+            Self::Ed25519(bytes) => {
+                let key = VerifyingKey::from_bytes(bytes).map_err(io::Error::other)?;
+                key.verify_strict(message, &Signature::from_bytes(signature))
+                    .map_err(|_| refused())
+            }
+            Self::P256(bytes) => {
+                let key =
+                    p256::ecdsa::VerifyingKey::from_sec1_bytes(bytes).map_err(io::Error::other)?;
+                let signature =
+                    p256::ecdsa::Signature::from_slice(signature).map_err(|_| refused())?;
+                key.verify(message, &signature).map_err(|_| refused())
+            }
+        }
+    }
+
+    /// The key bytes as recorded in the accepted-catalog state.
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Ed25519(bytes) => bytes,
+            Self::P256(bytes) => bytes,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -162,7 +220,7 @@ fn accepted_state(path: &Path) -> io::Result<Option<Accepted>> {
 pub(crate) fn accepted_catalog(
     store: &Path,
     repository: &str,
-    key: &[u8; 32],
+    key: &PublicKey,
     now: Option<u64>,
 ) -> io::Result<(Catalog, String)> {
     if !is_id(repository) {
@@ -170,7 +228,7 @@ pub(crate) fn accepted_catalog(
     }
     let path = store.join("catalogs").join(format!("{repository}.json"));
     let state = accepted_state(&path)?.ok_or_else(|| invalid("no accepted catalog"))?;
-    if state.catalog.repository != repository || state.signer != hex::encode(key) {
+    if state.catalog.repository != repository || state.signer != hex::encode(key.bytes()) {
         return Err(invalid("import a catalog with the currently trusted key"));
     }
     if now
@@ -220,7 +278,7 @@ pub(crate) fn catalog_references(store: &Path) -> io::Result<BTreeSet<String>> {
 fn verify_catalog(
     archive: &mut Archive<impl Read>,
     repository: &str,
-    public_key: &[u8; 32],
+    public_key: &PublicKey,
     now: Option<u64>,
 ) -> io::Result<(Catalog, String)> {
     let size = archive.entry("catalog.json", CATALOG_LIMIT)?;
@@ -232,12 +290,10 @@ fn verify_catalog(
     }
     let mut signature = [0; 64];
     archive.contents(&mut signature.as_mut_slice(), size)?;
-    let key = VerifyingKey::from_bytes(public_key).map_err(io::Error::other)?;
     let mut message = Vec::with_capacity(SIGNATURE_PREFIX.len() + raw.len());
     message.extend_from_slice(SIGNATURE_PREFIX);
     message.extend_from_slice(&raw);
-    key.verify_strict(&message, &Signature::from_bytes(&signature))
-        .map_err(|_| invalid("catalog signature did not verify"))?;
+    public_key.verify(&message, &signature)?;
 
     let catalog: Catalog = serde_json::from_slice(&raw).map_err(io::Error::other)?;
     if catalog.schema_version != 1
@@ -322,7 +378,7 @@ impl<W: Write> Write for HashingWriter<W> {
 pub fn import(
     store: &Path,
     repository: &str,
-    public_key: &[u8; 32],
+    public_key: &PublicKey,
     now: Option<u64>,
     input: impl Read,
 ) -> io::Result<Catalog> {
@@ -380,7 +436,7 @@ pub fn import(
     let state = Accepted {
         catalog,
         digest,
-        signer: hex::encode(public_key),
+        signer: hex::encode(public_key.bytes()),
         bindings,
     };
     let metadata = serde_json::to_vec(&state).map_err(io::Error::other)?;
@@ -406,7 +462,9 @@ mod tests {
 
     use ed25519_dalek::SigningKey;
 
-    use crate::support::{bundle, bundle_with_base};
+    use p256::ecdsa::SigningKey as P256SigningKey;
+
+    use crate::support::{bundle, bundle_signed_by, bundle_with_base, p256_bundle, p256_signature};
 
     use super::*;
 
@@ -414,7 +472,7 @@ mod tests {
     fn accepts_an_offline_bundle_and_persists_the_revision() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let key = SigningKey::from_bytes(&[7; 32]);
-        let public = key.verifying_key().to_bytes();
+        let public = PublicKey::Ed25519(key.verifying_key().to_bytes());
         let second = bundle(&key, 2, "1.1.0", 1000);
         let catalog = import(
             temp.path(),
@@ -461,8 +519,8 @@ mod tests {
     fn refuses_unknown_time_expiry_and_wrong_key() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let key = SigningKey::from_bytes(&[7; 32]);
-        let public = key.verifying_key().to_bytes();
-        let other = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+        let public = PublicKey::Ed25519(key.verifying_key().to_bytes());
+        let other = PublicKey::Ed25519(SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes());
         let bytes = bundle(&key, 1, "1.0.0", 1000);
         for (key, now, reason) in [
             (&public, None, "credible UTC"),
@@ -480,7 +538,7 @@ mod tests {
     fn rejects_a_corrupt_archive_without_accepting_the_revision() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let key = SigningKey::from_bytes(&[7; 32]);
-        let public = key.verifying_key().to_bytes();
+        let public = PublicKey::Ed25519(key.verifying_key().to_bytes());
         let original = bundle(&key, 4, "1.0.0", 1000);
         let mut corrupt = original.clone();
         corrupt[5 * 512 + 30] ^= 1;
@@ -512,7 +570,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[7; 32]);
         let source = Source {
             repository: "test",
-            key: &key.verifying_key().to_bytes(),
+            key: &PublicKey::Ed25519(key.verifying_key().to_bytes()),
             now: Some(500),
         };
         let accept = |revision, version| {
@@ -547,7 +605,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[7; 32]);
         let source = Source {
             repository: "test",
-            key: &key.verifying_key().to_bytes(),
+            key: &PublicKey::Ed25519(key.verifying_key().to_bytes()),
             now: Some(500),
         };
         for (revision, version, max_base) in [(1, "1.0.0", 2), (2, "1.1.0", 1)] {
@@ -624,7 +682,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let store = temp.path();
         let key = SigningKey::from_bytes(&[7; 32]);
-        let public = key.verifying_key().to_bytes();
+        let public = PublicKey::Ed25519(key.verifying_key().to_bytes());
         let source = Source {
             repository: "test",
             key: &public,
@@ -698,6 +756,145 @@ mod tests {
         altered[0] ^= 1;
         fs::write(&v1, altered)?;
         assert!(verify(store, 1, Some("sample")).is_err());
+        Ok(())
+    }
+
+    fn p256_key(seed: u8) -> io::Result<P256SigningKey> {
+        P256SigningKey::from_slice(&[seed; 32]).map_err(io::Error::other)
+    }
+
+    fn p256_public(key: &P256SigningKey) -> io::Result<PublicKey> {
+        PublicKey::p256(key.verifying_key().to_sec1_point(false).as_bytes())
+    }
+
+    #[test]
+    fn accepts_a_p256_signed_bundle_and_persists_the_revision() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let key = p256_key(9)?;
+        let public = p256_public(&key)?;
+        let catalog = import(
+            temp.path(),
+            "test",
+            &public,
+            Some(500),
+            Cursor::new(p256_bundle(&key, 3, "1.0.0", 1000)),
+        )?;
+        assert_eq!(catalog.revision, 3);
+        assert!(temp.path().join("catalogs/test.json").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_p256_signature_over_a_different_message() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let key = p256_key(9)?;
+        let public = p256_public(&key)?;
+        let bytes = bundle_signed_by(
+            &|_| p256_signature(&key, b"another catalog"),
+            1,
+            "1.0.0",
+            1000,
+            1,
+        );
+        let error =
+            import(temp.path(), "test", &public, Some(500), Cursor::new(bytes)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("catalog signature did not verify"),
+            "{error}"
+        );
+        assert!(!temp.path().join("catalogs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_truncated_p256_signature() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let key = p256_key(9)?;
+        let public = p256_public(&key)?;
+        let bytes = bundle_signed_by(
+            &|message| {
+                let mut signature = p256_signature(&key, message);
+                signature.truncate(63);
+                signature
+            },
+            1,
+            "1.0.0",
+            1000,
+            1,
+        );
+        let error =
+            import(temp.path(), "test", &public, Some(500), Cursor::new(bytes)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid catalog signature length"),
+            "{error}"
+        );
+        assert!(!temp.path().join("catalogs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_p256_signature_from_another_key() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let public = p256_public(&p256_key(9)?)?;
+        let other = p256_key(10)?;
+        let bytes = p256_bundle(&other, 1, "1.0.0", 1000);
+        let error =
+            import(temp.path(), "test", &public, Some(500), Cursor::new(bytes)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("catalog signature did not verify"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_an_ed25519_bundle_under_a_p256_key() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let public = p256_public(&p256_key(9)?)?;
+        let ed25519 = SigningKey::from_bytes(&[7; 32]);
+        let bytes = bundle(&ed25519, 1, "1.0.0", 1000);
+        let error =
+            import(temp.path(), "test", &public, Some(500), Cursor::new(bytes)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("catalog signature did not verify"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_p256_public_keys() -> io::Result<()> {
+        let key = p256_key(9)?;
+        let sec1 = key.verifying_key().to_sec1_point(false);
+        let point = sec1.as_bytes();
+        PublicKey::p256(point)?;
+        let mut off_curve = point.to_vec();
+        off_curve[40] ^= 1;
+        let mut wrong_prefix = point.to_vec();
+        wrong_prefix[0] = 0x02;
+        let compressed = key.verifying_key().to_sec1_point(true);
+        for (name, candidate) in [
+            ("empty", Vec::new()),
+            ("compressed 33-byte form", compressed.as_bytes().to_vec()),
+            ("64 bytes", point[..64].to_vec()),
+            ("66 bytes", [point, &[0]].concat()),
+            ("wrong prefix", wrong_prefix),
+            ("not on the curve", off_curve),
+        ] {
+            let error = PublicKey::p256(&candidate).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid P-256 public key"),
+                "{name}: {error}"
+            );
+        }
         Ok(())
     }
 

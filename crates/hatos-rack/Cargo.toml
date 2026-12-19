@@ -12,6 +12,7 @@ publish = false
 ed25519-dalek = { version = "3", default-features = false }
 flate2 = "1"
 hex = "0.4"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 hatos-apps = { path = "../hatos-apps" }
 hatos-xdg = { path = "../hatos-xdg" }
 rustix = { version = "1", features = ["fs"] }

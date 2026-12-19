@@ -89,8 +89,10 @@ Requires `podman`, `jq`, `wget`, `openssl`, `rustc` and `cargo` with the
    `bin/firefox` (T057).
 6. It writes the Hat Rack package with `rack-pack.py`, from
    [config/firefox/manifest.json.in](../config/firefox/manifest.json.in).
-7. It signs the offline catalog with `rack-catalog.py`. If no key is given, it creates a
-   **development key** under `build/firefox/keys/`. That key is not a release key.
+7. It signs the offline catalog with `rack-catalog.py`: with a YubiKey PIV slot when
+   `HATOS_FIREFOX_PIV_SLOT` is set (see [Release signing](#release-signing)), otherwise with an
+   Ed25519 key. If no key is given, it creates a **development key** under
+   `build/firefox/keys/`. That key is not a release key.
 8. It imports the catalog, installs the package and verifies it, in the Alpine image pinned in
    the Containerfile, with the musl `rack` binary. The host is not used for this step: it has
    its own `/usr/bin/firefox`, which Hat Rack refuses to shadow.
@@ -150,8 +152,11 @@ closure (88 files, 211 MB decoded) and the runtime-only files are in
 
 - Reproducible bytes (FR-024c, T090, T094). Paths are sorted, every ustar entry has mtime, uid, gid
   and names set to zero, and gzip runs with mtime zero and no file name. The catalog is signed with
-  Ed25519, which is deterministic, so two builds with the same key give the same catalog. A build
-  that creates a new development key gives a different catalog, because `trust.json` carries the key.
+  Ed25519, which is deterministic, so two builds with the same key give the same catalog. A PIV slot
+  signs with ECDSA, which may give different signature bytes on each run, so two slot-signed builds
+  give the same package and may give a different `catalog.sig` and catalog. The package bytes stay the
+  same. A build that creates a new development key gives a different catalog, because `trust.json`
+  carries the key.
   `tests/test_firefox_package.py` runs two clean builds with one key and compares them. It found one
   real fault: the verification step built its volume path from the working directory, so an absolute
   `HATOS_FIREFOX_BUILD_DIR` failed. That is fixed.
@@ -515,7 +520,42 @@ The guest's trust file path is checked by the guest smoke test (T061). Whether C
 launcher entry is not yet checked (see [Limits](#limits)).
 
 A release key is needed before a catalog is published. The build uses a development key unless
-`HATOS_FIREFOX_SIGNING_KEY` names another one (T108).
+`HATOS_FIREFOX_PIV_SLOT` or `HATOS_FIREFOX_SIGNING_KEY` names another one (T108). The release key
+is planned to be a YubiKey PIV slot; see [Release signing](#release-signing).
+
+### Release signing
+
+The release catalog can be signed with a NIST P-256 key that is generated on a YubiKey PIV slot
+and cannot be exported (issue #532, option A). Hat Rack verifies it with `p256_public_key` in
+`trust.json`. Ed25519 stays supported as `ed25519_public_key`, and a trust file names exactly one.
+
+- **Slot.** Use 9c (digital signature). The key must be ECCP256. The message is hashed with SHA-256.
+- **PIN.** `yubico-piv-tool` asks for the PIN at the terminal during the signing step. The PIN is
+  never on the command line or in a file.
+- **Touch and PIN policy.** Generate the key with `--touch-policy always` so each signature needs a
+  touch. With `--pin-policy always` the PIN is asked before each signature. The build signs one
+  catalog per run.
+- **Generate (maintainer, once).** No script runs this. Insert the token and run, as plain text:
+
+  ```text
+  ykman piv keys generate --algorithm eccp256 --pin-policy always --touch-policy always 9c build/firefox/keys/piv-9c-public.pem
+  ```
+
+  `ykman` asks for the management key and the PIN. Generating in 9c replaces the key already in that
+  slot. Catalogs signed with the old key then fail against a trust file that names the new one.
+- **Public key to trust.json.** `python3 scripts/rack_piv.py public-key --certificate build/firefox/keys/piv-9c-public.pem`
+  prints the 130 hex characters. With `HATOS_FIREFOX_PIV_SLOT` set, the build writes them to
+  `trust.json` as `p256_public_key`. Devices need a trust file with the same key.
+- **Build.** `HATOS_FIREFOX_PIV_SLOT=9c HATOS_FIREFOX_PIV_CERTIFICATE=build/firefox/keys/piv-9c-public.pem just build-firefox-package`
+- **Signing command.** The build runs `yubico-piv-tool -a verify-pin -a sign-data -s 9c -A ECCP256 -H SHA256 -i <message> -o <signature.der>`,
+  where the message is `HATOS-RACK-CATALOG` NUL then `catalog.json`. It converts the DER signature to 64
+  bytes of `r || s` and checks it with OpenSSL against the public key. A mismatch stops the build before
+  the bundle is written. The tool is not installed on the current workstation, so its flags have not been
+  run against this version.
+- **Tested so far.** The DER conversion, the argument list, the PIN-free command, slot checks, the
+  public key from a certificate, and a catalog that verifies under OpenSSL are tested without hardware
+  (`tests/test_rack_piv.py`, with a stand-in tool that signs with OpenSSL). The Rust verifier is tested
+  with the `p256` crate (`cargo test -p hatos-rack`). No YubiKey has been used for this yet.
 
 The launcher `bin/firefox` finds the payload from its own path. It checks the files in
 `share/hatos/required-files.txt`, and if one is missing it prints the missing names and says to
@@ -617,7 +657,7 @@ does not do yet. Planned work is not listed here. `just check-python` checks the
 | Protected media (DRM) does not play in Firefox. | [#529](https://github.com/OpenHATOS/hatos/issues/529) | [no-protected-media](#no-protected-media) | none |
 | Firefox cannot print, because HATOS has no printing subsystem. | [#530](https://github.com/OpenHATOS/hatos/issues/530) | [no-printing](#no-printing) | none |
 | Firefox is not tested over IPv6 on HATOS. | [#531](https://github.com/OpenHATOS/hatos/issues/531) | [no-ipv6](#no-ipv6) | none |
-| The Firefox catalog is signed with a development key by default, and it has no publish destination yet. | [#532](https://github.com/OpenHATOS/hatos/issues/532) | [signing-key](#signing-key) | the build creates a development key under `build/firefox/keys`; a catalog signed with it is not a release |
+| The Firefox catalog is signed with a development key by default, no release key is generated, and it has no publish destination yet. | [#532](https://github.com/OpenHATOS/hatos/issues/532) | [signing-key](#signing-key) | the build creates a development key under `build/firefox/keys`; a catalog signed with it is not a release |
 | Firefox follows Alpine's ESR build, which can lag upstream and so miss a fix that Mozilla has shipped. | [#533](https://github.com/OpenHATOS/hatos/issues/533) | [alpine-esr-lag](#alpine-esr-lag) | updates follow Alpine's releases (FR-017a); the procedure is in [UPDATING.md](../config/firefox/UPDATING.md) |
 | The guest smoke runs Firefox headless and as root, with no COSMIC window, so it does not show what a user sees. | [#534](https://github.com/OpenHATOS/hatos/issues/534) | [smoke-headless-root](#smoke-headless-root) | none |
 | The licence files hold standard SPDX texts, not the upstream copyright notices, and some texts carry placeholders. | [#535](https://github.com/OpenHATOS/hatos/issues/535) | [licence-texts](#licence-texts) | each licence file's header says which notice is missing |
@@ -674,8 +714,9 @@ does not do yet. Planned work is not listed here. `just check-python` checks the
 <a id="signing-key"></a>
 
 - **Development signing key.** The package is built with a development signing key by default. A
-  release catalog needs a release key (T108). No publish destination exists yet, so the publish step
-  in [UPDATING.md](../config/firefox/UPDATING.md) is blocked.
+  release catalog needs a release key (T108). Hat Rack can verify a YubiKey PIV key
+  ([Release signing](#release-signing)), but none has been generated, and no publish destination exists
+  yet, so the publish step in [UPDATING.md](../config/firefox/UPDATING.md) is blocked.
 
 <a id="alpine-esr-lag"></a>
 
@@ -803,6 +844,9 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Hat Rack publishers: limits, entry count, origin and licence rules | `python3 -m unittest tests/test_rack_pack.py` (15 tests) | Pass |
 | Hat Rack desktop entries (install, upgrade, remove, rollback, refusals, symlinks), origin build date, `rack info` package date, profile kept | `cargo test -p hatos-rack` | Pass (2026-12-18): 40 library tests and 3 CLI tests |
 | Hat Rack lints and formatting | `cargo clippy -p hatos-rack --all-targets -- -D warnings`; `cargo fmt -p hatos-rack -- --check` | Pass (2026-12-18) |
+| Hat Rack P-256 catalog verification and trust key choice: valid signature, wrong message, truncated signature, wrong key, Ed25519 bundle under a P-256 key, malformed points, exactly one key | `cargo test -p hatos-rack` | Pass (2026-12-18): 46 library tests (6 new) and 6 CLI tests (3 new) |
+| PIV signing helper and catalog built with `--piv-slot`, without hardware: DER to raw r \|\| s, PIN-free command, slot checks, public key from a certificate, bundle verified under OpenSSL | `python3 -m unittest tests/test_rack_piv.py` | Pass (2026-12-18): 18 tests, with a stand-in `yubico-piv-tool` that signs with OpenSSL |
+| OpenSSL-signed P-256 bundle imported by the host `rack` binary (cross-implementation check, scratch directory, not a test) | `rack --trust trust.json import bundle.tar`, then `rack search`, with `trust.json` from `scripts/rack_piv.py public-key` | Pass (2026-12-18): import exit 0, `search` lists `test-app` |
 | Desktop entry and origin build date rules in the Python publishers | `python3 -m unittest tests/test_rack_pack.py tests/test_apk_build_date.py tests/test_firefox_desktop.py tests/test_cosmic_session.py` | Pass (2026-12-18) |
 | Build date of the pinned archive | `python3 scripts/apk_build_date.py build/firefox/apk/firefox-esr-153.8.0-r0.apk` | Pass: `1795540815` (2026-11-24 UTC), the same value recorded as `origin.built` |
 | Firefox package with the desktop entry and build date | `just build-firefox-package` | Pass (2026-12-18): 219,099,042 bytes; payload 1,518 files; `origin.built` 1795540815; `share/applications/hatos-firefox.desktop` present and Alpine's entry absent; import, install (publishes the entry) and verify in the pinned Alpine container |

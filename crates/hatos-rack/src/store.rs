@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     EntryPoints, Release,
-    catalog::{accepted_catalog, is_digest, is_id},
+    catalog::{PublicKey, accepted_catalog, is_digest, is_id},
     desktop, extract,
     package::valid_path,
     ustar::invalid,
@@ -59,7 +59,7 @@ pub enum Change<'a> {
 
 pub struct Source<'a> {
     pub repository: &'a str,
-    pub key: &'a [u8; 32],
+    pub key: &'a PublicKey,
     pub now: Option<u64>,
 }
 
@@ -1134,7 +1134,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{Change, Installed, Source, apply, installed, package_built, prepare_app_data};
-    use crate::{import, support::Fixture};
+    use crate::{PublicKey, import, support::Fixture};
 
     const ICON: &str = "share/icons/hicolor/256x256/apps/sample.png";
     const DESKTOP: &str = "[Desktop Entry]\nType=Application\nName=Sample Browser\nComment=Test\n\
@@ -1144,7 +1144,7 @@ mod tests {
         dir: TempDir,
         store: PathBuf,
         key: SigningKey,
-        public: [u8; 32],
+        public: PublicKey,
     }
 
     impl Lab {
@@ -1152,7 +1152,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let store = dir.path().join("store");
             let key = SigningKey::from_bytes(&[7; 32]);
-            let public = key.verifying_key().to_bytes();
+            let public = PublicKey::Ed25519(key.verifying_key().to_bytes());
             Ok(Self {
                 dir,
                 store,

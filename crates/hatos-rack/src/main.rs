@@ -11,7 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use hatos_rack::{Change, Source};
+use hatos_rack::{Change, PublicKey, Source};
 use serde::Deserialize;
 
 const USAGE: &str = "usage: rack [--store PATH] [--trust FILE] [--base-api-file FILE]
@@ -28,7 +28,10 @@ const BASE_API: &str = "/etc/hatos/app-api";
 #[serde(deny_unknown_fields)]
 struct Trust {
     repository: String,
-    ed25519_public_key: String,
+    #[serde(default)]
+    ed25519_public_key: Option<String>,
+    #[serde(default)]
+    p256_public_key: Option<String>,
     not_before_unix: u64,
 }
 
@@ -45,11 +48,27 @@ impl Trust {
         serde_json::from_slice(&bytes).map_err(io::Error::other)
     }
 
-    fn key(&self) -> io::Result<[u8; 32]> {
-        let mut bytes = [0; 32];
-        hex::decode_to_slice(&self.ed25519_public_key, &mut bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Ed25519 key"))?;
-        Ok(bytes)
+    /// The one publisher key the trust file names: an Ed25519 public key (32 bytes, hex) or a
+    /// NIST P-256 SEC1 uncompressed point (65 bytes, hex, `04` prefix). Naming both or neither is
+    /// an error.
+    fn key(&self) -> io::Result<PublicKey> {
+        let invalid =
+            |message: &str| io::Error::new(io::ErrorKind::InvalidData, message.to_owned());
+        match (&self.ed25519_public_key, &self.p256_public_key) {
+            (Some(hex), None) => {
+                let mut bytes = [0; 32];
+                hex::decode_to_slice(hex, &mut bytes)
+                    .map_err(|_| invalid("invalid Ed25519 key"))?;
+                Ok(PublicKey::Ed25519(bytes))
+            }
+            (None, Some(hex)) => {
+                let bytes = hex::decode(hex).map_err(|_| invalid("invalid P-256 public key"))?;
+                PublicKey::p256(&bytes).map_err(|error| invalid(&error.to_string()))
+            }
+            _ => Err(invalid(
+                "trust file must name exactly one public key: ed25519_public_key or p256_public_key",
+            )),
+        }
     }
 
     fn trusted_time(&self) -> Option<u64> {
