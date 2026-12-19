@@ -530,7 +530,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--trust", type=Path, default=TRUST, help="trust file that verifies the catalog")
     parser.add_argument("--scenario", choices=SCENARIOS, default="page",
                         help="page (T061), tabs (T063) or crash (T062); see the module documentation")
-    parser.add_argument("--alive", type=int, default=60, help="seconds Firefox must still run (1 to %d)" % MAX_ALIVE)
+    parser.add_argument("--alive", type=int, default=120, help="seconds Firefox must still run (1 to %d)" % MAX_ALIVE)
     # 3600 s: on 2026-12-18 the import, install and verify took 1500 to 2300 guest seconds at host
     # load 20 to 40 (issue #567). The old 600 s default ended the probe during the install.
     parser.add_argument("--timeout", type=float, default=3600.0, help="seconds to wait for the probe to end")

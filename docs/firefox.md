@@ -51,7 +51,7 @@ Done so far (Phases 1, 2 and most of Phase 4 of [tasks.md](../specs/001-firefox-
   in the 60 s window, because Firefox's start-up requests queue on the cache path
   ([#512](https://github.com/OpenHATOS/hatos/issues/512)). See [Guest smoke (T061)](#guest-smoke-t061).
 
-Latest run (2026-12-19, after the 1 MiB package I/O change for [#572](https://github.com/OpenHATOS/hatos/issues/572)): `just smoke-x86-firefox`, run `firefox-esr-153.8.0-r0-cosmic-smoke-20261219T020108Z`. Base, import, install, verify, Firefox start and alive 60 s pass. The page and script requests are 0, so the overall result is **FAIL** (the open page-request problem, [#512](https://github.com/OpenHATOS/hatos/issues/512)). See [Install and verify I/O](#install-and-verify-io-572).
+Latest run (2026-12-19, after the multi-sector VirtIO block change for [#512](https://github.com/OpenHATOS/hatos/issues/512) and a 120 s alive window): `just smoke-x86-firefox` **passes in full**: base has no Firefox file, import, rack install and verify, start, alive 120 s, page request 1, script request 1, probe end status 0, no kernel exception. With the 60 s window the script request arrived at +54 to +66 s, so the default alive window is now 120 s. See [Install and verify I/O](#install-and-verify-io-572).
 
 Done (2026-12-18): `just smoke-x86-firefox` passes in full on the re-pinned package (base has no Firefox file, rack install and verify, start, alive 60 s, page and script each requested, probe status 0, no kernel exception). Not done: a run on the COSMIC session (not headless) and on the mini PC. The `just` recipes
 `smoke-x86-firefox-crash` and `smoke-x86-firefox-lifecycle` are still stubs that fail with
