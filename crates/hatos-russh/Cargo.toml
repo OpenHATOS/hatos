@@ -220,7 +220,7 @@ version = "0.3"
 features = ["bytes"]
 
 [dependencies.ssh-key]
-version = "=0.7.0-rc.12"
+version = "=0.7.0"
 features = [
     "ed25519",
     "p256",
