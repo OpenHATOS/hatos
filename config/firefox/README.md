@@ -28,14 +28,19 @@ smoke recipes are still stubs that fail with "not implemented" (see the justfile
   [ADR 0002](../../docs/adr/0002-linux-compatibility-before-c-and-c-reduction-naming-and-provenance.md)
   and the tracking issue below.
 
+## Fonts (T079)
+
+The package adds four Alpine packages to the lock: `font-dejavu` 2.37-r6 (the DejaVu faces Firefox's generic families map to), and the fontconfig helpers `encodings` 1.1.0-r0, `libfontenc` 1.1.10-r0 and `mkfontscale` 1.2.4-r0. Licences: `config/licenses/spdx/Bitstream-Vera.txt` (the DejaVu licence text) and the per-package files in `config/licenses/firefox/`. The lock now has 127 packages.
+
 ## Files
 
 | File | Purpose | Status |
 |---|---|---|
-| `packages.lock` | Every package (123) with version, repository URL, SHA-256 and licence; every file and link with its payload path, mode and owner; `runtime=yes` for entries not reached by link dependencies | Written (T013) |
+| `packages.lock` | Every package (127) with version, repository URL, SHA-256 and licence; every file and link with its payload path, mode and owner; `runtime=yes` for entries not reached by link dependencies | Written (T013) |
 | `Containerfile` | Pinned Alpine stage that builds the payload from the lock | Written (T013) |
 | `payload-tree.sh` | Fetches, checks and unpacks each archive, then copies the locked files; links become copies | Written (T014) |
-| `launcher.rs` | Static launcher `bin/firefox`: checks the run-time files, sets `LD_LIBRARY_PATH`, the schema, font, ICU and data paths, then `exec`s `firefox-esr/firefox-esr` directly. The kernel finds the package's loader beside the binary ([ADR 0008](../../docs/adr/0008-interpreter-lookup-beside-the-program-for-relocated-packages.md), K24), so `/proc/self/exe` is the binary for content processes (#491). Reports a clear message when Firefox cannot start | Written (T057); direct exec (#491); unit tests run by the build |
+| `hatos-fonts.conf` | fontconfig template in `etc/fonts/`. The launcher fills in `@PAYLOAD@` with the package root and writes a copy into the user's cache at each start; `FONTCONFIG_FILE` points at that copy. Maps `sans-serif`, `serif` and `monospace` to the DejaVu faces in the package (T079) | Written (T079) |
+| `launcher.rs` | Static launcher `bin/firefox`: checks the run-time files, writes the per-start fontconfig copy, sets `LD_LIBRARY_PATH`, the schema, ICU and data paths and `FONTCONFIG_FILE`, then `exec`s `firefox-esr/firefox-esr` directly. The kernel finds the package's loader beside the binary ([ADR 0008](../../docs/adr/0008-interpreter-lookup-beside-the-program-for-relocated-packages.md), K24), so `/proc/self/exe` is the binary for content processes (#491). Reports a clear message when Firefox cannot start | Written (T057); direct exec (#491); unit tests run by the build |
 | `alsa-hatos-pcm.c` | alsa-lib I/O plug-in that writes to `/dev/hatos-pcm` | Planned (T078) |
 | `hatos-prefs.js` | HATOS defaults, each with a reason; installed as `browser/defaults/preferences/hatos.js` | Written (T058) |
 | `hatos-firefox.desktop` | Launcher entry, installed as `share/applications/hatos-firefox.desktop`; it has no `Exec` line, because Hat Rack writes `/bin/rack launch firefox` (see [docs/firefox.md](../../docs/firefox.md#launcher-entry)). Alpine's entry is removed from the payload | Written (T093) |

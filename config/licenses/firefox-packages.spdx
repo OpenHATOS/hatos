@@ -17,10 +17,12 @@ cairo 1.18.4-r1 LGPL-2.1-or-later OR MPL-1.1
 cairo-gobject 1.18.4-r1 LGPL-2.1-or-later OR MPL-1.1
 cups-libs 2.4.21-r0 Apache-2.0
 dbus-libs 1.16.6-r0 AFL-2.1 OR GPL-2.0-or-later
+encodings 1.1.0-r0 Public Domain
 ffmpeg7-libavcodec 7.1.5-r3 GPL-2.0-or-later AND LGPL-2.1-or-later
 ffmpeg7-libavutil 7.1.5-r3 GPL-2.0-or-later AND LGPL-2.1-or-later
 ffmpeg7-libswresample 7.1.5-r3 GPL-2.0-or-later AND LGPL-2.1-or-later
 firefox-esr 153.8.0-r0 GPL-3.0-only AND LGPL-2.1-only AND LGPL-3.0-only AND MPL-2.0
+font-dejavu 2.37-r6 Bitstream-Vera
 fontconfig 2.18.4-r0 MIT
 freetype 2.14.3-r0 FTL OR GPL-2.0-or-later
 fribidi 1.0.18-r1 LGPL-2.1-or-later
@@ -54,6 +56,7 @@ libepoxy 1.5.10-r1 MIT
 libevent 2.1.13-r0 BSD-3-Clause
 libexpat 2.11.0-r0 MIT
 libffi 3.8.3-r0 MIT
+libfontenc 1.1.10-r0 MIT
 libgcc 15.2.0-r9 GPL-2.0-or-later AND LGPL-2.1-or-later
 libglycin 2.2.6-r0 MPL-2.0 OR LGPL-2.0-or-later
 libgomp 15.2.0-r9 GPL-2.0-or-later AND LGPL-2.1-or-later
@@ -100,6 +103,7 @@ libxml2 2.13.9-r5 MIT
 libxrandr 1.5.5-r0 MIT
 libxrender 0.9.13-r0 MIT
 libxtst 1.2.6-r0 MIT
+mkfontscale 1.2.4-r0 MIT
 musl 1.2.6-r7 MIT
 nettle 3.10.2-r0 GPL-2.0-or-later OR LGPL-3.0-or-later
 nspr 4.38.2-r0 MPL-2.0

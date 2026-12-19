@@ -61,6 +61,8 @@ Since 2026-12-19 the package is read and written in 1 MiB chunks. The run `…20
 size alone did not shorten the install. The VirtIO driver then moved one 512-byte sector per request; since 2026-12-19 it moves runs of up to 64 KiB ([#512](https://github.com/OpenHATOS/hatos/issues/512)). See
 [Install and verify I/O](firefox.md#install-and-verify-io-572). The probe prints `FIREFOX SMOKE TIME <step> t=<epoch seconds>` for start,
 import, install, list, verify and sync, so the step durations can be read from `serial.log`.
+The test servers are not QEMU `guestfwd` forwards (T082). A `guestfwd` forward served the first guest connection and lost every later one (#555), so the guest connects to `10.0.2.2:<port>`, and the harness's servers listen on that port on the host's loopback: 8080 for the pages, 8443 and 8444 for the two HTTPS servers. The harness runs in a new user and network namespace whose only interface is loopback (`unshare -rn`), so the outside is not reachable from QEMU. QEMU runs with `restrict=off`, because `restrict=on` refuses the host. The `--net-capture` option writes the guest NIC's frames to `guest-net.pcap` in the VM directory, for diagnosis. See [firefox](firefox.md#third-session-of-2026-12-19-the-gateway-the-namespace-and-the-tls-pass).
+
 Outputs go to `build/firefox/smoke/`. The page check still fails at that load. On 2026-12-19, after the
 batched VirtIO I/O, the default run `firefox-esr-153.8.0-r0-cosmic-smoke-20261219T050852Z` passed import,
 install, start, the 60 s alive check and the page request (at +60.3 s after Firefox started), but

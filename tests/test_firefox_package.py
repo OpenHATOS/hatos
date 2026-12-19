@@ -100,7 +100,20 @@ def add_licence_files(root, skip=None):
             path.write_text(f"licence file for {name} {version}\n")
 
 
-def make_payload(root, *, provide_missing_library, skip_licence_file=None):
+# The HATOS fontconfig file (T079): the three generic families map to DejaVu, and the only
+# directory is the package's own share/fonts, reached from etc/fonts.
+GOOD_FONTCONFIG = """<?xml version="1.0"?>
+<fontconfig>
+  <dir>@PAYLOAD@/share/fonts</dir>
+  <cachedir prefix="xdg">fontconfig</cachedir>
+  <alias binding="same"><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias>
+  <alias binding="same"><family>serif</family><prefer><family>DejaVu Serif</family></prefer></alias>
+  <alias binding="same"><family>monospace</family><prefer><family>DejaVu Sans Mono</family></prefer></alias>
+</fontconfig>
+"""
+
+
+def make_payload(root, *, provide_missing_library, skip_licence_file=None, fontconfig=GOOD_FONTCONFIG):
     """A fixture payload: a Firefox-like binary that needs libmissing.so.1, with the licence files."""
     files = {
         "firefox-esr/firefox-esr": elf(
@@ -110,8 +123,11 @@ def make_payload(root, *, provide_missing_library, skip_licence_file=None):
         "firefox-esr/ld-musl-x86_64.so.1": elf(soname="ld-musl-x86_64.so.1"),
         "lib/libc.musl-x86_64.so.1": elf(soname="libc.musl-x86_64.so.1"),
         "lib/ld-musl-x86_64.so.1": elf(soname="ld-musl-x86_64.so.1"),
-        "etc/fonts/fonts.conf": b"<fontconfig/>\n",
+        "etc/fonts/hatos-fonts.conf": fontconfig.encode(),
         "share/icu/78.3/icudt78l.dat": b"icu data\n",
+        "share/fonts/dejavu/DejaVuSans.ttf": b"font\n",
+        "share/fonts/dejavu/DejaVuSerif.ttf": b"font\n",
+        "share/fonts/dejavu/DejaVuSansMono.ttf": b"font\n",
     }
     if provide_missing_library:
         files["lib/libmissing.so.1"] = elf(soname="libmissing.so.1")
@@ -139,8 +155,9 @@ class PayloadCheckTests(unittest.TestCase):
 
         self.assertIn("firefox-esr/firefox-esr", required)
         self.assertIn("lib/libmissing.so.1", required)
-        self.assertIn("etc/fonts/fonts.conf", required)
+        self.assertIn("etc/fonts/hatos-fonts.conf", required)
         self.assertIn("share/icu/78.3/icudt78l.dat", required)
+        self.assertIn("share/fonts/dejavu/DejaVuSans.ttf", required)
 
     def test_names_the_binary_and_the_library_that_is_missing(self):
         payload = make_payload(self.root / "payload", provide_missing_library=False)
@@ -192,6 +209,72 @@ class PayloadCheckTests(unittest.TestCase):
             check.check_payload(payload, LOCK, self.licences)
 
         self.assertIn("firefox-esr/firefox-esr", str(raised.exception))
+
+
+class FontconfigCheckTests(unittest.TestCase):
+    """The HATOS fontconfig template reads only the package's fonts, and maps each generic family (T079)."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.licences = self.root / "licences.spdx"
+        self.licences.write_text(complete_licence_records())
+
+    def payload_with(self, fontconfig):
+        return make_payload(self.root / "payload", provide_missing_library=True, fontconfig=fontconfig)
+
+    def assertRefused(self, fontconfig, fragment):
+        payload = self.payload_with(fontconfig)
+        with self.assertRaises(check.PayloadError) as raised:
+            check.check_payload(payload, LOCK, self.licences)
+        self.assertIn(fragment, str(raised.exception))
+
+    def test_accepts_the_template_with_the_package_directory_and_the_user_cache(self):
+        payload = self.payload_with(GOOD_FONTCONFIG)
+        self.assertIn("etc/fonts/hatos-fonts.conf", check.check_payload(payload, LOCK, self.licences))
+
+    def test_refuses_a_base_font_directory_the_package_does_not_name_with_the_placeholder(self):
+        self.assertRefused(GOOD_FONTCONFIG.replace("<dir>@PAYLOAD@/share/fonts</dir>", "<dir>/usr/share/fonts</dir>"),
+                           "<dir>/usr/share/fonts</dir> reads outside the package")
+
+    def test_refuses_a_package_directory_the_package_does_not_hold(self):
+        self.assertRefused(GOOD_FONTCONFIG.replace("@PAYLOAD@/share/fonts", "@PAYLOAD@/share/nothere"),
+                           "is not a directory in the package")
+
+    def test_refuses_a_directory_relative_to_the_default_directories(self):
+        self.assertRefused(GOOD_FONTCONFIG.replace("<dir>@PAYLOAD@/share/fonts</dir>",
+                                                   '<dir prefix="default">fonts</dir>'),
+                           "reads outside the package")
+
+    def test_refuses_a_relative_directory_because_it_depends_on_the_working_directory(self):
+        self.assertRefused(GOOD_FONTCONFIG.replace("<dir>@PAYLOAD@/share/fonts</dir>", "<dir>../share/fonts</dir>"),
+                           "depends on the working directory")
+
+    def test_refuses_a_placeholder_path_that_climbs_out_of_the_package(self):
+        self.assertRefused(GOOD_FONTCONFIG.replace("<dir>@PAYLOAD@/share/fonts</dir>",
+                                                   "<dir>@PAYLOAD@/../../../../usr/share/fonts</dir>"),
+                           "leaves the package")
+
+    def test_refuses_a_cache_outside_the_user_cache(self):
+        self.assertRefused(GOOD_FONTCONFIG.replace('<cachedir prefix="xdg">fontconfig</cachedir>',
+                                                   '<cachedir prefix="xdg">/var/cache/fc</cachedir>'),
+                           "is not a directory under the user's cache")
+
+    def test_refuses_a_generic_family_mapped_to_the_wrong_face(self):
+        self.assertRefused(GOOD_FONTCONFIG.replace("<family>DejaVu Serif</family>",
+                                                   "<family>DejaVu Sans Mono</family>"),
+                           "does not map serif to DejaVu Serif")
+
+    def test_refuses_a_missing_face(self):
+        payload = self.payload_with(GOOD_FONTCONFIG)
+        (payload / "share" / "fonts" / "dejavu" / "DejaVuSansMono.ttf").unlink()
+        with self.assertRaises(check.PayloadError) as raised:
+            check.check_payload(payload, LOCK, self.licences)
+        self.assertIn("share/fonts/dejavu/DejaVuSansMono.ttf is missing", str(raised.exception))
+
+    def test_refuses_a_fontconfig_file_that_is_not_xml(self):
+        self.assertRefused("<fontconfig>", "not a fontconfig file")
 
 
 class LauncherStartFailureTests(unittest.TestCase):

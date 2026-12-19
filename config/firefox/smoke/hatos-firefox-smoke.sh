@@ -10,22 +10,30 @@
 #   crash  (T062) forced failures: a content process, then the whole browser, then Firefox again.
 #   lifecycle (T091, T095) two boots on one data volume: install, upgrade, roll back, base update, remove
 #              (see the LIFECYCLE section below; the host reports one marker per step).
+#   tls    (T082) the page over HTTPS from the host's CA-signed server, and a second URL on a server
+#          whose certificate no one trusts, which Firefox must refuse. The profile holds the test CA.
 # The package lives under /var/lib/hatos/rack, which is /data/var on the data volume.
 # The data volume holds these files, written by the host before the boot:
 #   /data/hatos-firefox.tar   the signed offline catalog
 #   /data/trust.json          the public key that verifies it
 #   /data/smoke-url.txt       the page URL, one line
 #   /data/smoke-alive.txt     seconds to keep Firefox running after it starts, one number
-#   /data/smoke-scenario.txt  page, tabs, crash or lifecycle, one word (missing means page)
+#   /data/smoke-scenario.txt  page, tabs, crash, lifecycle or tls, one word (missing means page)
 #   /data/smoke-lifecycle-token.txt  lifecycle only: the token the first start writes into the profile
 #   /data/smoke-lifecycle-phase.txt  lifecycle only: first (boot 1) or second (boot 2)
 #   /data/hatos-firefox-update.tar   lifecycle only: the signed catalog 2 (the upgrade target)
+#   /data/smoke-url-bad.txt   tls only: the untrusted server's URL, one line
+#   /data/tls-cert9.db, /data/tls-key4.db   tls only: the profile's certificate databases, with the test CA
 #
 # The probe does not use busybox `timeout`, as the throwaway probe does not: it starts
 # Firefox from rack in the background, and `sleep`, `kill` and `wait` need only fork and exec.
 # `/bin/busybox ps` names the content process. The full busybox is in the base even where no
 # symbolic link names an applet.
 set -u
+
+# The test servers are on the host at 10.0.2.2 (the gateway), on this port (scripts/smoke-x86-firefox.py GUEST_HTTP_PORT).
+# HATOS: unset, `set -u` ended the probe at the first fetch, so Firefox never started.
+GUEST_HTTP_PORT=8080
 
 # Timestamp marker (issue #567): the guest's clock in whole seconds, so the host can time each
 # step from the serial log. The probe reads `FIREFOX SMOKE TIME <step> t=<seconds>` lines.
@@ -60,7 +68,19 @@ sample_log() {
     done
 }
 
+# HATOS: a shell that stops on an error (`set -u`) never reaches `end`, so the host waited for the timeout
+# (an hour). The EXIT trap prints the end marker then, with the status the shell exited with.
+ended=
+on_exit() {
+    status=$?
+    if [ -z "$ended" ]; then
+        echo "FIREFOX SMOKE END status=$status"
+    fi
+}
+trap on_exit EXIT
+
 end() {
+    ended=1
     if [ -n "$sampler" ]; then
         kill "$sampler" 2>/dev/null
     fi
@@ -88,11 +108,34 @@ find_content() {
     done
 }
 
+# Warms the path to the test server before Firefox starts. In the isolated network the first fetches to a new
+# forwarded address stalled in earlier runs (FIREFOX SMOKE NET lines); this records each try, so a run shows
+# whether the path works after warm-up. A fetch that never succeeds is recorded; the run's checks decide.
+warm_up() {
+    attempt=1
+    while [ "$attempt" -le 5 ]; do
+        # HATOS: the status is read straight after the fetch. After an `if` that fails, `$?` is 0, which
+        # made every failed try print status=0.
+        /bin/busybox wget -q -O /dev/null -T 5 "http://10.0.2.2:$GUEST_HTTP_PORT/diag" 2>/dev/null
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            echo "FIREFOX SMOKE NET warm-up=$attempt status=0"
+            return
+        fi
+        echo "FIREFOX SMOKE NET warm-up=$attempt status=$rc"
+        attempt=$((attempt + 1))
+    done
+}
+
+# Starts Firefox with the URLs given as arguments, each opened in a tab.
+# Firefox's own output goes to a file on the data volume; the probe prints it when Firefox dies, so a
+# failed run says what Firefox last reported. The base has no awk, sed, tr or head: the probe uses shell loops.
 start_firefox() {
     mark firefox-start
     MOZ_HEADLESS=1 MOZ_CRASHREPORTER_DISABLE=1 HOME=/root \
+        MOZ_LOG="nsHttp:5,nsSocketTransport:4" MOZ_LOG_FILE=/data/firefox-smoke-net.log \
         /bin/rack --trust /data/trust.json run firefox --headless --no-remote \
-        --profile /data/firefox-smoke-profile "$1" &
+        --profile /data/firefox-smoke-profile "$@" >/data/firefox-smoke-stderr.log 2>&1 &
     pid=$!
     if [ -n "$moz_modules" ] && [ -z "$sampler" ]; then
         sample_log &
@@ -242,6 +285,16 @@ lifecycle_main() {
     esac
 }
 
+# The first lines of Firefox's output, as serial lines (diagnostic, not a check).
+show_stderr() {
+    [ -f /data/firefox-smoke-stderr.log ] || return 0
+    lines=0
+    while [ "$lines" -lt 60 ] && read -r line; do
+        echo "FIREFOX SMOKE STDERR $line"
+        lines=$((lines + 1))
+    done < /data/firefox-smoke-stderr.log
+}
+
 echo "FIREFOX SMOKE START"
 mark start
 for file in /data/hatos-firefox.tar /data/trust.json /data/smoke-url.txt /data/smoke-alive.txt; do
@@ -255,6 +308,14 @@ alive=$(cat /data/smoke-alive.txt)
 scenario=page
 if [ -f /data/smoke-scenario.txt ]; then
     scenario=$(cat /data/smoke-scenario.txt)
+fi
+bad=
+if [ "$scenario" = tls ]; then
+    bad=$(cat /data/smoke-url-bad.txt 2>/dev/null)
+    if [ -z "$bad" ]; then
+        echo "FIREFOX SMOKE INPUT FAIL missing=/data/smoke-url-bad.txt"
+        end 2
+    fi
 fi
 
 # Diagnostic (issue #512): with /data/smoke-io-bench.txt, read 64 MiB of the catalog on the data
@@ -328,11 +389,136 @@ else
     echo "FIREFOX SMOKE INSTALL PASS"
 fi
 
+# T079 and T082: what the guest provides, measured before Firefox starts. The clock decides whether
+# a certificate is valid; the resolver is the one DHCP gave; the base fonts show what the base has,
+# which the package must not read.
+echo "FIREFOX SMOKE GUEST date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "FIREFOX SMOKE GUEST nameservers=$(echo $(cat /etc/resolv.conf 2>/dev/null))"
+echo "FIREFOX SMOKE GUEST base-fonts=$(ls /usr/share/fonts/dejavu 2>/dev/null | wc -l)"
+
+# The package's root in the rack store (objects/<hash>/payload, which holds bin/fc-match). The package
+# binaries name /lib/ld-musl-x86_64.so.1 as their loader, which the guest does not have, so they run
+# through the package's own loader (lib/ld-musl-x86_64.so.1), as the kernel would run them beside the binary.
+pkg_root=
+for candidate in /var/lib/hatos/rack/objects/*/payload; do
+    if [ -f "$candidate/bin/fc-match" ]; then
+        pkg_root=$candidate
+    fi
+done
+pkg_loader=$pkg_root/lib/ld-musl-x86_64.so.1
+
+# The test network (QEMU restrict=off, GUEST_RESTRICT in scripts/smoke-x86-firefox.py) names the gateway 10.0.2.2 as
+# the router in its DHCP reply, so the base installs a default route through the host. The harness runs QEMU in a
+# network namespace with no route out (isolation_command), so that route leads nowhere. The kernel has no SIOCDELRT
+# (`route del` fails), so the route stays. The probe's own `ip route add` is gone: it failed here (AF_NETLINK, #554).
+echo "FIREFOX SMOKE NET table-before=$(echo $(/bin/busybox route -n 2>&1))"
+echo "FIREFOX SMOKE NET table-after=$(echo $(/bin/busybox route -n 2>&1))"
+mkdir -p /run/hatos
+echo "nameserver 10.0.2.3" > /run/hatos/resolv.conf
+echo "nameserver 10.0.2.3" > /etc/resolv.conf 2>/dev/null
+echo "FIREFOX SMOKE NET resolv=/etc/resolv.conf status=$? nameserver=10.0.2.3"
+
+# The test names (T082). The isolated network answers no DNS query, so each test name is mapped in
+# /etc/hosts to the gateway 10.0.2.2, where the test servers listen (the port in the URL picks the server). The package's own libc (musl) reads that file, so
+# a lookup of a test name from the package is a real name resolution, and the HTTPS test checks the
+# certificate against the name.
+echo "10.0.2.2 hatos-smoke.test" >> /etc/hosts
+echo "10.0.2.2 hatos-untrusted.test" >> /etc/hosts
+
+# T082: the name lookup by the package's own libc: busybox is the package's musl binary, and musl's
+# getaddrinfo reads /etc/hosts. Fetching the test page by name is the check: the name resolves and the
+# server answers. The DNS server (diagnostic only) is asked as well, to record what the network does.
+if [ -n "$pkg_root" ]; then
+    name_out=$(LD_LIBRARY_PATH="$pkg_root/firefox-esr:$pkg_root/lib" "$pkg_loader" "$pkg_root/bin/busybox" \
+        wget -q -O /dev/null -T 10 "http://hatos-smoke.test:$GUEST_HTTP_PORT/diag" 2>&1)
+    name_status=$?
+    echo "FIREFOX SMOKE NAME host=hatos-smoke.test status=$name_status via=package-libc-hosts out=$(echo $name_out)"
+    # Diagnostics (not checks): the same fetch by address through the package's busybox, and through the base's
+    # busybox by name, to separate the name lookup from the package's socket use.
+    pkg_ip=$(LD_LIBRARY_PATH="$pkg_root/firefox-esr:$pkg_root/lib" "$pkg_loader" "$pkg_root/bin/busybox" \
+        wget -q -O /dev/null -T 10 "http://10.0.2.2:$GUEST_HTTP_PORT/diag" 2>&1)
+    echo "FIREFOX SMOKE NET package-busybox-ip status=$?"
+    base_name=$(/bin/busybox wget -q -O /dev/null -T 10 "http://hatos-smoke.test:$GUEST_HTTP_PORT/diag" 2>&1)
+    echo "FIREFOX SMOKE NET base-busybox-name status=$?"
+    dns=$(LD_LIBRARY_PATH="$pkg_root/firefox-esr:$pkg_root/lib" "$pkg_loader" "$pkg_root/bin/busybox" \
+        nslookup localhost 10.0.2.3 2>&1)
+else
+    echo "FIREFOX SMOKE NAME host=hatos-smoke.test status=1 via=package-libc-hosts out=no package root"
+    dns=$(/bin/busybox nslookup localhost 10.0.2.3 2>&1)
+fi
+dns_status=$?
+# The first IPv4 address after the answer's `Name:` line (busybox nslookup prints `Address 1: <ip> <name>`).
+dns_addr=none
+after_name=
+for word in $dns; do
+    if [ -n "$after_name" ]; then
+        case $word in [0-9]*.[0-9]*.[0-9]*) dns_addr=$word; break ;; esac
+    fi
+    if [ "$word" = "Name:" ]; then after_name=yes; fi
+done
+echo "FIREFOX SMOKE DNS server=10.0.2.3 name=localhost status=$dns_status addr=${dns_addr:-none} diagnostic=yes"
+
+# Diagnostic, not a check: whether the isolated network carries a TCP connection to the page server.
+# It fetches /diag, a path the page checks ignore, so the probe's own fetch is never counted as Firefox's page request.
+if /bin/busybox wget -q -O /dev/null -T 10 "http://10.0.2.2:$GUEST_HTTP_PORT/diag"; then
+    echo "FIREFOX SMOKE NET reach=http://10.0.2.2:$GUEST_HTTP_PORT/diag status=0"
+else
+    echo "FIREFOX SMOKE NET reach=http://10.0.2.2:$GUEST_HTTP_PORT/diag status=$?"
+fi
+
+# Diagnostic, not a check: the outside is cut off. 192.0.2.1 is a documentation address (RFC 5737), so no real host
+# answers it; a status of 0 would mean a route out of the isolated network.
+if /bin/busybox wget -q -O /dev/null -T 5 "http://192.0.2.1/"; then
+    echo "FIREFOX SMOKE NET outside=http://192.0.2.1/ status=0"
+else
+    echo "FIREFOX SMOKE NET outside=http://192.0.2.1/ status=$?"
+fi
+
+# T079: the fonts the package's own fontconfig resolves the generic families to. The launcher writes
+# the copy of the package's template that Firefox reads, into the user's cache; the report reads that
+# copy (after Firefox starts, see fonts_report), so it measures what Firefox gets.
+fonts_report() {
+    if [ -z "$pkg_root" ]; then
+        echo "FIREFOX SMOKE FONTCONFIG UNKNOWN no package root in the rack store"
+        return
+    fi
+    copy="${XDG_CACHE_HOME:-/root/.cache}/hatos-firefox/fonts.conf"
+    for generic in sans-serif serif monospace; do
+        match=$(LD_LIBRARY_PATH="$pkg_root/firefox-esr:$pkg_root/lib" FONTCONFIG_FILE="$copy" \
+            "$pkg_loader" "$pkg_root/bin/fc-match" -f '%{family[0]}|%{file}' "$generic" 2>/dev/null)
+        echo "FIREFOX SMOKE FONTCONFIG generic=$generic match=$match"
+    done
+}
+
 mkdir -p /data/firefox-smoke-profile
+# The test profile (not the package) turns off Firefox's background network services. Each one looks up a
+# public name (location, captive portal, updates, telemetry, safe browsing). On the isolated network those
+# lookups get no answer, and Firefox's start-up waits on them, so the test page was not requested within
+# the alive time (docs/firefox.md, T082). Nothing in the package changes.
+cat >/data/firefox-smoke-profile/user.js <<'PREFS'
+user_pref("network.captive-portal-service.enabled", false);
+user_pref("network.connectivity-service.enabled", false);
+user_pref("app.update.enabled", false);
+user_pref("app.update.auto", false);
+user_pref("browser.safebrowsing.malware.enabled", false);
+user_pref("browser.safebrowsing.phishing.enabled", false);
+user_pref("browser.safebrowsing.downloads.enabled", false);
+user_pref("geo.enabled", false);
+user_pref("browser.region.update.enabled", false);
+user_pref("datareporting.healthreport.uploadEnabled", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.enabled", false);
+user_pref("extensions.update.enabled", false);
+PREFS
 if [ "$scenario" = tabs ]; then
-    # A page's script may open tabs and windows only when this is false (T063). The probe writes it
-    # to its own test profile, not to the package, so no shipped default changes.
-    echo 'user_pref("dom.disable_open_during_load", false);' >/data/firefox-smoke-profile/user.js
+    # A page's script may open tabs and windows only when this is false (T063).
+    echo 'user_pref("dom.disable_open_during_load", false);' >>/data/firefox-smoke-profile/user.js
+fi
+warm_up
+if [ "$scenario" = tls ]; then
+    # The test CA is trusted in this profile only (T082). The package's own trust store is unchanged.
+    cp /data/tls-cert9.db /data/firefox-smoke-profile/cert9.db
+    cp /data/tls-key4.db /data/firefox-smoke-profile/key4.db
 fi
 # Diagnostic (issue #512): the harness's --user-js writes /data/smoke-user.js, which becomes the test
 # profile's user.js. The file is absent in a real run, so the profile keeps the package's defaults.
@@ -403,16 +589,23 @@ crash_run() {
 }
 
 case "$scenario" in
-page|tabs)
-    start_firefox "$url"
+page|tabs|tls)
+    if [ "$scenario" = tls ]; then
+        start_firefox "$url" "$bad"
+        echo "FIREFOX SMOKE TLS START good=$url bad=$bad"
+    else
+        start_firefox "$url"
+    fi
     echo "FIREFOX SMOKE FIREFOX START pid=$pid url=$url"
 
     sleep "$alive"
     if kill -0 "$pid" 2>/dev/null; then
         echo "FIREFOX SMOKE ALIVE after=${alive}s pid=$pid"
+        fonts_report
     else
         wait "$pid"
         echo "FIREFOX SMOKE DEAD after=${alive}s status=$?"
+        show_stderr
         end 1
     fi
     kill -TERM "$pid" 2>/dev/null

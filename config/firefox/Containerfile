@@ -10,3 +10,9 @@ FROM docker.io/library/alpine@sha256:9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8
 
 COPY packages.lock payload-tree.sh /hatos/
 RUN sh /hatos/payload-tree.sh /hatos/packages.lock /hatos/payload
+
+# HATOS: the fontconfig template the launcher fills in for each start (T079, FR-007). It is HATOS's own
+# file under a HATOS name, so Alpine's etc/fonts/fonts.conf is not changed. It maps sans-serif, serif
+# and monospace to the DejaVu faces that font-dejavu puts in the payload, and names no directory
+# outside the package except the user's cache.
+COPY hatos-fonts.conf /hatos/payload/etc/fonts/hatos-fonts.conf

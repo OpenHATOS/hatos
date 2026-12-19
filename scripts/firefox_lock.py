@@ -12,8 +12,8 @@ The ",Z" on the mount is needed on SELinux hosts (Fedora): without it the contai
 access, because apk downloads every package to compute its SHA-256.
 
 What it does:
-1. Installs firefox-esr with --no-scripts into an empty root, so apk verifies every package
-   against the signed index and resolves the full dependency closure.
+1. Installs firefox-esr and font-dejavu (T079) with --no-scripts into an empty root, so apk
+   verifies every package against the signed index and resolves the full dependency closure.
 2. For every package, records the exact version, the repository URL it came from, the SHA-256
    of the .apk file (downloaded from that URL) and the licence reported by apk.
 3. Records every regular file and symbolic link with its payload path, mode and owning
@@ -42,7 +42,10 @@ import sys
 
 ROOT = "/empty"
 APK_DIR = "/apks"
-ROOT_PACKAGE = "firefox-esr"
+# The root packages: Firefox, and the text fonts it renders with (T079). The fonts are data, not
+# libraries, so the closure marks them runtime=yes. font-dejavu is the Alpine package the COSMIC
+# base also installs; the package carries its own copy so that it never reads the base's fonts.
+ROOT_PACKAGES = ("firefox-esr", "font-dejavu")
 ARCH = "x86_64"
 EXECUTABLE = "usr/lib/firefox-esr/firefox-esr"
 # The launcher has no DT_NEEDED entry for the browser engine: it imports dlopen and names
@@ -221,7 +224,7 @@ def install_closure():
     apk("update")
     apk("--root", ROOT, "--initdb", "--keys-dir", "/etc/apk/keys",
         "--repositories-file", "/etc/apk/repositories",
-        "add", "--no-scripts", "--no-cache", ROOT_PACKAGE)
+        "add", "--no-scripts", "--no-cache", *ROOT_PACKAGES)
     return parse_info_versions(apk("--root", ROOT, "info", "-v"))
 
 

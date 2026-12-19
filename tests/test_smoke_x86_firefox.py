@@ -262,11 +262,13 @@ class PageServerTests(unittest.TestCase):
             missing.exception.close()
             self.assertEqual(server.paths(), ["/", "/app.js", "/missing"])
 
-    def test_the_guest_url_uses_the_user_network_gateway(self):
+    def test_the_firefox_smoke_page_is_at_the_gateway_and_the_lifecycle_default_is_unchanged(self):
+        # The Firefox smoke's page server is on the host's port 8080, which the guest reaches at 10.0.2.2.
+        with smoke.PageServer(port=0, guest_address=smoke.GUEST_HOST) as server:
+            self.assertEqual(server.guest_url, "http://10.0.2.2:8080/")
+        # The lifecycle smoke keeps the address it has always used.
         with smoke.PageServer() as server:
-            self.assertTrue(server.guest_url.startswith("http://10.0.2.2:"))
-            self.assertTrue(server.guest_url.endswith("/"))
-            self.assertEqual(server.guest_url.rsplit(":", 1)[1].rstrip("/"), str(server.port))
+            self.assertEqual(server.guest_url, f"http://{smoke.GUEST_SERVICE}:{smoke.GUEST_HTTP_PORT}/")
 
 
 class ArgumentTests(unittest.TestCase):
@@ -322,7 +324,7 @@ class CommandTests(unittest.TestCase):
                                  "http://10.0.2.2:1/", 60, Path(scratch))
 
 
-# Scenarios (T062 crash, T063 tabs).
+# Scenarios (T062 crash, T063 tabs, T082 tls) and the isolated network.
 
 KERNEL_RECORD = ('HATOS failure: time=123 pid={pid} tid={pid} command=firefox-esr signal={signal} {name} '
                  'cause="{cause}" address=0000000000000000 pc=00000001000013f4')
@@ -515,7 +517,7 @@ class ScenarioArgumentTests(unittest.TestCase):
 
     def test_the_scenario_defaults_to_the_page_and_each_scenario_is_accepted(self):
         self.assertEqual(self.parse([]).scenario, "page")
-        for name in ("page", "tabs", "crash"):
+        for name in ("page", "tabs", "crash", "tls"):
             self.assertEqual(self.parse(["--scenario", name]).scenario, name)
 
     def test_an_unknown_scenario_is_refused(self):
@@ -680,6 +682,215 @@ class TabsPageTests(unittest.TestCase):
         probe = REPO / "config/firefox/smoke/hatos-firefox-smoke.sh"
         result = subprocess.run(["sh", "-n", str(probe)], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class IsolatedNetworkTests(unittest.TestCase):
+    """The guest's NIC (T082): the test servers are at the gateway 10.0.2.2, with no guestfwd."""
+
+    @staticmethod
+    def netdev(network=False, restrict=False, capture=None):
+        spec = importlib.util.spec_from_file_location("hatos_x86_rust_desktop",
+                                                      REPO / "scripts/hatos-x86-rust-desktop.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(REPO / "scripts"))
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.remove(str(REPO / "scripts"))
+        return module.netdev_arguments(network, capture=capture, restrict=restrict)
+
+    def test_no_network_attaches_no_nic(self):
+        self.assertEqual(self.netdev(), ["-nic", "none"])
+
+    def test_plain_user_networking_is_unchanged_for_other_callers(self):
+        self.assertEqual(self.netdev(network=True)[:2], ["-netdev", "user,id=net0"])
+
+    def test_restrict_is_the_only_isolation_option_and_no_guestfwd_is_added(self):
+        netdev = self.netdev(network=True, restrict=True)[1]
+        self.assertEqual(netdev, "user,id=net0,restrict=on")
+        self.assertNotIn("guestfwd", netdev)
+
+    def test_the_capture_option_writes_a_filter_dump_of_net0(self):
+        args = self.netdev(network=True, capture="/r/guest-net.pcap")
+        self.assertIn("filter-dump,id=capture0,netdev=net0,file=/r/guest-net.pcap", args)
+
+    def test_the_smoke_uses_the_gateway_and_the_test_server_ports(self):
+        # The guest connects to GUEST_HOST:<port>, and each test server listens on that port of the host.
+        self.assertEqual(smoke.GUEST_HOST, "10.0.2.2")
+        self.assertEqual(smoke.GUEST_HTTP_PORT, 8080)
+        self.assertEqual(smoke.GUEST_TLS_PORT, 8443)
+        self.assertEqual(smoke.GUEST_TLS_BAD_PORT, 8444)
+        self.assertNotEqual(smoke.GUEST_TLS_PORT, smoke.GUEST_TLS_BAD_PORT)
+
+
+    def test_the_probe_maps_both_test_names_to_the_gateway_and_uses_no_guestfwd_address(self):
+        probe = (REPO / "config/firefox/smoke/hatos-firefox-smoke.sh").read_text()
+        self.assertIn('echo "10.0.2.2 hatos-smoke.test" >> /etc/hosts', probe)
+        self.assertIn('echo "10.0.2.2 hatos-untrusted.test" >> /etc/hosts', probe)
+        self.assertNotIn("10.0.2.100", probe)
+        self.assertNotIn("10.0.2.101", probe)
+
+    def test_the_probe_never_adds_a_default_route(self):
+        # The base's kernel refuses `ip route add` (AF_NETLINK, #554), and a default route added by the probe would
+        # lead out of the isolated namespace only if it worked: the probe does not add one.
+        probe = (REPO / "config/firefox/smoke/hatos-firefox-smoke.sh").read_text()
+        self.assertNotIn("ip route add default", probe)
+
+    def test_the_probe_measures_the_outside_with_a_documentation_address(self):
+        probe = (REPO / "config/firefox/smoke/hatos-firefox-smoke.sh").read_text()
+        self.assertIn('"http://192.0.2.1/"', probe)
+        self.assertIn("FIREFOX SMOKE NET outside=", probe)
+
+
+class IsolationCommandTests(unittest.TestCase):
+    def test_the_harness_runs_again_in_a_new_user_and_network_namespace(self):
+        command = smoke.isolation_command(["--scenario", "tls"])
+        self.assertEqual(command[:4], ["unshare", "-r", "-n", "sh"])
+        self.assertIn("ip link set lo up", command[5])
+        self.assertEqual(command[6:8], [sys.executable, str(smoke.Path(smoke.__file__).resolve())])
+        self.assertEqual(command[8:], ["--scenario", "tls"])
+
+
+class TlsAndFontCheckTests(unittest.TestCase):
+    def test_a_trusted_handshake_and_a_refused_one_pass(self):
+        good = [{"event": "handshake-ok"}, {"event": "request", "path": "/"}]
+        bad = [{"event": "handshake-failed", "detail": "unknown CA"}]
+        self.assertTrue(all(check.passed for check in smoke.tls_checks(good, bad)))
+
+    def test_a_completed_handshake_with_the_untrusted_server_fails_the_refusal(self):
+        checks = {c.name: c.passed for c in smoke.tls_checks(
+            [{"event": "handshake-ok"}, {"event": "request", "path": "/"}],
+            [{"event": "handshake-ok"}, {"event": "request", "path": "/"}],
+        )}
+        self.assertTrue(checks["tls-trusted"])
+        self.assertFalse(checks["tls-untrusted-refused"])
+
+    def test_no_request_to_the_trusted_server_fails_the_trust_check(self):
+        checks = {c.name: c.passed for c in smoke.tls_checks(
+            [{"event": "handshake-ok"}], [{"event": "handshake-failed", "detail": "x"}])}
+        self.assertFalse(checks["tls-trusted"])
+        self.assertTrue(checks["tls-untrusted-refused"])
+
+    def test_a_handshake_that_timed_out_is_not_a_refusal(self):
+        # The 2026-12-19 TLS run: both server handshakes timed out and the refusal check passed on them.
+        checks = {c.name: c.passed for c in smoke.tls_checks(
+            [{"event": "handshake-ok"}, {"event": "request", "path": "/"}],
+            [{"event": "handshake-failed", "detail": "_ssl.c:1129: The handshake operation timed out"}],
+        )}
+        self.assertFalse(checks["tls-untrusted-refused"])
+
+    def test_the_untrusted_server_must_show_a_refusal_not_just_silence(self):
+        checks = {c.name: c.passed for c in smoke.tls_checks(
+            [{"event": "handshake-ok"}, {"event": "request", "path": "/"}], [])}
+        self.assertFalse(checks["tls-untrusted-refused"])
+
+    def test_the_name_must_be_resolved_and_fetched_through_the_package_libc(self):
+        serial = ("FIREFOX SMOKE NAME host=hatos-smoke.test status=0 via=package-libc-hosts out=\n")
+        self.assertTrue(smoke.name_check(serial).passed)
+        self.assertFalse(smoke.name_check(serial.replace("status=0", "status=1")).passed)
+        self.assertFalse(smoke.name_check(serial.replace("via=package-libc-hosts", "via=base")).passed)
+        self.assertFalse(smoke.name_check("nothing measured\n").passed)
+
+    def test_the_package_fontconfig_must_map_each_generic_family_into_the_package(self):
+        lines = "".join(
+            f"FIREFOX SMOKE FONTCONFIG generic={generic} match={face}|"
+            "/var/lib/hatos/rack/objects/abc/payload/share/fonts/dejavu/x.ttf\n"
+            for generic, face in smoke.GENERIC_FACES.items())
+        self.assertTrue(all(check.passed for check in smoke.font_checks(lines)))
+        wrong = lines.replace("DejaVu Serif|", "DejaVu Math TeX Gyre|")
+        self.assertFalse({c.name: c.passed for c in smoke.font_checks(wrong)}["font-serif"])
+        outside = lines.replace("/payload/share/fonts/", "/usr/share/fonts/")
+        self.assertFalse(all(check.passed for check in smoke.font_checks(outside)))
+
+    def test_the_page_must_measure_each_family_as_its_face_and_the_missing_face_differently(self):
+        widths = {"sans-serif": 10, "serif": 20, "monospace": 30, "DejaVu Sans": 10,
+                  "DejaVu Serif": 20, "DejaVu Sans Mono": 30, smoke.NO_FACE: 5}
+        self.assertTrue(smoke.page_font_checks([{"event": "fonts", "widths": widths}])[0].passed)
+        self.assertFalse(smoke.page_font_checks([{"event": "fonts", "widths": {**widths, "serif": 99}}])[0].passed)
+        self.assertFalse(smoke.page_font_checks([{"event": "fonts", "widths": {**widths, smoke.NO_FACE: 10}}])[0].passed)
+        self.assertFalse(smoke.page_font_checks([])[0].passed)
+
+    def test_the_font_script_names_each_family_and_reports_to_the_report_path(self):
+        script = smoke.font_script().decode("utf-8")
+        for name in (*smoke.GENERIC_FACES, *smoke.GENERIC_FACES.values(), smoke.NO_FACE):
+            self.assertIn(f'"{name}"', script)
+        self.assertIn('"/report"', script)
+
+    def test_the_tls_inputs_are_written_to_fixed_guest_paths(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            commands = smoke.debugfs_writes(
+                Path("/r/c.tar"), Path("/r/t.json"), "https://10.0.2.2:8443/", 60, Path(scratch), "tls",
+                bad_url="https://10.0.2.2:8444/",
+                tls_files=((Path("/r/profile/cert9.db"), "/tls-cert9.db"), (Path("/r/profile/key4.db"), "/tls-key4.db")),
+            )
+            self.assertIn("write /r/profile/cert9.db /tls-cert9.db", commands)
+            self.assertIn("write /r/profile/key4.db /tls-key4.db", commands)
+            bad_line = next(line for line in commands if line.endswith(" /smoke-url-bad.txt"))
+            self.assertEqual(Path(bad_line.split()[1]).read_text(), "https://10.0.2.2:8444/\n")
+
+    @unittest.skipUnless(shutil.which("openssl") and shutil.which("certutil"),
+                         "the test CA needs openssl and certutil")
+    def test_the_test_ca_signs_the_server_and_the_smoke_profile_trusts_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            pki = smoke.make_test_pki(Path(scratch))
+            verified = subprocess.run(["openssl", "verify", "-CAfile", str(Path(scratch) / "ca.pem"),
+                                       str(pki.good_cert)], capture_output=True, text=True, check=False)
+            self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+            self.assertTrue(pki.profile_cert9.is_file() and pki.profile_key4.is_file())
+            listed = subprocess.run(["certutil", "-L", "-d", f"sql:{pki.profile_cert9.parent}",
+                                     "-n", "HATOS smoke test CA"], capture_output=True, text=True, check=False)
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+
+    def test_the_tls_server_logs_a_trusted_handshake_and_a_refused_one(self):
+        if not (shutil.which("openssl") and shutil.which("certutil")):
+            self.skipTest("the test CA needs openssl and certutil")
+        import socket
+        import ssl
+        with tempfile.TemporaryDirectory() as scratch:
+            pki = smoke.make_test_pki(Path(scratch))
+            with smoke.TlsServer(pki.good_cert, pki.good_key) as good, \
+                    smoke.TlsServer(pki.bad_cert, pki.bad_key) as bad:
+                context = ssl.create_default_context(cafile=str(Path(scratch) / "ca.pem"))
+                with socket.create_connection(("127.0.0.1", good.port), timeout=5) as raw:
+                    with context.wrap_socket(raw, server_hostname=smoke.TLS_NAME) as tls:
+                        tls.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                        self.assertIn(b"200", tls.recv(200))
+                with self.assertRaises(ssl.SSLError), \
+                        socket.create_connection(("127.0.0.1", bad.port), timeout=5) as raw:
+                    with context.wrap_socket(raw, server_hostname=smoke.BAD_TLS_NAME):
+                        pass
+                time.sleep(0.3)
+                self.assertIn({"event": "request", "path": "/"}, good.events())
+                self.assertFalse([e for e in bad.events() if e["event"] != "handshake-failed"])
+                self.assertTrue(any(e["event"] == "handshake-failed" for e in bad.events()))
+
+
+
+class ProbeScriptTests(unittest.TestCase):
+    """The guest probe (config/firefox/smoke/hatos-firefox-smoke.sh) runs under `set -u` on a base with no sed.
+
+    Run 1 on 2026-12-19 ended at the first fetch: GUEST_HTTP_PORT was unset and the probe had no
+    end marker, so the host waited for its timeout. These checks keep both faults out.
+    """
+
+    SCRIPT = REPO / "config/firefox/smoke/hatos-firefox-smoke.sh"
+
+    def setUp(self):
+        self.text = self.SCRIPT.read_text(encoding="utf-8")
+
+    def test_the_guest_port_is_assigned_before_use(self):
+        self.assertIn("GUEST_HTTP_PORT=8080\n", self.text)
+        self.assertLess(self.text.index("GUEST_HTTP_PORT=8080"), self.text.index("$GUEST_HTTP_PORT"))
+
+    def test_the_probe_uses_no_sed(self):
+        # The base has no sed applet: a `sed` command prints nothing and the diagnostics go missing.
+        commands = [line.strip() for line in self.text.splitlines() if not line.lstrip().startswith("#")]
+        self.assertFalse([line for line in commands if "sed " in line or "| sed" in line or "$(sed" in line])
+
+    def test_an_aborted_probe_still_prints_an_end_marker(self):
+        self.assertIn("trap on_exit EXIT", self.text)
+        self.assertIn('echo "FIREFOX SMOKE END status=$status"', self.text)
+        self.assertLess(self.text.index("ended=1"), self.text.index('echo "FIREFOX SMOKE END status=$1"'))
 
 
 if __name__ == "__main__":
