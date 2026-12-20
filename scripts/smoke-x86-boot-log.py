@@ -78,9 +78,12 @@ def qmp_reset(socket_path: Path) -> None:
 def announced_log(serial: Path) -> Optional[str]:
     if not serial.is_file():
         return None
-    for line in serial.read_text(errors="replace").splitlines():
+    # Only complete lines: a poll can read the path before its last characters are written.
+    for line in serial.read_text(errors="replace").split("\n")[:-1]:
         if MARKER in line:
-            return line.split(MARKER, 1)[1].strip()
+            path = line.split(MARKER, 1)[1].strip()
+            if LOG_NAME.fullmatch(Path(path).name):
+                return path
     return None
 
 

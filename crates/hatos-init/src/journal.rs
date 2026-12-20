@@ -14,6 +14,8 @@ const RETENTION: usize = 4096;
 const LINE_LIMIT: usize = 1024;
 /// Boot logs kept on `hatos-data`: this boot's file plus the three before it.
 pub const KEPT_BOOT_LOGS: usize = 4;
+/// Timestamps tried for this boot's file before giving up on the disk log.
+const BOOT_LOG_NAME_ATTEMPTS: u64 = 16;
 /// Where the boot logs live once the data volume is mounted (`/var` is bound to `/data/var`).
 pub const BOOT_LOG_DIR: &str = "/data/var/log/hatos";
 // Eight maximally escaped records still fit the control client's 64 KiB buffer.
@@ -65,6 +67,13 @@ impl Journal {
     /// Whether this boot's records are being written to disk.
     pub fn persisting(&self) -> bool {
         self.sink.is_some()
+    }
+
+    /// Write what is pending and close this boot's file. Call this before `/data` is
+    /// released: an open file keeps the volume busy. Records after this point stay in RAM.
+    pub fn close_disk(&mut self) {
+        self.persist_pending();
+        self.sink = None;
     }
 
     /// Start a log file for this boot in `dir` and write every record still in memory to it.
@@ -123,30 +132,46 @@ pub fn data_mounted() -> bool {
     }
 }
 
+// Creates this boot's file. A timestamp already in use (the clock can restart from uptime)
+// moves to the next millisecond, so one collision does not disable the boot log.
 fn open_boot_log(dir: &Path, boot_ms: u64) -> io::Result<(File, PathBuf)> {
     fs::create_dir_all(dir)?;
-    let path = dir.join(format!("boot-{boot_ms:020}.log"));
-    let file = OpenOptions::new()
-        .create_new(true)
-        .append(true)
-        .open(&path)?;
-    prune_boot_logs(dir, KEPT_BOOT_LOGS)?;
-    Ok((file, path))
+    for offset in 0..BOOT_LOG_NAME_ATTEMPTS {
+        let path = dir.join(format!("boot-{:020}.log", boot_ms.saturating_add(offset)));
+        match OpenOptions::new().create_new(true).append(true).open(&path) {
+            Ok(file) => {
+                // Pruning is housekeeping: a failure is reported and the log still opens.
+                if let Err(error) = prune_boot_logs(dir, KEPT_BOOT_LOGS, &path) {
+                    eprintln!("HATOS boot log: pruning old logs failed: {error}");
+                }
+                return Ok((file, path));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free boot log name",
+    ))
 }
 
-// Removes the oldest boot logs so that at most `keep` remain.
-fn prune_boot_logs(dir: &Path, keep: usize) -> io::Result<()> {
+// Removes the oldest boot logs other than `active` so that at most `keep` remain in total.
+// `active` is never removed, even when the clock has moved backwards and it sorts oldest.
+fn prune_boot_logs(dir: &Path, keep: usize, active: &Path) -> io::Result<()> {
     let mut logs: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("boot-"))
+            path.as_path() != active
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("boot-"))
                 && path.extension().is_some_and(|extension| extension == "log")
         })
         .collect();
     logs.sort();
-    let excess = logs.len().saturating_sub(keep);
+    let excess = logs.len().saturating_sub(keep.saturating_sub(1));
     for path in logs.into_iter().take(excess) {
         fs::remove_file(path)?;
     }
@@ -354,6 +379,68 @@ mod tests {
             names.last().map(String::as_str),
             Some("boot-00000000000000000100.log")
         );
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn close_disk_writes_pending_records_then_keeps_later_ones_in_ram() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("hatos-boot-log-{}-close", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut journal = Journal::default();
+        journal.attach(&dir, 300);
+        journal.record("late.service", 3, "stdout", b"before close", false);
+        journal.close_disk();
+        assert!(!journal.persisting());
+        journal.record("after.service", 4, "stdout", b"after close", false);
+        let text = fs::read_to_string(dir.join(format!("boot-{:020}.log", 300)))?;
+        assert!(text.contains("before close"));
+        assert!(!text.contains("after close"));
+        assert_eq!(
+            journal
+                .page(0, Some("after.service"), CONTROL_PAGE_SIZE)
+                .entries
+                .len(),
+            1
+        );
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn a_taken_timestamp_moves_to_the_next_millisecond() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("hatos-boot-log-{}-collide", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(format!("boot-{:020}.log", 500)), b"earlier boot\n")?;
+        let mut journal = Journal::default();
+        journal.attach(&dir, 500);
+        assert!(journal.persisting());
+        assert!(dir.join(format!("boot-{:020}.log", 501)).is_file());
+        assert_eq!(
+            fs::read(dir.join(format!("boot-{:020}.log", 500)))?,
+            b"earlier boot\n"
+        );
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn pruning_never_removes_this_boot_when_the_clock_moved_backwards() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("hatos-boot-log-{}-backwards", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        for boot in 200..205 {
+            fs::write(dir.join(format!("boot-{boot:020}.log")), b"older\n")?;
+        }
+        let mut journal = Journal::default();
+        journal.attach(&dir, 100);
+        assert!(journal.persisting());
+        let mut names: Vec<String> = fs::read_dir(&dir)?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        names.sort();
+        assert_eq!(names.len(), KEPT_BOOT_LOGS);
+        assert!(names.contains(&format!("boot-{:020}.log", 100)));
         fs::remove_dir_all(&dir)
     }
 

@@ -476,6 +476,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         manager.tick();
         if manager.shutdown_complete() {
             if mode == BootMode::Switched {
+                // An open boot log keeps /data busy: flush it and close it before the release.
+                manager
+                    .journal
+                    .lock()
+                    .expect("journal available")
+                    .close_disk();
                 report_storage_teardown(&manager, platform::release_storage());
             }
             let action = if manager.reboot_requested() {
