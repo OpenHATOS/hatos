@@ -4268,6 +4268,53 @@ fn credentials_query(number: u64, [first, second, third, ..]: [u64; 6]) -> Resul
     Ok(0)
 }
 
+/// `capget` (125) and `capset` (126), contract K28. A process holds no capabilities: `capget`
+/// reports empty sets for the caller, and `capset` accepts only empty sets. HATOS (#600): glycin
+/// in gdk-pixbuf 2.44 reads its capabilities at startup and fails on `ENOSYS`.
+fn process_capabilities(number: u64, [header, data, ..]: [u64; 6]) -> Result<i64, i64> {
+    use kernel_core::caps;
+    let head = user_buffer(header, 8, true).ok_or(-errno::EFAULT)?;
+    // SAFETY: The buffer was checked for 8 bytes, and the header is two 32-bit fields.
+    let (version, pid) = unsafe {
+        (
+            head.cast::<u32>().read_unaligned(),
+            head.add(4).cast::<i32>().read_unaligned(),
+        )
+    };
+    let Some(words) = caps::data_words(version) else {
+        // SAFETY: The same 8-byte buffer. Linux tells the caller which version it prefers.
+        unsafe { head.cast::<u32>().write_unaligned(caps::VERSION_3) };
+        // A probe with no data buffer succeeds, as on Linux.
+        return if data == 0 && number == 125 {
+            Ok(0)
+        } else {
+            Err(-errno::EINVAL)
+        };
+    };
+    if pid < 0 {
+        return Err(-errno::EINVAL);
+    }
+    if pid != 0 && pid != current_pid() {
+        return Err(-errno::ESRCH);
+    }
+    let len = words * caps::DATA_BYTES;
+    if number == 125 {
+        if data != 0 {
+            let output = user_buffer(data, len, true).ok_or(-errno::EFAULT)?;
+            // SAFETY: The buffer was checked for `len` bytes.
+            unsafe { output.write_bytes(0, len) };
+        }
+        return Ok(0);
+    }
+    let input = user_buffer(data, len, false).ok_or(-errno::EFAULT)?;
+    // SAFETY: The buffer was checked for `len` bytes.
+    let requested = unsafe { core::slice::from_raw_parts(input, len) };
+    if requested.iter().any(|byte| *byte != 0) {
+        return Err(-errno::EPERM);
+    }
+    Ok(0)
+}
+
 fn process_prctl([option, value, third, fourth, fifth, _]: [u64; 6]) -> Result<i64, i64> {
     match option {
         1 => {
@@ -6138,6 +6185,7 @@ fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
         200 => kill_task(current_pid(), Some(pid_arg(args[0])), pid_arg(args[1])),
         234 => kill_task(pid_arg(args[0]), Some(pid_arg(args[1])), pid_arg(args[2])),
         157 => process_prctl(args),
+        125 | 126 => process_capabilities(number, args),
         97 | 160 | 302 => fd_resource_limit(number, args),
         151 if args[0] & 3 != 0 && args[0] & !7 == 0 => Ok(0),
         151 => Err(-errno::EINVAL),

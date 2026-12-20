@@ -5,6 +5,7 @@ pub mod abi;
 pub mod advisory;
 pub mod block;
 pub mod bt_hci;
+pub mod caps;
 pub mod cpio;
 pub mod cred;
 pub mod dtb;
