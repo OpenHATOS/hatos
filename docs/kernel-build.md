@@ -1327,15 +1327,18 @@ Clause: [K28](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k28-file-ope
 
 ### Capabilities (`capget` and `capset`, 2026-12-20, [#600](https://github.com/OpenHATOS/hatos/issues/600))
 
-`capget` (125) and `capset` (126) are implemented for the x86-64 kernel as "no capabilities".
-`capget` accepts header versions 1, 2 and 3, reports empty sets for the caller or pid 0, answers a
-probe with no data buffer, and for an unknown version writes version 3 into the header and returns
-`EINVAL`. `capset` returns 0 only for empty sets and `EPERM` otherwise. Another pid is `ESRCH`.
+`capget` (125) and `capset` (126) are implemented for the x86-64 kernel. `capget` accepts header
+versions 1, 2 and 3, reports the effective and permitted sets that the credentials hold (the inheritable
+set reads as zero), answers a probe with no data buffer, and for an unknown version writes version 3 into
+the header and returns `EINVAL`. `capset` can only drop: the new permitted set must be inside the old
+one, the new effective set inside the new permitted set, and the inheritable set empty; anything else
+is `EPERM`. Another pid is `ESRCH`. The first version of this change reported empty sets for every
+process, which disagreed with the `CAP_SYS_ADMIN` check in `mount`; it was corrected the same day.
 The header rules are in `kernel/crates/kernel-core/src/caps.rs` with unit tests; the handler is
 `process_capabilities` in `x86_64/user.rs`. Before this, glycin (the image loader in gdk-pixbuf 2.44)
 failed with `Couldn't get Linux caps: Function not implemented` and Firefox aborted in GTK on the mini
-PC. Verified on the mini PC (2026-12-20): the `Couldn't get Linux caps` error no longer appears. There is no QEMU fixture for the two calls. Limit: a process
-that needs a real capability gets none.
+PC. Verified on the mini PC (2026-12-20): the `Couldn't get Linux caps` error no longer appears. There is no QEMU fixture for the two calls. Limit: no inheritable, ambient
+or bounding sets, so a program cannot raise a capability.
 
 ### Interval timers (contract K29)
 
