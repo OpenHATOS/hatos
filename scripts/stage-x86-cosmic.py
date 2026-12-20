@@ -317,6 +317,36 @@ def main():
             raise ValueError("unexpected cosmic-probe.target requirements")
         file("/etc/hatos/units/cosmic-probe.target", target)
     cmdline_options = []
+    otlp_endpoint = os.getenv("HATOS_OTLP_ENDPOINT")
+    otlp_headers = os.getenv("HATOS_OTLP_HEADERS")
+    otlp_ca = os.getenv("HATOS_OTLP_CA")
+    if otlp_endpoint or otlp_headers or otlp_ca:
+        # Telemetry on the data volume: the previous boot log is forwarded at each boot.
+        # Private builds only, because the headers file holds a credential.
+        if not ((args.installed or args.persistent_data) and otlp_endpoint and otlp_headers):
+            parser.error("HATOS_OTLP_ENDPOINT and HATOS_OTLP_HEADERS need a persistent data or installer build")
+        if os.getenv("HATOS_PUBLIC_RELEASE") == "1":
+            parser.error("unset HATOS_OTLP_* before building a public release")
+        endpoint = urlsplit(otlp_endpoint)
+        if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+                or endpoint.query or endpoint.fragment or any(c.isspace() for c in otlp_endpoint)):
+            parser.error("HATOS_OTLP_ENDPOINT must be an https URL without credentials, query or fragment")
+        if not Path(otlp_headers).read_bytes().strip():
+            parser.error("HATOS_OTLP_HEADERS is empty")
+        file("/etc/hatos/otlp/headers", Path(otlp_headers).resolve(strict=True), "600")
+        if otlp_ca:
+            file("/etc/hatos/otlp/ca.pem", Path(otlp_ca).resolve(strict=True), "644")
+        # Telemetry units go into the shipped probe target. Refuse to combine with a step that
+        # already rewrote that target, because that step's requirements would be lost.
+        if "/etc/hatos/units/cosmic-probe.target" in entries:
+            parser.error("HATOS_OTLP_* cannot be combined with the update, Firefox or probe options")
+        target = stage / "cosmic-probe.target"
+        target.write_text((config / "cosmic-probe.target").read_text().replace(
+            '"sshd.service"', '"sshd.service", "otel-collector.service", "boot-log-forward.service"', 1))
+        if '"boot-log-forward.service"' not in target.read_text():
+            raise ValueError("unexpected cosmic-probe.target requirements")
+        file("/etc/hatos/units/cosmic-probe.target", target)
+        cmdline_options.append(f"hatos.otel={otlp_endpoint}")
     if args.persistent_data:
         cmdline_options.append("hatos.virtio-data=1")
     if args.syscall_log:

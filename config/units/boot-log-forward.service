@@ -1,0 +1,7 @@
+description = "Forward the previous boot log to the telemetry receiver"
+after = ["storage.service", "network.service"]
+[service]
+exec = ["/bin/hatos-otel-collector", "--forward-boot-log"]
+kind = "oneshot"
+restart = "on-failure"
+restart_ms = 60000

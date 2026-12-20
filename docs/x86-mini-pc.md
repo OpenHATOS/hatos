@@ -552,6 +552,12 @@ Verified 2026-12-20 after the 64 KiB per-CPU kernel stack fix ([#590](https://gi
   receiver. Forwarding needs a boot-time configuration file on the ESP and receiver credentials
   that stay out of the repository. Neither exists in the installed image yet. Login was not tested
   because the installer password is not stored in the repository.
+- Code ready, not run on the device: `boot-log-forward.service` sends older boot logs from
+  `/data/var/log/hatos` to the receiver after the collector starts (see
+  [docs/telemetry.md](telemetry.md#guest-otlp-collector)). Its build inputs are `HATOS_OTLP_ENDPOINT`,
+  `HATOS_OTLP_CA` and `HATOS_OTLP_HEADERS`. Keep the token in SOPS and generate the header with
+  `scripts/write-x86-otlp-config.sh`. The sender identity for the mini PC is still needed before a
+  hardware run, because reinstalling the NVMe for the check erases it again.
 
 ## Signed NVMe updates
 
