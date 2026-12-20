@@ -950,7 +950,7 @@ directory containing that log. The x86-64 KVM test authenticated as UID 1001,
 opened the newly created file, and saved 40 bytes, including the final
 newline. The guest verifier reported an exact match.
 
-The COSMIC kernel profile allows up to 64 process slots and 512 queued tasks
+The COSMIC kernel profile allows up to 128 process slots and 1,024 queued tasks
 for the compositor, desktop services, and their worker threads. A burst of
 process launches can still exhaust the available image allocations.
 Guest changes are stored in RAM for this test. Read-only shared file
@@ -1352,9 +1352,18 @@ installed images) implies `x86-desktop-memory`, so the cosmic column applies the
 
 | Limit | Where | no memory feature | `x86-desktop-memory` | `x86-cosmic-memory` |
 |---|---|---|---|---|
-| `PROCESS_SLOTS`: live process groups (K20) | `user.rs` | 32 | 64 | 64 |
-| `RUNNABLE_LIMIT`: runnable tasks, threads included | `user.rs` | 64 | 256 | 512 |
+| `PROCESS_SLOTS`: live process groups (K20) | `user.rs` | 32 | 64 | 128 |
+| `RUNNABLE_LIMIT`: runnable tasks, threads included | `user.rs` | 64 | 256 | 1024 |
 | `FD_LIMIT`: open descriptors per process | `fs.rs` | 128 | 128 | 512 |
+
+Raised on 2026-12-20 for the mini PC ([#597](https://github.com/OpenHATOS/hatos/issues/597)):
+with a logged-in COSMIC session on its 12 CPUs, a new process returned `EAGAIN` (a probe
+from a shell that was already running reported `failed to execute command 'tr': Resource
+temporarily unavailable (os error 11)`), so each SSH remote command crashed `brush` at
+startup. At the greeter, with no session, the same command worked. The counts at the moment of
+refusal were not read from the device, because its refusal log goes to the serial console only
+(`hatos.syscall-log=1`). Both limits were raised, from 64 and 512. Whether that is enough is
+verified on the device (see [docs/x86-mini-pc.md](x86-mini-pc.md)).
 
 What each one costs, and what it counts:
 
