@@ -620,6 +620,16 @@ What did not work:
    the kernel), cannot spawn its loader, and GTK then asserts on `image-missing.png` and
    `window-minimize-symbolic.symbolic.png`. Firefox aborts.
 
+Second run (2026-12-20, after a fourth reinstall with `capget` and the `rack` fix, no manual chmod):
+`rack run` works for the desktop user, `capget` is no longer the failure, and Firefox still aborts
+in GTK. glycin now runs its image loader through `bwrap --unshare-all`. Without `bwrap` on `PATH` it
+fails with `Could not spawn`; with the package's `bin` on `PATH` it fails with `Loader process exited
+early with status '1'`, because the kernel has no user namespaces. `GLYCIN_DISABLE_SANDBOX=1` (the
+string is in libglycin) did not stop the `bwrap` call, and the cause is not found. Options, all open
+and not chosen: build gdk-pixbuf without glycin in the package; find the working switch for the
+sandbox; or add namespace support to the kernel (large). Running the image loader unsandboxed is
+a security trade-off that needs the maintainer's decision. See [#600](https://github.com/OpenHATOS/hatos/issues/600).
+
 Not verified: a page load over Ethernet, a forced browser failure, the power-cut check on the
 profile (FR-026a), and anything on screen. The display was asleep and the injector could not wake
 it, because the injector re-enumerates its USB device on each run and the running compositor does

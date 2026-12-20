@@ -1334,7 +1334,7 @@ probe with no data buffer, and for an unknown version writes version 3 into the 
 The header rules are in `kernel/crates/kernel-core/src/caps.rs` with unit tests; the handler is
 `process_capabilities` in `x86_64/user.rs`. Before this, glycin (the image loader in gdk-pixbuf 2.44)
 failed with `Couldn't get Linux caps: Function not implemented` and Firefox aborted in GTK on the mini
-PC. Not verified on the device yet, and there is no QEMU fixture for the two calls. Limit: a process
+PC. Verified on the mini PC (2026-12-20): the `Couldn't get Linux caps` error no longer appears. There is no QEMU fixture for the two calls. Limit: a process
 that needs a real capability gets none.
 
 ### Interval timers (contract K29)
