@@ -74,7 +74,9 @@ def head_status(url, timeout=TIMEOUT_SECONDS):
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status
     except urllib.error.HTTPError as error:
-        return error.code
+        # Close the error response: an unclosed one warns when it is garbage collected.
+        with error:
+            return error.code
 
 
 def check_archives(archives, head):
