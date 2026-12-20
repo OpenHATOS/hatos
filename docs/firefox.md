@@ -589,6 +589,42 @@ A release key is needed before a catalog is published. The build uses a developm
 `HATOS_FIREFOX_PIV_SLOT` or `HATOS_FIREFOX_SIGNING_KEY` names another one (T108). The release key
 is planned to be a YubiKey PIV slot; see [Release signing](#release-signing).
 
+### First run on the mini PC, in the COSMIC session (T065, 2026-12-20)
+
+Not complete: Firefox installs and starts on the mini PC, then aborts in GTK before it shows a
+window. This is the first run against a real compositor; the QEMU smoke runs headless.
+
+What worked, on the installed NVMe image with the raised process limits
+([#597](https://github.com/OpenHATOS/hatos/issues/597)):
+
+- The 219 MB catalog was copied with `busybox wget` from the LAN, because the SSH server stalls a
+  file piped over stdin after 128 KiB. SHA-256 matched.
+- `rack --trust /data/trust.json import`, `install firefox` and `verify firefox` all passed.
+  Pass `--trust` to every call, including `install`. `rack run firefox --version` printed
+  `Mozilla Firefox 153.8.0esr`.
+- `cosmic-edit`, started the same way, connected to the session's Wayland socket.
+
+What did not work:
+
+1. **Store files were root-only.** `rack` wrote `active.json` and the generation records as 0600
+   (temporary-file default), so the desktop user got `Permission denied` from `rack run`. Fixed in
+   `crates/hatos-rack/src/store.rs` (0644, with a test). It reaches the device with the next image.
+   For this run the modes were changed by hand with `chmod 644`.
+2. **`rack run` needs real XDG directories.** SSH sets `HOME=/` and `XDG_*` under `/`, which is
+   read-only, so `rack run` fails with `Read-only file system`. The COSMIC session sets them.
+3. **Firefox's Wayland proxy exits at once** with `broken source socket` and
+   `we don't have any display`, while another Wayland client works. `MOZ_DISABLE_WAYLAND_PROXY=1`
+   gets past it. The cause is not found.
+4. **GTK aborts.** gdk-pixbuf 2.44 loads images through `glycin`. `glycin` logs
+   `Couldn't get Linux caps: Function not implemented (os error 38)` (`capget` is not implemented in
+   the kernel), cannot spawn its loader, and GTK then asserts on `image-missing.png` and
+   `window-minimize-symbolic.symbolic.png`. Firefox aborts.
+
+Not verified: a page load over Ethernet, a forced browser failure, the power-cut check on the
+profile (FR-026a), and anything on screen. The display was asleep and the injector could not wake
+it, because the injector re-enumerates its USB device on each run and the running compositor does
+not pick up the new node. T065 stays open.
+
 ### Release signing
 
 The release catalog can be signed with a NIST P-256 key that is generated on a YubiKey PIV slot
