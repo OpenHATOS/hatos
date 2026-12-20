@@ -35,6 +35,24 @@ Proposed, not accepted: the first option, in stages, each checked with `bwrap` o
 3. **Recorded only: pid, ipc, uts, net, cgroup.** The calls succeed, the kernel keeps the flags, and the documentation says that the pid, ipc, uts, net and cgroup views are not separated. `getpid` inside a pid namespace does not return 1 until pid namespaces are built.
 4. **`seccomp`.** `prctl(PR_SET_NO_NEW_PRIVS)` exists. A filter is accepted and not enforced, and the loader is not told it is enforced. `bwrap` probes this (`bwrap syscalls not available`).
 
+### Findings from `bwrap` 0.13.1 (read from the binary, 2026-12-20)
+
+What `bwrap --unshare-all` asks of the kernel, in order, and what the kernel lacks (nothing here is verified by running it yet):
+
+* `clone` with `CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWPID|…|SIGCHLD` (today `clone_child` refuses every flag set but `SIGCHLD` and the thread and vfork forms with `ENOSYS`), or `unshare`.
+* Writes to `/proc/<pid>/uid_map`, `/proc/<pid>/setgroups` and `/proc/<pid>/gid_map`. Every file under `/proc` is read-only synthesized text today (`procself.rs`), so a writable `/proc` file is new plumbing.
+* `/proc/self/mountinfo` (bwrap reads it to remount a bind mount recursively), `/proc/self/ns/user` and `/proc/self/ns/cgroup`, `/proc/self/fd`.
+* `mount` with `MS_SLAVE|MS_REC` and `MS_PRIVATE`, `MS_BIND|MS_REC`, `MS_REMOUNT|MS_BIND|MS_RDONLY`, a `tmpfs`, a `proc` and a `devpts` mount, then `pivot_root`, `umount2(MNT_DETACH)`, `chdir`, `capset` (done, #600), `prctl(PR_SET_NO_NEW_PRIVS)` and an optional `seccomp` filter. `bwrap` also makes `/dev` from `tmpfs` plus bind mounts of device nodes.
+
+### Safety rule for the user namespace (stage 1)
+
+A user namespace gives its creator every capability **inside** the namespace. The kernel's checks today ask the credentials one question (`is_privileged(CAP_SYS_ADMIN)`, for example in `mount`). If `unshare(CLONE_NEWUSER)` set the same capability bits that those checks read, an unprivileged process would pass them for the global mount tree and the global device set: a privilege escalation. So:
+
+* Capabilities held in a non-initial user namespace are kept in a separate field and are never read by a global check.
+* A namespace-scoped operation (`mount` in the process's own mount namespace, `sethostname`, writing its own `uid_map`) passes only if the caller's capability in the user namespace that **owns** that resource is set.
+* A task in the initial user namespace behaves as it does now. No existing check changes.
+* The first namespace-scoped operation lands in the same pull request as the check that scopes it, and a fixture proves that a process in a new user namespace still gets `EPERM` for a global `mount`.
+
 ### Consequences
 
 * Good: Firefox images load, with `bwrap` as written by upstream. The loader gets an isolated mount view, which is a real restriction.
