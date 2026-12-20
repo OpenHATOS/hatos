@@ -41,7 +41,7 @@ static mut LOCAL: [Local; MAX_CPUS] = [const {
         index: 0,
         gdt: [0; 7],
         tss: [0; 104],
-        stack: KernelStack([0; 32768]),
+        stack: KernelStack([0; 65536]),
     }
 }; MAX_CPUS];
 static mut AP_IDT: [[u64; 2]; 256] = [[0; 2]; 256];

@@ -1034,6 +1034,20 @@ See [the combined VM test in #357](https://github.com/OpenHATOS/hatos/issues/357
   (SCM_RIGHTS between processes) depends on K14. The pure rules are in
   `kernel/crates/kernel-core/src/advisory.rs` and `abi.rs`, with unit tests run by `just check-kernel`.
 
+### Per-CPU kernel stack (issue #590)
+
+- Each CPU's kernel stack is 64 KiB (`KernelStack` in `user.rs`, one per `Local` in `parallel.rs`).
+  The stack shares its `Local` block with that CPU's GDT and TSS, so an overflow writes into them.
+- With the earlier 32 KiB stack, the installed system's `cosmic-probe` reset the machine during its
+  `nproc` `execve`. The exec path reached about 23 KiB of kernel stack before it loaded the
+  interpreter, which left 9296 bytes above the stack bottom at that point. The overflow corrupted
+  GDT entry 4, the user code descriptor, so the next `IRETQ` faulted and the reset followed.
+- `MAX_CPUS` is 64, so the per-CPU stacks take 4 MiB of kernel BSS in total.
+- Tested: `just smoke-x86-installer` passes all five cases (wrong, cancel, install, installed,
+  alternate) in QEMU after this change. The installed case prints `HATOS COSMIC nproc=4`.
+- Limit: no guard page sits below each stack. A deeper call chain can still overflow into the
+  descriptor tables. Stack depth is not measured or enforced at run time.
+
 ### Per-thread GS base (contract K15)
 
 - `arch_prctl(ARCH_SET_GS)` (`0x1001`) sets the calling thread's GS base. `arch_prctl(ARCH_GET_GS)`

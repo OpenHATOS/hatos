@@ -48,7 +48,11 @@ const IMAGE_BYTES: usize = if cfg!(feature = "x86-desktop-memory") {
 };
 
 #[repr(C, align(16))]
-struct KernelStack([u8; 32768]);
+// HATOS: 64 KiB, not 32 KiB. The exec path reaches about 23 KiB of kernel stack before it
+// loads the interpreter (issue #590). With 32 KiB the deeper frames ran past the bottom of the
+// stack into the per-CPU TSS and GDT that share its block, which corrupted GDT entry 4 and reset
+// the machine on the next IRETQ.
+struct KernelStack([u8; 65536]);
 // SYSCALL lacks the hardware frame an interrupt from ring 3 creates.
 // Synthesize it on the CPU-local TSS stack. Both paths return with IRETQ.
 macro_rules! syscall_stack {

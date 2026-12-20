@@ -118,6 +118,9 @@ def boot(run, scratch, case, code, variables, disks, generation=None):
                 stream = sock.makefile('rwb', buffering=0)
                 stream.readline()
                 qmp_request(stream, 'qmp_capabilities')
+                if case in ('cancel', 'install'):
+                    # The USB keyboard enumerates after the prompt is printed; keys sent earlier are lost.
+                    time.sleep(8)
                 if slot:
                     for expected in ('"HATOS"', 'HATOS x86 DRM scanout: firmware framebuffer',
                                      f'ext4 root mounted read-only: hatos-system-{slot}',
