@@ -4268,9 +4268,9 @@ fn credentials_query(number: u64, [first, second, third, ..]: [u64; 6]) -> Resul
     Ok(0)
 }
 
-/// `capget` (125) and `capset` (126), contract K28. A process holds no capabilities: `capget`
-/// reports empty sets for the caller, and `capset` accepts only empty sets. HATOS (#600): glycin
-/// in gdk-pixbuf 2.44 reads its capabilities at startup and fails on `ENOSYS`.
+/// `capget` (125) and `capset` (126), contract K28. `capget` reports the effective and permitted
+/// sets of the credentials, and `capset` can only drop them (`kernel_core::caps`). HATOS (#600):
+/// glycin in gdk-pixbuf 2.44 reads its capabilities at startup and failed on `ENOSYS`.
 fn process_capabilities(number: u64, [header, data, ..]: [u64; 6]) -> Result<i64, i64> {
     use kernel_core::caps;
     let head = user_buffer(header, 8, true).ok_or(-errno::EFAULT)?;
@@ -4298,19 +4298,52 @@ fn process_capabilities(number: u64, [header, data, ..]: [u64; 6]) -> Result<i64
         return Err(-errno::ESRCH);
     }
     let len = words * caps::DATA_BYTES;
+    let credentials = current_credentials();
     if number == 125 {
         if data != 0 {
-            let output = user_buffer(data, len, true).ok_or(-errno::EFAULT)?;
-            // SAFETY: The buffer was checked for `len` bytes.
-            unsafe { output.write_bytes(0, len) };
+            let output = user_buffer(data, len, true)
+                .ok_or(-errno::EFAULT)?
+                .cast::<u32>();
+            for index in 0..words {
+                // SAFETY: The buffer was checked for `len` bytes: three words per entry.
+                unsafe {
+                    output
+                        .add(index * 3)
+                        .write_unaligned(caps::word(credentials.caps_effective, index));
+                    output
+                        .add(index * 3 + 1)
+                        .write_unaligned(caps::word(credentials.caps_permitted, index));
+                    output.add(index * 3 + 2).write_unaligned(0);
+                }
+            }
         }
         return Ok(0);
     }
-    let input = user_buffer(data, len, false).ok_or(-errno::EFAULT)?;
-    // SAFETY: The buffer was checked for `len` bytes.
-    let requested = unsafe { core::slice::from_raw_parts(input, len) };
-    if requested.iter().any(|byte| *byte != 0) {
+    let input = user_buffer(data, len, false)
+        .ok_or(-errno::EFAULT)?
+        .cast::<u32>();
+    let mut sets = [[0_u32; 3]; 2];
+    for (index, entry) in sets.iter_mut().enumerate().take(words) {
+        for (field, slot) in entry.iter_mut().enumerate() {
+            // SAFETY: The buffer was checked for `len` bytes: three words per entry.
+            *slot = unsafe { input.add(index * 3 + field).read_unaligned() };
+        }
+    }
+    let effective = caps::set_from_words(sets[0][0], sets[1][0]);
+    let permitted = caps::set_from_words(sets[0][1], sets[1][1]);
+    let inheritable = caps::set_from_words(sets[0][2], sets[1][2]);
+    if !caps::capset_allowed(
+        credentials.caps_permitted,
+        effective,
+        permitted,
+        inheritable,
+    ) {
         return Err(-errno::EPERM);
+    }
+    // SAFETY: The current identity is owned by the synchronous syscall dispatcher.
+    unsafe {
+        ACTIVE.credentials.caps_effective = effective;
+        ACTIVE.credentials.caps_permitted = permitted;
     }
     Ok(0)
 }
