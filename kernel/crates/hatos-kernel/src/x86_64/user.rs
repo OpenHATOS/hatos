@@ -691,14 +691,19 @@ struct ChildExit {
     status: i32,
 }
 
-// COSMIC starts several services and thread pools alongside the compositor.
-const PROCESS_SLOTS: usize = if cfg!(feature = "x86-desktop-memory") {
+// COSMIC starts several services and thread pools alongside the compositor. HATOS (#597): on the
+// mini PC (12 CPUs) a logged-in COSMIC session left no room for a new process at 64 slots: every
+// fork and exec returned `EAGAIN`, so the `hatos-sshd` shell (`brush`) crashed on each remote
+// command. The COSMIC profile now allows 128 process groups and 1,024 queued tasks.
+const PROCESS_SLOTS: usize = if cfg!(feature = "x86-cosmic-memory") {
+    128
+} else if cfg!(feature = "x86-desktop-memory") {
     64
 } else {
     32
 };
 const RUNNABLE_LIMIT: usize = if cfg!(feature = "x86-cosmic-memory") {
-    512
+    1024
 } else if cfg!(feature = "x86-desktop-memory") {
     256
 } else {

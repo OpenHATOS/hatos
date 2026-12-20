@@ -579,6 +579,20 @@ Verified later on 2026-12-20, from a second reinstall that carried the receiver 
   is not in the journal, so the log cannot show what the greeter or session did. Use HDMI for
   that.
 
+Found and fixed on 2026-12-20 after a third reinstall ([#597](https://github.com/OpenHATOS/hatos/issues/597)):
+
+- With a COSMIC session running, every SSH remote command (`uname -a`) crashed `brush` at startup.
+  The same command worked at the greeter, and in QEMU. A shell that was already running showed
+  `failed to execute command 'tr': Resource temporarily unavailable (os error 11)`: the kernel
+  refused new processes (`EAGAIN`) at 64 process slots and 512 queued tasks.
+- The COSMIC profile now allows 128 process slots and 1,024 queued tasks
+  ([kernel-build.md](kernel-build.md)). Installer rebuilt and checked (`just smoke-x86-installer`
+  passed all five cases), NVMe erased only after the screen showed the mini PC's own disk (serial
+  `MGW7232000953`), boot from NVMe reached the greeter.
+- After login, `uname -a` over SSH returned the kernel line 3, 6 and 9 minutes into the session.
+- Not known: which of the two limits was the one that fired. The device logs refusals to the
+  serial console only. Both were raised together.
+
 ## Signed NVMe updates
 
 This is an opt-in system-root update, not an EFI update. Keep the EFI and
