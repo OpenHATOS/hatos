@@ -593,6 +593,14 @@ Found and fixed on 2026-12-20 after a third reinstall ([#597](https://github.com
 - Not known: which of the two limits was the one that fired. The device logs refusals to the
   serial console only. Both were raised together.
 
+### Firefox first run (T065, 2026-12-20)
+
+Firefox was installed from the signed catalog with `rack` and started in the COSMIC session. It
+aborts in GTK: `glycin` needs `capget`, which the kernel does not implement. Details, the rack
+permission fix and what is not verified: [Firefox first run on the mini PC](firefox.md#first-run-on-the-mini-pc-in-the-cosmic-session-t065-2026-12-20).
+Two device limits found on the way: a file piped over SSH stdin stalls at 128 KiB (use
+`busybox wget` over HTTP), and the injector cannot wake a display that went to sleep.
+
 ## Signed NVMe updates
 
 This is an opt-in system-root update, not an EFI update. Keep the EFI and

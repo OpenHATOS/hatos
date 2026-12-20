@@ -670,6 +670,11 @@ fn store_file(directory: &Path, destination: &Path, bytes: &[u8]) -> io::Result<
     }
     let mut staged = tempfile::NamedTempFile::new_in(directory)?;
     staged.write_all(bytes)?;
+    // HATOS (#442, T065): state files hold no secrets, and `rack launch` and `rack run` run as the
+    // desktop user, who must read `active.json` and the generation record. A temporary file is 0600.
+    staged
+        .as_file()
+        .set_permissions(Permissions::from_mode(0o644))?;
     staged.as_file().sync_all()?;
     staged.persist(destination).map_err(io::Error::other)?;
     File::open(directory)?.sync_all()
@@ -1250,6 +1255,13 @@ mod tests {
             0o644,
             "the desktop session runs as another user"
         );
+        // The desktop user also reads the active pointer and the generation record to resolve the app.
+        let active = fs::metadata(lab.store.join("active.json"))?;
+        assert_eq!(active.permissions().mode() & 0o777, 0o644);
+        for generation in fs::read_dir(lab.store.join("generations"))? {
+            let mode = generation?.metadata()?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o644, "generation records are world-readable");
+        }
         let app = &lab.installed()?[0];
         let icon = lab.payload(app).join(ICON);
         assert!(entry.contains("Name=Sample Browser\n"), "{entry}");
