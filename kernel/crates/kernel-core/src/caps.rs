@@ -28,6 +28,8 @@ pub const fn data_words(version: u32) -> Option<usize> {
 
 /// One 32-bit word of a capability set, `index` 0 for bits 0 to 31 and 1 for bits 32 to 63.
 #[must_use]
+// The low word is the low 32 bits of the set, and the high word is the next 32: both fit in a u32.
+#[allow(clippy::cast_possible_truncation)]
 pub const fn word(set: u64, index: usize) -> u32 {
     if index == 0 {
         set as u32
