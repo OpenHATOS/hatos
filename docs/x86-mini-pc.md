@@ -548,16 +548,36 @@ Verified 2026-12-20 after the 64 KiB per-CPU kernel stack fix ([#590](https://gi
 - The first boot from NVMe, chosen from F7 as `HATOS (512GB SSD)`, reached the COSMIC greeter.
 - A later cold power cycle, with no key presses, reached the greeter again after about three
   minutes. The previous reset loop did not recur in either boot.
-- Not verified yet: the previous boot's log on the device, and forwarding that log to the LAN
-  receiver. Forwarding needs a boot-time configuration file on the ESP and receiver credentials
-  that stay out of the repository. Neither exists in the installed image yet. Login was not tested
-  because the installer password is not stored in the repository.
-- Code ready, not run on the device: `boot-log-forward.service` sends older boot logs from
-  `/data/var/log/hatos` to the receiver after the collector starts (see
-  [docs/telemetry.md](telemetry.md#guest-otlp-collector)). Its build inputs are `HATOS_OTLP_ENDPOINT`,
-  `HATOS_OTLP_CA` and `HATOS_OTLP_HEADERS`. Keep the token in SOPS and generate the header with
-  `scripts/write-x86-otlp-config.sh`. The sender identity for the mini PC is still needed before a
-  hardware run, because reinstalling the NVMe for the check erases it again.
+Verified later on 2026-12-20, from a second reinstall that carried the receiver settings
+([PR #593](https://github.com/OpenHATOS/hatos/pull/593) forwarder):
+
+- The installer was built with `HATOS_OTLP_ENDPOINT`, `HATOS_OTLP_HEADERS` and `HATOS_OTLP_CA`
+  (a per-machine service account, its token in SOPS, the LAN ingest route and the public root
+  certificate). Building it exposed a staging bug, where the OTLP step always refused the probe
+  target. It is fixed in the same pull request as this record. The checked installer
+  (`just smoke-x86-installer`, five cases) was served once, and the installer reported completion
+  on `/dev/nvme0n1` (512 GB SSD, 488386 MiB), the same disk as before. The netboot script and
+  HTTP directory were then restored.
+- Boot 1 from NVMe reached the greeter. The `cosmic` password was typed through the USB injector.
+  The session showed a blank screen at 100 s and at 4.5 min, and the COSMIC panel appeared about
+  eight minutes after the login. That is slower than the earlier four minutes recorded under
+  [#424](https://github.com/OpenHATOS/hatos/issues/424), and it is the same long first login.
+- A forced power cycle (relay off and on, no clean shutdown) came back to the greeter. The reset
+  loop did not recur. Boot 2 started `boot-log-forward.service` after `network.service` reported
+  an address, and it logged `forwarded 0 previous boot log(s)` on boot 1, as expected, because no
+  earlier log existed.
+- **Previous boot's log reached the receiver.** After the forced reset, the receiver held 13
+  records from `hatos-boot-log`, all with boot sequence 1, sent by the mini PC after the network
+  came up. They show `hatos-init`, `network.service` (`NETWORK READY` on the LAN),
+  `otel-collector.service`, `sshd.service` and `boot-log-forward.service`. A search through the
+  receiver's own search API confirmed them. The LAN route accepts ingest only, so searching uses
+  the tailnet route.
+- Found on the device: `otel-collector.service` logged `journal export failed: Invalid argument
+  (os error 22)` on boot 1. The boot log still reached the receiver, because the forwarder does
+  not use the journal export. It is tracked in [#595](https://github.com/OpenHATOS/hatos/issues/595).
+- The log lines hold init and service messages only. The console output of `cosmic-probe.service`
+  is not in the journal, so the log cannot show what the greeter or session did. Use HDMI for
+  that.
 
 ## Signed NVMe updates
 
