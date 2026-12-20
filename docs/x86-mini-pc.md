@@ -538,6 +538,21 @@ Verified 2026-12-12 with the Alpine 3.24.4 COSMIC payload:
   iPXE: resetting the injector 20 seconds after power-on once froze the
   machine on the firmware logo. A boot without that reset started normally.
 
+Verified 2026-12-20 after the 64 KiB per-CPU kernel stack fix ([#590](https://github.com/OpenHATOS/hatos/issues/590), [PR #591](https://github.com/OpenHATOS/hatos/pull/591)):
+
+- The checked installer (`just smoke-x86-installer` passed all five cases) was served once from
+  Kudzu's netboot. The Intel I225-V IPv4 PXE entry, chosen from F7, showed the target
+  `/dev/nvme0n1` (512 GB SSD, 488386 MiB). The erase phrase was typed on that screen, and the
+  installer reported completion. The netboot script was then changed to return to the firmware, and
+  the installer copy was removed from the HTTP directory.
+- The first boot from NVMe, chosen from F7 as `HATOS (512GB SSD)`, reached the COSMIC greeter.
+- A later cold power cycle, with no key presses, reached the greeter again after about three
+  minutes. The previous reset loop did not recur in either boot.
+- Not verified yet: the previous boot's log on the device, and forwarding that log to the LAN
+  receiver. Forwarding needs a boot-time configuration file on the ESP and receiver credentials
+  that stay out of the repository. Neither exists in the installed image yet. Login was not tested
+  because the installer password is not stored in the repository.
+
 ## Signed NVMe updates
 
 This is an opt-in system-root update, not an EFI update. Keep the EFI and
