@@ -76,7 +76,8 @@ impl Journal {
         }
         self.attempted = true;
         match open_boot_log(dir, boot_ms) {
-            Ok(file) => {
+            Ok((file, path)) => {
+                eprintln!("HATOS boot log: {}", path.display());
                 self.sink = Some(Sink { file, written: 0 });
                 self.persist_pending();
             }
@@ -122,7 +123,7 @@ pub fn data_mounted() -> bool {
     }
 }
 
-fn open_boot_log(dir: &Path, boot_ms: u64) -> io::Result<File> {
+fn open_boot_log(dir: &Path, boot_ms: u64) -> io::Result<(File, PathBuf)> {
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("boot-{boot_ms:020}.log"));
     let file = OpenOptions::new()
@@ -130,7 +131,7 @@ fn open_boot_log(dir: &Path, boot_ms: u64) -> io::Result<File> {
         .append(true)
         .open(&path)?;
     prune_boot_logs(dir, KEPT_BOOT_LOGS)?;
-    Ok(file)
+    Ok((file, path))
 }
 
 // Removes the oldest boot logs so that at most `keep` remain.

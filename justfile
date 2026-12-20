@@ -838,6 +838,11 @@ smoke-x86-firefox-crash: build-firefox-package build-firefox-smoke-image
 smoke-x86-firefox-tabs: build-firefox-package build-firefox-smoke-image
     python3 scripts/smoke-x86-firefox.py --scenario tabs --timeout 900
 
+# BOOT LOG (#588): in QEMU, boot the stock Rust desktop on a fresh data volume, wait for init to announce its boot log, force a reset through QMP, then boot again on the same volume. Passes when the first boot's log survives the reset with its records and the second boot writes its own log. Writes build/boot-log/run-<pid>/. Needs QEMU, mkfs.fat, mtools and debugfs.
+smoke-x86-boot-log:
+    HATOS_X86_RUST_DATA=1 just build-x86-rust-desktop
+    python3 scripts/smoke-x86-boot-log.py
+
 # LIFECYCLE (T091, never shipped): build build/x86-cosmic/boot-data-firefox-smoke-base2.efi, the same smoke image as build-firefox-smoke-image with base generation 2 (/etc/hatos/base-generation). It is the base after the base update of the lifecycle smoke. The guest password is random and discarded. Needs HATOS_COSMIC_ROOT (default: the pinned COSMIC payload).
 build-firefox-smoke-base-image:
     openssl rand -base64 24 | HATOS_X86_RUST_DATA=1 HATOS_FIREFOX_SMOKE=1 HATOS_FIREFOX_SMOKE_BASE_GENERATION=2 HATOS_COSMIC_ROOT="${HATOS_COSMIC_ROOT:-build/cosmic-payload-pinned}" bash scripts/build-x86-cosmic.sh
