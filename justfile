@@ -843,6 +843,11 @@ smoke-x86-boot-log:
     HATOS_X86_RUST_DATA=1 just build-x86-rust-desktop
     python3 scripts/smoke-x86-boot-log.py
 
+# SSH (#597): in QEMU with KVM, boot build/x86-cosmic/boot-data.efi (the COSMIC VM with the data volume) with the guest's SSH port forwarded to the host loopback, and run one remote command with the build's key. Needs HATOS_COSMIC_ROOT (default build/cosmic-payload-pinned) and a throwaway password for the image.
+smoke-x86-ssh:
+    openssl rand -base64 24 | HATOS_X86_RUST_DATA=1 HATOS_COSMIC_ROOT="${HATOS_COSMIC_ROOT:-build/cosmic-payload-pinned}" bash scripts/build-x86-cosmic.sh
+    python3 scripts/smoke-x86-ssh.py
+
 # LIFECYCLE (T091, never shipped): build build/x86-cosmic/boot-data-firefox-smoke-base2.efi, the same smoke image as build-firefox-smoke-image with base generation 2 (/etc/hatos/base-generation). It is the base after the base update of the lifecycle smoke. The guest password is random and discarded. Needs HATOS_COSMIC_ROOT (default: the pinned COSMIC payload).
 build-firefox-smoke-base-image:
     openssl rand -base64 24 | HATOS_X86_RUST_DATA=1 HATOS_FIREFOX_SMOKE=1 HATOS_FIREFOX_SMOKE_BASE_GENERATION=2 HATOS_COSMIC_ROOT="${HATOS_COSMIC_ROOT:-build/cosmic-payload-pinned}" bash scripts/build-x86-cosmic.sh
