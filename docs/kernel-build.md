@@ -1325,6 +1325,18 @@ Clause: [K28](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k28-file-ope
   `USER` in `ioprio_get` report the default of every process, not an aggregate; `PR_SET_PTRACER`
   checks the pid only. `futex` (202) and `PR_CAPBSET_READ` (23) are open.
 
+### Capabilities (`capget` and `capset`, 2026-12-20, [#600](https://github.com/OpenHATOS/hatos/issues/600))
+
+`capget` (125) and `capset` (126) are implemented for the x86-64 kernel as "no capabilities".
+`capget` accepts header versions 1, 2 and 3, reports empty sets for the caller or pid 0, answers a
+probe with no data buffer, and for an unknown version writes version 3 into the header and returns
+`EINVAL`. `capset` returns 0 only for empty sets and `EPERM` otherwise. Another pid is `ESRCH`.
+The header rules are in `kernel/crates/kernel-core/src/caps.rs` with unit tests; the handler is
+`process_capabilities` in `x86_64/user.rs`. Before this, glycin (the image loader in gdk-pixbuf 2.44)
+failed with `Couldn't get Linux caps: Function not implemented` and Firefox aborted in GTK on the mini
+PC. Not verified on the device yet, and there is no QEMU fixture for the two calls. Limit: a process
+that needs a real capability gets none.
+
 ### Interval timers (contract K29)
 
 Clause: [K29](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k29-interval-timers-setitimer-getitimer-and-alarm-for-itimer_real).
