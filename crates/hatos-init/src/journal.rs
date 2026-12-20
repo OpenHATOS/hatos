@@ -132,12 +132,13 @@ pub fn data_mounted() -> bool {
     }
 }
 
-// Creates this boot's file. A timestamp already in use (the clock can restart from uptime)
-// moves to the next millisecond, so one collision does not disable the boot log.
+// Creates this boot's file, `boot-<sequence>-<unix-ms>.log`. The sequence follows the newest
+// existing log, so retention follows boot order even when the clock has moved backwards.
 fn open_boot_log(dir: &Path, boot_ms: u64) -> io::Result<(File, PathBuf)> {
     fs::create_dir_all(dir)?;
-    for offset in 0..BOOT_LOG_NAME_ATTEMPTS {
-        let path = dir.join(format!("boot-{:020}.log", boot_ms.saturating_add(offset)));
+    let mut sequence = last_boot_sequence(dir)?.saturating_add(1);
+    for _ in 0..BOOT_LOG_NAME_ATTEMPTS {
+        let path = dir.join(format!("boot-{sequence:06}-{boot_ms:020}.log"));
         match OpenOptions::new().create_new(true).append(true).open(&path) {
             Ok(file) => {
                 // Pruning is housekeeping: a failure is reported and the log still opens.
@@ -146,7 +147,7 @@ fn open_boot_log(dir: &Path, boot_ms: u64) -> io::Result<(File, PathBuf)> {
                 }
                 return Ok((file, path));
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => sequence += 1,
             Err(error) => return Err(error),
         }
     }
@@ -156,8 +157,32 @@ fn open_boot_log(dir: &Path, boot_ms: u64) -> io::Result<(File, PathBuf)> {
     ))
 }
 
+// The highest sequence number among the boot logs in `dir`, or 0 when there are none.
+fn last_boot_sequence(dir: &Path) -> io::Result<u64> {
+    let mut highest = 0;
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if let Some(sequence) = boot_log_sequence(&name.to_string_lossy()) {
+            highest = highest.max(sequence);
+        }
+    }
+    Ok(highest)
+}
+
+// The sequence number of a boot log name, `boot-<6 digits>-<20 digits>.log`, if it is one.
+fn boot_log_sequence(name: &str) -> Option<u64> {
+    let (sequence, unix_ms) = name
+        .strip_prefix("boot-")?
+        .strip_suffix(".log")?
+        .split_once('-')?;
+    if sequence.len() != 6 || unix_ms.len() != 20 {
+        return None;
+    }
+    sequence.parse().ok()
+}
+
 // Removes the oldest boot logs other than `active` so that at most `keep` remain in total.
-// `active` is never removed, even when the clock has moved backwards and it sorts oldest.
+// Logs are ordered by sequence number, not by time, and `active` is never removed.
 fn prune_boot_logs(dir: &Path, keep: usize, active: &Path) -> io::Result<()> {
     let mut logs: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -166,8 +191,7 @@ fn prune_boot_logs(dir: &Path, keep: usize, active: &Path) -> io::Result<()> {
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("boot-"))
-                && path.extension().is_some_and(|extension| extension == "log")
+                    .is_some_and(|name| boot_log_sequence(name).is_some())
         })
         .collect();
     logs.sort();
@@ -365,8 +389,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hatos-boot-log-{}-prune", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
-        for boot in 1..=KEPT_BOOT_LOGS + 2 {
-            fs::write(dir.join(format!("boot-{boot:020}.log")), b"old\n")?;
+        for sequence in 1..=KEPT_BOOT_LOGS + 2 {
+            let name = format!("boot-{sequence:06}-{:020}.log", 1_000 + sequence);
+            fs::write(dir.join(name), b"old\n")?;
         }
         let mut journal = Journal::default();
         journal.attach(&dir, 100);
@@ -377,7 +402,7 @@ mod tests {
         assert_eq!(names.len(), KEPT_BOOT_LOGS);
         assert_eq!(
             names.last().map(String::as_str),
-            Some("boot-00000000000000000100.log")
+            Some("boot-000007-00000000000000000100.log")
         );
         fs::remove_dir_all(&dir)
     }
@@ -392,7 +417,7 @@ mod tests {
         journal.close_disk();
         assert!(!journal.persisting());
         journal.record("after.service", 4, "stdout", b"after close", false);
-        let text = fs::read_to_string(dir.join(format!("boot-{:020}.log", 300)))?;
+        let text = fs::read_to_string(dir.join(format!("boot-000001-{:020}.log", 300)))?;
         assert!(text.contains("before close"));
         assert!(!text.contains("after close"));
         assert_eq!(
@@ -406,31 +431,54 @@ mod tests {
     }
 
     #[test]
-    fn a_taken_timestamp_moves_to_the_next_millisecond() -> io::Result<()> {
+    fn a_new_boot_takes_the_sequence_after_the_newest_log() -> io::Result<()> {
         let dir =
-            std::env::temp_dir().join(format!("hatos-boot-log-{}-collide", std::process::id()));
+            std::env::temp_dir().join(format!("hatos-boot-log-{}-sequence", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join(format!("boot-{:020}.log", 500)), b"earlier boot\n")?;
+        fs::write(
+            dir.join(format!("boot-000005-{:020}.log", 500)),
+            b"earlier boot\n",
+        )?;
         let mut journal = Journal::default();
         journal.attach(&dir, 500);
         assert!(journal.persisting());
-        assert!(dir.join(format!("boot-{:020}.log", 501)).is_file());
+        assert!(dir.join(format!("boot-000006-{:020}.log", 500)).is_file());
         assert_eq!(
-            fs::read(dir.join(format!("boot-{:020}.log", 500)))?,
+            fs::read(dir.join(format!("boot-000005-{:020}.log", 500)))?,
             b"earlier boot\n"
         );
         fs::remove_dir_all(&dir)
     }
 
     #[test]
-    fn pruning_never_removes_this_boot_when_the_clock_moved_backwards() -> io::Result<()> {
+    fn boot_log_names_parse_only_the_expected_shape() {
+        assert_eq!(
+            boot_log_sequence("boot-000012-00000000000000000345.log"),
+            Some(12)
+        );
+        assert_eq!(boot_log_sequence("boot-12-345.log"), None);
+        assert_eq!(boot_log_sequence("boot-000012-345.log"), None);
+        assert_eq!(
+            boot_log_sequence("boot-000012-00000000000000000345.txt"),
+            None
+        );
+        assert_eq!(
+            boot_log_sequence("other-000012-00000000000000000345.log"),
+            None
+        );
+    }
+
+    #[test]
+    fn pruning_keeps_the_preceding_boots_when_the_clock_moved_backwards() -> io::Result<()> {
         let dir =
             std::env::temp_dir().join(format!("hatos-boot-log-{}-backwards", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
-        for boot in 200..205 {
-            fs::write(dir.join(format!("boot-{boot:020}.log")), b"older\n")?;
+        // Earlier boots carry later timestamps: the clock was wrong when the newest one started.
+        for sequence in 1..=4 {
+            let name = format!("boot-{sequence:06}-{:020}.log", 200 + sequence);
+            fs::write(dir.join(name), b"older\n")?;
         }
         let mut journal = Journal::default();
         journal.attach(&dir, 100);
@@ -440,7 +488,14 @@ mod tests {
             .collect::<Result<_, _>>()?;
         names.sort();
         assert_eq!(names.len(), KEPT_BOOT_LOGS);
-        assert!(names.contains(&format!("boot-{:020}.log", 100)));
+        assert_eq!(
+            names.first().map(String::as_str),
+            Some("boot-000002-00000000000000000202.log")
+        );
+        assert_eq!(
+            names.last().map(String::as_str),
+            Some("boot-000005-00000000000000000100.log")
+        );
         fs::remove_dir_all(&dir)
     }
 

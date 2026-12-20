@@ -222,10 +222,11 @@ with a bounded drain when the service leader exits.
 ### Boot log on disk (#588)
 
 Once `storage.service` has mounted `hatos-data`, PID 1 writes every journal
-record to `/data/var/log/hatos/boot-<unix-ms>.log` and syncs the file after each
-record. Init prints `HATOS boot log: <path>` on the console when the file opens.
-Records retained in RAM from before the mount are written first. If the
-timestamp is already taken, the file takes the next free millisecond.
+record to `/data/var/log/hatos/boot-<sequence>-<unix-ms>.log` and syncs the file
+after each record. The six-digit sequence is one past the newest existing log, so
+boot order does not depend on the clock. Init prints `HATOS boot log: <path>` on
+the console when the file opens. Records retained in RAM from before the mount
+are written first.
 
 Each line holds six tab-separated fields: time in milliseconds, unit, pid,
 stream, truncated flag and message. Backslash, newline, carriage return and tab

@@ -40,7 +40,7 @@ DATA_LAYOUT = ROOT / "config/data-layout"
 OUTPUT = ROOT / "build/boot-log"
 LOG_DIR = "/var/log/hatos"  # Inside the data volume: /data/var/log/hatos on the running system.
 MARKER = "HATOS boot log: "
-LOG_NAME = re.compile(r"boot-\d{20}\.log")
+LOG_NAME = re.compile(r"boot-\d{6}-\d{20}\.log")
 SETTLE_SECONDS = 20  # Time for the first boot's services to record before the reset.
 
 
@@ -133,7 +133,8 @@ def read_log(disk: Path, name: str, scratch: Path) -> str:
 
 def valid_records(text: str) -> int:
     count = 0
-    for line in text.splitlines():
+    # Only newline-terminated records: a cut-off last line is not a complete record.
+    for line in text.split("\n")[:-1]:
         fields = line.split("\t")
         if len(fields) == 6 and fields[0].isdigit() and fields[4] in ("true", "false"):
             count += 1
