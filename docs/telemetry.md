@@ -179,8 +179,12 @@ an installer or data-volume image built by `scripts/build-x86-cosmic.sh`.
 `scripts/write-x86-otlp-config.sh` writes the header from a SOPS-held token
 without printing it. The build refuses these variables with
 `HATOS_PUBLIC_RELEASE=1`, because the headers file would ship a credential.
-Verification status: the forwarder is covered by unit tests and the staging
-checks. A boot-log arrival on the receiver has not been shown on hardware.
+Verification status: the forwarder is covered by unit tests, the staging
+checks and `just smoke-x86-boot-log` (a forced reset in QEMU). On the mini PC
+(2026-12-20) the previous boot's 13 records reached the receiver after a forced
+power cycle; see [docs/x86-mini-pc.md](x86-mini-pc.md). The header is a Basic
+credential for a per-machine service account. Searching the receiver needs its
+tailnet route, because the LAN ingest route accepts POSTs only.
 
 ## SSH VM diagnostics
 

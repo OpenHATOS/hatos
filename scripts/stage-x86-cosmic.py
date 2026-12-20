@@ -336,12 +336,12 @@ def main():
         file("/etc/hatos/otlp/headers", Path(otlp_headers).resolve(strict=True), "600")
         if otlp_ca:
             file("/etc/hatos/otlp/ca.pem", Path(otlp_ca).resolve(strict=True), "644")
-        # Telemetry units go into the shipped probe target. Refuse to combine with a step that
-        # already rewrote that target, because that step's requirements would be lost.
-        if "/etc/hatos/units/cosmic-probe.target" in entries:
-            parser.error("HATOS_OTLP_* cannot be combined with the update, Firefox or probe options")
+        # Telemetry units go into the shipped probe target. An earlier step (update, Firefox,
+        # probe) may already have staged a rewritten target; build on that copy, or on the
+        # template when none was staged, so its requirements are kept.
         target = stage / "cosmic-probe.target"
-        target.write_text((config / "cosmic-probe.target").read_text().replace(
+        source = target if target.exists() else config / "cosmic-probe.target"
+        target.write_text(source.read_text().replace(
             '"sshd.service"', '"sshd.service", "otel-collector.service", "boot-log-forward.service"', 1))
         if '"boot-log-forward.service"' not in target.read_text():
             raise ValueError("unexpected cosmic-probe.target requirements")
