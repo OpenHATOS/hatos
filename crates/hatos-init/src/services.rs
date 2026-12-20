@@ -843,7 +843,7 @@ mod tests {
             m.activate("graphical.target", true).unwrap();
             let all = request(&mut m, "status", None);
             assert!(all.ok);
-            assert_eq!(all.units.len(), 10);
+            assert_eq!(all.units.len(), 11);
             assert!(
                 all.units
                     .iter()

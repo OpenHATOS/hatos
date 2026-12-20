@@ -1,5 +1,6 @@
 //! Local OTLP/HTTP receiver and HTTPS forwarder.
 
+mod boot_log;
 mod journal;
 
 use axum::{
@@ -122,15 +123,31 @@ fn bind_receiver(path: &Path) -> std::io::Result<StdUnixListener> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `--forward-boot-log` is a one-shot run for a oneshot unit: it exits instead of idling.
+    let forward_only = std::env::args().any(|arg| arg == "--forward-boot-log");
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let (config, forwarder, client) = match configure(&cmdline, Path::new("/etc/hatos/otlp")) {
         Ok(Some(startup)) => startup,
+        Ok(None) if forward_only => return Ok(()),
         Ok(None) => return idle(),
+        Err(error) if forward_only => return Err(error),
         Err(error) => {
             eprintln!("HATOS OTLP collector disabled: {error}");
             return idle();
         }
     };
+    if forward_only {
+        let endpoint = format!("{}/v1/logs", forwarder.base);
+        let count = boot_log::forward(
+            &config,
+            Path::new(boot_log::BOOT_LOG_DIR),
+            &endpoint,
+            &client,
+        )
+        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
+        eprintln!("HATOS boot log: forwarded {count} previous boot log(s)");
+        return Ok(());
+    }
     let listener = bind_receiver(Path::new(LOCAL_RECEIVER))?;
     hatos_service::ready()?;
     let journal_endpoint = format!("{}/v1/logs", forwarder.base);

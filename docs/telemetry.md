@@ -162,6 +162,26 @@ Collector diagnostics are available locally through `hatosctl logs` and are
 excluded from journal export. Use a single journal export path per guest to
 avoid duplicate delivery alongside the legacy syslog forwarder.
 
+Installed x86 builds can also send the previous boot's log. `hatos-init` writes
+one file per boot to `/data/var/log/hatos` (see `docs/services.md`).
+`boot-log-forward.service` runs `hatos-otel-collector --forward-boot-log` after
+the network and collector start. It sends every older boot log in order, in
+chunks of 500 records, as OTLP logs with `service.name` `hatos-boot-log`, and
+records the last accepted sequence in `forwarded-boot-sequence`. The newest
+log, which belongs to the running boot, is not sent. A failed run leaves the
+marker unchanged, and the unit retries every 60 seconds. The receiver must
+accept duplicates, because a crash between an accepted send and the marker
+update sends that log again.
+
+`HATOS_OTLP_ENDPOINT` (an `https://` URL without credentials), `HATOS_OTLP_CA`
+and `HATOS_OTLP_HEADERS` (a `Authorization: Basic …` line) set the receiver for
+an installer or data-volume image built by `scripts/build-x86-cosmic.sh`.
+`scripts/write-x86-otlp-config.sh` writes the header from a SOPS-held token
+without printing it. The build refuses these variables with
+`HATOS_PUBLIC_RELEASE=1`, because the headers file would ship a credential.
+Verification status: the forwarder is covered by unit tests and the staging
+checks. A boot-log arrival on the receiver has not been shown on hardware.
+
 ## SSH VM diagnostics
 
 When guest telemetry is enabled, `hatos-sshd` records a channel trace with
