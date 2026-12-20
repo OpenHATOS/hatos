@@ -13,6 +13,19 @@ zero-length reads, and directional socket shutdown. The guest must
 report DHCP, ICMP, DNS and HTTP success and finish the normal UEFI smoke.
 See [the hardware limits](x86-mini-pc.md#igc-i225-v-driver).
 
+## x86-64 boot log across a reset (#588)
+
+`just smoke-x86-boot-log` builds the stock Rust desktop with the data volume
+(`HATOS_X86_RUST_DATA=1`) and boots it in QEMU (TCG) on a fresh data disk. It waits for
+init to print `HATOS boot log: <path>`, lets the log record for 20 seconds, forces a reset
+through QMP, then boots again on the same disk. Both boot logs are read back with
+`debugfs`. It passes when the first boot's log, named on its console, still exists with
+records, and the second boot wrote its own log. Artifacts: `build/boot-log/run-<pid>/`
+with `summary.json` and the serial logs. Needs QEMU, `mkfs.fat`, mtools and `debugfs`.
+Limit: QEMU runs with `-no-reboot`, so the QMP reset ends the VM at once. The test shows
+that records synced before the reset are on the volume. It does not simulate losing
+unsynced writes from a power cut. See [services](services.md#boot-log-on-disk-588).
+
 ## x86-64 refused-request log
 
 Run `just smoke-x86-rust-syscall-log`, which sets `HATOS_X86_SMOKE_SYSCALL_LOG=1`.

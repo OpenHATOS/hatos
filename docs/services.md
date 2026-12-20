@@ -219,6 +219,27 @@ as they expire. Service writes can block when their output buffers fill.
 Ordering between stdout and stderr reflects collection order. Capture ends
 with a bounded drain when the service leader exits.
 
+### Boot log on disk (#588)
+
+Once `storage.service` has mounted `hatos-data`, PID 1 writes every journal
+record to `/data/var/log/hatos/boot-<sequence>-<unix-ms>.log` and syncs the file
+after each record. The six-digit sequence is one past the newest existing log, so
+boot order does not depend on the clock. Init prints `HATOS boot log: <path>` on
+the console when the file opens. Records retained in RAM from before the mount
+are written first.
+
+Each line holds six tab-separated fields: time in milliseconds, unit, pid,
+stream, truncated flag and message. Backslash, newline, carriage return and tab
+are escaped as `\\`, `\n`, `\r` and `\t`. The newest four boot logs are kept, so
+the previous boot's file survives the current boot. Pruning never removes the
+current boot's file.
+
+A write error stops the disk log and is reported on the console; the RAM journal
+continues. On a switched-root shutdown, PID 1 writes what is pending and closes
+the file before it releases `/data`, so records made after that point stay in
+RAM only. Kernel messages and console output that does not pass through a
+service's capture are not in this file.
+
 Services with `console = true` keep their terminal streams. Their lifecycle
 events still appear in the journal. Kernel messages, early PID 1 boot errors,
 interactive terminal output, and diagnostics sent directly to a device remain
