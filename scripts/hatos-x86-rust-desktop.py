@@ -31,7 +31,7 @@ def firmware_images():
     raise FileNotFoundError(f"no matching OVMF code and variables images in {OVMF}")
 
 
-def netdev_arguments(network=False, capture=None, restrict=False):
+def netdev_arguments(network=False, capture=None, restrict=False, forwards=()):
     """The QEMU arguments of the guest's NIC.
 
     `network` attaches user-mode networking: the guest reaches the host through 10.0.2.2. `restrict`
@@ -44,6 +44,9 @@ def netdev_arguments(network=False, capture=None, restrict=False):
     netdev = "user,id=net0"
     if restrict:
         netdev += ",restrict=on"
+    for forward in forwards:
+        # HATOS (#597): `forwards` are (host port, guest port) pairs on the host's loopback.
+        netdev += f",hostfwd=tcp:127.0.0.1:{int(forward[0])}-:{int(forward[1])}"
     args = ["-netdev", netdev, "-device", "virtio-net-pci,disable-legacy=on,netdev=net0"]
     if capture is not None:
         # HATOS diagnostic (T082): every frame the guest's NIC sends or receives, in a pcap file.
@@ -52,7 +55,8 @@ def netdev_arguments(network=False, capture=None, restrict=False):
 
 
 def boot(directory, scratch, graphical, *, kernel=None, cosmic=False,
-         data_disk=None, desktop_memory=False, audio=None, network=False, restrict=False, capture=None):
+         data_disk=None, desktop_memory=False, audio=None, network=False, restrict=False, capture=None,
+         forwards=(), cpus=4):
     if kernel is None:
         kernel = BUILD / "boot.efi"
     machine = "q35,accel=kvm,max-ram-below-4g=3328M" if cosmic else "q35,accel=tcg,max-ram-below-4g=3328M" if desktop_memory else "q35,accel=tcg"
@@ -76,7 +80,7 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False,
             "-drive", f"if=none,id=data,format=raw,cache=writeback,file={qemu_path(data_disk)}",
             "-device", "virtio-blk-pci,drive=data,disable-legacy=on",
         ))
-    nic = netdev_arguments(network, capture, restrict)
+    nic = netdev_arguments(network, capture, restrict, forwards)
     audio_args = []
     if audio == "wav":
         recording = qemu_path(directory / "virtio-sound.wav")
@@ -89,7 +93,7 @@ def boot(directory, scratch, graphical, *, kernel=None, cosmic=False,
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
     return subprocess.Popen([
         "qemu-system-x86_64", "-machine", machine, "-cpu", cpu, "-name", name,
-        "-smp", "4", "-m", memory, "-display", "gtk" if graphical else "none", *video,
+        "-smp", str(int(cpus)), "-m", memory, "-display", "gtk" if graphical else "none", *video,
         "-monitor", "none", *nic, "-no-reboot",
         "-serial", f"file:{directory / 'serial.log'}",
         "-qmp", f"unix:{qemu_path(scratch / 'qmp')},server=on,wait=off",
