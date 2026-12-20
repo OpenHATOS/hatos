@@ -154,10 +154,14 @@ implements the decision, and this plan is updated with the link):
    [ADR 0005](../../docs/adr/0005-sparse-per-process-address-space.md) (accepted). "ADR 2" in
    `tasks.md` is the working name for that record.
 3. Linux compatibility before C and C++ reduction for third-party payload, with naming
-   and provenance (R8, R9).
+   and provenance (R8, R9). Written as
+   [ADR 0002](../../docs/adr/0002-linux-compatibility-before-c-and-c-reduction-naming-and-provenance.md).
 4. Developer bundle for on-device builds, outside the base (R11).
 5. Firefox as a Hat Rack package outside the atomic base, with the Hat Rack format and
-   scope changes it needs (R14).
+   scope changes it needs (R14). Written as
+   [ADR 0004](../../docs/adr/0004-firefox-as-a-hat-rack-package-outside-the-atomic-base.md).
+   (The working numbers 3 and 5 in this list map to 0002 and 0004; ADR 4, the developer
+   bundle, is not written yet.)
 
 **Gate result (pre-research)**: Pass. **Re-check after Phase 1 design**: Pass. The design
 artifacts add no new violation. The two conditions are carried into tasks: the ADRs must

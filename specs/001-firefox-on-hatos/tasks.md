@@ -249,7 +249,7 @@ This story does not need Firefox and starts in parallel with Phase 2.
 - [ ] T103 Run `just check`, `just abi-reference-check` and every smoke recipe touched by this feature on both kernels; fix regressions against the recorded COSMIC baselines in `docs/baselines/`
 - [ ] T104 Run [quickstart.md](./quickstart.md) section 7 on the mini PC and write one record per criterion (SC-001 to SC-006, SC-008 to SC-010) in `docs/firefox.md`, each with `data-model.md` Acceptance record.`criterion`, `increment`, `target`, `date`, `hatos_revision`, `package_version`, `measured`, `result` and `evidence`
 - [ ] T105 Confirm or revise the provisional SC-005 target in `specs/001-firefox-on-hatos/spec.md` from the measured baseline, with the maintainer's agreement
-- [ ] T106 Replace the research-note links in `specs/001-firefox-on-hatos/plan.md` with links to ADRs 1, 2, 3 and 5, and run `just adr-doctor` and `just adr-toc`
+- [X] T106 Replace the research-note links in `specs/001-firefox-on-hatos/plan.md` with links to ADRs 1, 2, 3 and 5, and run `just adr-doctor` and `just adr-toc`
 - [ ] T107 List affected wiki pages in the pull request; after merge, update the wiki page `research/Firefox-on-HATOS.md` from the merged revision and record the wiki revision in the pull request
 - [ ] T108 Publish the signed Firefox catalog and record its location in `docs/firefox.md`
 
