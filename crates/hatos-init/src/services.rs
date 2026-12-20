@@ -1,6 +1,6 @@
 //! System service state machine; GUI policy lives in packaged unit definitions.
 use crate::{
-    journal::{CONTROL_PAGE_SIZE, Capture, Journal},
+    journal::{self, CONTROL_PAGE_SIZE, Capture, Journal},
     process,
 };
 use hatos_service::{Kind, Request, Response, Restart, Status, Unit};
@@ -347,6 +347,20 @@ impl Manager {
         }
     }
     pub fn tick(&mut self) {
+        // Start this boot's disk log as soon as `storage.service` has mounted the data volume.
+        {
+            let mut journal = self.journal.lock().expect("journal available");
+            if !journal.persisting() && journal::data_mounted() {
+                let boot_ms = u64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX);
+                journal.attach(Path::new(journal::BOOT_LOG_DIR), boot_ms);
+            }
+        }
         let names: Vec<_> = self.units.keys().cloned().collect();
         // Reconcile requested activation and requirement availability before starting units.
         for name in names.iter().rev() {

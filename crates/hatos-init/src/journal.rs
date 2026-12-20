@@ -2,21 +2,36 @@
 use hatos_service::{JournalEntry, JournalPage};
 use std::{
     collections::VecDeque,
-    io::{self, Read},
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::{fd::OwnedFd, unix::fs::MetadataExt, unix::net::UnixStream},
+    path::{Path, PathBuf},
     process::Stdio,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const RETENTION: usize = 4096;
 const LINE_LIMIT: usize = 1024;
+/// Boot logs kept on `hatos-data`: this boot's file plus the three before it.
+pub const KEPT_BOOT_LOGS: usize = 4;
+/// Where the boot logs live once the data volume is mounted (`/var` is bound to `/data/var`).
+pub const BOOT_LOG_DIR: &str = "/data/var/log/hatos";
 // Eight maximally escaped records still fit the control client's 64 KiB buffer.
 pub const CONTROL_PAGE_SIZE: usize = 8;
+
+/// A per-boot file on the data volume, written after each journal record.
+struct Sink {
+    file: File,
+    /// Sequence of the last record written to `file`.
+    written: u64,
+}
 
 #[derive(Default)]
 pub struct Journal {
     entries: VecDeque<JournalEntry>,
     latest: u64,
+    sink: Option<Sink>,
+    attempted: bool,
 }
 
 impl Journal {
@@ -40,12 +55,125 @@ impl Journal {
             message: String::from_utf8_lossy(bytes).into_owned(),
             truncated,
         });
+        self.persist_pending();
     }
 
     pub fn latest(&self) -> u64 {
         self.latest
     }
 
+    /// Whether this boot's records are being written to disk.
+    pub fn persisting(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    /// Start a log file for this boot in `dir` and write every record still in memory to it.
+    /// Records made before the data volume existed are included. Only the first call does
+    /// anything; a failed attempt is not retried, so the console is not flooded.
+    pub fn attach(&mut self, dir: &Path, boot_ms: u64) {
+        if self.attempted {
+            return;
+        }
+        self.attempted = true;
+        match open_boot_log(dir, boot_ms) {
+            Ok(file) => {
+                self.sink = Some(Sink { file, written: 0 });
+                self.persist_pending();
+            }
+            Err(error) => eprintln!("HATOS boot log: {}: {error}", dir.display()),
+        }
+    }
+
+    // Appends records newer than the sink's last write and syncs them to disk.
+    fn persist_pending(&mut self) {
+        let Some(sink) = self.sink.as_mut() else {
+            return;
+        };
+        let mut lines = String::new();
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.sequence > sink.written)
+        {
+            lines.push_str(&boot_log_line(entry));
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let result = sink
+            .file
+            .write_all(lines.as_bytes())
+            .and_then(|()| sink.file.sync_data());
+        match result {
+            Ok(()) => sink.written = self.latest,
+            Err(error) => {
+                eprintln!("HATOS boot log: write failed, stopping: {error}");
+                self.sink = None;
+            }
+        }
+    }
+}
+
+/// Whether `/data` is a separate mount, not the root volume's directory.
+pub fn data_mounted() -> bool {
+    match (fs::metadata("/data"), fs::metadata("/")) {
+        (Ok(data), Ok(root)) => data.dev() != root.dev(),
+        _ => false,
+    }
+}
+
+fn open_boot_log(dir: &Path, boot_ms: u64) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(format!("boot-{boot_ms:020}.log"));
+    let file = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&path)?;
+    prune_boot_logs(dir, KEPT_BOOT_LOGS)?;
+    Ok(file)
+}
+
+// Removes the oldest boot logs so that at most `keep` remain.
+fn prune_boot_logs(dir: &Path, keep: usize) -> io::Result<()> {
+    let mut logs: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("boot-"))
+                && path.extension().is_some_and(|extension| extension == "log")
+        })
+        .collect();
+    logs.sort();
+    let excess = logs.len().saturating_sub(keep);
+    for path in logs.into_iter().take(excess) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+// One tab-separated record per line: time, unit, pid, stream, truncated flag, message.
+// Backslash, newline, carriage return and tab are escaped so each record stays on one line.
+fn boot_log_line(entry: &JournalEntry) -> String {
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\n",
+        entry.unix_ms,
+        escape(&entry.unit),
+        entry.pid,
+        escape(&entry.stream),
+        entry.truncated,
+        escape(&entry.message),
+    )
+}
+
+fn escape(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
+impl Journal {
     pub fn page(&self, after: u64, unit: Option<&str>, limit: usize) -> JournalPage {
         let oldest = self.entries.front().map_or(1, |entry| entry.sequence);
         let entries: Vec<_> = self
@@ -184,6 +312,48 @@ mod tests {
         assert!(page.entries[1].truncated);
         assert_eq!(page.entries[2].message, "last\u{fffd}");
         Ok(())
+    }
+
+    #[test]
+    fn records_before_and_after_attach_reach_the_boot_log() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("hatos-boot-log-{}-write", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut journal = Journal::default();
+        journal.record("early.service", 1, "stdout", b"before mount", false);
+        journal.attach(&dir, 1_700_000_000_000);
+        assert!(journal.persisting());
+        journal.record("late.service", 2, "stderr", b"tab\there\nline", true);
+
+        let logs: Vec<_> = fs::read_dir(&dir)?.collect::<Result<_, _>>()?;
+        assert_eq!(logs.len(), 1);
+        let text = fs::read_to_string(logs[0].path())?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with("\tearly.service\t1\tstdout\tfalse\tbefore mount"));
+        assert!(lines[1].ends_with("\tlate.service\t2\tstderr\ttrue\ttab\\there\\nline"));
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn attach_keeps_only_the_newest_boot_logs() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("hatos-boot-log-{}-prune", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        for boot in 1..=KEPT_BOOT_LOGS + 2 {
+            fs::write(dir.join(format!("boot-{boot:020}.log")), b"old\n")?;
+        }
+        let mut journal = Journal::default();
+        journal.attach(&dir, 100);
+        let mut names: Vec<String> = fs::read_dir(&dir)?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        names.sort();
+        assert_eq!(names.len(), KEPT_BOOT_LOGS);
+        assert_eq!(
+            names.last().map(String::as_str),
+            Some("boot-00000000000000000100.log")
+        );
+        fs::remove_dir_all(&dir)
     }
 
     #[test]
