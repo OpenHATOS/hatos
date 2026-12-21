@@ -526,6 +526,9 @@ struct Identity {
     /// The nice value (`-20..=19`) that `setpriority` stored (contract K21). It is not yet used
     /// by the scheduler.
     nice: i32,
+    /// The user namespace this task is in (ADR 0011, stage 1). 0 is the initial namespace. Entering
+    /// one never changes the credentials, so no global check passes because of it.
+    userns: u32,
 }
 
 /// The signals `kill`, `tkill` and `tgkill` deliver (contract K18): SIGHUP, SIGINT, SIGABRT,
@@ -661,7 +664,10 @@ static mut ACTIVE: Identity = Identity {
     comm: *b"init\0\0\0\0\0\0\0\0\0\0\0\0",
     umask: 0o022,
     nice: 0,
+    userns: 0,
 };
+/// Every user namespace that was made by `unshare` or `clone` (ADR 0011).
+static mut USERNS: kernel_core::userns::Table = kernel_core::userns::Table::new();
 static mut SHARED_MAPPINGS: SharedMappings = BTreeMap::new();
 static mut VFORK_PARENT: Option<Context> = None;
 static mut RUNNABLE: VecDeque<Task> = VecDeque::new();
@@ -1254,7 +1260,12 @@ fn census(runnable: &VecDeque<Task>) -> String {
 
 /// `fork` (57), and `clone(SIGCHLD, stack)` (56, contract K28). `number` names the call for the
 /// refusal log. A non-zero `stack` is the child's stack pointer, as Linux's `clone` gives it.
-fn fork_child(frame: &SyscallFrame, number: u64, stack: Option<u64>) -> Result<i64, i64> {
+fn fork_child(
+    frame: &SyscallFrame,
+    number: u64,
+    stack: Option<u64>,
+    userns: Option<u32>,
+) -> Result<i64, i64> {
     // SAFETY: The dispatcher owns the task records and address space on this CPU.
     unsafe {
         let runnable = &mut *addr_of_mut!(RUNNABLE);
@@ -1297,6 +1308,9 @@ fn fork_child(frame: &SyscallFrame, number: u64, stack: Option<u64>) -> Result<i
         context.id.pending_control = 0;
         context.id.control_senders = [(0, 0); CONTROL_SIGNALS.len()];
         context.id.tgid = pid;
+        if let Some(namespace) = userns {
+            context.id.userns = namespace;
+        }
         context.id.parent = ACTIVE.tgid;
         context.clear_child_tid = 0;
         context.futex = None;
@@ -1386,11 +1400,23 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
     if flags & !CLONE_DETACHED == PTHREAD_FLAGS {
         return clone_thread(frame).unwrap_or_else(|error| error);
     }
+    // `clone(CLONE_NEWUSER|SIGCHLD, stack)`: a fork whose child is in a new user namespace (ADR 0011).
+    if flags & kernel_core::userns::CLONE_NEWUSER != 0
+        && flags & !kernel_core::userns::CLONE_NEWUSER == u64::from(proc::SIGCHLD)
+    {
+        let stack = (stack != 0).then_some(stack);
+        return match new_user_namespace() {
+            Ok(namespace) => {
+                fork_child(frame, 56, stack, Some(namespace)).unwrap_or_else(|error| error)
+            }
+            Err(error) => error,
+        };
+    }
     // `clone(SIGCHLD, stack)` is `fork` (contract K28): the child is a copy, on `stack` if one is
     // given. The vfork form below keeps its own checks.
     if flags == u64::from(proc::SIGCHLD) {
         let stack = (stack != 0).then_some(stack);
-        return fork_child(frame, 56, stack).unwrap_or_else(|error| error);
+        return fork_child(frame, 56, stack, None).unwrap_or_else(|error| error);
     }
     // SAFETY: These globals are private to the synchronous dispatcher on one CPU. The refusals
     // read the run queue only, and no mutable reference to it is live here.
@@ -4348,6 +4374,44 @@ fn process_capabilities(number: u64, [header, data, ..]: [u64; 6]) -> Result<i64
     Ok(0)
 }
 
+/// A new user namespace below the caller's, owned by the caller's effective uid. Namespaces that no
+/// live task is in are reclaimed first, so a loop of `unshare` cannot fill the table (ADR 0011).
+fn new_user_namespace() -> Result<u32, i64> {
+    // SAFETY: The synchronous dispatcher owns the task records and the namespace table.
+    unsafe {
+        let runnable = &*addr_of_mut!(RUNNABLE);
+        let mut live: Vec<u32> = Vec::new();
+        live.try_reserve(runnable.len() + 2)
+            .map_err(|_| -errno::ENOMEM)?;
+        live.push(ACTIVE.userns);
+        if let Some(parent) = &*addr_of_mut!(VFORK_PARENT) {
+            live.push(parent.id.userns);
+        }
+        live.extend(runnable.iter().map(|task| task.context.id.userns));
+        let table = &mut *addr_of_mut!(USERNS);
+        table.retain_live(&live);
+        table.create(ACTIVE.userns, ACTIVE.credentials.euid)
+    }
+}
+
+/// `unshare` (272). Only `CLONE_NEWUSER` is implemented (ADR 0011, stage 1). The task keeps its
+/// credentials, so entering the namespace gives no power over any global resource.
+fn process_unshare([flags, ..]: [u64; 6]) -> Result<i64, i64> {
+    use kernel_core::userns::{CLONE_NEW_OTHER, CLONE_NEWUSER};
+    if flags & !(CLONE_NEWUSER | CLONE_NEW_OTHER) != 0 {
+        return Err(-errno::EINVAL);
+    }
+    if flags & CLONE_NEW_OTHER != 0 {
+        return Err(-errno::ENOSYS);
+    }
+    if flags & CLONE_NEWUSER != 0 {
+        let namespace = new_user_namespace()?;
+        // SAFETY: The current identity is owned by the synchronous syscall dispatcher.
+        unsafe { ACTIVE.userns = namespace };
+    }
+    Ok(0)
+}
+
 fn process_prctl([option, value, third, fourth, fifth, _]: [u64; 6]) -> Result<i64, i64> {
     match option {
         1 => {
@@ -5798,7 +5862,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         // SAFETY: Parent identity changes only at a syscall boundary.
         110 => i64::from(unsafe { ACTIVE.parent }),
         56 => clone_child(frame),
-        57 => fork_child(frame, 57, None).unwrap_or_else(|error| error),
+        57 => fork_child(frame, 57, None, None).unwrap_or_else(|error| error),
         59 => exec_child(frame).unwrap_or_else(|error| error),
         61 => wait_child(frame),
         62 => kill_task(pid_arg(args[0]), None, pid_arg(args[1])).unwrap_or_else(|error| error),
@@ -6218,6 +6282,7 @@ fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
         200 => kill_task(current_pid(), Some(pid_arg(args[0])), pid_arg(args[1])),
         234 => kill_task(pid_arg(args[0]), Some(pid_arg(args[1])), pid_arg(args[2])),
         157 => process_prctl(args),
+        272 => process_unshare(args),
         125 | 126 => process_capabilities(number, args),
         97 | 160 | 302 => fd_resource_limit(number, args),
         151 if args[0] & 3 != 0 && args[0] & !7 == 0 => Ok(0),

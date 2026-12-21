@@ -55,6 +55,7 @@ pub mod timer;
 pub mod uefi;
 pub mod update;
 pub mod usb_class;
+pub mod userns;
 pub mod v3d;
 pub mod vchiq_mmal;
 pub mod vectored;
