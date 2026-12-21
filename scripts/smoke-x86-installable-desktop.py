@@ -66,6 +66,7 @@ PUNCTUATION = {
     "+": ["shift", "equal"],
     ",": ["comma"],
     "@": ["shift", "2"],
+    "&": ["shift", "7"],
 }
 
 
@@ -130,6 +131,10 @@ def ocr_words(text: str) -> list[str]:
 
 def excerpt(text: str, limit: int = 16) -> str:
     return " | ".join(ocr_words(text)[:limit])
+
+
+def flat(text: str) -> str:
+    return " ".join(text.lower().split())
 
 
 def wait_log(vm, log: Path, marker: str, seconds: float, fail: tuple[str, ...] = ()) -> str:
@@ -411,27 +416,34 @@ def wait_ocr(qemu: Qemu, path: Path, seconds: float, ready) -> str | None:
 
 def launch_with_launcher(qemu: Qemu, run: Path, query: str, window_name: str,
                          window_ready, checks: list[Check]) -> bool:
-    """Open COSMIC Terminal from the launcher, retrying the launcher query if the window is slow."""
+    """Open COSMIC Terminal from the launcher, retrying with a clean launcher prompt."""
     qemu.press("meta_l", pause=2.0)
     launcher_text = wait_ocr(
         qemu, run / "05-launcher.ppm", 30,
-        lambda text: "search" in text.lower(),
+        lambda text: "type to search" in flat(text),
     )
     if launcher_text is None:
         qemu.press("meta_l", pause=2.0)
         launcher_text = wait_ocr(
             qemu, run / "05-launcher.ppm", 30,
-            lambda text: "search" in text.lower(),
+            lambda text: "type to search" in flat(text),
         )
     checks.append(Check("COSMIC launcher opens with Super after login").record(
         launcher_text is not None, f"OCR: {excerpt(launcher_text or '')}"))
     if launcher_text is None:
         return False
-    for attempt in range(1, 3):
+    for attempt in range(2):
+        if attempt:
+            # Close any leftover launcher or query, then wait for the empty prompt.
+            qemu.press("esc", pause=0.8)
+            qemu.press("meta_l", pause=2.0)
+            if wait_ocr(qemu, run / "05-launcher.ppm", 20,
+                        lambda text: "type to search" in flat(text)) is None:
+                break
         qemu.type_text(query, delay=0.12)
         filtered = wait_ocr(
             qemu, run / "06-launcher-terminal.ppm", 45,
-            lambda text: query in text.lower(),
+            lambda text: query in flat(text),
         )
         checks.append(Check(f"COSMIC launcher accepts {query!r}").record(
             filtered is not None, f"OCR: {excerpt(filtered or '')}"))
@@ -444,42 +456,55 @@ def launch_with_launcher(qemu: Qemu, run: Path, query: str, window_name: str,
             checks.append(Check(f"{window_name} opens from the launcher").record(
                 True, f"OCR: {excerpt(window_text)}"))
             return True
-        # The launcher result list can still be settling; reopen it and retry the query.
-        qemu.press("meta_l", pause=2.0)
-        wait_ocr(qemu, run / "05-launcher.ppm", 20, lambda text: "search" in text.lower())
     checks.append(Check(f"{window_name} opens from the launcher").record(
         False, "no terminal window after two launcher attempts"))
     return False
+
+
+def is_slashdot_page(text: str) -> bool:
+    lower = flat(text)
+    return "slashdot" in lower and any(marker in lower for marker in (
+        "news for nerds", "featured content", "login or sign up", "stories",
+        "topics:", "posted by", "read more"))
 
 
 def firefox_phase(qemu: Qemu, run: Path, desktop_frame: tuple[int, int, bytes], capture: Path,
                   checks: list[Check]) -> bool:
     if not launch_with_launcher(
             qemu, run, "terminal", "COSMIC Terminal",
-            lambda text: "terminal" in text.lower() and len(ocr_words(text)) >= 8,
+            lambda text: "terminal" in flat(text) and "type to search" not in flat(text),
             checks):
         return False
     # A focus transition makes the new client receive a fresh keyboard enter after it maps.
     qemu.press("meta_l", pause=1.5)
-    wait_ocr(qemu, run / "05-refocus.ppm", 20, lambda text: "search" in text.lower())
+    wait_ocr(qemu, run / "05-refocus.ppm", 20, lambda text: "type to search" in flat(text))
     qemu.press("esc", pause=1.5)
     time.sleep(1.0)
-    command = "rack run firefox " + URL
+    command = "/bin/rack run firefox " + URL + " &"
     qemu.type_text(command, delay=0.1)
     terminal_text = wait_ocr(
         qemu, run / "07-terminal-command.ppm", 60,
-        lambda text: "slashdot" in text.lower() or "rack" in text.lower(),
+        lambda text: all(word in flat(text) for word in ("rack", "firefox", "slashdot")),
     )
     checks.append(Check("COSMIC Terminal receives the Firefox command").record(
         terminal_text is not None, f"OCR: {excerpt(terminal_text or '')}"))
     if terminal_text is None:
         return False
+    terminal_frame = ppm_frame(run / "07-terminal-command.ppm")
     qemu.press("ret")
-    firefox_text = wait_ocr(
-        qemu, run / "08-firefox.ppm", 240,
-        lambda text: ("firefox" in text.lower() or "mozilla" in text.lower()
-                      or ("slashdot" in text.lower() and len(ocr_words(text)) >= 8)),
-    )
+    firefox_text = None
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        time.sleep(4)
+        shot = qemu.screenshot(run / "08-firefox.ppm")
+        frame = ppm_frame(shot)
+        text = ocr(shot)
+        lower = flat(text)
+        if (frames_differ(terminal_frame, frame) > 0.20 and len(ocr_words(text)) >= 8
+                and any(marker in lower for marker in (
+                    "mozilla", "welcome to firefox", "firefox privacy notice", "slashdot"))):
+            firefox_text = text
+            break
     checks.append(Check("COSMIC Terminal launches Firefox").record(
         firefox_text is not None, f"OCR: {excerpt(firefox_text or '')}"))
     if firefox_text is None:
@@ -489,17 +514,22 @@ def firefox_phase(qemu: Qemu, run: Path, desktop_frame: tuple[int, int, bytes], 
     while time.monotonic() < deadline:
         time.sleep(6)
         shot = qemu.screenshot(run / "09-slashdot.ppm")
+        frame = ppm_frame(shot)
         text = ocr(shot)
         captured = capture.exists() and b"slashdot.org" in capture.read_bytes()
-        if "slashdot" in text.lower() and captured and len(ocr_words(text)) >= 8:
+        if (frames_differ(terminal_frame, frame) > 0.20 and is_slashdot_page(text)
+                and captured and len(ocr_words(text)) >= 8):
             page_text = text
             break
     final = run / "09-slashdot.ppm"
     final_text = ocr(final) if final.exists() else ""
+    final_changed = (final.exists()
+                     and frames_differ(terminal_frame, ppm_frame(final)) > 0.20)
     captured = capture.exists() and b"slashdot.org" in capture.read_bytes()
     checks.append(Check("Firefox loaded slashdot.org").record(
-        page_text is not None and captured and "slashdot" in final_text.lower(),
-        f"capture has slashdot.org: {captured}; OCR: {excerpt(page_text or final_text, 20)}"))
+        page_text is not None and captured and final_changed and is_slashdot_page(final_text),
+        f"capture has slashdot.org: {captured}; frame changed: {final_changed}; "
+        f"OCR: {excerpt(page_text or final_text, 20)}"))
     return page_text is not None
 
 
