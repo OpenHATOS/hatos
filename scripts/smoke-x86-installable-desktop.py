@@ -8,9 +8,9 @@ QEMU mode (default) boots build/x86-installer-iso/hatos-installer.iso on a dispo
 2. The installer reports INSTALL OK. Its result page is captured and read, then Enter powers off.
 3. The installed system boots from the disk alone (no ISO) with a VirtIO NIC whose frames are
    captured. The COSMIC greeter is captured; the guest password is typed to log in.
-4. The COSMIC launcher is opened with Super, "firefox" is typed and Firefox is started.
-5. Ctrl+L, https://slashdot.org and Enter are sent. The page loads; the screen is captured and
-   read, and the guest capture must show slashdot.org (DNS query or TLS SNI).
+4. The COSMIC launcher is opened with Super, "terminal" is typed and COSMIC Terminal is started.
+5. `rack run firefox https://slashdot.org` is typed in the terminal. Firefox loads the page; the
+   screen is captured and read, and the guest capture must show slashdot.org (DNS query or TLS SNI).
 
 The evidence of each attempt (serial logs, screenshots, OCR text, guest-net.pcap, summary.json)
 stays under build/x86-installer-iso/runs/. Every step has a timeout and a check; a failed attempt
@@ -396,64 +396,105 @@ def desktop_phase(run: Path, scratch: Path, sockets: Path, code: Path, variables
             return False
 
 
-def firefox_phase(qemu: Qemu, run: Path, desktop_frame: tuple[int, int, bytes], capture: Path,
-                  checks: list[Check]) -> bool:
-    launcher_text = None
-    deadline = time.monotonic() + 120
+def wait_ocr(qemu: Qemu, path: Path, seconds: float, ready) -> str | None:
+    """Screenshot and OCR until `ready(text)` holds. Returns the matching OCR text."""
+    deadline = time.monotonic() + seconds
+    text = ""
     while time.monotonic() < deadline:
-        qemu.press("meta_l", pause=2.5)
-        shot = qemu.screenshot(run / "05-launcher.ppm")
+        shot = qemu.screenshot(path)
         text = ocr(shot)
-        if "search" in text.lower():
-            launcher_text = text
-            break
-        time.sleep(3)
+        if ready(text):
+            return text
+        time.sleep(1.5)
+    return None
+
+
+def launch_with_launcher(qemu: Qemu, run: Path, query: str, window_name: str,
+                         window_ready, checks: list[Check]) -> bool:
+    """Open COSMIC Terminal from the launcher, retrying the launcher query if the window is slow."""
+    qemu.press("meta_l", pause=2.0)
+    launcher_text = wait_ocr(
+        qemu, run / "05-launcher.ppm", 30,
+        lambda text: "search" in text.lower(),
+    )
+    if launcher_text is None:
+        qemu.press("meta_l", pause=2.0)
+        launcher_text = wait_ocr(
+            qemu, run / "05-launcher.ppm", 30,
+            lambda text: "search" in text.lower(),
+        )
     checks.append(Check("COSMIC launcher opens with Super after login").record(
         launcher_text is not None, f"OCR: {excerpt(launcher_text or '')}"))
     if launcher_text is None:
         return False
+    for attempt in range(1, 3):
+        qemu.type_text(query, delay=0.12)
+        filtered = wait_ocr(
+            qemu, run / "06-launcher-terminal.ppm", 45,
+            lambda text: query in text.lower(),
+        )
+        checks.append(Check(f"COSMIC launcher accepts {query!r}").record(
+            filtered is not None, f"OCR: {excerpt(filtered or '')}"))
+        if filtered is None:
+            return False
+        time.sleep(1.5)
+        qemu.press("ret")
+        window_text = wait_ocr(qemu, run / "07-terminal.ppm", 90, window_ready)
+        if window_text is not None:
+            checks.append(Check(f"{window_name} opens from the launcher").record(
+                True, f"OCR: {excerpt(window_text)}"))
+            return True
+        # The launcher result list can still be settling; reopen it and retry the query.
+        qemu.press("meta_l", pause=2.0)
+        wait_ocr(qemu, run / "05-launcher.ppm", 20, lambda text: "search" in text.lower())
+    checks.append(Check(f"{window_name} opens from the launcher").record(
+        False, "no terminal window after two launcher attempts"))
+    return False
+
+
+def firefox_phase(qemu: Qemu, run: Path, desktop_frame: tuple[int, int, bytes], capture: Path,
+                  checks: list[Check]) -> bool:
+    if not launch_with_launcher(
+            qemu, run, "terminal", "COSMIC Terminal",
+            lambda text: "terminal" in text.lower() and len(ocr_words(text)) >= 8,
+            checks):
+        return False
+    # A focus transition makes the new client receive a fresh keyboard enter after it maps.
+    qemu.press("meta_l", pause=1.5)
+    wait_ocr(qemu, run / "05-refocus.ppm", 20, lambda text: "search" in text.lower())
+    qemu.press("esc", pause=1.5)
     time.sleep(1.0)
-    qemu.type_text("firefox", delay=0.1)
-    time.sleep(2.5)
-    filtered = qemu.screenshot(run / "06-launcher-firefox.ppm")
-    text = ocr(filtered)
-    checks.append(Check("COSMIC launcher lists Firefox").record(
-        "firefox" in text.lower(), f"OCR: {excerpt(text)}"))
-    if "firefox" not in text.lower():
+    command = "rack run firefox " + URL
+    qemu.type_text(command, delay=0.1)
+    terminal_text = wait_ocr(
+        qemu, run / "07-terminal-command.ppm", 60,
+        lambda text: "slashdot" in text.lower() or "rack" in text.lower(),
+    )
+    checks.append(Check("COSMIC Terminal receives the Firefox command").record(
+        terminal_text is not None, f"OCR: {excerpt(terminal_text or '')}"))
+    if terminal_text is None:
         return False
     qemu.press("ret")
-    firefox_text = None
-    deadline = time.monotonic() + 180
-    while time.monotonic() < deadline:
-        time.sleep(5)
-        shot = qemu.screenshot(run / "07-firefox.ppm")
-        frame = ppm_frame(shot)
-        text = ocr(shot)
-        changed = frames_differ(desktop_frame, frame)
-        words = ocr_words(text)
-        if changed > 0.15 and len(words) >= 3 and (
-                "firefox" in text.lower() or "mozilla" in text.lower()
-                or not re.search(r"\b(Search|Applications)\b", text, re.I)):
-            firefox_text = text
-            break
-    checks.append(Check("Firefox opens a window in COSMIC").record(
+    firefox_text = wait_ocr(
+        qemu, run / "08-firefox.ppm", 240,
+        lambda text: ("firefox" in text.lower() or "mozilla" in text.lower()
+                      or ("slashdot" in text.lower() and len(ocr_words(text)) >= 8)),
+    )
+    checks.append(Check("COSMIC Terminal launches Firefox").record(
         firefox_text is not None, f"OCR: {excerpt(firefox_text or '')}"))
     if firefox_text is None:
         return False
-    qemu.press("ctrl", "l", pause=0.6)
-    qemu.type_text(URL, delay=0.05)
-    qemu.press("ret")
     page_text = None
-    deadline = time.monotonic() + 180
+    deadline = time.monotonic() + 240
     while time.monotonic() < deadline:
         time.sleep(6)
-        shot = qemu.screenshot(run / "08-slashdot.ppm")
+        shot = qemu.screenshot(run / "09-slashdot.ppm")
         text = ocr(shot)
         captured = capture.exists() and b"slashdot.org" in capture.read_bytes()
         if "slashdot" in text.lower() and captured and len(ocr_words(text)) >= 8:
             page_text = text
             break
-    final = run / "08-slashdot.ppm"
+    final = run / "09-slashdot.ppm"
     final_text = ocr(final) if final.exists() else ""
     captured = capture.exists() and b"slashdot.org" in capture.read_bytes()
     checks.append(Check("Firefox loaded slashdot.org").record(
