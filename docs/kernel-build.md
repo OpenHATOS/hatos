@@ -1340,6 +1340,17 @@ failed with `Couldn't get Linux caps: Function not implemented` and Firefox abor
 PC. Verified on the mini PC (2026-12-20): the `Couldn't get Linux caps` error no longer appears. There is no QEMU fixture for the two calls. Limit: no inheritable, ambient
 or bounding sets, so a program cannot raise a capability.
 
+### User namespaces, stage 1 (ADR 0011, [#605](https://github.com/OpenHATOS/hatos/issues/605))
+
+Implemented 2026-12-20, the first stage of [ADR 0011](adr/0011-kernel-namespaces-for-the-glycin-bwrap-sandbox-on-x86-64.md), which is still `proposed`:
+
+- `unshare(CLONE_NEWUSER)` (272) and `clone(CLONE_NEWUSER|SIGCHLD)` put the task, or the child, in a new user namespace, owned by the effective uid of the creator. Other `CLONE_NEW*` flags are `ENOSYS`, an unknown flag is `EINVAL`.
+- **Entering a namespace never changes the credentials.** Every global check (`is_privileged`, for example in `mount`) reads the same bits as before, so a namespace gives no power over the global mount tree or devices. A namespace-scoped check asks `userns::Table::holds_in`, which is true only inside the namespace that owns the resource. No scoped operation exists yet.
+- Reclaim and limits: a namespace that no live task is in (and that is not the parent of one) is freed when the next one is made, with no hook at exit. At most 64 namespaces, 16 per effective uid and 32 deep. A task that nests without end gets `ENOSPC` after 16.
+- Rules for writing a map (`Table::write_map`, `write_setgroups`) are implemented and unit-tested in `kernel/crates/kernel-core/src/userns.rs`: one extent, written once, and without a capability only the writer's own id with count 1 and `setgroups deny` first for a gid map.
+- Fixture: `tests/x86-k30-userns.rs`, run with `HATOS_X86_SMOKE_CONTRACT=k30 python3 scripts/smoke-x86-rust-uefi.py`. It passed in QEMU. As a negative control, a kernel that granted the global capabilities on `unshare` failed the two "global mount is still `EPERM`" checks.
+- **Not done:** `/proc/<pid>/uid_map`, `gid_map` and `setgroups` are not writable (every `/proc` file is read-only text), so `bwrap` still cannot set up its namespace and Firefox still aborts. The mount namespace, `pivot_root`, `/proc/self/mountinfo`, mount flags and the recorded-only namespaces are stages 2 to 4. `getuid` does not translate ids through a map. `unshare` does not refuse a multithreaded caller, as Linux does.
+
 ### Interval timers (contract K29)
 
 Clause: [K29](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k29-interval-timers-setitimer-getitimer-and-alarm-for-itimer_real).
