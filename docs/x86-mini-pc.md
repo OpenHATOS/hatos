@@ -470,7 +470,9 @@ build-x86-installer-iso` after `just build-firefox-package`. The image is writte
 `build/x86-installer-iso/guest-password` (or `HATOS_INSTALLER_PASSWORD`). Run
 `just smoke-x86-installable-desktop` to install it in QEMU, boot from the installed
 disk and open slashdot.org (up to five attempts; evidence under
-`build/x86-installer-iso/runs/`). The physical mini PC mode (`--mode hardware`) is not
+`build/x86-installer-iso/runs/`). Status: the QEMU smoke passes installation, boot to
+the COSMIC greeter, login and the desktop panel; the Firefox launch and keyboard-input
+step does not pass yet. The physical mini PC mode (`--mode hardware`) is not
 implemented yet.
 
 The password entered during the build belongs to the installed `cosmic`
