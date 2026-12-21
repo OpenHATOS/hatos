@@ -23,7 +23,7 @@ use crate::{
 pub const USAGE: &str = "usage:
   hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
       [--layout single|ab1 [--slot-kernel P] [--update-key P | --update-root-key P]]
-  hatos-image build-volume --out P (--rootfs-list P | --data-layout P) [--installed-volume system-a|system-b|data] [--data-seed P]
+  hatos-image build-volume --out P (--rootfs-list P | --data-layout P) [--installed-volume system-a|system-b|data] [--data-seed P] [--data-extra P]
   hatos-image fsck --image P [--check | --rollback]
   hatos-image extract --image P --part N --out F
   hatos-image probe --image P [--p1-only]
@@ -39,8 +39,9 @@ pub const USAGE: &str = "usage:
   hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
 
 /// The options that take a value; every other `--` word is a switch.
-const VALUE_OPTIONS: [&str; 31] = [
+const VALUE_OPTIONS: [&str; 32] = [
     "--data-seed",
+    "--data-extra",
     "--installed-volume",
     "--image",
     "--rootfs-list",
@@ -215,8 +216,12 @@ fn cmd_build_volume(mut args: Args) -> io::Result<()> {
     let data = args.value_os("--data-layout")?.map(PathBuf::from);
     let installed = args.value("--installed-volume")?;
     let seed = args.value_os("--data-seed")?;
+    let extra = args.value_os("--data-extra")?;
     if seed.is_some() && installed.as_deref() != Some("data") {
         return Err(usage("--data-seed requires --installed-volume data"));
+    }
+    if extra.is_some() && (data.is_none() || installed.as_deref() != Some("data")) {
+        return Err(usage("--data-extra requires --data-layout and --installed-volume data"));
     }
     args.finish()?;
     let (entries, label, mib) = match (root, data) {
@@ -254,6 +259,9 @@ fn cmd_build_volume(mut args: Args) -> io::Result<()> {
                     }
                     layout.dirs.push(entry);
                 }
+            }
+            if let Some(extra) = extra {
+                crate::merge_root_entries(&mut layout, &crate::read_list(std::path::Path::new(&extra))?)?;
             }
             let mib = match installed.as_deref() {
                 None => 256,

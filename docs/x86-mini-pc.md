@@ -463,6 +463,16 @@ HATOS_COSMIC_ROOT="$payload" just build-x86-installer
 just smoke-x86-installer
 ```
 
+To build the bootable installable desktop ISO (the live installer, COSMIC, and the
+Firefox Hat Rack store on `hatos-data`), run `HATOS_COSMIC_ROOT="$payload" just
+build-x86-installer-iso` after `just build-firefox-package`. The image is written to
+`build/x86-installer-iso/hatos-installer.iso`, with the guest password in
+`build/x86-installer-iso/guest-password` (or `HATOS_INSTALLER_PASSWORD`). Run
+`just smoke-x86-installable-desktop` to install it in QEMU, boot from the installed
+disk and open slashdot.org (up to five attempts; evidence under
+`build/x86-installer-iso/runs/`). The physical mini PC mode (`--mode hardware`) is not
+implemented yet.
+
 The password entered during the build belongs to the installed `cosmic`
 account. Serve the matching `build/x86-installer/installer.efi` and
 `installer.cpio` only on a trusted provisioning network. Use a one-time

@@ -679,6 +679,11 @@ static mut SIGPIPE_ACTION: [u64; 4] = [0; 4];
 static mut HANDLERS: [[u64; 4]; 65] = [[0; 4]; 65];
 static mut WAIT_DEADLINE: Option<i128> = None;
 static mut READINESS_RESTART: bool = false;
+/// Count of empty zero-timeout polls since the last cooperative yield. Yielding on every empty
+/// poll makes the caller wait for a full scheduler round over every waiter; sharing one yield
+/// across several calls keeps queued tasks moving without throttling a busy event loop.
+static mut EMPTY_POLL_YIELDS: u32 = 0;
+const EMPTY_POLL_YIELD_INTERVAL: u32 = 8;
 
 #[derive(Clone, Copy)]
 struct FutexWait {
@@ -3405,9 +3410,21 @@ fn poll_task(frame: &mut SyscallFrame, number: u64) -> Result<i64, i64> {
             || 0,
         )? {
             // A client that repeatedly polls with no timeout must let the
-            // processes that can produce its events run.
+            // processes that can produce its events run. Yield periodically:
+            // on every call, a process with many waiting threads pays a full
+            // scheduler round for each zero-timeout poll and stalls its loop.
             return Ok(if ready == 0 && duration == Some(0) {
-                schedule(frame, result)
+                // SAFETY: Only the BSP dispatcher changes the poll yield counter.
+                let yield_now = unsafe {
+                    EMPTY_POLL_YIELDS += 1;
+                    if EMPTY_POLL_YIELDS >= EMPTY_POLL_YIELD_INTERVAL {
+                        EMPTY_POLL_YIELDS = 0;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if yield_now { schedule(frame, result) } else { result }
             } else {
                 result
             });

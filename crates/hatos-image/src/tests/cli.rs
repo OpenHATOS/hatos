@@ -348,6 +348,54 @@ fn private_seed_goes_only_on_the_installed_data_volume() {
 }
 
 #[test]
+fn data_extra_adds_root_paths_to_the_installed_data_volume_only() {
+    let env = env("cli-extra");
+    let layout = env.dir.path("layout");
+    let extra = env.dir.path("extra");
+    let payload = env.dir.path("payload.bin");
+    let output = env.dir.path("volume.ext4");
+    fs::write(&payload, "package-data\n").unwrap();
+    fs::write(
+        &layout,
+        "version 1\ndir /var 755\ndir /var/lib 755\ndir /var/lib/hatos 755\n",
+    )
+    .unwrap();
+    fs::write(
+        &extra,
+        format!("file /var/lib/hatos/rack/payload.bin {} 640 0 0\n", p(&payload)),
+    )
+    .unwrap();
+    let mut args = [
+        "--out",
+        p(&output),
+        "--data-layout",
+        p(&layout),
+        "--data-extra",
+        p(&extra),
+        "--installed-volume",
+        "system-a",
+    ];
+    assert!(go("build-volume", &args).0.is_err());
+    args[7] = "data";
+    go("build-volume", &args).0.unwrap();
+    let stat = debugfs("stat /var/lib/hatos/rack/payload.bin", &output);
+    assert!(stat.contains("0640"), "{stat}");
+    assert!(debugfs("cat /var/lib/hatos/rack/payload.bin", &output).contains("package-data"));
+    assert!(debugfs("stat /var", &output).contains("Type: directory"));
+    fs::remove_file(&output).unwrap();
+
+    fs::write(
+        &extra,
+        format!("file /var/lib/hatos {} 640 0 0\n", p(&payload)),
+    )
+    .unwrap();
+    assert!(go("build-volume", &args).0.is_err());
+    fs::write(&extra, "dir /.hatos-layout-shadow 755 0 0\n").unwrap();
+    assert!(go("build-volume", &args).0.is_err());
+    fs::remove_file(&output).ok();
+}
+
+#[test]
 fn build_volume_uses_the_selected_manifest_and_preserves_existing_output() {
     let env = env("cli-volume");
     let manifest = env.dir.path("manifest");

@@ -1986,7 +1986,9 @@ fn test_immediate_ppoll_yields() -> bool {
             return false;
         }
         // Only an empty pipe before fork guarantees a zero result. The
-        // timer can run the child before the first post-fork poll.
+        // timer can run the child before the first post-fork poll, and the
+        // kernel yields once every eighth empty zero-timeout poll, so this
+        // loop covers at least two cooperative yields.
         let mut fd = [pipe[0], 1_i32];
         if syscall(271, fd.as_mut_ptr(), 1_u64, timeout.as_ptr(), 0_u64, 8_u64) != 0 {
             return false;

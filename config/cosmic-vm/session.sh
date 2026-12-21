@@ -1,5 +1,10 @@
 #!/bin/sh
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+export HOME=/home/cosmic
+export XDG_DATA_HOME=/home/cosmic/.local/share
+export XDG_CONFIG_HOME=/home/cosmic/.config
+export XDG_CACHE_HOME=/home/cosmic/.cache
+export XDG_STATE_HOME=/home/cosmic/.local/state
 export XDG_RUNTIME_DIR=/run/user/1001
 export XDG_CURRENT_DESKTOP=COSMIC
 export XDG_SESSION_DESKTOP=COSMIC

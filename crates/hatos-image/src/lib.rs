@@ -342,6 +342,39 @@ pub fn parse_layout(text: &str) -> io::Result<DataLayout> {
     Ok(DataLayout { version, dirs })
 }
 
+/// Add `gen_init_cpio` list entries to a data volume at the paths they name
+/// (relative to the data root), keeping the layout's own directories when both
+/// name the same directory. The extra list may not touch a layout marker.
+///
+/// # Errors
+/// A path that collides with a non-directory layout entry, or a reserved
+/// top-level name.
+pub fn merge_root_entries(layout: &mut DataLayout, entries: &[Entry]) -> io::Result<()> {
+    for entry in entries {
+        if entry.path.components().next().is_some_and(|c| {
+            c.as_os_str()
+                .as_encoded_bytes()
+                .starts_with(LAYOUT_MARKER.as_bytes())
+        }) {
+            return Err(invalid(format!(
+                "data entry /{} is reserved for the layout marker ({LAYOUT_MARKER}*)",
+                entry.path.display()
+            )));
+        }
+        match layout.dirs.iter().find(|d| d.path == entry.path) {
+            Some(existing) if existing.kind == EntryKind::Dir && entry.kind == EntryKind::Dir => {}
+            Some(_) => {
+                return Err(invalid(format!(
+                    "data entry /{} conflicts with the data layout",
+                    entry.path.display()
+                )));
+            }
+            None => layout.dirs.push(entry.clone()),
+        }
+    }
+    Ok(())
+}
+
 /// Read and parse a list file, naming the file in any error.
 ///
 /// # Errors

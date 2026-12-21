@@ -145,6 +145,10 @@ fn environment(
         ),
         // No crash report is sent from the package (research R7).
         ("MOZ_CRASHREPORTER_DISABLE".into(), "1".into()),
+        // HATOS: Firefox's Wayland proxy exits at once in the COSMIC session (#601). The browser
+        // then fails with "we don't have any display". This switch runs the browser without the
+        // proxy; it is the documented workaround from docs/firefox.md.
+        ("MOZ_DISABLE_WAYLAND_PROXY".into(), "1".into()),
         // The loader's library search path: the binary's directory, then the payload's lib. It is
         // set, not inherited, so no library from the base image or the caller's environment is
         // searched (FR-024a). The loader reads this variable in place of `--library-path` (ADR 0008).
@@ -330,6 +334,7 @@ mod tests {
         );
         assert_eq!(get("ICU_DATA"), OsString::from("/p/share/icu/78.3"));
         assert_eq!(get("MOZ_CRASHREPORTER_DISABLE"), OsString::from("1"));
+        assert_eq!(get("MOZ_DISABLE_WAYLAND_PROXY"), OsString::from("1"));
         // The loader reads its library path from the environment when the kernel runs it as the
         // binary's interpreter (ADR 0008). Children inherit it.
         assert_eq!(

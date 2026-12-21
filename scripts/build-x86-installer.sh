@@ -15,7 +15,9 @@ init=$CARGO_TARGET_DIR/$target/release/hatos-installer
 {
     grep -v '^CONFIG_CMDLINE=' config/qemu-x86-64.config
     grep -v '^CONFIG_CMDLINE=' config/x86-64-netboot.config
-    printf '%s\n' CONFIG_EFIVAR_FS=y CONFIG_PARTITION_ADVANCED=y CONFIG_EFI_PARTITION=y \
+    # CONFIG_EFI_HANDOVER_PROTOCOL lets GRUB load this kernel with an initrd from the ISO.
+    printf '%s\n' CONFIG_EFIVAR_FS=y CONFIG_EFI_HANDOVER_PROTOCOL=y \
+        CONFIG_PARTITION_ADVANCED=y CONFIG_EFI_PARTITION=y \
         'CONFIG_CMDLINE="quiet rdinit=/init panic=0"'
 } > "$work/installer.config"
 make -C linux O="$out/kernel" ARCH=x86 KCONFIG_ALLCONFIG="$work/installer.config" allnoconfig
@@ -54,6 +56,11 @@ for slot in system-a system-b data; do
         args=(--data-layout config/data-layout)
         if [[ -f $manifest.seed ]]; then
             args+=(--data-seed "$manifest.seed")
+        fi
+        if [[ -n ${HATOS_X86_INSTALLER_STORE:-} ]]; then
+            # An installable desktop ISO carries the Firefox Hat Rack store on hatos-data.
+            python3 scripts/x86_store_manifest.py "$HATOS_X86_INSTALLER_STORE" "$work/store.list"
+            args+=(--data-extra "$work/store.list")
         fi
     fi
     "$CARGO_TARGET_DIR/release/hatos-image" build-volume --out "$work/$slot.img" \

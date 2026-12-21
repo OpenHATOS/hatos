@@ -311,9 +311,19 @@ build-x86-netboot:
 build-x86-installer:
     HATOS_X86_INSTALLER=1 bash scripts/build-x86-cosmic.sh
 
+# Build the installable desktop ISO: the live installer, the COSMIC payloads, and the Firefox
+# Hat Rack store on hatos-data. Set HATOS_INSTALLER_PASSWORD to choose the guest password.
+build-x86-installer-iso:
+    bash scripts/build-x86-installer-iso.sh
+
 # Exercise cancellation and install on disposable NVMe drives, then boot from disk.
 smoke-x86-installer:
     python3 scripts/smoke-x86-installer.py
+
+# Install from the x86-64 installable desktop ISO, boot from disk and open slashdot.org in
+# Firefox. QEMU by default (5 attempts); `-- --mode hardware` runs the mini PC bench (3 attempts).
+smoke-x86-installable-desktop *args:
+    python3 scripts/smoke-x86-installable-desktop.py "$@"
 
 # Build an opt-in test installer; stage a broken and a working signed release over HTTP.
 smoke-x86-update:
