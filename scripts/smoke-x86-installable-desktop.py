@@ -137,6 +137,11 @@ def flat(text: str) -> str:
     return " ".join(text.lower().split())
 
 
+def launcher_open(text: str) -> bool:
+    # OCR sometimes drops the leading T of "Type to search apps...".
+    return "to search" in flat(text)
+
+
 def wait_log(vm, log: Path, marker: str, seconds: float, fail: tuple[str, ...] = ()) -> str:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -419,14 +424,12 @@ def launch_with_launcher(qemu: Qemu, run: Path, query: str, window_name: str,
     """Open COSMIC Terminal from the launcher, retrying with a clean launcher prompt."""
     qemu.press("meta_l", pause=2.0)
     launcher_text = wait_ocr(
-        qemu, run / "05-launcher.ppm", 30,
-        lambda text: "type to search" in flat(text),
+        qemu, run / "05-launcher.ppm", 30, launcher_open,
     )
     if launcher_text is None:
         qemu.press("meta_l", pause=2.0)
         launcher_text = wait_ocr(
-            qemu, run / "05-launcher.ppm", 30,
-            lambda text: "type to search" in flat(text),
+            qemu, run / "05-launcher.ppm", 30, launcher_open,
         )
     checks.append(Check("COSMIC launcher opens with Super after login").record(
         launcher_text is not None, f"OCR: {excerpt(launcher_text or '')}"))
@@ -437,8 +440,7 @@ def launch_with_launcher(qemu: Qemu, run: Path, query: str, window_name: str,
             # Close any leftover launcher or query, then wait for the empty prompt.
             qemu.press("esc", pause=0.8)
             qemu.press("meta_l", pause=2.0)
-            if wait_ocr(qemu, run / "05-launcher.ppm", 20,
-                        lambda text: "type to search" in flat(text)) is None:
+            if wait_ocr(qemu, run / "05-launcher.ppm", 20, launcher_open) is None:
                 break
         qemu.type_text(query, delay=0.12)
         filtered = wait_ocr(
@@ -449,9 +451,19 @@ def launch_with_launcher(qemu: Qemu, run: Path, query: str, window_name: str,
             filtered is not None, f"OCR: {excerpt(filtered or '')}"))
         if filtered is None:
             return False
+        launcher_frame = ppm_frame(run / "06-launcher-terminal.ppm")
         time.sleep(1.5)
         qemu.press("ret")
-        window_text = wait_ocr(qemu, run / "07-terminal.ppm", 90, window_ready)
+        window_text = None
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            shot = qemu.screenshot(run / "07-terminal.ppm")
+            frame = ppm_frame(shot)
+            text = ocr(shot)
+            if frames_differ(launcher_frame, frame) > 0.15 and window_ready(text):
+                window_text = text
+                break
+            time.sleep(1.5)
         if window_text is not None:
             checks.append(Check(f"{window_name} opens from the launcher").record(
                 True, f"OCR: {excerpt(window_text)}"))
@@ -472,12 +484,12 @@ def firefox_phase(qemu: Qemu, run: Path, desktop_frame: tuple[int, int, bytes], 
                   checks: list[Check]) -> bool:
     if not launch_with_launcher(
             qemu, run, "terminal", "COSMIC Terminal",
-            lambda text: "terminal" in flat(text) and "type to search" not in flat(text),
+            lambda text: "terminal" in flat(text),
             checks):
         return False
     # A focus transition makes the new client receive a fresh keyboard enter after it maps.
     qemu.press("meta_l", pause=1.5)
-    wait_ocr(qemu, run / "05-refocus.ppm", 20, lambda text: "type to search" in flat(text))
+    wait_ocr(qemu, run / "05-refocus.ppm", 20, launcher_open)
     qemu.press("esc", pause=1.5)
     time.sleep(1.0)
     command = "/bin/rack run firefox " + URL + " &"
