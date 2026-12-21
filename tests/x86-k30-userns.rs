@@ -9,6 +9,8 @@
 //! - `unshare(CLONE_NEWNS)` is `ENOSYS` (not implemented in this stage), and an unknown flag is
 //!   `EINVAL`.
 //! - `clone(CLONE_NEWUSER|SIGCHLD)` makes a child in a new namespace that `wait4` reports.
+//! - `/proc/self/uid_map`, `gid_map` and `setgroups` take the maps an unprivileged owner may write, and
+//!   refuse the rest. A parent writes its child's map, as `bwrap` does.
 //! - 100 children in new namespaces, one after another, all succeed: a namespace that no task
 //!   is in is reclaimed.
 //! - A task that nests namespaces without end is refused with `ENOSPC` after 16, the limit for
@@ -26,6 +28,10 @@ use core::{
 unsafe extern "C" {
     fn syscall(number: c_long, ...) -> c_long;
     fn write(fd: c_int, data: *const u8, length: usize) -> isize;
+    fn read(fd: c_int, data: *mut u8, length: usize) -> isize;
+    fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    fn sched_yield() -> c_int;
     fn __errno_location() -> *mut c_int;
     fn _exit(status: c_int) -> !;
 }
@@ -42,6 +48,7 @@ const CLONE_NEWUSER: c_long = 0x1000_0000;
 const CLONE_NEWNS: c_long = 0x0002_0000;
 const USER: c_long = 1000;
 
+const O_RDWR: c_int = 2;
 const EPERM: c_int = 1;
 const EINVAL: c_int = 22;
 const ENOSYS: c_int = 38;
@@ -101,6 +108,40 @@ fn in_child(body: fn() -> c_int) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Writes `text` to the proc file `path`. Returns the errno on failure.
+fn write_file(path: &[u8], text: &[u8]) -> Result<(), c_int> {
+    // SAFETY: `path` ends with a NUL and `text` is a valid slice.
+    unsafe {
+        let fd = open(path.as_ptr().cast(), O_RDWR);
+        if fd < 0 {
+            return Err(*__errno_location());
+        }
+        let written = write(fd, text.as_ptr(), text.len());
+        let error = if written < 0 { *__errno_location() } else { 0 };
+        close(fd);
+        if written < 0 { Err(error) } else { Ok(()) }
+    }
+}
+
+/// Whether the proc file `path` reads as exactly `want`.
+fn file_is(path: &[u8], want: &[u8]) -> bool {
+    let mut buffer = [0u8; 64];
+    // SAFETY: `path` ends with a NUL and the buffer is local.
+    unsafe {
+        let fd = open(path.as_ptr().cast(), 0);
+        if fd < 0 {
+            return false;
+        }
+        let count = read(fd, buffer.as_mut_ptr(), buffer.len());
+        close(fd);
+        count >= 0 && &buffer[..count as usize] == want
+    }
+}
+
+unsafe fn mount_proc() -> bool {
+    call(SYS_MOUNT, [b"proc\0".as_ptr() as c_long, b"/proc\0".as_ptr() as c_long, b"proc\0".as_ptr() as c_long, 0, 0, 0]) == Ok(0)
 }
 
 fn child_checks() -> c_int {
@@ -178,13 +219,98 @@ fn nesting_checks() -> c_int {
     }
 }
 
+fn map_checks() -> c_int {
+    let mut failed = 0;
+    let mut note = |passed: bool, label: &[u8]| {
+        if !passed {
+            say(b"HATOS K30 user namespaces: FAIL ");
+            say(label);
+            say(b"\n");
+            failed += 1;
+        }
+    };
+    note(call(SYS_SETUID, [USER, 0, 0, 0, 0, 0]) == Ok(0), b"setuid to the test user");
+    note(
+        file_is(b"/proc/self/uid_map\0", b"         0          0 4294967295\n"),
+        b"the initial namespace shows the identity map",
+    );
+    note(call(SYS_UNSHARE, [CLONE_NEWUSER, 0, 0, 0, 0, 0]) == Ok(0), b"unshare");
+    note(file_is(b"/proc/self/uid_map\0", b""), b"a new namespace has an empty uid_map");
+    note(write_file(b"/proc/self/uid_map\0", b"0 1001 1\n") == Err(EPERM), b"mapping another uid is EPERM");
+    note(write_file(b"/proc/self/uid_map\0", b"0 1000 2\n") == Err(EPERM), b"mapping two uids is EPERM");
+    note(write_file(b"/proc/self/gid_map\0", b"0 0 1\n") == Err(EPERM), b"a gid map before setgroups deny is EPERM");
+    note(write_file(b"/proc/self/uid_map\0", b"0 1000 1\n") == Ok(()), b"mapping its own uid works");
+    note(
+        file_is(b"/proc/self/uid_map\0", b"         0       1000          1\n"),
+        b"the uid_map reads back",
+    );
+    note(write_file(b"/proc/self/uid_map\0", b"0 1000 1\n") == Err(EPERM), b"a second write is EPERM");
+    note(write_file(b"/proc/self/setgroups\0", b"deny\n") == Ok(()), b"setgroups deny works");
+    note(file_is(b"/proc/self/setgroups\0", b"deny\n"), b"setgroups reads deny");
+    note(write_file(b"/proc/self/gid_map\0", b"0 0 1\n") == Ok(()), b"mapping its own gid works after setgroups deny");
+    note(global_mount() == Err(EPERM), b"a global mount is still EPERM after the maps");
+    failed
+}
+
+/// A child in a new namespace waits until its parent writes its map, as `bwrap` does.
+fn parent_writes_child_map() -> c_int {
+    if call(SYS_SETUID, [USER, 0, 0, 0, 0, 0]) != Ok(0) {
+        return 1;
+    }
+    match call(SYS_CLONE, [CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0, 0]) {
+        Ok(0) => {
+            let mut spins = 0;
+            while !file_is(b"/proc/self/uid_map\0", b"         0       1000          1\n") {
+                spins += 1;
+                if spins > 2_000_000 {
+                    // SAFETY: The child ends here.
+                    unsafe { _exit(4) }
+                }
+                // SAFETY: A plain yield.
+                unsafe { sched_yield() };
+            }
+            // SAFETY: The child ends here.
+            unsafe { _exit(0) }
+        }
+        Ok(child) => {
+            let digits = [child / 1_000_000_000 % 10, child / 100_000_000 % 10, child / 10_000_000 % 10, child / 1_000_000 % 10, child / 100_000 % 10, child / 10_000 % 10, child / 1_000 % 10, child / 100 % 10, child / 10 % 10, child % 10];
+            // The leading zeros are not a valid pid name, so use the shortest form.
+            let mut name = [0u8; 40];
+            let mut length = 0;
+            for byte in b"/proc/" {
+                name[length] = *byte;
+                length += 1;
+            }
+            let start = digits.iter().position(|d| *d != 0).unwrap_or(9);
+            for digit in &digits[start..] {
+                name[length] = b'0' + *digit as u8;
+                length += 1;
+            }
+            for byte in b"/uid_map\0" {
+                name[length] = *byte;
+                length += 1;
+            }
+            let wrote = write_file(&name[..length], b"0 1000 1\n");
+            let mut status = [0 as c_int; 1];
+            let waited = call(SYS_WAIT4, [child, address(&mut status), 0, 0, 0, 0]);
+            if wrote == Ok(()) && waited == Ok(child) && status[0] == 0 { 0 } else { 5 }
+        }
+        Err(_) => 6,
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *const c_char) -> c_int {
     let mut failures = 0_u32;
+    // SAFETY: Both strings end with a NUL.
+    let mounted = unsafe { mount_proc() };
+    check(&mut failures, b"mount /proc", mounted);
     for (label, body) in [
         (&b"namespace and safety checks"[..], child_checks as fn() -> c_int),
         (&b"clone(CLONE_NEWUSER) in a loop"[..], clone_checks),
         (&b"nesting limit"[..], nesting_checks),
+        (&b"writing maps"[..], map_checks),
+        (&b"parent writes the child's map"[..], parent_writes_child_map),
     ] {
         check(&mut failures, label, in_child(body));
     }

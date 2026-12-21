@@ -101,6 +101,21 @@ fn process_text(node: &str, open_files: u32) -> Option<String> {
     }
 }
 
+/// The process and name of `/self/uid_map`, `/<pid>/gid_map` and the like: the files that show and
+/// set the user namespace (ADR 0011). `/self` is the caller.
+pub(super) fn namespace_file(node: &str) -> Option<(i32, &str)> {
+    let (name, file) = node.strip_prefix('/')?.split_once('/')?;
+    if !matches!(file, "uid_map" | "gid_map" | "setgroups") {
+        return None;
+    }
+    let pid = if name == "self" {
+        super::user::current_pid()
+    } else {
+        procfs::pid_of_name(name)?
+    };
+    Some((pid, file))
+}
+
 /// The text of `/<pid>/stat`, `/<pid>/status` or `/<pid>/cmdline` for a live process `pid` (contract
 /// K27). The caller's own `stat` and `status` come from the same facts as `/proc/self`. Another
 /// process has no address space that HATOS reports (its `VmSize` is zero), and no open-descriptor
@@ -162,6 +177,9 @@ pub(super) fn file_text(node: &str, open_files: u32) -> Option<Vec<u8>> {
             procfs::meminfo_text(kib(total), kib(total.saturating_sub(used)))
         }
         _ => {
+            if let Some((pid, file)) = namespace_file(node) {
+                return super::user::userns_file_text(pid, file).map(String::into_bytes);
+            }
             return match procfs::numbered_file(node) {
                 Some((pid, file)) => numbered_text(pid, file, open_files),
                 None => process_text(node, open_files).map(String::into_bytes),

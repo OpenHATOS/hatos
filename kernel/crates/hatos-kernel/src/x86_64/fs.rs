@@ -697,6 +697,8 @@ fn write_event_counter(value: &mut u64, input: &[u8]) -> Result<usize, i64> {
 
 /// The generated files of each `/proc/<pid>` directory (contract K27).
 const PROCESS_FILES: [&str; 3] = ["stat", "status", "cmdline"];
+/// The user-namespace files of a process (ADR 0011). Unlike the others, a task may write them: the mode is open to all, and `userns_file_write` decides.
+const NAMESPACE_FILES: [&str; 3] = ["uid_map", "gid_map", "setgroups"];
 
 /// Whether `path` is the proc root or lies under it, which is when the per-process directories
 /// are made current (contract K27).
@@ -973,6 +975,9 @@ impl Namespace {
                 volume.create_file("/self/status", 0o444, false)?;
                 volume.create_file("/self/maps", 0o444, false)?;
                 volume.create_file("/self/comm", 0o444, false)?;
+                for file in NAMESPACE_FILES {
+                    volume.create_file(&alloc::format!("/self/{file}"), 0o666, false)?;
+                }
                 // HATOS has no cgroups, so the membership file is empty (contract K16).
                 volume.create_file("/self/cgroup", 0o444, false)?;
                 // `/proc/sys/crypto/fips_enabled`: the kernel has no FIPS mode (contract K16).
@@ -1554,6 +1559,24 @@ impl Namespace {
     }
 
     /// Whether the proc filesystem is mounted at `/proc`.
+    /// The process and file name when node `inode` of volume `filesystem` is a user-namespace file
+    /// of the proc filesystem (`/proc/self/uid_map`, `/proc/<pid>/gid_map`, ...).
+    fn namespace_write_target(
+        &mut self,
+        filesystem: FsId,
+        inode: u64,
+    ) -> Option<(i32, &'static str)> {
+        let mount = self.lookup("/proc").ok()?.mount;
+        let spec = self.tree.spec(mount)?;
+        if spec.fstype != "proc" || spec.fs != filesystem {
+            return None;
+        }
+        let path = self.volumes.get(filesystem)?.node_path(inode).ok()?;
+        let (pid, file) = super::procself::namespace_file(&path)?;
+        let file = NAMESPACE_FILES.into_iter().find(|name| *name == file)?;
+        Some((pid, file))
+    }
+
     fn proc_mounted(&mut self) -> bool {
         self.lookup("/proc")
             .ok()
@@ -1599,7 +1622,7 @@ impl Namespace {
             if live.contains(&pid) {
                 continue;
             }
-            for file in PROCESS_FILES {
+            for file in PROCESS_FILES.into_iter().chain(NAMESPACE_FILES) {
                 let _ = volume.unlink(&alloc::format!("/{name}/{file}"), false);
             }
             let _ = volume.unlink(&alloc::format!("/{name}"), true);
@@ -1613,6 +1636,12 @@ impl Namespace {
                 let path = alloc::format!("/{pid}/{file}");
                 if volume.lookup(&path).is_err() {
                     volume.create_file(&path, 0o444, false)?;
+                }
+            }
+            for file in NAMESPACE_FILES {
+                let path = alloc::format!("/{pid}/{file}");
+                if volume.lookup(&path).is_err() {
+                    volume.create_file(&path, 0o666, false)?;
                 }
             }
         }
@@ -1717,7 +1746,13 @@ impl Namespace {
         let file = match kind {
             NodeKind::Regular => {
                 let truncate = flags & open_flags::O_TRUNC != 0;
-                if read_only && (access != open_flags::O_RDONLY || truncate) {
+                // HATOS: The user-namespace files of a read-only proc mount take writes (ADR 0011).
+                let namespace_file = fstype == "proc"
+                    && volume
+                        .node_path(inode)
+                        .ok()
+                        .is_some_and(|path| super::procself::namespace_file(&path).is_some());
+                if read_only && !namespace_file && (access != open_flags::O_RDONLY || truncate) {
                     return Err(-errno::EROFS);
                 }
                 let generated = if fstype == "proc" {
@@ -2282,7 +2317,7 @@ impl Namespace {
         if let Some(File::Regular {
             filesystem,
             inode,
-            offset,
+            offset: _,
             flags,
         }) = self.files.get_mut(&id)
         {
@@ -2292,6 +2327,22 @@ impl Namespace {
             if input.is_empty() {
                 return Ok(0);
             }
+            let (filesystem, inode) = (*filesystem, *inode);
+            if let Some((pid, file)) = self.namespace_write_target(filesystem, inode) {
+                // HATOS: A write to a user-namespace file sets the map; it is not stored (ADR 0011).
+                let text = core::str::from_utf8(input).map_err(|_| -errno::EINVAL)?;
+                super::user::userns_file_write(pid, file, text)?;
+                return Ok(input.len());
+            }
+            let Some(File::Regular {
+                filesystem,
+                inode,
+                offset,
+                flags,
+            }) = self.files.get_mut(&id)
+            else {
+                return Err(-errno::EBADF);
+            };
             let volume = self.volumes.get_mut(*filesystem).ok_or(-errno::ENOENT)?;
             let start = if *flags & open_flags::O_APPEND != 0 {
                 usize::try_from(volume.stat(*inode)?.st_size).map_err(|_| -errno::EOVERFLOW)?
