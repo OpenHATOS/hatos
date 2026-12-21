@@ -4374,6 +4374,75 @@ fn process_capabilities(number: u64, [header, data, ..]: [u64; 6]) -> Result<i64
     Ok(0)
 }
 
+/// The user namespace of live process `pid`, or `None` when no thread of it is live.
+fn userns_of(pid: i32) -> Option<u32> {
+    live_identities()
+        .iter()
+        .find(|id| id.tgid == pid)
+        .map(|id| id.userns)
+}
+
+/// The text of `/proc/<pid>/uid_map`, `gid_map` or `setgroups` (ADR 0011). A task in the initial
+/// namespace reports the identity map, as Linux does.
+pub(super) fn userns_file_text(pid: i32, file: &str) -> Option<String> {
+    let namespace = userns_of(pid)?;
+    // SAFETY: The synchronous dispatcher owns the namespace table.
+    let table = unsafe { &*addr_of_mut!(USERNS) };
+    let line = |extent: Option<kernel_core::userns::Extent>| {
+        extent.map_or_else(String::new, |e| {
+            alloc::format!("{:>10} {:>10} {:>10}\n", e.inner, e.outer, e.count)
+        })
+    };
+    match (file, table.get(namespace)) {
+        ("uid_map" | "gid_map", None) => Some(String::from("         0          0 4294967295\n")),
+        ("uid_map", Some(space)) => Some(line(space.uid_map)),
+        ("gid_map", Some(space)) => Some(line(space.gid_map)),
+        ("setgroups", Some(space)) => Some(String::from(if space.setgroups_denied {
+            "deny\n"
+        } else {
+            "allow\n"
+        })),
+        ("setgroups", None) => Some(String::from("allow\n")),
+        _ => None,
+    }
+}
+
+/// A write to `/proc/<pid>/uid_map`, `gid_map` or `setgroups` (ADR 0011). The target must be in a
+/// user namespace other than the initial one. The writer must be in that namespace or in its
+/// parent. Without `CAP_SETUID` (`CAP_SETGID`) held globally, the writer must be the namespace's
+/// owner, and the map is limited to its own id.
+pub(super) fn userns_file_write(pid: i32, file: &str, text: &str) -> Result<(), i64> {
+    use kernel_core::cred::{CAP_SETGID, CAP_SETUID};
+    let namespace = userns_of(pid).ok_or(-errno::ESRCH)?;
+    // SAFETY: The synchronous dispatcher owns the namespace table and the active identity.
+    unsafe {
+        let table = &mut *addr_of_mut!(USERNS);
+        let space = *table.get(namespace).ok_or(-errno::EPERM)?;
+        let me = ACTIVE.userns;
+        if me != namespace && me != space.parent {
+            return Err(-errno::EPERM);
+        }
+        let credentials = ACTIVE.credentials;
+        if file == "setgroups" {
+            if credentials.euid != space.owner_euid && !credentials.is_privileged(CAP_SETGID) {
+                return Err(-errno::EPERM);
+            }
+            return table.write_setgroups(namespace, text);
+        }
+        let gid = file == "gid_map";
+        let (needed, writer) = if gid {
+            (CAP_SETGID, credentials.egid)
+        } else {
+            (CAP_SETUID, credentials.euid)
+        };
+        let privileged = credentials.is_privileged(needed);
+        if !privileged && credentials.euid != space.owner_euid {
+            return Err(-errno::EPERM);
+        }
+        table.write_map(namespace, gid, writer, privileged, text)
+    }
+}
+
 /// A new user namespace below the caller's, owned by the caller's effective uid. Namespaces that no
 /// live task is in are reclaimed first, so a loop of `unshare` cannot fill the table (ADR 0011).
 fn new_user_namespace() -> Result<u32, i64> {
