@@ -1177,12 +1177,24 @@ impl Namespace {
         let Some(id) = self.descriptors.get(&fd).map(|descriptor| descriptor.file) else {
             return;
         };
+        if !self.has_epoll_watch(id) {
+            return;
+        }
         let Some(open) = self.files.get(&id) else {
             return;
         };
         let ready = poll_open(self, open, 0x7fff).unwrap_or(0);
         let ready = u32::try_from(ready).unwrap_or(0);
         self.retain_delivered_edges(id, ready);
+    }
+
+    fn has_epoll_watch(&self, id: u64) -> bool {
+        self.files.values().any(|open| {
+            matches!(
+                open,
+                File::Epoll(watches) if watches.iter().any(|watch| watch.file == id)
+            )
+        })
     }
 
     /// Rearms read-side `EPOLLET` watches after a read, receive, or accept call.
@@ -1594,6 +1606,7 @@ impl Namespace {
         let File::Datagram(socket) = self.file(fd)? else {
             return Err(-errno::ENOTSOCK);
         };
+        let peer = socket.peer;
         let eof = socket.seqpacket && self.packet_eof(socket);
         let Some(packet) = self.datagram(fd)?.queue.pop_front() else {
             return if eof {
@@ -1606,6 +1619,9 @@ impl Namespace {
         output[..count].copy_from_slice(&packet.bytes[..count]);
         let (descriptors, control_truncated) =
             self.install_rights(packet.files, capacity, close_on_exec)?;
+        if let Some(peer) = peer {
+            self.retain_delivered_edges(peer, !epoll::EPOLLOUT);
+        }
         let flags =
             (i32::from(control_truncated) * 8) | (i32::from(count < packet.bytes.len()) * 32);
         Ok(ReceivedPacket {
@@ -3319,7 +3335,21 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
         File::Datagram(socket) => {
             let eof = socket.seqpacket && ns.packet_eof(socket);
             let readable = !socket.queue.is_empty() || eof;
-            (i16::from(readable) * POLLIN) | (i16::from(eof) * POLLHUP) | POLLOUT
+            let writable = match socket.peer {
+                Some(peer) => {
+                    socket.shutdown & 2 != 0
+                        || match ns.files.get(&peer) {
+                            Some(File::Datagram(target)) => {
+                                target.queue.len() < DATAGRAM_MAX_QUEUE || target.shutdown & 1 != 0
+                            }
+                            _ => true,
+                        }
+                }
+                None => true,
+            };
+            (i16::from(readable) * POLLIN)
+                | (i16::from(writable) * POLLOUT)
+                | (i16::from(eof) * POLLHUP)
         }
         File::Listener { pending, .. } => i16::from(!pending.is_empty()) * POLLIN,
         File::Terminal { index, master, .. } => {

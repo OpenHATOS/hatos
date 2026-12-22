@@ -2778,7 +2778,53 @@ fn test_pipe_epollet_backpressure() -> bool {
             && recv[0] == b'z'
             && close(writer) == 0
             && close(reader) == 0
+            && test_datagram_epollet_backpressure(epoll)
             && syscall(3, epoll) == 0
+    }
+}
+
+fn test_datagram_epollet_backpressure(epoll: i64) -> bool {
+    let mut pair = [-1_i32; 2];
+    let mut write_ev = [0_u8; 12];
+    write_ev[..4].copy_from_slice(&0x8000_0004_u32.to_le_bytes()); // EPOLLET | EPOLLOUT
+    write_ev[4..].copy_from_slice(&3_u64.to_le_bytes());
+    let mut out = [0_u8; 12];
+    let mut recv = [0_u8; 4];
+    // SAFETY: All buffers match the Linux x86-64 socketpair and packed epoll_event ABIs.
+    unsafe {
+        // AF_UNIX (1), SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC (5 | 0x80800)
+        if syscall(53, 1_u64, 5_u64 | 0x80800_u64, 0_u64, pair.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let [sender, receiver] = pair;
+        if syscall(233, epoll, 1_u64, sender, write_ev.as_ptr()) != 0
+            || syscall(232, epoll, out.as_mut_ptr(), 1_i32, 0_i32) != 1
+        {
+            return false;
+        }
+        // Fill the 16-packet peer queue until EAGAIN.
+        for _ in 0..16 {
+            if write(sender, b"p".as_ptr(), 1) != 1 {
+                return false;
+            }
+        }
+        if write(sender, b"p".as_ptr(), 1) != -1
+            || *__errno_location() != 11
+            // While full, POLLOUT must be clear so EPOLLET does not spin.
+            || syscall(232, epoll, out.as_mut_ptr(), 1_i32, 0_i32) != 0
+            // Receiving one packet frees a slot and must rearm EPOLLOUT on the sender.
+            || read(receiver, recv.as_mut_ptr(), recv.len()) != 1
+            || recv[0] != b'p'
+            || syscall(232, epoll, out.as_mut_ptr(), 1_i32, 0_i32) != 1
+            || u32::from_le_bytes([out[0], out[1], out[2], out[3]]) & 4 == 0
+            || u64::from_le_bytes([
+                out[4], out[5], out[6], out[7], out[8], out[9], out[10], out[11],
+            ]) != 3
+            || write(sender, b"q".as_ptr(), 1) != 1
+        {
+            return false;
+        }
+        close(sender) == 0 && close(receiver) == 0
     }
 }
 
