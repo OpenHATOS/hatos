@@ -209,9 +209,16 @@ impl Namespace {
         }
     }
 
-    fn check_mount_space(&self, extra: usize) -> Result<(), i64> {
-        if self.tree.count() + extra > MAX_MOUNTS {
-            return Err(-errno::ENOSPC);
+    /// Whether the tree has room for one mount, or for a recursive bind, which can at most double it.
+    fn check_mount_space(&mut self, recursive: bool) -> Result<(), i64> {
+        let full =
+            |tree: &MountTree| tree.count() + if recursive { tree.count() } else { 1 } > MAX_MOUNTS;
+        if full(&self.tree) {
+            // The last descriptor of a detached mount may have been closed since the last call.
+            self.reap_mounts();
+            if full(&self.tree) {
+                return Err(-errno::ENOSPC);
+            }
         }
         Ok(())
     }
@@ -251,7 +258,7 @@ impl Namespace {
         }
         if flags & ms::MS_BIND != 0 {
             let recursive = flags & ms::MS_REC != 0;
-            self.check_mount_space(if recursive { self.tree.count() } else { 1 })?;
+            self.check_mount_space(recursive)?;
             let source = self.lookup(source)?;
             let location = self.lookup(target)?;
             self.check_same_kind(&source, &location)?;
@@ -278,7 +285,7 @@ impl Namespace {
             let mount = self.mount_root(&source)?;
             return self.tree.move_mount(mount, location);
         }
-        self.check_mount_space(1)?;
+        self.check_mount_space(false)?;
         let credentials = super::super::user::current_credentials();
         let private = (!credentials.is_privileged(kernel_core::cred::CAP_SYS_ADMIN)).then_some(
             PrivateMount {

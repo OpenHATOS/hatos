@@ -3609,7 +3609,9 @@ pub(super) fn mapped_file(fd: u64) -> Result<Option<(kernel_core::filemap::FileI
             return Err(-errno::EACCES);
         }
         let volume = ns.volumes.get(*filesystem).ok_or(-errno::ENOENT)?;
-        if let Volume::Memory(memory) = volume
+        // A noexec file always takes file pages, which record that.
+        if !*noexec
+            && let Volume::Memory(memory) = volume
             && let Some(kernel_core::vfs::InodeKind::File(alloc::borrow::Cow::Borrowed(_))) =
                 memory.inode(*inode).map(|inode| &inode.kind)
         {

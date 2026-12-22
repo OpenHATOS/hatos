@@ -178,22 +178,22 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
 
-/// Whether the caller's mount table holds `needle`. `None` if the table cannot be read or is empty.
+/// Whether the caller's mount table holds `needle`. `None` if the table cannot be read to
+/// its end or is empty.
 fn mountinfo_holds(path: &[u8], needle: &[u8]) -> Option<bool> {
     let mut buffer = [0_u8; 4096];
     let fd = open(path, 0).ok()?;
     let mut length = 0;
-    while let Ok(count) = call(
-        SYS_READ,
-        [fd, buffer[length..].as_mut_ptr() as c_long, (buffer.len() - length) as c_long, 0, 0],
-    ) {
-        if count == 0 {
-            break;
+    let complete = loop {
+        let rest = &mut buffer[length..];
+        match call(SYS_READ, [fd, rest.as_mut_ptr() as c_long, rest.len() as c_long, 0, 0]) {
+            Ok(0) => break !rest.is_empty(),
+            Ok(count) => length += count as usize,
+            Err(_) => break false,
         }
-        length += count as usize;
-    }
+    };
     close(fd);
-    (length > 0).then(|| contains(&buffer[..length], needle))
+    (complete && length > 0).then(|| contains(&buffer[..length], needle))
 }
 
 fn mountinfo_has(path: &[u8], needle: &[u8]) -> bool {
@@ -403,6 +403,26 @@ fn mapped_files(checks: &mut Checks) {
         );
         checks.is(call(SYS_MUNMAP, [page, PAGE, 0, 0, 0]), Ok(0), b"munmap");
     }
+    // A file of the boot archive, through a noexec bind.
+    checks.is(mkdir(b"/b\0"), Ok(0), b"mkdir /b");
+    checks.is(bind(b"/\0", b"/b\0", 0), Ok(0), b"bind the boot root");
+    checks.is(change(b"/b\0", MS_REMOUNT | MS_BIND | MS_NOEXEC), Ok(0), b"make it noexec");
+    let init = open(b"/b/init\0", 0).unwrap_or(-1);
+    let page = map(init, PROT_READ, MAP_PRIVATE).unwrap_or(0);
+    close(init);
+    checks.that(page > 0, b"map a boot file");
+    if page > 0 {
+        // SAFETY: The page is mapped for reading.
+        let byte = unsafe { core::ptr::read_volatile(page as *const u8) };
+        checks.that(byte == 0x7f, b"the boot file reads as an ELF file");
+    }
+    checks.is(
+        call(SYS_MPROTECT, [page, PAGE, PROT_READ | PROT_EXEC, 0, 0]),
+        Err(EACCES),
+        b"mprotect of a boot file for execution",
+    );
+    checks.is(umount(b"/b\0", 0), Ok(0), b"umount the bind of the boot root");
+
     let created = open(b"/n/created\0", O_CREAT_RDWR).unwrap_or(-1);
     checks.is(call(SYS_WRITE, [created, b"x".as_ptr() as c_long, 1, 0, 0]), Ok(1), b"write a new file");
     checks.is(map(created, PROT_READ | PROT_EXEC, MAP_PRIVATE), Err(EPERM), b"mmap of a new file for execution");
