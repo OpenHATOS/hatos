@@ -634,7 +634,7 @@ Limits, each a gap against Linux:
 **Process information (K6, and K12 for the per-thread file).** `/proc/self/fd` lists one entry per
 open descriptor, and `/proc/self/task` lists the threads of the caller. `/proc/self/stat`,
 `/proc/self/status`, `/proc/self/maps`, `/proc/self/task/<tid>/stat`, `/proc/cpuinfo` and
-`/proc/meminfo` are in Linux format. `/proc/self/ns/user` does not exist.
+`/proc/meminfo` are in Linux format. `/proc/self/ns/user` and `/proc/self/ns/mnt` read as links.
 
 - The text is built by `kernel-core/src/procfs.rs` (host tests `process_info_tests` and
   `proc_path_tests`) and written into the file when it is opened. The mount and the open paths are
