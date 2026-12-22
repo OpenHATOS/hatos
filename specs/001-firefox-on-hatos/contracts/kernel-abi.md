@@ -352,7 +352,7 @@ the measured gap list are appended as K9 onwards during implementation.
   - The siginfo of a signal sent by `kill` has `si_code` `SI_KERNEL` and no `si_pid`. Linux
     reports `SI_USER` and the sender's pid.
   - `rt_sigtimedwait` and `rt_sigpending` are not implemented.
-  - `pause` (34) is not implemented.
+  - `pause` (34) is implemented (`#587`, tested in `k29`).
 
 ## K19. `pwritev2` (328) writes a vector at an offset, or at the file position when the offset is -1
 
@@ -678,8 +678,8 @@ the measured gap list are appended as K9 onwards during implementation.
 - Limits: the timer belongs to the task that armed it, so another thread of the same process does
   not see it, and SIGALRM goes to that thread. Linux keeps the timer per process and delivers the
   signal to the process. A process that runs without making a system call takes SIGALRM at its next
-  system call or timer tick, as K18 describes. `pause` (34) is not implemented, so the fixture
-  checks the timer's EINTR on a blocking `read`. The timer is not measured in Firefox yet.
+  system call or timer tick, as K18 describes. `pause` (34) is implemented (`#587`) and checked
+  alongside the blocking `read` in `k29`. The timer is not measured in Firefox yet.
 
 ## Gap-list scope for K9 to K12
 

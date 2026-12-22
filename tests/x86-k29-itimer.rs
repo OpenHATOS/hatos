@@ -41,11 +41,14 @@ unsafe extern "C" {
 }
 
 const RT_SIGACTION: c_long = 13;
+const RT_SIGPROCMASK: c_long = 14;
+const PAUSE: c_long = 34;
 const GETPID: c_long = 39;
 const SETITIMER: c_long = 38;
 const GETITIMER: c_long = 36;
 const ALARM: c_long = 37;
 const WAIT4: c_long = 61;
+const KILL: c_long = 62;
 const EXECVE: c_long = 59;
 const CLOCK_GETTIME: c_long = 228;
 
@@ -54,8 +57,13 @@ const ITIMER_VIRTUAL: c_long = 1;
 const ITIMER_PROF: c_long = 2;
 const CLOCK_MONOTONIC: c_long = 1;
 
+const SIGUSR1: c_int = 10;
+const SIGUSR2: c_int = 12;
 const SIGALRM: c_int = 14;
 const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+const SIG_BLOCK: c_long = 0;
+const SIG_UNBLOCK: c_long = 1;
 const SA_SIGINFO: u64 = 0x4;
 const SA_RESTORER: u64 = 0x0400_0000;
 const EINTR: c_int = 4;
@@ -67,6 +75,7 @@ const MS: u64 = 1_000_000;
 
 /// The alarm handler's runs. Each fork child has its own copy.
 static ALARM_RUNS: AtomicUsize = AtomicUsize::new(0);
+static USR1_RUNS: AtomicUsize = AtomicUsize::new(0);
 
 /// The kernel's `struct timeval`.
 #[repr(C)]
@@ -134,15 +143,19 @@ unsafe extern "C" fn on_alarm(_signal: c_int, _info: *mut c_void, _context: *mut
     ALARM_RUNS.fetch_add(1, Ordering::Relaxed);
 }
 
+unsafe extern "C" fn on_usr1(_signal: c_int, _info: *mut c_void, _context: *mut c_void) {
+    USR1_RUNS.fetch_add(1, Ordering::Relaxed);
+}
+
 fn runs() -> usize {
     ALARM_RUNS.load(Ordering::Relaxed)
 }
 
-/// Sets SIGALRM to `handler`: `SIG_DFL`, or `on_alarm` with the kernel's restorer.
-fn set_alarm_action(handler: usize) -> c_long {
-    let action = if handler == SIG_DFL {
+/// Sets `signal` to `handler`: `SIG_DFL`, `SIG_IGN`, or a handler with the kernel's restorer.
+fn set_signal_action(signal: c_int, handler: usize) -> c_long {
+    let action = if handler == SIG_DFL || handler == SIG_IGN {
         SigAction {
-            handler: SIG_DFL,
+            handler,
             flags: 0,
             restorer: 0,
             mask: 0,
@@ -159,12 +172,22 @@ fn set_alarm_action(handler: usize) -> c_long {
     unsafe {
         syscall(
             RT_SIGACTION,
-            c_long::from(SIGALRM),
+            c_long::from(signal),
             &raw const action,
             ptr::null::<SigAction>(),
             8 as c_long,
         )
     }
+}
+
+/// Sets SIGALRM to `handler`: `SIG_DFL`, or `on_alarm` with the kernel's restorer.
+fn set_alarm_action(handler: usize) -> c_long {
+    set_signal_action(SIGALRM, handler)
+}
+
+fn pause_call() -> c_long {
+    // SAFETY: pause(2) takes no arguments and touches no user memory.
+    unsafe { syscall(PAUSE) }
 }
 
 /// Monotonic time in nanoseconds.
@@ -461,11 +484,128 @@ fn check_default_action_ends_process() -> bool {
             value: timeval_ms(20),
         };
         setitimer(ITIMER_REAL, &raw const value, ptr::null_mut());
-        pump_for(5 * NS);
+        pause_call();
         // SAFETY: Ends the child. It is reached only if SIGALRM did not end it.
         unsafe { _exit(3) }
     }
     killed_by(wait_status(pid), SIGALRM)
+}
+
+fn check_pause_interrupted_by_alarm() -> bool {
+    disarm();
+    let before = runs();
+    let start = now_ns();
+    let value = ITimerVal {
+        interval: ZERO_TIME,
+        value: timeval_ms(30),
+    };
+    if setitimer(ITIMER_REAL, &raw const value, ptr::null_mut()) != 0 {
+        return false;
+    }
+    let result = pause_call();
+    let elapsed = now_ns().saturating_sub(start);
+    result == -1 && errno() == EINTR && runs() == before + 1 && elapsed >= 30 * MS
+}
+
+fn check_pause_respects_mask_and_ignored() -> bool {
+    disarm();
+    let mut ready = [0 as c_int; 2];
+    // SAFETY: `ready` holds two pipe file descriptors.
+    if unsafe { pipe(ready.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: fork takes no arguments. The child verifies pause() ignores SIG_IGN and blocked
+    // signals, wakes on SIGALRM, and preserves its signal mask.
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        // SAFETY: Both descriptors are open.
+        unsafe {
+            close(ready[0]);
+            close(ready[1]);
+        }
+        return false;
+    }
+    if pid == 0 {
+        // SAFETY: The child only writes one readiness byte and closes both descriptors.
+        unsafe { close(ready[0]) };
+        let usr1_bit: u64 = 1 << (SIGUSR1 - 1);
+        let mut old_mask: u64 = 0;
+        let setup_ok = set_signal_action(SIGUSR2, SIG_IGN) == 0
+            && set_signal_action(SIGUSR1, on_usr1 as *const () as usize) == 0
+            // SAFETY: Both mask pointers refer to valid 8-byte u64 locals.
+            && unsafe {
+                syscall(
+                    RT_SIGPROCMASK,
+                    SIG_BLOCK,
+                    &raw const usr1_bit,
+                    &raw mut old_mask,
+                    8 as c_long,
+                )
+            } == 0;
+        let before_alarm = runs();
+        let start = now_ns();
+        let value = ITimerVal {
+            interval: ZERO_TIME,
+            value: timeval_ms(200),
+        };
+        let armed = setup_ok && setitimer(ITIMER_REAL, &raw const value, ptr::null_mut()) == 0;
+        // Signal the parent that handlers/mask/timer are armed before entering pause().
+        // SAFETY: One byte is written to the pipe.
+        let signaled = unsafe { write(ready[1], b"r".as_ptr(), 1) } == 1;
+        // SAFETY: Close write end.
+        unsafe { close(ready[1]) };
+        let res = pause_call();
+        let elapsed = now_ns().saturating_sub(start);
+        let mut after_mask: u64 = 0;
+        // SAFETY: Read current mask without changing it.
+        let mask_ok = unsafe {
+            syscall(
+                RT_SIGPROCMASK,
+                SIG_BLOCK,
+                ptr::null::<u64>(),
+                &raw mut after_mask,
+                8 as c_long,
+            )
+        } == 0;
+        let usr1_still_blocked =
+            (after_mask & usr1_bit) != 0 && USR1_RUNS.load(Ordering::Relaxed) == 0;
+        // Unblock SIGUSR1 and confirm the pending signal is delivered now.
+        // SAFETY: Valid 8-byte mask pointer.
+        let unblocked = unsafe {
+            syscall(
+                RT_SIGPROCMASK,
+                SIG_UNBLOCK,
+                &raw const usr1_bit,
+                ptr::null_mut::<u64>(),
+                8 as c_long,
+            )
+        } == 0;
+        let usr1_delivered = pump_until(NS, || USR1_RUNS.load(Ordering::Relaxed) == 1);
+        let ok = armed
+            && signaled
+            && res == -1
+            && errno() == EINTR
+            && runs() == before_alarm + 1
+            && elapsed >= 180 * MS
+            && mask_ok
+            && usr1_still_blocked
+            && unblocked
+            && usr1_delivered;
+        // SAFETY: Ends the child with pass/fail status.
+        unsafe { _exit(if ok { 0 } else { 1 }) }
+    }
+    // Parent waits until the child has set up its mask and timer, then sends ignored SIGUSR2
+    // and blocked SIGUSR1 while the child is in pause().
+    // SAFETY: Close unused write end and read one byte.
+    unsafe { close(ready[1]) };
+    let mut byte = 0_u8;
+    // SAFETY: `byte` is writable.
+    let synced = unsafe { read(ready[0], &raw mut byte, 1) } == 1;
+    // SAFETY: Close read end.
+    unsafe { close(ready[0]) };
+    let sent_ignored = unsafe { syscall(KILL, c_long::from(pid), c_long::from(SIGUSR2)) } == 0;
+    let sent_blocked = unsafe { syscall(KILL, c_long::from(pid), c_long::from(SIGUSR1)) } == 0;
+    synced && sent_ignored && sent_blocked && exited_with(wait_status(pid), 0)
 }
 
 fn check_exec_preserves_timer() -> bool {
@@ -624,6 +764,14 @@ extern "C" fn main(argc: c_int, argv: *const *const c_char, _env: *const *const 
     passed &= check(
         b"a blocking read is interrupted by SIGALRM and returns EINTR",
         check_read_interrupted(),
+    );
+    passed &= check(
+        b"pause(2) waits for SIGALRM, runs the handler, and returns EINTR",
+        check_pause_interrupted_by_alarm(),
+    );
+    passed &= check(
+        b"pause(2) ignores SIG_IGN and blocked signals and preserves the signal mask",
+        check_pause_respects_mask_and_ignored(),
     );
     passed &= check(
         b"a fork child has no timer",
