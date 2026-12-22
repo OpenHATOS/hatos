@@ -1177,12 +1177,54 @@ impl Namespace {
         let Some(id) = self.descriptors.get(&fd).map(|descriptor| descriptor.file) else {
             return;
         };
+        if !self.has_epoll_watch(id) {
+            return;
+        }
         let Some(open) = self.files.get(&id) else {
             return;
         };
         let ready = poll_open(self, open, 0x7fff).unwrap_or(0);
         let ready = u32::try_from(ready).unwrap_or(0);
         self.retain_delivered_edges(id, ready);
+    }
+
+    fn has_epoll_watch(&self, id: u64) -> bool {
+        self.files.values().any(|open| {
+            matches!(
+                open,
+                File::Epoll(watches) if watches.iter().any(|watch| watch.file == id)
+            )
+        })
+    }
+
+    /// Rearms read-side `EPOLLET` watches after a read, receive, or accept call.
+    ///
+    /// On `EAGAIN` the caller just observed an empty descriptor, so `EPOLLIN`/`EPOLLPRI`
+    /// must clear unconditionally without re-polling (re-polling a `File::Inet` socket runs
+    /// `smoltcp`'s `poll_once`, which can ingest a newly arrived TCP segment and keep
+    /// `EPOLLIN` latched in `delivered` while userspace received `EAGAIN`). `File::Inet`
+    /// also clears on `Ok` because `smoltcp` has no push callback when new segments arrive.
+    fn finish_read_edges(&mut self, fd: u64, eagain: bool) {
+        let Some(id) = self.descriptors.get(&fd).map(|descriptor| descriptor.file) else {
+            return;
+        };
+        if eagain || matches!(self.files.get(&id), Some(File::Inet(..))) {
+            self.retain_delivered_edges(id, !(epoll::EPOLLIN | epoll::EPOLLPRI));
+        } else {
+            self.clear_drained_edges(fd);
+        }
+    }
+
+    /// Rearms write-side `EPOLLET` watches after a write or send call.
+    fn finish_write_edges(&mut self, fd: u64, eagain: bool) {
+        let Some(id) = self.descriptors.get(&fd).map(|descriptor| descriptor.file) else {
+            return;
+        };
+        if eagain || matches!(self.files.get(&id), Some(File::Inet(..))) {
+            self.retain_delivered_edges(id, !epoll::EPOLLOUT);
+        } else {
+            self.clear_drained_edges(fd);
+        }
     }
 
     fn retain_delivered_edges(&mut self, id: u64, mask: u32) {
@@ -1192,6 +1234,24 @@ impl Namespace {
                     watch.delivered &= mask;
                 }
             }
+        }
+    }
+
+    fn retain_terminal_edges(&mut self, index: u32, master: bool, mask: u32) {
+        let targets: Vec<u64> = self
+            .files
+            .iter()
+            .filter_map(|(&id, open)| match open {
+                File::Terminal {
+                    index: i,
+                    master: m,
+                    ..
+                } if *i == index && *m == master => Some(id),
+                _ => None,
+            })
+            .collect();
+        for id in targets {
+            self.retain_delivered_edges(id, mask);
         }
     }
 
@@ -1416,10 +1476,10 @@ impl Namespace {
         };
         let pending_id = self.next_file;
         let client_id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
-        let (pending, limit, server_cred, server_name) = self
+        let (listener_id, pending, limit, server_cred, server_name) = self
             .files
-            .values_mut()
-            .find_map(|file| match file {
+            .iter_mut()
+            .find_map(|(&id, file)| match file {
                 File::Listener {
                     bound,
                     local_name,
@@ -1432,7 +1492,7 @@ impl Namespace {
                     |inode| *bound == Some(inode),
                 ) =>
                 {
-                    Some((pending, *limit, *credentials, local_name.clone()))
+                    Some((id, pending, *limit, *credentials, local_name.clone()))
                 }
                 _ => None,
             })
@@ -1470,6 +1530,7 @@ impl Namespace {
                 buffers: Buffers::DEFAULT,
             },
         );
+        self.retain_delivered_edges(listener_id, !epoll::EPOLLIN);
         Ok(())
     }
 
@@ -1491,17 +1552,20 @@ impl Namespace {
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::ECONNREFUSED);
         };
-        self.files
-            .values_mut()
-            .find_map(|file| {
+        let (target_id, socket) = self
+            .files
+            .iter_mut()
+            .find_map(|(&id, file)| {
                 let File::Datagram(socket) = file else {
                     return None;
                 };
                 let (bound_fs, bound_inode, _) = socket.bound.as_ref()?;
-                (*bound_fs == fs && *bound_inode == inode).then_some(socket)
+                (*bound_fs == fs && *bound_inode == inode).then_some((id, socket))
             })
-            .ok_or(-errno::ECONNREFUSED)?
-            .enqueue(bytes, sender, Vec::new())
+            .ok_or(-errno::ECONNREFUSED)?;
+        let sent = socket.enqueue(bytes, sender, Vec::new())?;
+        self.retain_delivered_edges(target_id, !epoll::EPOLLIN);
+        Ok(sent)
     }
 
     fn send_paired_packet(&mut self, fd: u64, bytes: &[u8], files: Vec<u64>) -> Result<usize, i64> {
@@ -1527,7 +1591,9 @@ impl Namespace {
         if target.shutdown & 1 != 0 {
             return Err(-errno::EPIPE);
         }
-        target.enqueue(bytes, None, files)
+        let sent = target.enqueue(bytes, None, files)?;
+        self.retain_delivered_edges(peer, !epoll::EPOLLIN);
+        Ok(sent)
     }
 
     fn receive_packet(
@@ -1540,6 +1606,7 @@ impl Namespace {
         let File::Datagram(socket) = self.file(fd)? else {
             return Err(-errno::ENOTSOCK);
         };
+        let peer = socket.peer;
         let eof = socket.seqpacket && self.packet_eof(socket);
         let Some(packet) = self.datagram(fd)?.queue.pop_front() else {
             return if eof {
@@ -1552,6 +1619,9 @@ impl Namespace {
         output[..count].copy_from_slice(&packet.bytes[..count]);
         let (descriptors, control_truncated) =
             self.install_rights(packet.files, capacity, close_on_exec)?;
+        if let Some(peer) = peer {
+            self.retain_delivered_edges(peer, !epoll::EPOLLOUT);
+        }
         let flags =
             (i32::from(control_truncated) * 8) | (i32::from(count < packet.bytes.len()) * 32);
         Ok(ReceivedPacket {
@@ -2058,12 +2128,17 @@ impl Namespace {
             File::Terminal { access, .. } if *access == open_flags::O_WRONLY => Err(-errno::EBADF),
             File::Terminal { .. } if output.is_empty() => Ok(0),
             File::Terminal { index, master, .. } => {
-                let pair = self.ptys.get_mut(index).ok_or(-errno::EIO)?;
-                if *master {
-                    pair.master_read(output)
+                let (index, master) = (*index, *master);
+                let pair = self.ptys.get_mut(&index).ok_or(-errno::EIO)?;
+                let count = if master {
+                    pair.master_read(output)?
                 } else {
-                    pair.slave_read(output)
+                    pair.slave_read(output)?
+                };
+                if count > 0 {
+                    self.retain_terminal_edges(index, !master, !epoll::EPOLLOUT);
                 }
+                Ok(count)
             }
         }
     }
@@ -2075,12 +2150,13 @@ impl Namespace {
         capacity: usize,
         close_on_exec: bool,
     ) -> Result<(usize, Vec<i32>, bool), i64> {
-        let eof = match self.file(fd)? {
-            File::Stream { peer, shutdown, .. } => {
+        let (peer_id, eof) = match self.file(fd)? {
+            File::Stream { peer, shutdown, .. } => (
+                *peer,
                 shutdown & 1 != 0 || !peer.is_some_and(|peer| {
                     matches!(self.files.get(&peer), Some(File::Stream { shutdown, .. }) if shutdown & 2 == 0)
-                })
-            }
+                }),
+            ),
             _ => return Err(-errno::ENOTCONN),
         };
         let File::Stream {
@@ -2119,6 +2195,11 @@ impl Namespace {
             capacity,
             close_on_exec,
         )?;
+        if count > 0
+            && let Some(peer) = peer_id
+        {
+            self.retain_delivered_edges(peer, !epoll::EPOLLOUT);
+        }
         Ok((count, descriptors, truncated))
     }
 
@@ -2263,6 +2344,9 @@ impl Namespace {
             files,
         });
         incoming.extend(&bytes[..count]);
+        if count > 0 {
+            self.retain_delivered_edges(peer, !epoll::EPOLLIN);
+        }
         Ok(count)
     }
 
@@ -2316,9 +2400,10 @@ impl Namespace {
         if input.is_empty() {
             return Ok(0);
         }
+        let peer_id = peer.ok_or(-errno::EPIPE)?;
         let Some(File::Stream {
             incoming, shutdown, ..
-        }) = peer.and_then(|peer| self.files.get_mut(&peer))
+        }) = self.files.get_mut(&peer_id)
         else {
             return Err(-errno::EPIPE);
         };
@@ -2332,6 +2417,7 @@ impl Namespace {
             return Err(-errno::EAGAIN);
         }
         incoming.extend(&input[..count]);
+        self.retain_delivered_edges(peer_id, !epoll::EPOLLIN);
         Ok(count)
     }
 
@@ -2455,16 +2541,21 @@ impl Namespace {
         if input.is_empty() {
             return Ok(0);
         }
-        let pair = self.ptys.get_mut(index).ok_or(-errno::EIO)?;
-        if *master {
+        let (index, master) = (*index, *master);
+        let pair = self.ptys.get_mut(&index).ok_or(-errno::EIO)?;
+        let count = if master {
             let session = pair.session;
             let group = pair.fg_pgrp;
             pair.master_write_with_interrupt(input, || {
                 session.is_some_and(|sid| super::user::interrupt_pty_group(sid, group))
-            })
+            })?
         } else {
-            pair.slave_write(input)
+            pair.slave_write(input)?
+        };
+        if count > 0 {
+            self.retain_terminal_edges(index, !master, !epoll::EPOLLIN);
         }
+        Ok(count)
     }
 
     fn close(&mut self, fd: u64) -> Result<(), i64> {
@@ -2578,11 +2669,22 @@ impl Namespace {
             _ => {}
         }
         if let File::Stream {
-            peer: Some(peer), ..
+            peer: Some(peer_id),
+            ..
         } = &file
-            && let Some(File::Stream { peer, .. }) = self.files.get_mut(peer)
         {
-            *peer = None;
+            let peer_id = *peer_id;
+            if let Some(File::Stream { peer, .. }) = self.files.get_mut(&peer_id) {
+                *peer = None;
+            }
+            self.retain_delivered_edges(peer_id, 0);
+        }
+        if let File::Datagram(DatagramSocket {
+            peer: Some(peer_id),
+            ..
+        }) = &file
+        {
+            self.retain_delivered_edges(*peer_id, 0);
         }
         if let File::Terminal { index, master, .. } = file {
             let pair = self.ptys.get_mut(&index).ok_or(-errno::EIO)?;
@@ -2599,6 +2701,7 @@ impl Namespace {
             if !pair.master_open && pair.slave_opens == 0 {
                 self.ptys.remove(&index);
             }
+            self.retain_terminal_edges(index, !master, 0);
         }
         Ok(())
     }
@@ -3162,9 +3265,9 @@ pub(super) fn blocking_reader(fd: u64) -> bool {
 
 pub(super) fn read(fd: u64, output: &mut [u8]) -> i64 {
     with_root(|ns| {
-        let count = ns.read(fd, output)?;
-        ns.clear_drained_edges(fd);
-        Ok(count)
+        let result = ns.read(fd, output);
+        ns.finish_read_edges(fd, result == Err(-errno::EAGAIN));
+        result
     })
     .map_or_else(
         |error| error,
@@ -3205,9 +3308,19 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
             let eof = shutdown & 1 != 0
                 || !matches!(remote, Some(File::Stream { shutdown, .. }) if shutdown & 2 == 0);
             let read = access != open_flags::O_WRONLY && (!incoming.is_empty() || eof);
+            let min_free = if access == open_flags::O_WRONLY {
+                PIPE_BUF
+            } else {
+                1
+            };
             let write = access != open_flags::O_RDONLY
                 && (shutdown & 2 != 0
-                    || matches!(remote, Some(File::Stream { incoming, shutdown, .. }) if incoming.len() < STREAM_CAPACITY || shutdown & 1 != 0));
+                    || matches!(
+                        remote,
+                        Some(File::Stream { incoming, shutdown, .. })
+                            if STREAM_CAPACITY.saturating_sub(incoming.len()) >= min_free
+                                || shutdown & 1 != 0
+                    ));
             let hangup = if peer.is_none() {
                 if access == open_flags::O_WRONLY {
                     POLLERR
@@ -3222,7 +3335,21 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
         File::Datagram(socket) => {
             let eof = socket.seqpacket && ns.packet_eof(socket);
             let readable = !socket.queue.is_empty() || eof;
-            (i16::from(readable) * POLLIN) | (i16::from(eof) * POLLHUP) | POLLOUT
+            let writable = match socket.peer {
+                Some(peer) => {
+                    socket.shutdown & 2 != 0
+                        || match ns.files.get(&peer) {
+                            Some(File::Datagram(target)) => {
+                                target.queue.len() < DATAGRAM_MAX_QUEUE || target.shutdown & 1 != 0
+                            }
+                            _ => true,
+                        }
+                }
+                None => true,
+            };
+            (i16::from(readable) * POLLIN)
+                | (i16::from(writable) * POLLOUT)
+                | (i16::from(eof) * POLLHUP)
         }
         File::Listener { pending, .. } => i16::from(!pending.is_empty()) * POLLIN,
         File::Terminal { index, master, .. } => {
@@ -3806,7 +3933,12 @@ pub(super) fn getdents64(fd: u64, output: &mut [u8]) -> i64 {
 }
 
 pub(super) fn write(fd: u64, input: &[u8]) -> i64 {
-    with_root(|ns| ns.write(fd, input)).map_or_else(
+    with_root(|ns| {
+        let result = ns.write(fd, input);
+        ns.finish_write_edges(fd, result == Err(-errno::EAGAIN));
+        result
+    })
+    .map_or_else(
         |error| error,
         |len| i64::try_from(len).unwrap_or(-errno::EINVAL),
     )
@@ -4248,6 +4380,21 @@ pub(super) fn inet<T>(fd: u64, f: impl FnOnce(&mut Socket) -> Result<T, i64>) ->
     })
 }
 
+pub(super) fn inet_send(
+    fd: u64,
+    bytes: &[u8],
+    dest: Option<super::net::Ipv4Endpoint>,
+) -> Result<usize, i64> {
+    with_root(|ns| {
+        let File::Inet(socket, _) = ns.file_mut(fd)? else {
+            return Err(-errno::ENOTSOCK);
+        };
+        let result = socket.get_mut().send(bytes, dest);
+        ns.finish_write_edges(fd, result == Err(-errno::EAGAIN));
+        result
+    })
+}
+
 pub(super) fn inet_recv(
     fd: u64,
     bytes: &mut [u8],
@@ -4257,7 +4404,7 @@ pub(super) fn inet_recv(
             return Err(-errno::ENOTSOCK);
         };
         let result = socket.get_mut().recv(bytes);
-        ns.clear_drained_edges(fd);
+        ns.finish_read_edges(fd, result == Err(-errno::EAGAIN));
         result
     })
 }
@@ -4579,13 +4726,14 @@ pub(super) fn accept(fd: u64, flags: u64) -> i64 {
     with_root(|ns| {
         let target = ns.allocate_fd(0)?;
         if let File::Inet(socket, _) = ns.file_mut(fd)? {
-            let (client, _, _) = socket.get_mut().transport()?.try_accept()?;
+            let result = socket.get_mut().transport()?.try_accept();
+            ns.finish_read_edges(fd, result.as_ref().is_err_and(|&e| e == -errno::EAGAIN));
+            let (client, _, _) = result?;
             let file = File::Inet(
                 RefCell::new(Socket::Transport(client)),
                 socket_status(flags),
             );
             ns.install(target, file, flags & sock::SOCK_CLOEXEC != 0);
-            ns.clear_drained_edges(fd);
             return i64::try_from(target).map_err(|_| -errno::EMFILE);
         }
         let File::Listener {
@@ -4596,7 +4744,9 @@ pub(super) fn accept(fd: u64, flags: u64) -> i64 {
         else {
             return Err(-errno::EINVAL);
         };
-        let file = pending.pop_front().ok_or(-errno::EAGAIN)?;
+        let accepted = pending.pop_front().ok_or(-errno::EAGAIN);
+        ns.finish_read_edges(fd, accepted == Err(-errno::EAGAIN));
+        let file = accepted?;
         let Some(File::Stream { flags: status, .. }) = ns.files.get_mut(&file) else {
             return Err(-errno::EIO);
         };
@@ -4614,7 +4764,12 @@ pub(super) fn accept(fd: u64, flags: u64) -> i64 {
 }
 
 pub(super) fn sendto(fd: u64, path: &str, bytes: &[u8]) -> i64 {
-    with_root(|ns| ns.send_datagram(fd, path, bytes)).map_or_else(
+    with_root(|ns| {
+        let result = ns.send_datagram(fd, path, bytes);
+        ns.finish_write_edges(fd, result == Err(-errno::EAGAIN));
+        result
+    })
+    .map_or_else(
         |error| error,
         |len| i64::try_from(len).unwrap_or(-errno::EINVAL),
     )
@@ -4622,12 +4777,14 @@ pub(super) fn sendto(fd: u64, path: &str, bytes: &[u8]) -> i64 {
 
 pub(super) fn sendmsg(fd: u64, bytes: &[u8], descriptors: &[i32]) -> i64 {
     with_root(|ns| {
-        if matches!(ns.file(fd)?, File::Datagram(socket) if socket.seqpacket) {
+        let result = if matches!(ns.file(fd)?, File::Datagram(socket) if socket.seqpacket) {
             let files = ns.files_for_rights(descriptors)?;
             ns.send_paired_packet(fd, bytes, files)
         } else {
             ns.send_stream(fd, bytes, descriptors)
-        }
+        };
+        ns.finish_write_edges(fd, result == Err(-errno::EAGAIN));
+        result
     })
     .map_or_else(
         |error| error,
@@ -4643,19 +4800,16 @@ pub(super) fn recvmsg(
 ) -> Result<(usize, Vec<i32>, i32), i64> {
     with_root(|ns| {
         let result = match ns.file(fd)? {
-            File::Datagram(socket) if socket.seqpacket => {
-                let packet = ns.receive_packet(fd, output, capacity, close_on_exec)?;
-                (packet.count, packet.descriptors, packet.flags)
-            }
-            File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
-                let (count, files, truncated) =
-                    ns.receive_stream(fd, output, capacity, close_on_exec)?;
-                (count, files, i32::from(truncated) * 8)
-            }
+            File::Datagram(socket) if socket.seqpacket => ns
+                .receive_packet(fd, output, capacity, close_on_exec)
+                .map(|packet| (packet.count, packet.descriptors, packet.flags)),
+            File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => ns
+                .receive_stream(fd, output, capacity, close_on_exec)
+                .map(|(count, files, truncated)| (count, files, i32::from(truncated) * 8)),
             _ => return Err(-errno::ENOTSOCK),
         };
-        ns.clear_drained_edges(fd);
-        Ok(result)
+        ns.finish_read_edges(fd, result == Err(-errno::EAGAIN));
+        result
     })
 }
 
@@ -4688,14 +4842,28 @@ pub(super) fn shutdown(fd: u64, how: i32) -> i64 {
         _ => return -errno::EINVAL,
     };
     with_root(|ns| {
+        let mut peer_to_wake = None;
         match ns.file_mut(fd)? {
             File::Stream {
-                flags, shutdown, ..
-            } if *flags & open_flags::O_ACCMODE == open_flags::O_RDWR => *shutdown |= mask,
+                flags,
+                shutdown,
+                peer,
+                ..
+            } if *flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
+                *shutdown |= mask;
+                peer_to_wake = *peer;
+            }
             File::Inet(socket, _) => socket.get_mut().transport()?.shutdown(mask)?,
-            File::Datagram(socket) if socket.peer.is_some() => socket.shutdown |= mask,
+            File::Datagram(socket) if socket.peer.is_some() => {
+                socket.shutdown |= mask;
+                peer_to_wake = socket.peer;
+            }
             File::Listener { .. } | File::Datagram(_) => return Err(-errno::ENOTCONN),
             _ => return Err(-errno::ENOTSOCK),
+        }
+        ns.clear_drained_edges(fd);
+        if let Some(peer) = peer_to_wake {
+            ns.retain_delivered_edges(peer, 0);
         }
         Ok(0)
     })
@@ -4713,9 +4881,9 @@ pub(super) fn recvfrom(fd: u64, bytes: &mut [u8]) -> Result<(usize, Option<Strin
             _ => ns
                 .receive_packet(fd, bytes, 0, false)
                 .map(|packet| (packet.count, packet.sender)),
-        }?;
-        ns.clear_drained_edges(fd);
-        Ok(result)
+        };
+        ns.finish_read_edges(fd, result == Err(-errno::EAGAIN));
+        result
     })
 }
 
@@ -4932,14 +5100,20 @@ pub(super) fn set_nonblocking(fd: u64, enabled: bool) -> i64 {
 }
 
 pub(super) fn send_connected(fd: u64, bytes: &[u8]) -> i64 {
-    with_root(|ns| match ns.file(fd) {
-        Ok(File::Stream { flags, .. }) if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
-            ns.write(fd, bytes)
-        }
-        Ok(File::Listener { .. }) => Err(-errno::ENOTCONN),
-        Ok(File::Datagram(_)) => ns.send_paired_packet(fd, bytes, Vec::new()),
-        Ok(_) => Err(-errno::ENOTSOCK),
-        Err(error) => Err(error),
+    with_root(|ns| {
+        let result = match ns.file(fd) {
+            Ok(File::Stream { flags, .. })
+                if flags & open_flags::O_ACCMODE == open_flags::O_RDWR =>
+            {
+                ns.write(fd, bytes)
+            }
+            Ok(File::Listener { .. }) => Err(-errno::ENOTCONN),
+            Ok(File::Datagram(_)) => ns.send_paired_packet(fd, bytes, Vec::new()),
+            Ok(_) => Err(-errno::ENOTSOCK),
+            Err(error) => Err(error),
+        };
+        ns.finish_write_edges(fd, result == Err(-errno::EAGAIN));
+        result
     })
     .map_or_else(
         |error| error,

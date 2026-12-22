@@ -4167,7 +4167,7 @@ fn inet_call(number: u64, args: &[u64; 6], nonblocking: bool) -> Result<i64, i64
                     .transpose()?;
                 // SAFETY: The input range is readable while userspace is suspended.
                 let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-                Ok(fs::inet(fd, |s| s.send(bytes, dest))? as i64)
+                Ok(fs::inet_send(fd, bytes, dest)? as i64)
             } else {
                 let out = (peer != 0)
                     .then(|| InetOutput::new(peer, peer_len))
@@ -4900,7 +4900,7 @@ fn send_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
         if !descriptors.is_empty() {
             return Err(-errno::EOPNOTSUPP);
         }
-        return super::fs::inet(fd, |s| s.send(&bytes, dest)).map(|n| n as i64);
+        return super::fs::inet_send(fd, &bytes, dest).map(|n| n as i64);
     }
     Ok(super::fs::sendmsg(fd, &bytes, &descriptors))
 }
