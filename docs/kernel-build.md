@@ -2067,9 +2067,14 @@ include:
     replacements reuse the destination entry without allocating new directory
     blocks. Conversion changes lookup performance; Linux `e2fsck -D` can
     rebuild the index.
-    Indexed directories with invalid directory records or holes, and those larger
-    than the writer's direct and single-indirect block limit, still reject entry
-    changes with `EROFS`. This record check is not a full filesystem repair pass.
+    Indexed directories with invalid directory records or holes, or sizes
+    exceeding the ext2 32-bit directory block limit, still reject entry changes
+    with `EROFS`. The legacy ext2 writer maps direct plus single-, double-, and
+    triple-indirect blocks for both files and directories (including `i_size_high`
+    for `large_file` regular files, up to `i32::MAX` bytes when `large_file` is
+    absent), allocating indirect chains bottom-up with rollback on error and
+    freeing empty indirect subtrees on truncation and deletion. This record
+    check is not a full filesystem repair pass.
     Cross-parent directory renames validate both parents and the moved (and any
     replaced empty) directory, check `EXT2_LINK_MAX` (`EMLINK`) when adding a
     new subdirectory link, update the moved directory's `..` entry and old/new
