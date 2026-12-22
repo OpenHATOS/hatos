@@ -1324,13 +1324,13 @@ Clause: [K28](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k28-file-ope
 - Fixtures: `tests/x86-k28-fileops.rs` (contract `k28`) runs on the NVMe data volume, so the
   harness attaches it (`DATA_CONTRACTS` in `scripts/smoke-x86-rust-uefi.py`). It mounts devtmpfs on
   `/dev` for the cross-mount `EXDEV` check. `tests/x86-k28-process.rs` (contract `k28-process`) checks
-  the clock, `ioprio_get`, `PR_SET_PTRACER` and the fork through `clone`.
+  the clock, `ioprio_get`, `PR_SET_PTRACER`, `PR_CAPBSET_READ` (#542) and the fork through `clone`.
 - Checks: `HATOS_X86_SMOKE_CONTRACT=k28 python3 scripts/smoke-x86-rust-uefi.py` and the same with
   `k28-process`. The plain `just smoke-x86-rust-uefi` runs every fixture.
 - Limits: no blocks are reserved, so `fallocate` never reports `ENOSPC` and `st_blocks` does not
   change; `PUNCH_HOLE` and `ZERO_RANGE` are `EOPNOTSUPP`; `ioprio_set` is `ENOSYS`; `PGRP` and
   `USER` in `ioprio_get` report the default of every process, not an aggregate; `PR_SET_PTRACER`
-  checks the pid only. `futex` (202) and `PR_CAPBSET_READ` (23) are open.
+  checks the pid only. `futex` (202) is open.
 
 ### Capabilities (`capget` and `capset`, 2026-12-20, [#600](https://github.com/OpenHATOS/hatos/issues/600))
 
@@ -1342,10 +1342,13 @@ one, the new effective set inside the new permitted set, and the inheritable set
 is `EPERM`. Another pid is `ESRCH`. The first version of this change reported empty sets for every
 process, which disagreed with the `CAP_SYS_ADMIN` check in `mount`; it was corrected the same day.
 The header rules are in `kernel/crates/kernel-core/src/caps.rs` with unit tests; the handler is
-`process_capabilities` in `x86_64/user.rs`. Before this, glycin (the image loader in gdk-pixbuf 2.44)
+`process_capabilities` in `x86_64/user.rs`. `prctl(PR_CAPBSET_READ)` (option 23, [#542](https://github.com/OpenHATOS/hatos/issues/542))
+is implemented in `kernel-core/src/cred.rs` (`capbset_read`) and `process_prctl`: it returns `1` for
+valid capability numbers `0..=40` (`CAP_LAST_CAP`) and `EINVAL` for invalid or negative values,
+covered by unit tests and `tests/x86-k28-process.rs`. Before `#600`, glycin (the image loader in gdk-pixbuf 2.44)
 failed with `Couldn't get Linux caps: Function not implemented` and Firefox aborted in GTK on the mini
-PC. Verified on the mini PC (2026-12-20): the `Couldn't get Linux caps` error no longer appears. There is no QEMU fixture for the two calls. Limit: no inheritable, ambient
-or bounding sets, so a program cannot raise a capability.
+PC. Verified on the mini PC (2026-12-20): the `Couldn't get Linux caps` error no longer appears. There is no QEMU fixture for `capget`/`capset`. Limit: no inheritable, ambient
+or droppable bounding sets (`PR_CAPBSET_DROP` is not implemented), so a program cannot raise a capability or drop from the bounding set.
 
 ### User namespaces, stage 1 (ADR 0011, [#605](https://github.com/OpenHATOS/hatos/issues/605))
 

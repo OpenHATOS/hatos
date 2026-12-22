@@ -24,8 +24,12 @@ pub const CAP_SYS_BOOT: u64 = 1 << 22;
 pub const CAP_SYS_NICE: u64 = 1 << 23;
 /// Capability bit: override or raise hard resource limits (`CAP_SYS_RESOURCE`).
 pub const CAP_SYS_RESOURCE: u64 = 1 << 24;
+/// Highest Linux capability number defined by HATOS (`CAP_CHECKPOINT_RESTORE`).
+pub const CAP_LAST_CAP: u32 = 40;
 /// Full capability mask granted to root (`UID = 0`).
-pub const ALL_CAPS: u64 = (1u64 << 41) - 1;
+pub const ALL_CAPS: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
+/// `prctl(2)` option: test whether a capability is in the calling thread's bounding set.
+pub const PR_CAPBSET_READ: u64 = 23;
 /// Sentinel passed to `setre*`/`setres*`/`setfs*` when leaving an ID unchanged (`(u32)-1`).
 pub const ID_UNCHANGED: u32 = u32::MAX;
 /// Maximum number of supplementary groups per task (`NGROUPS_MAX`).
@@ -433,6 +437,23 @@ pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 /// `AT_EMPTY_PATH`: an empty name names the object the directory descriptor refers to.
 pub const AT_EMPTY_PATH: u64 = 0x1000;
 
+/// Checks `prctl(PR_CAPBSET_READ, cap)` against HATOS's full bounding set (`0..=CAP_LAST_CAP`).
+///
+/// Linux validates `arg2` as an `unsigned long` (`cap_valid(arg2)`), returning `1` for every
+/// capability in `0..=CAP_LAST_CAP` and `-EINVAL` for any value above `CAP_LAST_CAP` (including
+/// negative signed values converted to `u64` or values with non-zero upper 32 bits).
+///
+/// # Errors
+///
+/// Returns `-EINVAL` when `cap > u64::from(CAP_LAST_CAP)`.
+pub const fn capbset_read(cap: u64) -> Result<i64, i64> {
+    if cap <= CAP_LAST_CAP as u64 {
+        Ok(1)
+    } else {
+        Err(-errno::EINVAL)
+    }
+}
+
 /// Checks the flags of `fchownat` (contract K28). Returns whether the call follows a final
 /// symbolic link, and whether an empty name is allowed.
 ///
@@ -469,6 +490,29 @@ mod fchownat_tests {
     fn an_unknown_flag_is_einval() {
         assert_eq!(fchownat_flags(0x800), Err(-errno::EINVAL));
         assert_eq!(fchownat_flags(0x400), Err(-errno::EINVAL));
+    }
+
+    #[test]
+    fn capbset_read_accepts_every_defined_capability_and_rejects_others() {
+        for cap in 0..=u64::from(CAP_LAST_CAP) {
+            assert_eq!(capbset_read(cap), Ok(1), "cap {cap}");
+            assert_ne!(ALL_CAPS & (1u64 << cap), 0, "ALL_CAPS bit {cap}");
+        }
+        for invalid in [
+            u64::from(CAP_LAST_CAP) + 1,
+            63,
+            64,
+            u64::from(u32::MAX),
+            1u64 << 32,
+            (-1_i64).cast_unsigned(),
+            i64::MIN.cast_unsigned(),
+        ] {
+            assert_eq!(
+                capbset_read(invalid),
+                Err(-errno::EINVAL),
+                "invalid cap {invalid:#x}"
+            );
+        }
     }
 }
 

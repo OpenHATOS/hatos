@@ -12,6 +12,8 @@
 //!   EINVAL.
 //! - `prctl(PR_SET_PTRACER)` returns 0 for 0, for `PR_SET_PTRACER_ANY` (-1) and for a live pid,
 //!   and EINVAL for a pid that does not exist. HATOS has no ptrace, so nothing else changes.
+//! - `prctl(PR_CAPBSET_READ)` (option 23) returns 1 for valid capability numbers (`0..=40`,
+//!   `CAP_LAST_CAP`) and EINVAL for out-of-range or negative capability numbers (#542).
 //! - `clone(SIGCHLD, 0)` is `fork`: the child exits with status 7, and `wait4` reports it.
 
 #![no_std]
@@ -40,6 +42,9 @@ const SYS_IOPRIO_GET: c_long = 252;
 
 const SIGCHLD: c_long = 17;
 const CLOCK_REALTIME: c_long = 0;
+const PR_CAPBSET_READ: c_long = 23;
+const CAP_SYS_ADMIN: c_long = 21;
+const CAP_LAST_CAP: c_long = 40;
 const PR_SET_PTRACER: c_long = 0x5961_6d61;
 const PR_SET_PTRACER_ANY: c_long = -1;
 const IOPRIO_WHO_PROCESS: c_long = 1;
@@ -178,6 +183,49 @@ fn ptracer_checks(failures: &mut u32) {
     );
 }
 
+fn capbset_read_checks(failures: &mut u32) {
+    check(
+        failures,
+        b"PR_CAPBSET_READ returns 1 for CAP_CHOWN (0)",
+        call(SYS_PRCTL, [PR_CAPBSET_READ, 0, 0, 0, 0, 0]) == Ok(1),
+    );
+    check(
+        failures,
+        b"PR_CAPBSET_READ returns 1 for CAP_SYS_ADMIN (21)",
+        call(SYS_PRCTL, [PR_CAPBSET_READ, CAP_SYS_ADMIN, 0, 0, 0, 0]) == Ok(1),
+    );
+    check(
+        failures,
+        b"PR_CAPBSET_READ returns 1 for CAP_LAST_CAP (40)",
+        call(SYS_PRCTL, [PR_CAPBSET_READ, CAP_LAST_CAP, 0, 0, 0, 0]) == Ok(1),
+    );
+    check(
+        failures,
+        b"PR_CAPBSET_READ ignores extra arguments like Linux",
+        call(SYS_PRCTL, [PR_CAPBSET_READ, 0, 1, 2, 3, 0]) == Ok(1),
+    );
+    check(
+        failures,
+        b"PR_CAPBSET_READ returns EINVAL for CAP_LAST_CAP + 1 (41)",
+        call(SYS_PRCTL, [PR_CAPBSET_READ, CAP_LAST_CAP + 1, 0, 0, 0, 0]) == Err(EINVAL),
+    );
+    check(
+        failures,
+        b"PR_CAPBSET_READ returns EINVAL for -1",
+        call(SYS_PRCTL, [PR_CAPBSET_READ, -1, 0, 0, 0, 0]) == Err(EINVAL),
+    );
+    check(
+        failures,
+        b"PR_CAPBSET_READ returns EINVAL for c_long::MIN",
+        call(SYS_PRCTL, [PR_CAPBSET_READ, c_long::MIN, 0, 0, 0, 0]) == Err(EINVAL),
+    );
+    check(
+        failures,
+        b"PR_CAPBSET_READ returns EINVAL when upper 32 bits are set",
+        call(SYS_PRCTL, [PR_CAPBSET_READ, 1_i64 << 32, 0, 0, 0, 0]) == Err(EINVAL),
+    );
+}
+
 fn fork_checks(failures: &mut u32) {
     match call(SYS_CLONE, [SIGCHLD, 0, 0, 0, 0, 0]) {
         Ok(0) => {
@@ -206,6 +254,7 @@ extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *cons
     gettimeofday_checks(&mut failures);
     ioprio_checks(&mut failures);
     ptracer_checks(&mut failures);
+    capbset_read_checks(&mut failures);
     fork_checks(&mut failures);
     if failures == 0 {
         say(b"HATOS K28 process: PASS\n");
