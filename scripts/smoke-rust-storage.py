@@ -177,7 +177,11 @@ def check_legacy_ext2_card(image: Path, dtb: Path, fixture: Path) -> None:
     out = run_qemu_session(
         image, dtb, card,
         ["cat /proc/storage", "printf legacy-ext2 > /data/block-smoke",
-         "printf indexed-vm > /data/indexed/new && mv /data/indexed/new /data/indexed/renamed && rm /data/indexed/filler-000"],
+         "printf indexed-vm > /data/indexed/new && mv /data/indexed/new /data/indexed/renamed && rm /data/indexed/filler-000",
+         "mkdir /data/indexed/sub && printf cross-parent-ok > /data/indexed/sub/hello && mv /data/indexed/sub /data/moved-sub",
+         "mkdir /data/dest && mkdir /data/dest/replace-me && mv -T /data/moved-sub /data/dest/replace-me",
+         "if mv -T /data/dest /data/dest/replace-me/cycle 2>/dev/null; then exit 1; fi",
+         "mkdir /data/nonempty && printf keep > /data/nonempty/f && mkdir /data/src-dir && if mv -T /data/src-dir /data/nonempty 2>/dev/null; then exit 1; fi"],
     )
     if "mounted=true driver=bcm2835-sdhost mount=/data fs=ext2 part=2" not in out:
         raise RuntimeError(f"Legacy ext2 did not auto-mount:\n{out[-2500:]}")
@@ -195,8 +199,13 @@ def check_legacy_ext2_card(image: Path, dtb: Path, fixture: Path) -> None:
     )
     if marker != "indexed-vm":
         raise RuntimeError("Indexed ext2 mutation did not persist")
+    marker = subprocess.check_output(
+        ["debugfs", "-R", "cat /dest/replace-me/hello", volume], text=True, stderr=subprocess.PIPE
+    )
+    if marker != "cross-parent-ok":
+        raise RuntimeError("Cross-parent ext2 directory rename did not persist")
     subprocess.run(["e2fsck", "-fn", volume], check=True, stdout=subprocess.DEVNULL)
-    print("PASS [qemu]: ext2 auto-mount, indexed directory mutations and e2fsck")
+    print("PASS [qemu]: ext2 auto-mount, indexed directory mutations, cross-parent directory renames and e2fsck")
 
 
 def check_hatos_card(image: Path, dtb: Path, fixture: Path) -> None:
