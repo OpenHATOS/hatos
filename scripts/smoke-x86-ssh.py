@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""SSH remote-command smoke for the x86-64 COSMIC VM (#597).
+"""SSH remote-command smoke for the x86-64 COSMIC VM (#597, #602).
 
 Boots build/x86-cosmic/boot-data.efi (built with HATOS_X86_RUST_DATA=1) on a fresh data
 volume with user-mode networking and the guest's SSH port forwarded to the host's loopback.
-Once init starts hatos-sshd it runs one remote command with the build's SSH key and checks
-the exit status and the output. The mini PC's `brush` crashed on every remote command
-(#597) while no x86 smoke ran one, so this is the regression check for that path.
+Once init starts hatos-sshd it runs `uname -a` and pipes a 512 KiB binary payload over stdin
+into `sum -s` with the build's SSH key, checking the exit status, output, and checksum. The
+mini PC's `brush` crashed on every remote command (#597) and x86 `EPOLLET` stalled stdin
+pipes past 128 KiB (#602), so this is the regression check for both paths.
 
 Needs QEMU with KVM, OVMF, mkfs.fat, mtools and the image above. `just smoke-x86-ssh`
 builds the image first.
@@ -45,6 +46,14 @@ def ssh_command(known_hosts: Path, *remote: str) -> list[str]:
         "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={known_hosts}",
         "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=8", "-p", str(SSH_PORT), "hatos@127.0.0.1", *remote,
     ]
+
+
+def sysv_sum(data: bytes) -> str:
+    total = sum(data)
+    folded = (total & 0xFFFF) + ((total & 0xFFFFFFFF) >> 16)
+    folded = (folded & 0xFFFF) + (folded >> 16)
+    blocks = (len(data) + 511) // 512
+    return f"{folded} {blocks}"
 
 
 def wait_for(serial: Path, marker: str, timeout: float) -> bool:
@@ -92,6 +101,17 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 ok, detail = False, "no answer within 120 s"
             checks.append(("remote command `uname -a` over SSH", ok, detail))
+            payload = bytes(((i * 31 + 7) & 0xFF) for i in range(512 * 1024 + 17))
+            expected_sum = sysv_sum(payload)
+            try:
+                piped = subprocess.run(ssh_command(run / "known_hosts", "sum", "-s"),
+                                       input=payload, capture_output=True, timeout=120)
+                got_sum = piped.stdout.decode(errors="replace").strip()
+                ok = piped.returncode == 0 and got_sum == expected_sum
+                detail = f"exit {piped.returncode}: {got_sum or piped.stderr.decode(errors='replace').strip()[:120]} (expected {expected_sum})"
+            except subprocess.TimeoutExpired:
+                ok, detail = False, "stdin pipe stalled (> 120 s)"
+            checks.append(("512 KiB stdin pipe over SSH (#602)", ok, detail))
     finally:
         vm.terminate()
         try:

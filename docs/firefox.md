@@ -601,8 +601,10 @@ window. This is the first run against a real compositor; the QEMU smoke runs hea
 What worked, on the installed NVMe image with the raised process limits
 ([#597](https://github.com/OpenHATOS/hatos/issues/597)):
 
-- The 219 MB catalog was copied with `busybox wget` from the LAN, because the SSH server stalls a
-  file piped over stdin after 128 KiB. SHA-256 matched.
+- The 219 MB catalog was copied with `busybox wget` from the LAN, because on that build the SSH
+  server stalled a file piped over stdin after 128 KiB
+  ([#602](https://github.com/OpenHATOS/hatos/issues/602), since fixed in the x86 kernel). SHA-256
+  matched.
 - `rack --trust /data/trust.json import`, `install firefox` and `verify firefox` all passed.
   Pass `--trust` to every call, including `install`. `rack run firefox --version` printed
   `Mozilla Firefox 153.8.0esr`.

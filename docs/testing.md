@@ -13,14 +13,15 @@ zero-length reads, and directional socket shutdown. The guest must
 report DHCP, ICMP, DNS and HTTP success and finish the normal UEFI smoke.
 See [the hardware limits](x86-mini-pc.md#igc-i225-v-driver).
 
-## x86-64 SSH remote command (#597)
+## x86-64 SSH remote command (#597, #602)
 
 `just smoke-x86-ssh` builds the COSMIC VM with the data volume (`HATOS_X86_RUST_DATA=1`,
 `HATOS_COSMIC_ROOT`, default `build/cosmic-payload-pinned`) and boots it in QEMU with KVM,
 user-mode networking and the guest's SSH port forwarded to `127.0.0.1:2230`. When init
-starts `hatos-sshd`, it waits 25 seconds, then runs `uname -a` over SSH with the build's
-key (`build/x86-linux/ssh/id_ed25519`, no agent). It passes when the command exits 0 and
-prints `HATOS-kernel`. Artifacts: `build/ssh-smoke/run-<random>/` with the serial log.
+starts `hatos-sshd`, it waits 25 seconds, runs `uname -a` over SSH with the build's
+key (`build/x86-linux/ssh/id_ed25519`, no agent), and then pipes a 512 KiB binary payload
+over SSH stdin into `sum -s`. It passes when `uname -a` prints `HATOS-kernel` and the
+stdin checksum matches. Artifacts: `build/ssh-smoke/run-<random>/` with the serial log.
 Needs QEMU with KVM, OVMF, `mkfs.fat` and mtools.
 Limit: it passes in QEMU, so it does not reproduce the mini PC crash, where `brush` panics
 on every remote command ([#597](https://github.com/OpenHATOS/hatos/issues/597)). It covers

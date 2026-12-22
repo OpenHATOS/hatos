@@ -603,8 +603,11 @@ Found and fixed on 2026-12-20 after a third reinstall ([#597](https://github.com
 Firefox was installed from the signed catalog with `rack` and started in the COSMIC session. It
 aborts in GTK: `glycin` needs `capget`, which the kernel does not implement. Details, the rack
 permission fix and what is not verified: [Firefox first run on the mini PC](firefox.md#first-run-on-the-mini-pc-in-the-cosmic-session-t065-2026-12-20).
-Two device limits found on the way: a file piped over SSH stdin stalls at 128 KiB (use
-`busybox wget` over HTTP), and the injector cannot wake a display that went to sleep.
+Two device limits found on the way: a file piped over SSH stdin stalled after 128 KiB
+([#602](https://github.com/OpenHATOS/hatos/issues/602), fixed in the x86 kernel's `EPOLLET`
+rearming for pipes and `smoltcp` TCP sockets plus `PIPE_BUF`-aligned pipe `POLLOUT`, verified up
+to 12 MiB in QEMU; physical mini PC re-verification pending the next bench run), and the injector
+cannot wake a display that went to sleep.
 
 ## Signed NVMe updates
 

@@ -477,6 +477,45 @@ mod tests {
             .await??;
             Ok(())
         }
+        #[tokio::test]
+        async fn multi_megabyte_stdin_pipe_to_file_completes_without_stall() -> Result<(), Error> {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                const SIZE: usize = 3 * 1024 * 1024 + 17;
+                let key = testing::key()?;
+                let server = TestServer::start(&[key.public_key().clone()]).await?;
+                let client = server.authenticated(&key).await?;
+                let target = server.dir.path().join("uploaded.bin");
+                let quoted = target
+                    .to_str()
+                    .ok_or("non-UTF-8 target path")?
+                    .replace('\'', "'\\''");
+                let channel = client.channel_open_session().await?;
+                channel.exec(true, format!("cat > '{quoted}'")).await?;
+                let payload: Vec<u8> = (0..SIZE)
+                    .map(|idx| {
+                        u8::try_from((idx.wrapping_mul(31).wrapping_add(7)) & 0xff).unwrap_or(0)
+                    })
+                    .collect();
+                let writer = channel.make_writer();
+                let expected = payload.clone();
+                let write_task = tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let mut w = writer;
+                    w.write_all(&payload).await?;
+                    w.shutdown().await?;
+                    Ok::<(), std::io::Error>(())
+                });
+                let (out, err, status) = testing::output(channel).await;
+                write_task.await??;
+                assert_eq!(out, b"");
+                assert_eq!(err, b"");
+                assert_eq!(status, Some(0));
+                assert_eq!(std::fs::read(&target)?, expected);
+                Ok::<(), Error>(())
+            })
+            .await??;
+            Ok(())
+        }
         #[test]
         fn pre_auth_channel_open_reply_refuses_with_exact_reason() {
             // just smoke-ssh covers the handler's forwarding path for accepted sessions;

@@ -433,6 +433,7 @@ extern "C" fn main(
     }
     if !test_epoll()
         || !test_nested_epoll_edges()
+        || !test_pipe_epollet_backpressure()
         || !test_notifications()
         || !test_inotify()
         || !test_uevent_monitor()
@@ -2598,6 +2599,186 @@ fn test_nested_epoll_edges() -> bool {
             return false;
         }
         syscall(3, outer) == 0 && syscall(3, inner) == 0 && syscall(3, counter) == 0
+    }
+}
+
+fn test_pipe_epollet_backpressure() -> bool {
+    let mut fds = [-1_i32; 2];
+    let mut write_ev = [0_u8; 12];
+    write_ev[..4].copy_from_slice(&0x8000_0004_u32.to_le_bytes()); // EPOLLET | EPOLLOUT
+    write_ev[4..].copy_from_slice(&1_u64.to_le_bytes());
+    let mut read_ev = [0_u8; 12];
+    read_ev[..4].copy_from_slice(&0x8000_0001_u32.to_le_bytes()); // EPOLLET | EPOLLIN
+    read_ev[4..].copy_from_slice(&2_u64.to_le_bytes());
+    let mut out = [0_u8; 24];
+    let mut chunk = [0_u8; 4096];
+    let mut recv = [0_u8; 4096];
+    // SAFETY: All buffers match the Linux x86-64 pipe2 and packed epoll_event ABIs.
+    unsafe {
+        if syscall(293, fds.as_mut_ptr(), 0x80800_u64) != 0 {
+            return false;
+        }
+        let [reader, writer] = fds;
+        let epoll = syscall(291, 0_u64);
+        if epoll < 0
+            || syscall(233, epoll, 1_u64, writer, write_ev.as_ptr()) != 0
+            || syscall(233, epoll, 1_u64, reader, read_ev.as_ptr()) != 0
+        {
+            return false;
+        }
+        // Initial edge fires EPOLLOUT once, then latches.
+        if syscall(232, epoll, out.as_mut_ptr(), 2_i32, 0_i32) != 1
+            || u32::from_le_bytes([out[0], out[1], out[2], out[3]]) & 4 == 0
+            || u64::from_le_bytes([
+                out[4], out[5], out[6], out[7], out[8], out[9], out[10], out[11],
+            ]) != 1
+            || syscall(232, epoll, out.as_mut_ptr(), 2_i32, 0_i32) != 0
+        {
+            return false;
+        }
+        // Fill the 64 KiB pipe until EAGAIN.
+        let mut sent: usize = 0;
+        let mut got: usize = 0;
+        loop {
+            for (i, b) in chunk.iter_mut().enumerate() {
+                *b = ((sent + i).wrapping_mul(31).wrapping_add(7) & 0xff) as u8;
+            }
+            let n = write(writer, chunk.as_ptr(), chunk.len());
+            if n > 0 {
+                sent += n as usize;
+                continue;
+            }
+            if n != -1 || *__errno_location() != 11 {
+                return false;
+            }
+            break;
+        }
+        if sent < 65_536 {
+            return false;
+        }
+        // Only the reader should report EPOLLIN; writer must not report EPOLLOUT while full.
+        if syscall(232, epoll, out.as_mut_ptr(), 2_i32, 0_i32) != 1
+            || u32::from_le_bytes([out[0], out[1], out[2], out[3]]) & 1 == 0
+            || u64::from_le_bytes([
+                out[4], out[5], out[6], out[7], out[8], out[9], out[10], out[11],
+            ]) != 2
+        {
+            return false;
+        }
+        // Draining less than PIPE_BUF (2048 < 4096) leaves a 4096-byte write at EAGAIN and
+        // must not re-fire EPOLLOUT yet (matching Linux pipe_poll).
+        let partial = read(reader, recv.as_mut_ptr(), 2048);
+        if partial != 2048 {
+            return false;
+        }
+        for (i, &b) in recv[..2048].iter().enumerate() {
+            if b != ((got + i).wrapping_mul(31).wrapping_add(7) & 0xff) as u8 {
+                return false;
+            }
+        }
+        got += 2048;
+        if write(writer, chunk.as_ptr(), chunk.len()) != -1
+            || *__errno_location() != 11
+            || syscall(232, epoll, out.as_mut_ptr(), 2_i32, 0_i32) != 0
+        {
+            return false;
+        }
+        // Draining another 4096 bytes frees >= PIPE_BUF and must fire EPOLLOUT on writer.
+        let more = read(reader, recv.as_mut_ptr(), 4096);
+        if more != 4096 {
+            return false;
+        }
+        for (i, &b) in recv.iter().enumerate() {
+            if b != ((got + i).wrapping_mul(31).wrapping_add(7) & 0xff) as u8 {
+                return false;
+            }
+        }
+        got += 4096;
+        if syscall(232, epoll, out.as_mut_ptr(), 2_i32, 0_i32) != 1
+            || u32::from_le_bytes([out[0], out[1], out[2], out[3]]) & 4 == 0
+            || u64::from_le_bytes([
+                out[4], out[5], out[6], out[7], out[8], out[9], out[10], out[11],
+            ]) != 1
+        {
+            return false;
+        }
+        // Stream past 192 KiB across repeated full-pipe EAGAIN and empty-pipe EAGAIN edges.
+        let total = 192 * 1024;
+        while got < total {
+            while sent < total {
+                let want = (total - sent).min(chunk.len());
+                for (i, b) in chunk[..want].iter_mut().enumerate() {
+                    *b = ((sent + i).wrapping_mul(31).wrapping_add(7) & 0xff) as u8;
+                }
+                let n = write(writer, chunk.as_ptr(), want);
+                if n > 0 {
+                    sent += n as usize;
+                    continue;
+                }
+                if n != -1 || *__errno_location() != 11 {
+                    return false;
+                }
+                break;
+            }
+            // Drain everything currently buffered until EAGAIN.
+            loop {
+                let n = read(reader, recv.as_mut_ptr(), recv.len());
+                if n > 0 {
+                    for (i, &b) in recv[..n as usize].iter().enumerate() {
+                        if b != ((got + i).wrapping_mul(31).wrapping_add(7) & 0xff) as u8 {
+                            return false;
+                        }
+                    }
+                    got += n as usize;
+                    continue;
+                }
+                if n != -1 || *__errno_location() != 11 {
+                    return false;
+                }
+                break;
+            }
+            if sent < total {
+                // After draining the pipe, EPOLLOUT must re-fire for the next batch.
+                let ready = syscall(232, epoll, out.as_mut_ptr(), 2_i32, 0_i32);
+                if ready != 1
+                    || u32::from_le_bytes([out[0], out[1], out[2], out[3]]) & 4 == 0
+                    || u64::from_le_bytes([
+                        out[4], out[5], out[6], out[7], out[8], out[9], out[10], out[11],
+                    ]) != 1
+                {
+                    return false;
+                }
+            }
+        }
+        // After draining to EAGAIN, a fresh write must re-fire EPOLLIN on the reader.
+        if write(writer, b"z".as_ptr(), 1) != 1 {
+            return false;
+        }
+        let mut saw_in = false;
+        let ready = syscall(232, epoll, out.as_mut_ptr(), 2_i32, 0_i32);
+        for idx in 0..ready.clamp(0, 2) as usize {
+            let base = idx * 12;
+            let ev = u32::from_le_bytes([out[base], out[base + 1], out[base + 2], out[base + 3]]);
+            let data = u64::from_le_bytes([
+                out[base + 4],
+                out[base + 5],
+                out[base + 6],
+                out[base + 7],
+                out[base + 8],
+                out[base + 9],
+                out[base + 10],
+                out[base + 11],
+            ]);
+            if data == 2 && ev & 1 != 0 {
+                saw_in = true;
+            }
+        }
+        saw_in
+            && read(reader, recv.as_mut_ptr(), 1) == 1
+            && recv[0] == b'z'
+            && close(writer) == 0
+            && close(reader) == 0
+            && syscall(3, epoll) == 0
     }
 }
 
