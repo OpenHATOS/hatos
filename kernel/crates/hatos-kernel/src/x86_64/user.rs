@@ -590,8 +590,6 @@ struct UserSignals {
     child_action: [u64; 4],
     control_actions: [[u64; 4]; CONTROL_SIGNALS.len()],
     child_exit: Option<ChildNotification>,
-    /// `ITIMER_REAL` of this task (contract K29): `setitimer`, `getitimer` and `alarm`.
-    itimer: RealItimer,
     handler_depth: u32,
     stack: SignalStack,
     /// The mask a thread had when it entered `rt_sigsuspend`, while that call waits (contract
@@ -611,7 +609,6 @@ static mut SIGNALS: UserSignals = UserSignals {
     child_action: [0; 4],
     control_actions: [[0; 4]; CONTROL_SIGNALS.len()],
     child_exit: None,
-    itimer: RealItimer::DISARMED,
     handler_depth: 0,
     stack: SignalStack::DISABLED,
     suspended_mask: None,
@@ -729,6 +726,13 @@ static mut EXITED_CHILDREN: Vec<ChildExit> = Vec::new();
 /// The argument vector of each live process, as `/proc/<pid>/cmdline` returns it (contract K27),
 /// keyed by process id. Boot and exec set it, fork copies it, and the process's end removes it.
 static mut COMMAND_LINES: BTreeMap<i32, Vec<u8>> = BTreeMap::new();
+/// Per-process `ITIMER_REAL` table keyed by thread-group ID (`tgid`, contract K29, #586).
+/// Sized for every live process (`PROCESS_SLOTS` non-init groups + PID 1 + one `vfork` parent)
+/// so arming a timer never allocates on the kernel heap. Disarmed entries stay `None`, so
+/// `fork`/`vfork` children start disarmed and threads of one process share a single timer that
+/// survives `execve` and individual thread exit.
+const ITIMER_SLOTS: usize = PROCESS_SLOTS + 2;
+static mut PROCESS_ITIMERS: [Option<(i32, RealItimer)>; ITIMER_SLOTS] = [None; ITIMER_SLOTS];
 
 /// A new image with an empty address space, for a fork.
 fn new_image() -> Result<Image, i64> {
@@ -1315,7 +1319,6 @@ fn fork_child(
         }
         context.id.pid = pid;
         context.id.parent_death_signal = 0;
-        context.signals.itimer = RealItimer::DISARMED;
         context.signals.child_exit = None;
         context.signals.suspended_mask = None;
         context.id.pending_control = 0;
@@ -1387,7 +1390,6 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
         let mut context = save_context(frame, 0);
         context.id.pid = tid;
         context.id.parent_death_signal = 0;
-        context.signals.itimer = RealItimer::DISARMED;
         context.signals.child_exit = None;
         context.signals.stack = SignalStack::DISABLED;
         context.signals.suspended_mask = None;
@@ -1471,7 +1473,6 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             control_senders: [(0, 0); CONTROL_SIGNALS.len()],
             ..previous
         };
-        SIGNALS.itimer = RealItimer::DISARMED;
         super::gap_log::forked(previous.tgid, ACTIVE.tgid);
         NEXT_PID = next;
         WAIT_DEADLINE = None;
@@ -2833,9 +2834,14 @@ fn pending_control_signal() -> Option<u8> {
 }
 
 pub(super) fn pending_signals(watched: u64) -> u64 {
-    // SAFETY: The dispatcher owns the current task's pending signals.
-    let (control, child, timer) =
-        unsafe { (ACTIVE.pending_control, SIGNALS.child_exit, SIGNALS.itimer) };
+    // SAFETY: The dispatcher owns the current task's pending signals and process timer table.
+    let (control, child, timer) = unsafe {
+        (
+            ACTIVE.pending_control,
+            SIGNALS.child_exit,
+            process_itimer(ACTIVE.tgid),
+        )
+    };
     let alarm = itimer_now().is_ok_and(|now| timer.is_due(now));
     (control | (u64::from(child.is_some()) * CHILD_MASK) | (u64::from(alarm) * ALARM_MASK))
         & watched
@@ -3019,6 +3025,13 @@ fn sigaction(args: &[u64; 6]) -> i64 {
                     }
                 }
             }
+            if signal == u64::from(SIGALRM) {
+                for task in &mut *addr_of_mut!(RUNNABLE) {
+                    if task.context.id.tgid == ACTIVE.tgid {
+                        task.context.signals.alarm_action = action;
+                    }
+                }
+            }
             if signal == u64::from(SIGCHLD) {
                 if action[0] <= 1 {
                     SIGNALS.child_exit = None;
@@ -3051,11 +3064,57 @@ fn real_timer(which: u64) -> Result<(), i64> {
     }
 }
 
-/// The task's timer at `now`, copied out of the signal state.
+/// Returns the process's `ITIMER_REAL`, or `RealItimer::DISARMED` when none is armed.
+fn process_itimer(tgid: i32) -> RealItimer {
+    // SAFETY: Only the synchronous syscall dispatcher accesses `PROCESS_ITIMERS`.
+    unsafe {
+        (*core::ptr::addr_of!(PROCESS_ITIMERS))
+            .iter()
+            .flatten()
+            .find_map(|&(id, timer)| (id == tgid).then_some(timer))
+            .unwrap_or(RealItimer::DISARMED)
+    }
+}
+
+/// Removes any `ITIMER_REAL` slot owned by `tgid`.
+fn clear_process_itimer(tgid: i32) {
+    // SAFETY: Only the synchronous syscall dispatcher mutates `PROCESS_ITIMERS`.
+    unsafe {
+        for slot in &mut *addr_of_mut!(PROCESS_ITIMERS) {
+            if matches!(*slot, Some((id, _)) if id == tgid) {
+                *slot = None;
+                return;
+            }
+        }
+    }
+}
+
+/// Stores `timer` for `tgid` without heap allocation, freeing the slot when disarmed.
+fn store_process_itimer(tgid: i32, timer: RealItimer) {
+    if timer == RealItimer::DISARMED {
+        clear_process_itimer(tgid);
+        return;
+    }
+    // SAFETY: Only the synchronous syscall dispatcher mutates `PROCESS_ITIMERS`.
+    unsafe {
+        let timers = &mut *addr_of_mut!(PROCESS_ITIMERS);
+        for slot in timers.iter_mut() {
+            if matches!(*slot, Some((id, _)) if id == tgid) {
+                *slot = Some((tgid, timer));
+                return;
+            }
+        }
+        if let Some(empty) = timers.iter_mut().find(|slot| slot.is_none()) {
+            *empty = Some((tgid, timer));
+        }
+    }
+}
+
+/// The process's timer at `now`, copied out of the process timer table.
 fn itimer_get(now: u64) -> ITimerVal {
-    // SAFETY: The dispatcher owns the active task's timer.
-    let timer = unsafe { SIGNALS.itimer };
-    timer.get(now)
+    // SAFETY: The dispatcher owns the active identity.
+    let tgid = unsafe { ACTIVE.tgid };
+    process_itimer(tgid).get(now)
 }
 
 /// `getitimer(which, current)` (36, contract K29).
@@ -3077,8 +3136,11 @@ fn setitimer_call(which: u64, new: u64, old: u64) -> Result<i64, i64> {
     };
     real_timer(which)?;
     let now = itimer_now()?;
-    // SAFETY: The dispatcher owns the active task's timer, and no reference outlives this call.
-    let previous = unsafe { (*addr_of_mut!(SIGNALS.itimer)).set(now, value)? };
+    // SAFETY: The dispatcher owns the active identity.
+    let tgid = unsafe { ACTIVE.tgid };
+    let mut timer = process_itimer(tgid);
+    let previous = timer.set(now, value)?;
+    store_process_itimer(tgid, timer);
     if old != 0 {
         write_itimerval(old, previous)?;
     }
@@ -3089,8 +3151,11 @@ fn setitimer_call(which: u64, new: u64, old: u64) -> Result<i64, i64> {
 /// and returns the whole seconds left before, rounded up.
 fn alarm_call(seconds: u32) -> Result<i64, i64> {
     let now = itimer_now()?;
-    // SAFETY: The dispatcher owns the active task's timer, and no reference outlives this call.
-    let previous = unsafe { (*addr_of_mut!(SIGNALS.itimer)).alarm(now, seconds) };
+    // SAFETY: The dispatcher owns the active identity.
+    let tgid = unsafe { ACTIVE.tgid };
+    let mut timer = process_itimer(tgid);
+    let previous = timer.alarm(now, seconds);
+    store_process_itimer(tgid, timer);
     i64::try_from(previous).map_err(|_| -errno::EOVERFLOW)
 }
 
@@ -3115,11 +3180,15 @@ fn write_itimerval(address: u64, value: ITimerVal) -> Result<(), i64> {
 /// periodic timer moves to the first point on its grid after now. If the clock cannot be read the
 /// timer is disarmed, rather than left due, so a signal is never taken again and again.
 fn take_alarm() {
+    // SAFETY: The dispatcher owns the active identity.
+    let tgid = unsafe { ACTIVE.tgid };
     match itimer_now() {
-        // SAFETY: The dispatcher owns the active task's timer.
-        Ok(now) => unsafe { (*addr_of_mut!(SIGNALS.itimer)).expire(now) },
-        // SAFETY: The dispatcher owns the active task's timer.
-        Err(_) => unsafe { SIGNALS.itimer = RealItimer::DISARMED },
+        Ok(now) => {
+            let mut timer = process_itimer(tgid);
+            timer.expire(now);
+            store_process_itimer(tgid, timer);
+        }
+        Err(_) => store_process_itimer(tgid, RealItimer::DISARMED),
     }
 }
 
@@ -3131,12 +3200,18 @@ fn alarm_ignored() -> bool {
 }
 
 /// Whether SIGALRM is pending for a thread that can take it: its disposition is not blocked, no
-/// handler is running, and the timer is due. When the active task ignores SIGALRM (`SIG_IGN`, or
-/// `SIG_DFL` in PID 1), an expired timer is consumed (advancing a periodic grid) and returns
-/// `false` so waits are not spuriously interrupted with `EINTR`.
+/// handler is running, and the process timer is due. When the active process ignores SIGALRM
+/// (`SIG_IGN`, or `SIG_DFL` in PID 1), an expired timer is consumed (advancing a periodic grid)
+/// and returns `false` so waits are not spuriously interrupted with `EINTR`.
 fn alarm_due() -> bool {
-    // SAFETY: The active timer and mask are owned by the syscall dispatcher.
-    let (timer, mask, depth) = unsafe { (SIGNALS.itimer, SIGNAL_MASK, SIGNALS.handler_depth) };
+    // SAFETY: The active process timer, identity and mask are owned by the syscall dispatcher.
+    let (timer, mask, depth) = unsafe {
+        (
+            process_itimer(ACTIVE.tgid),
+            SIGNAL_MASK,
+            SIGNALS.handler_depth,
+        )
+    };
     if mask & ALARM_MASK != 0 || depth != 0 || !itimer_now().is_ok_and(|now| timer.is_due(now)) {
         return false;
     }
@@ -3324,6 +3399,11 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
                 SIGNALS.child_action = [0; 4];
             } else if signal == SIGALRM {
                 SIGNALS.alarm_action = [0; 4];
+                for task in &mut *addr_of_mut!(RUNNABLE) {
+                    if task.context.id.tgid == ACTIVE.tgid {
+                        task.context.signals.alarm_action = [0; 4];
+                    }
+                }
             } else if let Some(index) = control_index(signal) {
                 SIGNALS.control_actions[index] = [0; 4];
             } else {
@@ -5644,7 +5724,7 @@ fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
             });
         }
         loop {
-            if pending_control_signal().is_some() || child_signal_due() {
+            if pending_control_signal().is_some() || alarm_due() || child_signal_due() {
                 FUTEX_WAIT = None;
                 return Err(-errno::EINTR);
             }
@@ -5722,6 +5802,7 @@ pub(super) fn finish_task(
         let tgid = ACTIVE.tgid;
         (*addr_of_mut!(COMMAND_LINES)).remove(&tgid);
     }
+    clear_process_itimer(current_pid());
     if let Some(result) = exit_child(frame, wait_status) {
         return result;
     }
