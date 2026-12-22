@@ -2075,11 +2075,15 @@ include:
     incompat features other than `filetype`, and read-only compatibility
     features other than `sparse_super` and `large_file`. The SD probe logs
     the first unsupported feature and tries FAT32. Before changing an HTree
-    indexed ext2 directory, the legacy writer validates its directory blocks
-    and clears the index flag, preserving the entries as a linear directory.
-    This changes lookup performance; Linux `e2fsck -D` can rebuild the index.
-    An insertion that later fails due to capacity can still leave its parent
-    converted to a linear directory; failure atomicity is tracked in #574.
+    indexed ext2 directory, the legacy writer validates its directory blocks,
+    plans entry placement, checks free blocks and inodes, and allocates any
+    required resources before clearing the index flag to preserve the entries
+    as a linear directory. Capacity failures (`EFBIG` and `ENOSPC`, including
+    partial indirect-block allocation paths) leave HTree index flags, link
+    counts, bitmaps, and directory contents intact, while in-place `rename`
+    replacements reuse the destination entry without allocating new directory
+    blocks. Conversion changes lookup performance; Linux `e2fsck -D` can
+    rebuild the index.
     Indexed directories with invalid directory records or holes, and those larger
     than the writer's direct and single-indirect block limit, still reject entry
     changes with `EROFS`. This record check is not a full filesystem repair pass.
