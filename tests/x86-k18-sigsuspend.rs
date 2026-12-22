@@ -70,6 +70,7 @@ const SIGUSR1: c_int = 10;
 const SIGUSR2: c_int = 12;
 const SIGTERM: c_int = 15;
 const SIGKILL: c_int = 9;
+const SIGSTOP: c_int = 19;
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
 const SA_SIGINFO: u64 = 0x4;
@@ -737,13 +738,17 @@ fn check_pid1_signals() -> bool {
         && RUNS.load(Ordering::Relaxed) == 3
         && SEEN_SIGNAL.load(Ordering::Relaxed) == SIGUSR1;
 
-    // 3. Default-action signals and SIGKILL to PID 1 succeed (0) and are ignored without dying.
+    // 3. Default-action signals, SIGKILL, and SIGSTOP to PID 1 succeed (0) and are ignored without dying.
     let reset_ok = reset_default(SIGUSR1) == 0;
-    let dfl_self = kill(1, c_long::from(SIGUSR1)) == 0 && kill(1, c_long::from(SIGKILL)) == 0;
+    let dfl_self = kill(1, c_long::from(SIGUSR1)) == 0
+        && kill(1, c_long::from(SIGKILL)) == 0
+        && kill(1, c_long::from(SIGSTOP)) == 0;
     // SAFETY: fork takes no pointer arguments.
     let killer = unsafe { fork() };
     if killer == 0 {
-        let ok = kill(1, c_long::from(SIGUSR1)) == 0 && kill(1, c_long::from(SIGKILL)) == 0;
+        let ok = kill(1, c_long::from(SIGUSR1)) == 0
+            && kill(1, c_long::from(SIGKILL)) == 0
+            && kill(1, c_long::from(SIGSTOP)) == 0;
         // SAFETY: Ends this child with its status.
         unsafe { _exit(if ok { 0 } else { 2 }) }
     }
