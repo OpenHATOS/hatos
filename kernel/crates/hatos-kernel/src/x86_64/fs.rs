@@ -27,8 +27,8 @@ use kernel_core::{
     cred::Credentials,
     lock::{FileKey, LockKind, LockOwner, LockTable, resolve_byte_range},
     mount::{
-        FsId, FsQuery, Loc, MountFlags, MountId, MountSpec, MountTree, NodeKind, VnodeKey,
-        walk_with_search,
+        FsId, FsQuery, Loc, MountFlags, MountId, MountSpec, MountTree, NodeKind, ReapSyncFailures,
+        VnodeKey, walk_with_search,
     },
     pty::{PTY_COUNT_MAX, PtyPair},
     socket_buffer::{DEFAULT_SIZE, stored_size},
@@ -530,6 +530,7 @@ struct Namespace {
     trees: SavedTrees,
     next_mount_ns: u32,
     volumes: Volumes,
+    sync_failures: ReapSyncFailures,
     files: BTreeMap<u64, File>,
     locks: LockTable,
     descriptors: BTreeMap<u64, Descriptor>,
@@ -628,6 +629,7 @@ pub(super) fn init(
             trees: SavedTrees::new(),
             next_mount_ns: 1,
             volumes: Volumes(BTreeMap::from([(BOOT_ROOT, root)])),
+            sync_failures: ReapSyncFailures::new(),
             locks: LockTable::new(),
             files: BTreeMap::from([
                 (
@@ -2919,7 +2921,7 @@ pub(super) fn switch_task(from: i32, to: i32, exiting: bool) {
 /// address space active first, because a file mapping keeps its filesystem alive.
 pub(super) fn reap_after_exit() {
     let _ = with_root(|ns| {
-        if !ns.trees.is_empty() {
+        if !ns.trees.is_empty() || !ns.sync_failures.is_empty() {
             ns.reap_mounts();
         }
         Ok(())
@@ -2946,6 +2948,9 @@ pub(super) fn poll_periodic() {
             if volume.sync_if_due().is_err() {
                 super::serial("HATOS x86 ext4 periodic sync failed\r\n");
             }
+        }
+        if !ns.sync_failures.is_empty() {
+            ns.reap_mounts();
         }
         Ok(())
     });
@@ -3768,6 +3773,28 @@ pub(super) fn read_file(
         let volume = ns.volumes.get(file.filesystem).ok_or(-errno::ENOENT)?;
         volume.read_at(file.inode, offset, output)
     })
+}
+
+/// Retains the inode of a mapped file so it stays readable after `unlink` and `close` (#616).
+pub(super) fn retain_mapped_file(file: kernel_core::filemap::FileId) -> Result<(), i64> {
+    with_root(|ns| {
+        ns.volumes
+            .get_mut(file.filesystem)
+            .ok_or(-errno::ENOENT)?
+            .retain(file.inode)
+    })
+}
+
+/// Releases the inode reference held by an address space for a mapped file (#616).
+pub(super) fn release_mapped_file(file: kernel_core::filemap::FileId) {
+    let _ = with_root(|ns| {
+        if let Some(volume) = ns.volumes.get_mut(file.filesystem)
+            && volume.release(file.inode).is_err()
+        {
+            super::serial("HATOS x86 kernel: failed to release unmapped file inode\r\n");
+        }
+        Ok(())
+    });
 }
 
 pub(super) fn pread(fd: u64, output: &mut [u8], offset: usize) -> i64 {

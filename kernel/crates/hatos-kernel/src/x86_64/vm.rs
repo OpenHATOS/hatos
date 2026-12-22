@@ -16,6 +16,7 @@
     reason = "Page tables and frames are reached through physical addresses, and CR3 is reloaded"
 )]
 
+use alloc::{collections::BTreeSet, vec::Vec};
 use core::{
     arch::asm,
     ptr::{addr_of, addr_of_mut, copy_nonoverlapping},
@@ -99,6 +100,10 @@ pub(super) struct Space {
     regions: VmSpace,
     /// The file pages among the regions. Their frames come from the file cache on first touch.
     files: FileRuns,
+    /// Distinct files whose inodes this space currently holds retained (one ref per distinct
+    /// `FileId` in `files`), so unlinked and closed mapped files stay readable until unmapped
+    /// or the process exits (#616).
+    retained: BTreeSet<FileId>,
     /// Program break as an absolute user address, kept with the space it belongs to.
     pub(super) program_break: usize,
 }
@@ -109,6 +114,7 @@ impl Space {
         pdpt: 0,
         regions: VmSpace::empty(),
         files: FileRuns::new(),
+        retained: BTreeSet::new(),
         program_break: 0,
     };
 
@@ -120,6 +126,7 @@ impl Space {
             regions: VmSpace::new(USER_BASE as u64, USER_END as u64, COMMIT_LIMIT)
                 .map_err(vm_error)?,
             files: FileRuns::new(),
+            retained: BTreeSet::new(),
             program_break: 0,
         };
         write(
@@ -127,6 +134,23 @@ impl Space {
             gop::aperture_directory() | X86_PTE_PRESENT | X86_PTE_WRITE | X86_PTE_USER,
         );
         Ok(space)
+    }
+
+    fn release_unmapped_inodes(&mut self) {
+        if self.retained.is_empty() {
+            return;
+        }
+        let live: BTreeSet<FileId> = self.files.file_ids().collect();
+        let dropped: Vec<FileId> = self
+            .retained
+            .iter()
+            .copied()
+            .filter(|file| !live.contains(file))
+            .collect();
+        for file in dropped {
+            self.retained.remove(&file);
+            fs::release_mapped_file(file);
+        }
     }
 
     /// Maps `length` bytes with `prot` and returns the start address. Frames that the new
@@ -142,7 +166,10 @@ impl Space {
             .map(placement, length, prot)
             .map_err(vm_error)?;
         let end = start + round_up(length)?;
-        self.files.clear(start, end);
+        if self.files.overlaps(start, end) {
+            self.files.clear(start, end);
+            self.release_unmapped_inodes();
+        }
         self.release(start as usize, end as usize);
         Ok(start)
     }
@@ -151,7 +178,10 @@ impl Space {
     pub(super) fn unmap(&mut self, address: u64, length: u64) -> Result<(), i64> {
         self.regions.unmap(address, length).map_err(vm_error)?;
         let end = address + round_up(length)?;
-        self.files.clear(address, end);
+        if self.files.overlaps(address, end) {
+            self.files.clear(address, end);
+            self.release_unmapped_inodes();
+        }
         self.release(address as usize, end as usize);
         Ok(())
     }
@@ -370,11 +400,25 @@ impl Space {
         shared: bool,
     ) -> Result<u64, i64> {
         let length = round_up(length)?;
-        let start = self
-            .regions
-            .map(placement, length, prot)
-            .map_err(vm_error)?;
+        let newly_retained = if self.retained.contains(&file) {
+            false
+        } else {
+            fs::retain_mapped_file(file)?;
+            self.retained.insert(file);
+            true
+        };
+        let start = match self.regions.map(placement, length, prot).map_err(vm_error) {
+            Ok(start) => start,
+            Err(error) => {
+                if newly_retained {
+                    self.retained.remove(&file);
+                    fs::release_mapped_file(file);
+                }
+                return Err(error);
+            }
+        };
         self.release(start as usize, (start + length) as usize);
+        let overlapped = self.files.overlaps(start, start + length);
         self.files.insert(
             start,
             Run {
@@ -385,6 +429,9 @@ impl Space {
                 noexec,
             },
         );
+        if overlapped {
+            self.release_unmapped_inodes();
+        }
         Ok(start)
     }
 
@@ -447,6 +494,10 @@ impl Space {
     /// Fills this empty space from `parent` for a fork: the region map, the break, and a copy
     /// of every resident frame. A shared page stays shared. A reservation has no frame to copy.
     pub(super) fn copy_from(&mut self, parent: &Space) -> Result<(), i64> {
+        for &file in &parent.retained {
+            fs::retain_mapped_file(file)?;
+            self.retained.insert(file);
+        }
         self.regions = parent.regions.clone();
         self.files = parent.files.clone();
         self.program_break = parent.program_break;
@@ -565,6 +616,10 @@ impl Space {
 
 impl Drop for Space {
     fn drop(&mut self) {
+        self.files = FileRuns::new();
+        for file in core::mem::take(&mut self.retained) {
+            fs::release_mapped_file(file);
+        }
         if self.pdpt != 0 {
             free_tree(self.pdpt);
         }

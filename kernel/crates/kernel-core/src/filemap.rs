@@ -158,6 +158,11 @@ impl FileRuns {
             .any(|run| run.file.filesystem == filesystem)
     }
 
+    /// All file identifiers currently referenced by at least one mapped run (may repeat).
+    pub fn file_ids(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.runs.values().map(|run| run.file)
+    }
+
     fn any(&self, start: u64, end: u64, wanted: impl Fn(&Run) -> bool) -> bool {
         let reaches_in = self
             .runs
@@ -317,7 +322,11 @@ mod tests {
         assert!(runs.any_noexec(0x10_0000 + 3 * PAGE, 0x10_0000 + 4 * PAGE));
         assert!(!runs.any_noexec(0x20_0000, 0x20_0000 + PAGE));
         assert!(runs.uses(FsId(2)) && runs.uses(FsId(3)));
+        let live: alloc::collections::BTreeSet<FileId> = runs.file_ids().collect();
+        assert!(live.contains(&file(7)) && !live.contains(&file(99)));
         runs.clear(0x10_0000, 0x10_0000 + 4 * PAGE);
         assert!(!runs.uses(FsId(2)) && runs.uses(FsId(3)));
+        let live: alloc::collections::BTreeSet<FileId> = runs.file_ids().collect();
+        assert!(!live.contains(&file(7)));
     }
 }

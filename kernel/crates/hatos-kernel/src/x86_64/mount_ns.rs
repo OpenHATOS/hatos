@@ -17,7 +17,9 @@ use core::mem::replace;
 
 use kernel_core::{
     abi::{errno, mount_flags as ms},
-    mount::{FsId, FsQuery, Loc, MountFlags, MountId, MountTree, NodeKind, VnodeKey},
+    mount::{
+        FsId, FsQuery, Loc, MountFlags, MountId, MountTree, NodeKind, ReapSyncOutcome, VnodeKey,
+    },
 };
 
 use super::{
@@ -125,10 +127,28 @@ impl Namespace {
             })
             .collect();
         for fs in unused {
-            if let Some(volume) = self.volumes.0.remove(&fs)
-                && volume.sync().is_err()
-            {
-                super::super::serial("HATOS x86 kernel: sync of an unmounted volume failed\r\n");
+            let Some(sync_result) = self.volumes.get(fs).map(Volume::sync) else {
+                continue;
+            };
+            match self.sync_failures.record(fs, sync_result) {
+                ReapSyncOutcome::Synced { recovered } => {
+                    self.volumes.0.remove(&fs);
+                    if recovered {
+                        super::super::serial(
+                            "HATOS x86 kernel: retry sync of an unmounted volume succeeded\r\n",
+                        );
+                    }
+                }
+                ReapSyncOutcome::Failed { first_failure, .. } => {
+                    // Retain the volume instead of silently dropping it. Backends that can
+                    // recover clear on a later retry; ext4 latches write/journal errors for
+                    // the rest of the boot (fail-stop), keeping the slot occupied until reboot.
+                    if first_failure {
+                        super::super::serial(
+                            "HATOS x86 kernel: sync of an unmounted volume failed; retaining volume\r\n",
+                        );
+                    }
+                }
             }
         }
     }
@@ -328,18 +348,23 @@ impl Namespace {
             location = self.tree.root_loc(top).ok_or(-errno::EINVAL)?;
         }
         let mount = self.mount_root(&location)?;
-        let fs = self.tree.spec(mount).ok_or(-errno::EINVAL)?.fs;
         let detach = flags & ms::MNT_DETACH != 0;
-        // An open file records its filesystem and not its mount, so only the last mount is busy.
-        if !detach && self.tree.mounts_of(fs).len() == 1 && self.has_open_file(fs) {
-            return Err(-errno::EBUSY);
-        }
-        self.volumes.get(fs).ok_or(-errno::EINVAL)?.sync()?;
         let ids: Vec<MountId> = self.tree.ids().collect();
         let used: Vec<MountId> = ids
             .into_iter()
             .filter(|&id| self.references(id) != 0)
             .collect();
+        // Check locked / root / busy mount rules before syncing so a refused umount2
+        // never triggers writeback on a shared volume (#616).
+        let open_busy =
+            |fs: FsId| !detach && self.tree.mounts_of(fs).len() == 1 && self.has_open_file(fs);
+        self.tree
+            .check_umount(mount, detach, |id| usize::from(used.contains(&id)))?;
+        let fs = self.tree.spec(mount).ok_or(-errno::EINVAL)?.fs;
+        if open_busy(fs) {
+            return Err(-errno::EBUSY);
+        }
+        self.volumes.get(fs).ok_or(-errno::EINVAL)?.sync()?;
         self.tree
             .umount(mount, detach, |id| usize::from(used.contains(&id)))?;
         self.reap_mounts();

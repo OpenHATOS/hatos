@@ -1372,7 +1372,19 @@ Implemented 2026-12-20, the first stage of [ADR 0011](adr/0011-kernel-namespaces
 - A task that leaves the uid that is root inside its user namespace loses its capabilities there, by the rule of `capabilities(7)`.
 - `umount2` (166) with `MNT_DETACH`, `MNT_FORCE` (no effect) and `UMOUNT_NOFOLLOW`, `pivot_root` (155) with any `put_old` at or below the new root, and `fchdir` (81).
 - `/proc/self/mountinfo` shows the caller's tree, and each open gets its own snapshot. `/proc/self/ns/user` and `/proc/self/ns/mnt` can be read with `readlink` to compare namespaces. They are plain files, and `setns` does not exist.
-- The volume of an unmounted filesystem is synced and dropped when no tree, no open file and no file mapping uses it. The x86-64 images do not unmount `/data` at shutdown: PID 1 runs its storage teardown only after a switch to a `hatos.root=` root, which they do not make.
+- The volume of an unmounted filesystem is synced before being dropped when no tree, no open file
+  and no file mapping uses it (`#616`). If that final sync fails, the volume stays in the volume
+  table (logging the error once per distinct errno) and is retried on subsequent `reap_mounts`
+  calls and periodic sync ticks rather than being silently dropped; backends that recover are
+  removed when `sync` succeeds, while the current ext4 backend latches `write_error`/journal
+  failures for the rest of the boot (fail-stop), so a failed ext4 volume retains its volume-table
+  slot until reboot. Each address space also retains the inode of every mapped file across
+  `unlink`, `close`, and `fork` until unmapped or the process exits (`#616`), and `umount2`
+  validates mount locks, root, and busy references before syncing so eligibility refusals never
+  trigger writeback (an eligible unmount still syncs and can return a sync error while leaving the
+  mount attached). The x86-64 images
+  do not unmount `/data` at shutdown: PID 1 runs its storage teardown only after a switch to a
+  `hatos.root=` root, which they do not make.
 - Limits: 64 mount namespaces, 1024 mounts in a tree (a recursive bind needs room for a second copy of the whole tree) and 256 filesystems at once, of which a task without global privilege can use 192. These bound the number of private tmpfs mounts, not their memory per user.
 - Differences from Linux: a directory descriptor from another namespace resolves only if this tree has the same mount, else `ENOENT`. An open file records no mount, so `fchmod`, `fchown` and `futimens` on a file opened for reading are `EROFS` if any mount of its filesystem in this namespace is read-only. A normal `umount2` is `EBUSY` for an open file only on the last mount of the filesystem. `/proc/<pid>/root` of a process in another mount namespace is `EACCES`. `chroot` does not exist.
 - Fixture: `tests/x86-k31-mountns.rs`, run with `HATOS_X86_SMOKE_CONTRACT=k31 python3 scripts/smoke-x86-rust-uefi.py`. It makes the calls `bwrap` makes, in its order, and checks the refusals above.

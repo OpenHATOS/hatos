@@ -516,6 +516,32 @@ impl MountTree {
             .collect()
     }
 
+    /// Checks whether [`Self::umount`] would accept `mount` without modifying the tree.
+    ///
+    /// # Errors
+    /// Returns `-EINVAL` for a missing, locked or already detached mount, or `-EBUSY`
+    /// for the root or a normal unmount with descendants or references.
+    pub fn check_umount(
+        &self,
+        mount: MountId,
+        detach: bool,
+        references: impl Fn(MountId) -> usize,
+    ) -> Result<(), i64> {
+        if mount == self.root {
+            return Err(-errno::EBUSY);
+        }
+        let Some(record) = self.mounts.get(&mount) else {
+            return Err(-errno::EINVAL);
+        };
+        if self.parent(mount).is_none() || record.locked {
+            return Err(-errno::EINVAL);
+        }
+        if !detach && (self.children.contains_key(&mount) || references(mount) != 0) {
+            return Err(-errno::EBUSY);
+        }
+        Ok(())
+    }
+
     /// Unmount one idle mount or detach a subtree immediately. Retained mounts
     /// are disconnected from the namespace but keep their filesystem identity.
     ///
@@ -531,15 +557,29 @@ impl MountTree {
         detach: bool,
         references: impl Fn(MountId) -> usize,
     ) -> Result<Vec<FsId>, i64> {
-        if mount == self.root {
-            return Err(-errno::EBUSY);
-        }
-        if self.parent(mount).is_none() || self.mounts[&mount].locked {
-            return Err(-errno::EINVAL);
-        }
-        if !detach && (self.children.contains_key(&mount) || references(mount) != 0) {
-            return Err(-errno::EBUSY);
-        }
+        self.umount_with(mount, detach, references, |_| Ok(()))
+    }
+
+    /// Unmount like [`Self::umount`], running `before_remove` only after every mount-tree
+    /// refusal check (root, missing, locked, busy) has passed, and leaving the tree intact if
+    /// `before_remove` returns an error (#616).
+    ///
+    /// # Errors
+    /// Returns `-EINVAL` or `-EBUSY` from [`Self::check_umount`], or the error returned by
+    /// `before_remove`.
+    ///
+    /// # Panics
+    /// Panics if an indexed mount record is missing.
+    pub fn umount_with(
+        &mut self,
+        mount: MountId,
+        detach: bool,
+        references: impl Fn(MountId) -> usize,
+        before_remove: impl FnOnce(FsId) -> Result<(), i64>,
+    ) -> Result<Vec<FsId>, i64> {
+        self.check_umount(mount, detach, &references)?;
+        let fs = self.mounts[&mount].spec.fs;
+        before_remove(fs)?;
 
         let mut removed = BTreeSet::new();
         for id in self.subtree([mount]).into_iter().rev() {
@@ -840,6 +880,71 @@ pub fn walk_with_search<Q: FsQuery>(
         }
     }
     Ok(current)
+}
+
+/// Result of attempting the final sync of an unused, unmounted volume (#616).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReapSyncOutcome {
+    /// The final sync succeeded and the volume can be dropped. `recovered` is true if an earlier
+    /// final sync attempt for this filesystem had failed.
+    Synced {
+        /// Whether a prior failed final sync for this filesystem is now resolved.
+        recovered: bool,
+    },
+    /// The final sync failed with `errno`; the volume must remain in the table for retry.
+    /// `first_failure` is true when this filesystem had not yet recorded `errno`, so callers
+    /// log once without spamming on every retry.
+    Failed {
+        /// The negative errno returned by `sync`.
+        errno: i64,
+        /// True on the first failure for this filesystem or when the error code changes.
+        first_failure: bool,
+    },
+}
+
+/// Tracks unmounted filesystems whose final sync failed and therefore stay in the volume table
+/// until a subsequent sync succeeds (#616).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReapSyncFailures {
+    failed: BTreeMap<FsId, i64>,
+}
+
+impl ReapSyncFailures {
+    /// Creates an empty tracker.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            failed: BTreeMap::new(),
+        }
+    }
+
+    /// Records the result of syncing unused filesystem `fs`.
+    pub fn record(&mut self, fs: FsId, result: Result<(), i64>) -> ReapSyncOutcome {
+        match result {
+            Ok(()) => ReapSyncOutcome::Synced {
+                recovered: self.failed.remove(&fs).is_some(),
+            },
+            Err(errno) => {
+                let previous = self.failed.insert(fs, errno);
+                ReapSyncOutcome::Failed {
+                    errno,
+                    first_failure: previous != Some(errno),
+                }
+            }
+        }
+    }
+
+    /// Whether no unmounted filesystem has a pending failed final sync.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.failed.is_empty()
+    }
+
+    /// Last recorded sync error for `fs`, if its final sync is still pending retry.
+    #[must_use]
+    pub fn last_error(&self, fs: FsId) -> Option<i64> {
+        self.failed.get(&fs).copied()
+    }
 }
 
 #[cfg(test)]
