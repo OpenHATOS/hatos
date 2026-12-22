@@ -140,9 +140,12 @@ impl Namespace {
                     }
                 }
                 ReapSyncOutcome::Failed { first_failure, .. } => {
+                    // Retain the volume instead of silently dropping it. Backends that can
+                    // recover clear on a later retry; ext4 latches write/journal errors for
+                    // the rest of the boot (fail-stop), keeping the slot occupied until reboot.
                     if first_failure {
                         super::super::serial(
-                            "HATOS x86 kernel: sync of an unmounted volume failed; keeping volume for retry\r\n",
+                            "HATOS x86 kernel: sync of an unmounted volume failed; retaining volume\r\n",
                         );
                     }
                 }

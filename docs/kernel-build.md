@@ -1375,10 +1375,14 @@ Implemented 2026-12-20, the first stage of [ADR 0011](adr/0011-kernel-namespaces
 - The volume of an unmounted filesystem is synced before being dropped when no tree, no open file
   and no file mapping uses it (`#616`). If that final sync fails, the volume stays in the volume
   table (logging the error once per distinct errno) and is retried on subsequent `reap_mounts`
-  calls and periodic sync ticks until `sync` succeeds, so dirty writes are not silently discarded.
-  Each address space also retains the inode of every mapped file across `unlink`, `close`, and
-  `fork` until unmapped or the process exits (`#616`), and `umount2` validates mount locks and
-  busy references before syncing so a refused unmount never triggers writeback. The x86-64 images
+  calls and periodic sync ticks rather than being silently dropped; backends that recover are
+  removed when `sync` succeeds, while the current ext4 backend latches `write_error`/journal
+  failures for the rest of the boot (fail-stop), so a failed ext4 volume retains its volume-table
+  slot until reboot. Each address space also retains the inode of every mapped file across
+  `unlink`, `close`, and `fork` until unmapped or the process exits (`#616`), and `umount2`
+  validates mount locks, root, and busy references before syncing so eligibility refusals never
+  trigger writeback (an eligible unmount still syncs and can return a sync error while leaving the
+  mount attached). The x86-64 images
   do not unmount `/data` at shutdown: PID 1 runs its storage teardown only after a switch to a
   `hatos.root=` root, which they do not make.
 - Limits: 64 mount namespaces, 1024 mounts in a tree (a recursive bind needs room for a second copy of the whole tree) and 256 filesystems at once, of which a task without global privilege can use 192. These bound the number of private tmpfs mounts, not their memory per user.

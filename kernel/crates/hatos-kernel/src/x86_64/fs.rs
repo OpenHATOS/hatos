@@ -3788,8 +3788,10 @@ pub(super) fn retain_mapped_file(file: kernel_core::filemap::FileId) -> Result<(
 /// Releases the inode reference held by an address space for a mapped file (#616).
 pub(super) fn release_mapped_file(file: kernel_core::filemap::FileId) {
     let _ = with_root(|ns| {
-        if let Some(volume) = ns.volumes.get_mut(file.filesystem) {
-            let _ = volume.release(file.inode);
+        if let Some(volume) = ns.volumes.get_mut(file.filesystem)
+            && volume.release(file.inode).is_err()
+        {
+            super::serial("HATOS x86 kernel: failed to release unmapped file inode\r\n");
         }
         Ok(())
     });

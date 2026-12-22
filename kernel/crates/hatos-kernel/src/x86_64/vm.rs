@@ -137,11 +137,15 @@ impl Space {
     }
 
     fn release_unmapped_inodes(&mut self) {
+        if self.retained.is_empty() {
+            return;
+        }
+        let live: BTreeSet<FileId> = self.files.file_ids().collect();
         let dropped: Vec<FileId> = self
             .retained
             .iter()
             .copied()
-            .filter(|&file| !self.files.uses_file(file))
+            .filter(|file| !live.contains(file))
             .collect();
         for file in dropped {
             self.retained.remove(&file);
@@ -162,8 +166,10 @@ impl Space {
             .map(placement, length, prot)
             .map_err(vm_error)?;
         let end = start + round_up(length)?;
-        self.files.clear(start, end);
-        self.release_unmapped_inodes();
+        if self.files.overlaps(start, end) {
+            self.files.clear(start, end);
+            self.release_unmapped_inodes();
+        }
         self.release(start as usize, end as usize);
         Ok(start)
     }
@@ -172,8 +178,10 @@ impl Space {
     pub(super) fn unmap(&mut self, address: u64, length: u64) -> Result<(), i64> {
         self.regions.unmap(address, length).map_err(vm_error)?;
         let end = address + round_up(length)?;
-        self.files.clear(address, end);
-        self.release_unmapped_inodes();
+        if self.files.overlaps(address, end) {
+            self.files.clear(address, end);
+            self.release_unmapped_inodes();
+        }
         self.release(address as usize, end as usize);
         Ok(())
     }
@@ -410,6 +418,7 @@ impl Space {
             }
         };
         self.release(start as usize, (start + length) as usize);
+        let overlapped = self.files.overlaps(start, start + length);
         self.files.insert(
             start,
             Run {
@@ -420,7 +429,9 @@ impl Space {
                 noexec,
             },
         );
-        self.release_unmapped_inodes();
+        if overlapped {
+            self.release_unmapped_inodes();
+        }
         Ok(start)
     }
 
