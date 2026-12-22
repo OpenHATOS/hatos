@@ -130,6 +130,8 @@ def run_qemu(timeout_s: float) -> None:
                     "hid: attached keyboard",
                     "APP FOCUS: launcher",
                     "INPUT DEVICE READY: HATOS USB Keyboard (/dev/input/event0)",
+                    "INPUT DEVICE READY: HATOS USB Pointer (/dev/input/event1)",
+                    "INPUT DEVICE READY: HATOS USB Gamepad (/dev/input/event2)",
                 ],
                 timeout_s,
             )

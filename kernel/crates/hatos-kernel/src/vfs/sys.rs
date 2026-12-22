@@ -34,13 +34,19 @@ pub(super) fn open(sub: &str, location: &Loc, flags: u32) -> Result<Arc<OpenFile
         "/class/net/lo" => Some(&[]),
         "/class/net/eth0" if net::has_eth0() => Some(&[]),
         "/class/net/wlan0" if net::has_wlan0() => Some(&[]),
-        "/class/input" if drivers::hid::is_enabled() => {
-            Some(&[("event0", d_type::DT_DIR), ("event1", d_type::DT_DIR)])
-        }
-        "/class/input/event0" | "/class/input/event1" if drivers::hid::is_enabled() => {
+        "/class/input" if drivers::hid::is_enabled() => Some(&[
+            ("event0", d_type::DT_DIR),
+            ("event1", d_type::DT_DIR),
+            ("event2", d_type::DT_DIR),
+        ]),
+        "/class/input/event0" | "/class/input/event1" | "/class/input/event2"
+            if drivers::hid::is_enabled() =>
+        {
             Some(&[("device", d_type::DT_DIR)])
         }
-        "/class/input/event0/device" | "/class/input/event1/device"
+        "/class/input/event0/device"
+        | "/class/input/event1/device"
+        | "/class/input/event2/device"
             if drivers::hid::is_enabled() =>
         {
             Some(&[("name", d_type::DT_REG)])
@@ -81,21 +87,8 @@ pub(super) fn open(sub: &str, location: &Loc, flags: u32) -> Result<Arc<OpenFile
             flags,
         ));
     }
-    let data = match sub {
-        "/class/thermal/thermal_zone0/type" => b"cpu-thermal\n".to_vec(),
-        "/class/thermal/thermal_zone0/temp" => {
-            let temp = drivers::mailbox::get_temperature_millicelsius().unwrap_or(25_000);
-            format!("{temp}\n").into_bytes()
-        }
-        "/class/input/event0/device/name" if drivers::hid::is_enabled() => {
-            format!("{}\n", drivers::hid::device_name(0).unwrap_or("keyboard")).into_bytes()
-        }
-        "/class/input/event1/device/name" if drivers::hid::is_enabled() => {
-            format!("{}\n", drivers::hid::device_name(1).unwrap_or("pointer")).into_bytes()
-        }
-        _ => return Err(-errno::ENOENT),
-    };
-    let stat = synthetic_stat(20, 4, file_mode::S_IFREG | 0o444, data.len());
+    let (ino, data) = synthetic_file_content(sub)?;
+    let stat = synthetic_stat(ino, 4, file_mode::S_IFREG | 0o444, data.len());
     Ok(OpenFile::new(
         FileObject::SyntheticFile {
             data,
@@ -104,6 +97,25 @@ pub(super) fn open(sub: &str, location: &Loc, flags: u32) -> Result<Arc<OpenFile
         },
         flags,
     ))
+}
+
+fn synthetic_file_content(sub: &str) -> Result<(u64, Vec<u8>), i64> {
+    match sub {
+        "/class/thermal/thermal_zone0/type" => Ok((20, b"cpu-thermal\n".to_vec())),
+        "/class/thermal/thermal_zone0/temp" => {
+            let temp = drivers::mailbox::get_temperature_millicelsius().unwrap_or(25_000);
+            Ok((21, format!("{temp}\n").into_bytes()))
+        }
+        other => {
+            let Some(index) = input_name_index(other) else {
+                return Err(-errno::ENOENT);
+            };
+            Ok((
+                22 + u64::from(index),
+                format!("{}\n", drivers::hid::device_name(index).unwrap_or("input")).into_bytes(),
+            ))
+        }
+    }
 }
 
 pub(super) fn stat(sub: &str) -> Result<Stat, i64> {
@@ -124,30 +136,42 @@ pub(super) fn stat(sub: &str) -> Result<Stat, i64> {
         "/class/input"
         | "/class/input/event0"
         | "/class/input/event1"
+        | "/class/input/event2"
         | "/class/input/event0/device"
         | "/class/input/event1/device"
+        | "/class/input/event2/device"
             if drivers::hid::is_enabled() =>
         {
             Ok(synthetic_stat(3, 4, file_mode::S_IFDIR | 0o555, 0))
         }
-        "/class/input/event0/device/name" if drivers::hid::is_enabled() => Ok(synthetic_stat(
-            22,
-            4,
-            file_mode::S_IFREG | 0o444,
-            drivers::hid::device_name(0).map_or(0, |s| s.len() + 1),
-        )),
-        "/class/input/event1/device/name" if drivers::hid::is_enabled() => Ok(synthetic_stat(
-            23,
-            4,
-            file_mode::S_IFREG | 0o444,
-            drivers::hid::device_name(1).map_or(0, |s| s.len() + 1),
-        )),
         "/class/thermal/thermal_zone0/type" => {
             Ok(synthetic_stat(20, 4, file_mode::S_IFREG | 0o444, 12))
         }
         "/class/thermal/thermal_zone0/temp" => {
             Ok(synthetic_stat(21, 4, file_mode::S_IFREG | 0o444, 6))
         }
-        _ => Err(-errno::ENOENT),
+        other => {
+            let Some(index) = input_name_index(other) else {
+                return Err(-errno::ENOENT);
+            };
+            Ok(synthetic_stat(
+                22 + u64::from(index),
+                4,
+                file_mode::S_IFREG | 0o444,
+                drivers::hid::device_name(index).map_or(0, |s| s.len() + 1),
+            ))
+        }
+    }
+}
+
+fn input_name_index(sub: &str) -> Option<u8> {
+    if !drivers::hid::is_enabled() {
+        return None;
+    }
+    match sub {
+        "/class/input/event0/device/name" => Some(0),
+        "/class/input/event1/device/name" => Some(1),
+        "/class/input/event2/device/name" => Some(2),
+        _ => None,
     }
 }

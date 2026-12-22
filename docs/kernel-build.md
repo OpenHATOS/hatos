@@ -1741,10 +1741,13 @@ include:
   64-byte-aligned split packet DMA buffer), periodic 250 ms LAN9514 downstream
   hub hotplug re-enumeration (ports 2–5, leaving port 1 SMSC9514 Ethernet
   untouched), HID Boot Protocol configuration (`SET_PROTOCOL(0)`, `SET_IDLE(0)`),
-  10 ms Interrupt IN polling, and zero-allocation `kernel-core::hid` decoding of
-  8-byte Boot Keyboard + 3/4-byte Boot Mouse reports into Linux 24-byte `evdev`
-  `input_event` queues at `/dev/input/event0` (`"HATOS USB Keyboard"`) and
-  `/dev/input/event1` (`"HATOS USB Pointer"`) plus `/sys/class/input/event*/device/name`.
+  10 ms Interrupt IN polling, and `kernel-core::hid` decoding of 8-byte Boot
+  Keyboard, 3/4-byte Boot Mouse, and generic non-boot HID/gamepad reports into
+  isolated 256-event Linux 24-byte `evdev` `input_event` queues at
+  `/dev/input/event0` (`"HATOS USB Keyboard"`), `/dev/input/event1`
+  (`"HATOS USB Pointer"`), and `/dev/input/event2` (`"HATOS USB Gamepad"`) plus
+  `/sys/class/input/event*/device/name`, so generic HID traffic cannot displace
+  buffered boot keyboard events during initramfs recovery or normal evdev use.
   Verified in QEMU (`-device usb-kbd`, `just smoke-rust-hid`) and on physical
   Raspberry Pi 3 B using the ESP32-S3 virtual HID injector (`1209:0001` on
   LAN9514 hub port 4, surviving repeated CH340 resets via hotplug) + Flint HDMI
