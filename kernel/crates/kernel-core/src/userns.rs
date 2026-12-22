@@ -161,6 +161,29 @@ impl Table {
             .is_some_and(|map| map.inner == 0 && map.outer == uid)
     }
 
+    /// The effective and permitted capabilities in namespace `id` after the real, effective and saved
+    /// uids change from `before` to `after`, by the rule of `capabilities(7)`: a task that has no
+    /// root uid left loses both sets, and the effective set follows the effective uid. Root is the uid
+    /// that is mapped to 0 inside.
+    #[must_use]
+    pub fn caps_after_uid_change(
+        &self,
+        id: u32,
+        [effective, permitted]: [u64; 2],
+        before: [u32; 3],
+        after: [u32; 3],
+    ) -> [u64; 2] {
+        let root = |uid: u32| self.is_root_in(id, uid);
+        if before.into_iter().any(root) && !after.into_iter().any(root) {
+            return [0, 0];
+        }
+        match (root(before[1]), root(after[1])) {
+            (true, false) => [0, permitted],
+            (false, true) => [permitted, permitted],
+            _ => [effective, permitted],
+        }
+    }
+
     /// Records `setgroups deny` for `id`.
     ///
     /// # Errors
@@ -352,6 +375,23 @@ mod tests {
             .write_map(user, false, 1000, false, "1000 1000 1")
             .unwrap();
         assert!(!table.is_root_in(user, 1000));
+    }
+
+    #[test]
+    fn leaving_the_mapped_root_drops_the_capabilities_inside() {
+        let mut table = Table::new();
+        let id = table.create(0, 0).unwrap();
+        let change = |table: &Table, caps, before, after| {
+            table.caps_after_uid_change(id, caps, before, after)
+        };
+        // Without a map there is no root inside, so nothing changes, as on Linux.
+        assert_eq!(change(&table, [3, 7], [0; 3], [1000; 3]), [3, 7]);
+        table.write_map(id, false, 0, true, "0 0 1").unwrap();
+        assert_eq!(change(&table, [3, 7], [0; 3], [1000; 3]), [0, 0]);
+        assert_eq!(change(&table, [3, 7], [0; 3], [0, 1000, 0]), [0, 7]);
+        assert_eq!(change(&table, [0, 7], [0, 1000, 0], [0; 3]), [7, 7]);
+        assert_eq!(change(&table, [3, 7], [0; 3], [0; 3]), [3, 7]);
+        assert_eq!(change(&table, [3, 7], [5; 3], [6; 3]), [3, 7]);
     }
 
     #[test]

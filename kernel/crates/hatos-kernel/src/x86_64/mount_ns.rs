@@ -30,6 +30,9 @@ const MAX_NAMESPACES: usize = 64;
 const MAX_MOUNTS: usize = 1024;
 /// Most filesystems alive at once, over all namespaces.
 const MAX_VOLUMES: usize = 256;
+/// A task without global privilege cannot mount a new filesystem beyond this many, so the system
+/// always has some left.
+const PRIVATE_VOLUMES: usize = 192;
 /// The size limit of a tmpfs that a task without global privilege mounts.
 const PRIVATE_TMPFS_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -99,7 +102,7 @@ impl Namespace {
     }
 
     /// Frees the trees that no process is in, the detached mounts that nothing refers to, and then
-    /// the filesystems that no tree and no open file uses.
+    /// the filesystems that no tree, no open file and no file mapping uses.
     pub(super) fn reap_mounts(&mut self) {
         let suspended = &self.suspended;
         self.trees
@@ -115,7 +118,11 @@ impl Namespace {
             .0
             .keys()
             .copied()
-            .filter(|&fs| !self.mounted_anywhere(fs) && !self.has_open_file(fs))
+            .filter(|&fs| {
+                !self.mounted_anywhere(fs)
+                    && !self.has_open_file(fs)
+                    && !super::super::user::maps_filesystem(fs)
+            })
             .collect();
         for fs in unused {
             if let Some(volume) = self.volumes.0.remove(&fs)
@@ -272,9 +279,6 @@ impl Namespace {
             return self.tree.move_mount(mount, location);
         }
         self.check_mount_space(1)?;
-        if self.volumes.0.len() >= MAX_VOLUMES {
-            return Err(-errno::ENOSPC);
-        }
         let credentials = super::super::user::current_credentials();
         let private = (!credentials.is_privileged(kernel_core::cred::CAP_SYS_ADMIN)).then_some(
             PrivateMount {
@@ -283,6 +287,18 @@ impl Namespace {
                 gid: credentials.fsgid,
             },
         );
+        let limit = if private.is_some() {
+            PRIVATE_VOLUMES
+        } else {
+            MAX_VOLUMES
+        };
+        if self.volumes.0.len() >= limit {
+            // The last file of a detached filesystem may have been closed since the last call.
+            self.reap_mounts();
+            if self.volumes.0.len() >= limit {
+                return Err(-errno::ENOSPC);
+            }
+        }
         self.mount(
             target,
             &NewMount {
@@ -382,6 +398,9 @@ impl Namespace {
         if flags & open_flags::O_ACCMODE != open_flags::O_RDONLY {
             return Err(-errno::EACCES);
         }
+        if flags & super::O_DIRECTORY != 0 {
+            return Err(-errno::ENOTDIR);
+        }
         let text = self.tree.mountinfo(|fs| (0, fs.0), &mut self.volumes)?;
         let volume = self.volumes.get_mut(proc).ok_or(-errno::ENOENT)?;
         let inode = volume.create_file(NAME, 0o444, false)?;
@@ -395,6 +414,7 @@ impl Namespace {
             inode,
             offset: 0,
             flags,
+            noexec: false,
         })
     }
 

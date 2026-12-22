@@ -1781,6 +1781,7 @@ fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
                 parent.signals.child_exit.get_or_insert(notice);
             }
             super::fs::switch_task(ACTIVE.tgid, parent.id.tgid, true);
+            super::fs::reap_after_exit();
             HANDLERS = parent.saved_handlers;
             return Some(restore_context(frame, &parent));
         }
@@ -1789,7 +1790,8 @@ fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
             .pop_front()
             .unwrap_or_else(|| fail("no runnable task after child exit"));
         super::fs::switch_task(ACTIVE.tgid, next.context.id.tgid, true);
-        switch_image(&mut next, runnable);
+        drop(switch_image(&mut next, runnable));
+        super::fs::reap_after_exit();
         Some(restore_context(frame, &next.context))
     }
 }
@@ -2143,7 +2145,7 @@ fn populate_file(
 /// every other mapping of the file and read on first touch (research R4). A writable shared mapping
 /// is refused, because the file is not written through the mapping.
 fn map_shared_file(
-    file: kernel_core::filemap::FileId,
+    file: (kernel_core::filemap::FileId, bool),
     length: u64,
     writable: bool,
     offset: u64,
@@ -2212,6 +2214,9 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
         let probe = super::fs::pread(fd, &mut [], 0);
         if probe < 0 {
             return Err(probe);
+        }
+        if prot.bits() & Prot::EXEC.bits() != 0 && super::fs::opened_noexec(fd) {
+            return Err(-errno::EPERM);
         }
     }
     if !anonymous && let Some(file) = super::fs::mapped_file(fd)? {
@@ -4500,6 +4505,18 @@ fn new_user_namespace() -> Result<u32, i64> {
     }
 }
 
+/// Whether a file on `filesystem` is mapped in any process. Every inactive address space is in the
+/// run queue, except while a switch is under way.
+pub(super) fn maps_filesystem(filesystem: kernel_core::mount::FsId) -> bool {
+    // SAFETY: The synchronous dispatcher owns the run queue and the active space.
+    let runnable = unsafe { &*addr_of_mut!(RUNNABLE) };
+    active().uses_filesystem(filesystem)
+        || runnable
+            .iter()
+            .filter_map(|task| task.image.as_ref())
+            .any(|image| image.space.uses_filesystem(filesystem))
+}
+
 /// The user namespace of the caller. 0 is the initial one.
 pub(super) fn current_userns() -> u32 {
     // SAFETY: The synchronous dispatcher owns the active identity.
@@ -4657,6 +4674,13 @@ fn install_credentials(cred: &kernel_core::cred::Credentials) {
         {
             ACTIVE.parent_death_signal = 0;
         }
+        // Leaving the root of a user namespace drops the capabilities held there, as globally.
+        ACTIVE.namespace_caps = (*addr_of_mut!(USERNS)).caps_after_uid_change(
+            ACTIVE.userns,
+            ACTIVE.namespace_caps,
+            [old.uid, old.euid, old.suid],
+            [cred.uid, cred.euid, cred.suid],
+        );
         ACTIVE.credentials = *cred;
     }
 }

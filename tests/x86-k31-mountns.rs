@@ -31,6 +31,9 @@ const SYS_READ: c_long = 0;
 const SYS_WRITE: c_long = 1;
 const SYS_OPEN: c_long = 2;
 const SYS_CLOSE: c_long = 3;
+const SYS_MMAP: c_long = 9;
+const SYS_MPROTECT: c_long = 10;
+const SYS_MUNMAP: c_long = 11;
 const SYS_SCHED_YIELD: c_long = 24;
 const SYS_CLONE: c_long = 56;
 const SYS_WAIT4: c_long = 61;
@@ -40,6 +43,7 @@ const SYS_MKDIR: c_long = 83;
 const SYS_READLINK: c_long = 89;
 const SYS_CHMOD: c_long = 90;
 const SYS_SETUID: c_long = 105;
+const SYS_SETRESUID: c_long = 117;
 const SYS_CAPSET: c_long = 126;
 const SYS_PIVOT_ROOT: c_long = 155;
 const SYS_MOUNT: c_long = 165;
@@ -64,13 +68,23 @@ const MS_SLAVE: c_long = 1 << 19;
 const MS_SHARED: c_long = 1 << 20;
 const MNT_DETACH: c_long = 2;
 
+const O_RDWR: c_long = 2;
 const O_CREAT_RDWR: c_long = 0o102;
 const O_DIRECTORY: c_long = 0o200_000;
 const EPERM: c_int = 1;
 const ENOENT: c_int = 2;
+const EACCES: c_int = 13;
 const EBUSY: c_int = 16;
+const ENOTDIR: c_int = 20;
 const EINVAL: c_int = 22;
+const ENOSPC: c_int = 28;
 const EROFS: c_int = 30;
+
+const PAGE: c_long = 4096;
+const PROT_READ: c_long = 1;
+const PROT_EXEC: c_long = 4;
+const MAP_SHARED: c_long = 1;
+const MAP_PRIVATE: c_long = 2;
 
 type Outcome = Result<c_long, c_int>;
 
@@ -164,10 +178,10 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
 
-/// Whether the caller's mount table holds `needle`.
-fn mountinfo_has(path: &[u8], needle: &[u8]) -> bool {
+/// Whether the caller's mount table holds `needle`. `None` if the table cannot be read or is empty.
+fn mountinfo_holds(path: &[u8], needle: &[u8]) -> Option<bool> {
     let mut buffer = [0_u8; 4096];
-    let Ok(fd) = open(path, 0) else { return false };
+    let fd = open(path, 0).ok()?;
     let mut length = 0;
     while let Ok(count) = call(
         SYS_READ,
@@ -179,7 +193,11 @@ fn mountinfo_has(path: &[u8], needle: &[u8]) -> bool {
         length += count as usize;
     }
     close(fd);
-    contains(&buffer[..length], needle)
+    (length > 0).then(|| contains(&buffer[..length], needle))
+}
+
+fn mountinfo_has(path: &[u8], needle: &[u8]) -> bool {
+    mountinfo_holds(path, needle) == Some(true)
 }
 
 fn mount_link(buffer: &mut [u8; 64]) -> usize {
@@ -229,6 +247,7 @@ fn root_checks(checks: &mut Checks) {
         b"mountinfo shows the mount and its flag",
     );
     checks.is(mount(b"none\0", b"/m\0", b"tmpfs\0", 0), Err(EBUSY), b"a second boot mount is EBUSY");
+    checks.is(open(b"/proc/self/mountinfo\0", O_DIRECTORY), Err(ENOTDIR), b"mountinfo is not a directory");
     let file = open(b"/m/file\0", O_CREAT_RDWR);
     checks.that(file.is_ok(), b"create a file");
     checks.is(umount(b"/m\0", 0), Err(EBUSY), b"umount with an open file is EBUSY");
@@ -346,11 +365,110 @@ fn side_by_side(checks: &mut Checks) {
         sandbox(checks);
     });
     checks.that(wait_for(b"/work/ready\0"), b"the sandbox reports");
-    checks.that(!mountinfo_has(b"/proc/self/mountinfo\0", b"newroot"), b"its mounts are not in the parent's table");
+    checks.that(
+        mountinfo_holds(b"/proc/self/mountinfo\0", b"newroot") == Some(false),
+        b"its mounts are not in the parent's table",
+    );
     checks.is(probe(b"/work/a/newroot\0", 0), Err(ENOENT), b"its files are not in the parent's tree");
     checks.is(probe(b"/work/go\0", O_CREAT_RDWR), Ok(0), b"the read-only bind does not bind the parent");
     checks.that(finished(child), b"the sandbox passes");
     checks.that(mount_link(&mut after) == length && before == after, b"the parent stays in its namespace");
+}
+
+/// Creates `path` with the text `x`, and returns a read-only descriptor of it.
+fn small_file(checks: &mut Checks, path: &[u8]) -> c_long {
+    let file = open(path, O_CREAT_RDWR).unwrap_or(-1);
+    checks.is(call(SYS_WRITE, [file, b"x".as_ptr() as c_long, 1, 0, 0]), Ok(1), b"write a small file");
+    close(file);
+    open(path, 0).unwrap_or(-1)
+}
+
+fn map(fd: c_long, protection: c_long, flags: c_long) -> Outcome {
+    call(SYS_MMAP, [0, PAGE, protection, flags, fd])
+}
+
+/// A file of a `noexec` mount cannot become code, and a mapping outlives the mount and the file.
+fn mapped_files(checks: &mut Checks) {
+    let _ = mkdir(b"/n\0");
+    checks.is(mount(b"none\0", b"/n\0", b"tmpfs\0", MS_NOEXEC), Ok(0), b"mount a noexec tmpfs");
+    let fd = small_file(checks, b"/n/file\0");
+    checks.is(map(fd, PROT_READ | PROT_EXEC, MAP_PRIVATE), Err(EPERM), b"mmap for execution");
+    for flags in [MAP_SHARED, MAP_PRIVATE] {
+        let page = map(fd, PROT_READ, flags).unwrap_or(0);
+        checks.that(page > 0, b"mmap for reading");
+        checks.is(
+            call(SYS_MPROTECT, [page, PAGE, PROT_READ | PROT_EXEC, 0, 0]),
+            Err(EACCES),
+            b"mprotect for execution",
+        );
+        checks.is(call(SYS_MUNMAP, [page, PAGE, 0, 0, 0]), Ok(0), b"munmap");
+    }
+    let created = open(b"/n/created\0", O_CREAT_RDWR).unwrap_or(-1);
+    checks.is(call(SYS_WRITE, [created, b"x".as_ptr() as c_long, 1, 0, 0]), Ok(1), b"write a new file");
+    checks.is(map(created, PROT_READ | PROT_EXEC, MAP_PRIVATE), Err(EPERM), b"mmap of a new file for execution");
+    close(created);
+
+    // The page is not touched before the file, the mount and another namespace have gone.
+    let page = map(fd, PROT_READ, MAP_SHARED).unwrap_or(0);
+    checks.that(page > 0, b"map the file");
+    close(fd);
+    checks.is(umount(b"/n\0", MNT_DETACH), Ok(0), b"detach the mapped filesystem");
+    checks.that(finished(start(CLONE_NEWUSER | CLONE_NEWNS, |_| ())), b"a namespace ends");
+    if page > 0 {
+        // SAFETY: The page is mapped for reading, and a file page keeps its file alive.
+        let byte = unsafe { core::ptr::read_volatile(page as *const u8) };
+        checks.that(byte == b'x', b"the mapping still reads the file");
+    }
+}
+
+/// The uid that is root inside keeps its powers there only until it leaves that uid.
+fn leaves_root(checks: &mut Checks) {
+    checks.is(unshare(CLONE_NEWUSER | CLONE_NEWNS), Ok(0), b"root enters a namespace");
+    let file = open(b"/proc/self/uid_map\0", O_RDWR).unwrap_or(-1);
+    checks.is(call(SYS_WRITE, [file, b"0 0 1".as_ptr() as c_long, 5, 0, 0]), Ok(5), b"map root");
+    close(file);
+    checks.is(mount(b"none\0", b"/work/a\0", b"tmpfs\0", 0), Ok(0), b"root inside mounts");
+    checks.is(call(SYS_SETRESUID, [USER, USER, USER, 0, 0]), Ok(0), b"leave root");
+    checks.is(mount(b"none\0", b"/work/a\0", b"tmpfs\0", 0), Err(EPERM), b"no mount after leaving root");
+    checks.is(umount(b"/work/a\0", MNT_DETACH), Err(EPERM), b"no umount after leaving root");
+}
+
+/// Mounts and detaches filesystems that a file mapping keeps, until no more fit. Then unmaps the files,
+/// after which there must be room again. Returns how many fitted. (A process has too few descriptors
+/// to keep them all with open files.)
+fn fill(checks: &mut Checks, target: &[u8], file: &[u8]) -> usize {
+    let mut pages = [0; 300];
+    let mut count = 0;
+    let last = loop {
+        let mounted = mount(b"none\0", target, b"tmpfs\0", 0);
+        if mounted.is_err() || count == pages.len() {
+            break mounted;
+        }
+        let fd = open(file, O_CREAT_RDWR).unwrap_or(-1);
+        pages[count] = map(fd, PROT_READ, MAP_SHARED).unwrap_or(0);
+        close(fd);
+        let _ = umount(target, MNT_DETACH);
+        count += 1;
+    };
+    checks.is(last, Err(ENOSPC), b"the filesystems run out");
+    for page in &pages[..count] {
+        checks.is(call(SYS_MUNMAP, [*page, PAGE, 0, 0, 0]), Ok(0), b"unmap a file");
+    }
+    checks.is(mount(b"none\0", target, b"tmpfs\0", 0), Ok(0), b"unmapping the files makes room");
+    checks.is(umount(target, MNT_DETACH), Ok(0), b"umount the last one");
+    count
+}
+
+fn fill_as_user(checks: &mut Checks) {
+    checks.is(call(SYS_SETUID, [USER, 0, 0, 0, 0]), Ok(0), b"setuid");
+    checks.is(unshare(CLONE_NEWUSER | CLONE_NEWNS), Ok(0), b"a namespace to fill");
+    let count = fill(checks, b"/work/a\0", b"/work/a/f\0");
+    checks.that((100..=192).contains(&count), b"a user cannot take every filesystem");
+}
+
+fn fill_as_root(checks: &mut Checks) {
+    let count = fill(checks, b"/m\0", b"/m/f\0");
+    checks.that(count > 192, b"root can use the reserve");
 }
 
 fn reclaim(checks: &mut Checks) {
@@ -389,6 +507,10 @@ extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *cons
         (&b"mount calls of a plain user"[..], plain_user_checks as fn(&mut Checks)),
         (b"a sandbox beside its parent", side_by_side),
         (b"reclaim", reclaim),
+        (b"mapped files", mapped_files),
+        (b"leaving root", leaves_root),
+        (b"filling as a user", fill_as_user),
+        (b"filling as root", fill_as_root),
     ] {
         checks.that(finished(start(0, body)), label);
     }

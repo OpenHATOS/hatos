@@ -409,7 +409,10 @@ impl MountTree {
         // source, and must not appear in the cloned subtree.
         let mut roots = Vec::new();
         let hidden = |id: &MountId| self.mounts[id].locked;
-        if recursive || self.direct_children(source.mount).any(|id| hidden(&id)) {
+        // Nothing is mounted below a file, and a filesystem may have no path for one.
+        if query.kind(source_spec.fs, &source.vnode)? == NodeKind::Directory
+            && (recursive || self.direct_children(source.mount).any(|id| hidden(&id)))
+        {
             let base = query.path(source_spec.fs, &source.vnode)?;
             for id in self.direct_children(source.mount) {
                 let at = self.parent(id).expect("child has attachment");

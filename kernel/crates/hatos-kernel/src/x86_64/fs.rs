@@ -309,6 +309,8 @@ enum File {
         inode: u64,
         offset: usize,
         flags: u32,
+        /// Opened on a `noexec` mount.
+        noexec: bool,
     },
     Terminal {
         index: u32,
@@ -1774,7 +1776,10 @@ impl Namespace {
             {
                 let (filesystem, entry) = self.writable_entry(dir, path)?;
                 let inode = self.create_watched_file(filesystem, &entry, mode & !self.umask)?;
-                (filesystem, inode, 0, "", None)
+                // The new file is on a writable mount, whose `noexec` it must keep.
+                let mount = self.lookup_at(dir, path, follow)?.mount;
+                let restrictions = self.tree.spec(mount).ok_or(-errno::ENOENT)?.flags.bits();
+                (filesystem, inode, restrictions, "", None)
             }
             Err(error) => return Err(error),
         };
@@ -1835,6 +1840,7 @@ impl Namespace {
                     inode,
                     offset: 0,
                     flags,
+                    noexec: restrictions & mount_flags::MS_NOEXEC != 0,
                 }
             }
             NodeKind::Device if no_devices => return Err(-errno::EACCES),
@@ -1982,6 +1988,7 @@ impl Namespace {
                 inode,
                 offset,
                 flags,
+                ..
             } => {
                 if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
                     return Err(-errno::EBADF);
@@ -2379,8 +2386,8 @@ impl Namespace {
         if let Some(File::Regular {
             filesystem,
             inode,
-            offset: _,
             flags,
+            ..
         }) = self.files.get_mut(&id)
         {
             if *flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
@@ -2401,6 +2408,7 @@ impl Namespace {
                 inode,
                 offset,
                 flags,
+                ..
             }) = self.files.get_mut(&id)
             else {
                 return Err(-errno::EBADF);
@@ -2798,12 +2806,21 @@ pub(super) fn switch_task(from: i32, to: i32, exiting: bool) {
         };
         if !exiting {
             ns.suspended.insert(from, previous);
-        } else if !ns.trees.is_empty() {
-            ns.reap_mounts();
         }
         Ok(())
     })
     .unwrap_or_else(|_| super::fail("task has no descriptor context"));
+}
+
+/// Frees what the mount namespace of an exited process kept. The caller has made the next process's
+/// address space active first, because a file mapping keeps its filesystem alive.
+pub(super) fn reap_after_exit() {
+    let _ = with_root(|ns| {
+        if !ns.trees.is_empty() {
+            ns.reap_mounts();
+        }
+        Ok(())
+    });
 }
 
 // Disabled until the persistent namespace is mounted.
@@ -3573,8 +3590,8 @@ pub(super) fn archive_file(fd: u64) -> Option<&'static [u8]> {
 
 /// The file behind a descriptor, when a mapping may take it as file pages (research R4): a
 /// regular file that is not in the boot archive. `None` for other descriptors, and `EACCES` for a
-/// write-only one.
-pub(super) fn mapped_file(fd: u64) -> Result<Option<kernel_core::filemap::FileId>, i64> {
+/// write-only one. The flag is set for a file that was opened on a `noexec` mount.
+pub(super) fn mapped_file(fd: u64) -> Result<Option<(kernel_core::filemap::FileId, bool)>, i64> {
     with_root(|ns| {
         // HATOS: A descriptor that is not a regular file (a memfd, the framebuffer, or a bad
         // number) is not this path's to judge, so the caller tries the other mapping paths.
@@ -3582,6 +3599,7 @@ pub(super) fn mapped_file(fd: u64) -> Result<Option<kernel_core::filemap::FileId
             filesystem,
             inode,
             flags,
+            noexec,
             ..
         }) = ns.file(fd)
         else {
@@ -3597,11 +3615,17 @@ pub(super) fn mapped_file(fd: u64) -> Result<Option<kernel_core::filemap::FileId
         {
             return Ok(None);
         }
-        Ok(Some(kernel_core::filemap::FileId {
+        let file = kernel_core::filemap::FileId {
             filesystem: *filesystem,
             inode: *inode,
-        }))
+        };
+        Ok(Some((file, *noexec)))
     })
+}
+
+/// Whether `fd` is a file that was opened on a `noexec` mount, which cannot be mapped executable.
+pub(super) fn opened_noexec(fd: u64) -> bool {
+    with_root(|ns| Ok(matches!(ns.file(fd)?, File::Regular { noexec: true, .. }))).unwrap_or(false)
 }
 
 /// Reads `output.len()` bytes of a file from `offset`, for the file cache. Returns the count, which
@@ -3793,6 +3817,7 @@ pub(super) fn record_lock(fd: u64, command: u64, lock: &mut Flock) -> Result<(),
             inode,
             offset,
             flags,
+            ..
         } = *ns.file(fd)?
         else {
             return Err(-errno::EBADF);

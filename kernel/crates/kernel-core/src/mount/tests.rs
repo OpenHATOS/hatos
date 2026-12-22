@@ -414,6 +414,51 @@ fn mount_tables_report_bind_roots_options_and_escaped_paths() {
     );
 }
 
+/// A filesystem that, like ext4, has a path for directories only.
+struct DirectoryPaths<'a>(&'a mut BTreeMap<FsId, MemFs>);
+
+impl FsQuery for DirectoryPaths<'_> {
+    fn lookup(&mut self, fs: FsId, dir: &VnodeKey, name: &str) -> Result<VnodeKey, i64> {
+        self.0.lookup(fs, dir, name)
+    }
+    fn kind(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<NodeKind, i64> {
+        self.0.kind(fs, vnode)
+    }
+    fn readlink(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<String, i64> {
+        self.0.readlink(fs, vnode)
+    }
+    fn parent(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<VnodeKey, i64> {
+        self.0.parent(fs, vnode)
+    }
+    fn path(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<String, i64> {
+        if self.kind(fs, vnode)? != NodeKind::Directory {
+            return Err(-errno::ENOTDIR);
+        }
+        self.0.path(fs, vnode)
+    }
+}
+
+#[test]
+fn a_file_binds_from_a_filesystem_that_has_locked_mounts() {
+    let mut ns = Namespace::new();
+    for name in ["/file", "/over"] {
+        ns.filesystems
+            .fs_mut(1)
+            .create_file(name, 0o644, false)
+            .unwrap();
+    }
+    let target = ns.lookup("/target").unwrap();
+    ns.tree.attach(target, spec(2)).unwrap();
+    let mut tree = ns.tree.copy_namespace(true);
+    let file = ns.lookup("/file").unwrap();
+    let over = ns.lookup("/over").unwrap();
+    for recursive in [false, true] {
+        let mut query = DirectoryPaths(&mut ns.filesystems.0);
+        tree.bind(&file, over.clone(), recursive, &mut query)
+            .unwrap();
+    }
+}
+
 #[test]
 fn a_locked_copy_keeps_ids_and_cannot_reveal_or_loosen_what_it_got() {
     let mut ns = Namespace::new();
