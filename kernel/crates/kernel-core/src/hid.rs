@@ -1,8 +1,263 @@
-//! USB HID Boot Protocol (Keyboard & Mouse) to Linux `evdev` (`struct input_event`) translation.
+//! USB HID Boot Protocol (Keyboard & Mouse) and generic HID to Linux `evdev`
+//! (`struct input_event`) translation and per-device bounded event queues.
 //!
-//! Pure, zero-allocation, host-testable decoding of 8-byte USB Boot Keyboard reports and
-//! 3/4-byte USB Boot Mouse reports into 24-byte `AArch64` Linux `input_event` packets consumed
-//! by `hatos-compositor`.
+//! Pure, host-testable decoding of 8-byte USB Boot Keyboard reports, 3/4-byte USB Boot Mouse
+//! reports, and generic non-boot HID reports into 24-byte `AArch64` Linux `input_event` packets
+//! routed to isolated evdev queues (`/dev/input/event0` keyboard, `/dev/input/event1` pointer,
+//! `/dev/input/event2` gamepad).
+
+extern crate alloc;
+
+use crate::{abi::errno, usb_class::HidReportLayout};
+use alloc::collections::VecDeque;
+
+/// Maximum queued `InputEvent`s per evdev stream before dropping the oldest event.
+pub const MAX_EVENT_QUEUE: usize = 256;
+
+/// Logical USB HID evdev stream mapped to `/dev/input/event<N>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HidChannel {
+    /// Boot keyboard events (`/dev/input/event0`, also read by initramfs recovery).
+    Keyboard = 0,
+    /// Boot pointer/mouse events (`/dev/input/event1`).
+    Pointer = 1,
+    /// Generic non-boot HID / gamepad events (`/dev/input/event2`).
+    Generic = 2,
+}
+
+impl HidChannel {
+    /// Resolve a `/dev/input/event<index>` minor offset to its [`HidChannel`].
+    #[must_use]
+    pub const fn from_index(index: u8) -> Option<Self> {
+        match index {
+            0 => Some(Self::Keyboard),
+            1 => Some(Self::Pointer),
+            2 => Some(Self::Generic),
+            _ => None,
+        }
+    }
+
+    /// Human-readable device name exposed at `/sys/class/input/event<N>/device/name`.
+    #[must_use]
+    pub const fn device_name(self) -> &'static str {
+        match self {
+            Self::Keyboard => "HATOS USB Keyboard",
+            Self::Pointer => "HATOS USB Pointer",
+            Self::Generic => "HATOS USB Gamepad",
+        }
+    }
+
+    /// Convert to a `0..3` array index.
+    #[must_use]
+    const fn as_usize(self) -> usize {
+        self as usize
+    }
+}
+
+/// Stateful USB HID report decoder tagged with its target [`HidChannel`].
+#[derive(Debug, Clone)]
+pub enum HidDecoder {
+    /// USB HID Boot Protocol keyboard (`protocol == 1`).
+    Keyboard(BootKeyboardState),
+    /// USB HID Boot Protocol mouse (`protocol == 2`).
+    Mouse(BootMouseState),
+    /// Generic non-boot HID / gamepad (`protocol == 0`).
+    Generic(HidReportLayout),
+}
+
+impl HidDecoder {
+    /// Target evdev stream for reports produced by this decoder.
+    #[must_use]
+    pub const fn channel(&self) -> HidChannel {
+        match self {
+            Self::Keyboard(_) => HidChannel::Keyboard,
+            Self::Mouse(_) => HidChannel::Pointer,
+            Self::Generic(_) => HidChannel::Generic,
+        }
+    }
+
+    /// Decode one raw Interrupt IN report and pass emitted events with their [`HidChannel`].
+    pub fn decode_report(
+        &mut self,
+        report: &[u8],
+        ts_ns: u64,
+        mut emit: impl FnMut(HidChannel, InputEvent),
+    ) {
+        match self {
+            Self::Keyboard(kbd) if report.len() >= 8 => {
+                let mut pkt = [0u8; 8];
+                pkt.copy_from_slice(&report[..8]);
+                kbd.process_report(pkt, ts_ns, |ev| emit(HidChannel::Keyboard, ev));
+            }
+            Self::Mouse(mouse) if report.len() >= 3 => {
+                mouse.process_report(report, ts_ns, |ev| emit(HidChannel::Pointer, ev));
+            }
+            Self::Generic(layout) => {
+                let mut evs = [InputEvent::default(); 16];
+                let cnt = layout.decode_report(report, ts_ns, &mut evs);
+                for &ev in &evs[..cnt] {
+                    emit(HidChannel::Generic, ev);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Release any held keys or buttons on device disconnect.
+    pub fn release_all(&mut self, ts_ns: u64, mut emit: impl FnMut(HidChannel, InputEvent)) {
+        match self {
+            Self::Keyboard(kbd) => {
+                kbd.release_all(ts_ns, |ev| emit(HidChannel::Keyboard, ev));
+            }
+            Self::Mouse(mouse) => {
+                mouse.release_buttons(ts_ns, |ev| emit(HidChannel::Pointer, ev));
+            }
+            Self::Generic(layout) => {
+                let mut evs = [InputEvent::default(); 16];
+                let cnt = layout.release_buttons(ts_ns, &mut evs);
+                for &ev in &evs[..cnt] {
+                    emit(HidChannel::Generic, ev);
+                }
+            }
+        }
+    }
+}
+
+/// Bounded ring queue for one evdev stream; drops the oldest event on overflow.
+#[derive(Debug, Default)]
+pub struct EventQueue {
+    events: VecDeque<InputEvent>,
+}
+
+impl EventQueue {
+    /// Create an empty event queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            events: VecDeque::new(),
+        }
+    }
+
+    /// Append one event, dropping the oldest queued event if full.
+    pub fn push(&mut self, ev: InputEvent) {
+        if self.events.len() >= MAX_EVENT_QUEUE {
+            let _ = self.events.pop_front();
+        }
+        self.events.push_back(ev);
+    }
+
+    /// Remove and return the oldest queued event.
+    pub fn pop_front(&mut self) -> Option<InputEvent> {
+        self.events.pop_front()
+    }
+
+    /// Drop all queued events.
+    pub fn clear(&mut self) {
+        self.events.clear();
+    }
+
+    /// Return `true` when no events are buffered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Return the number of buffered events.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Nonblocking read of whole 24-byte `InputEvent` structs.
+    ///
+    /// # Errors
+    /// Returns `-EINVAL` if `dst` is smaller than 24 bytes, or `-EAGAIN` when empty.
+    pub fn read_bytes(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
+        if dst.len() < 24 {
+            return Err(-errno::EINVAL);
+        }
+        let max_events = dst.len() / 24;
+        let mut written = 0usize;
+        for _ in 0..max_events {
+            let Some(ev) = self.events.pop_front() else {
+                break;
+            };
+            dst[written..written + 24].copy_from_slice(&ev.to_bytes());
+            written += 24;
+        }
+        if written == 0 {
+            Err(-errno::EAGAIN)
+        } else {
+            Ok(written)
+        }
+    }
+}
+
+/// Isolated per-class USB HID event queues (`event0` keyboard, `event1` pointer, `event2` generic).
+///
+/// Keeping generic HID/gamepad reports on their own queue ensures a busy gamepad cannot
+/// displace buffered boot keyboard events during initramfs recovery or normal evdev use.
+#[derive(Debug)]
+pub struct HidEventQueues {
+    queues: [EventQueue; 3],
+}
+
+impl Default for HidEventQueues {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HidEventQueues {
+    /// Create empty queues for keyboard, pointer, and generic HID streams.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            queues: [EventQueue::new(), EventQueue::new(), EventQueue::new()],
+        }
+    }
+
+    /// Push one event to `channel`.
+    pub fn push(&mut self, channel: HidChannel, ev: InputEvent) {
+        self.queues[channel.as_usize()].push(ev);
+    }
+
+    /// Pop the next boot keyboard event (used by the initramfs recovery console).
+    pub fn pop_keyboard(&mut self) -> Option<InputEvent> {
+        self.queues[HidChannel::Keyboard.as_usize()].pop_front()
+    }
+
+    /// Discard pending boot keyboard events (used when entering or handing off recovery).
+    pub fn discard_keyboard(&mut self) {
+        self.queues[HidChannel::Keyboard.as_usize()].clear();
+    }
+
+    /// Return `true` if `/dev/input/event<index>` has queued events.
+    #[must_use]
+    pub fn has_events(&self, index: u8) -> bool {
+        HidChannel::from_index(index).is_some_and(|ch| !self.queues[ch.as_usize()].is_empty())
+    }
+
+    /// Return the current depth of `channel`'s queue.
+    #[must_use]
+    pub fn len(&self, channel: HidChannel) -> usize {
+        self.queues[channel.as_usize()].len()
+    }
+
+    /// Nonblocking evdev read from `/dev/input/event<index>`.
+    ///
+    /// # Errors
+    /// Returns `-EINVAL` if `dst.len() < 24`, `-EBADF` if `index` is out of range,
+    /// or `-EAGAIN` when no events are queued on that device.
+    pub fn try_read(&mut self, index: u8, dst: &mut [u8]) -> Result<usize, i64> {
+        if dst.len() < 24 {
+            return Err(-errno::EINVAL);
+        }
+        let ch = HidChannel::from_index(index).ok_or(-errno::EBADF)?;
+        self.queues[ch.as_usize()].read_bytes(dst)
+    }
+}
 
 /// Linux `evdev` event types (`EV_*`).
 pub mod ev_type {
@@ -407,5 +662,257 @@ mod tests {
         mouse.release_buttons(20, |e| out.push(e));
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].kind, out[0].code, out[0].value), (1, 0x110, 0));
+    }
+
+    fn decode_evdev_records(bytes: &[u8]) -> Vec<InputEvent> {
+        let (chunks, rem) = bytes.as_chunks::<24>();
+        assert_eq!(rem, []);
+        chunks
+            .iter()
+            .map(|chunk| InputEvent {
+                tv_sec: i64::from_le_bytes(chunk[0..8].try_into().unwrap()),
+                tv_usec: i64::from_le_bytes(chunk[8..16].try_into().unwrap()),
+                kind: u16::from_le_bytes(chunk[16..18].try_into().unwrap()),
+                code: u16::from_le_bytes(chunk[18..20].try_into().unwrap()),
+                value: i32::from_le_bytes(chunk[20..24].try_into().unwrap()),
+            })
+            .collect()
+    }
+
+    fn type_ascii_usage(
+        kbd: &mut HidDecoder,
+        queues: &mut HidEventQueues,
+        usage: u8,
+        ts_ns: &mut u64,
+    ) {
+        kbd.decode_report(&[0, 0, usage, 0, 0, 0, 0, 0], *ts_ns, |ch, ev| {
+            queues.push(ch, ev);
+        });
+        *ts_ns += 1_000_000;
+        kbd.decode_report(&[0; 8], *ts_ns, |ch, ev| {
+            queues.push(ch, ev);
+        });
+        *ts_ns += 1_000_000;
+    }
+
+    #[test]
+    fn sustained_gamepad_traffic_never_displaces_buffered_recovery_keyboard_input() {
+        use crate::text_console::Console;
+
+        let mut queues = HidEventQueues::new();
+        let mut kbd = HidDecoder::Keyboard(BootKeyboardState::new());
+        let mut mouse = HidDecoder::Mouse(BootMouseState::new(1024, 768));
+        let mut gamepad = HidDecoder::Generic(HidReportLayout::default_gamepad());
+        let mut console = Console::new();
+        let mut ts_ns = 1_000_000_000u64;
+
+        // First recovery command ("help\n") interleaved with heavy gamepad chatter (> 300 events).
+        let help_usages: [u8; 5] = [0x0b, 0x08, 0x0f, 0x13, 0x28]; // h e l p Enter
+        let mut pad_tick = 0u8;
+        for usage in help_usages {
+            type_ascii_usage(&mut kbd, &mut queues, usage, &mut ts_ns);
+            for _ in 0..20 {
+                pad_tick = pad_tick.wrapping_add(1);
+                let report = [pad_tick, pad_tick.wrapping_mul(3), pad_tick & 0x0f];
+                gamepad.decode_report(&report, ts_ns, |ch, ev| queues.push(ch, ev));
+                ts_ns += 500_000;
+            }
+        }
+        // Also interleave mouse movement while the recovery reader is still delayed.
+        mouse.decode_report(&[0x01, 10, 5], ts_ns, |ch, ev| queues.push(ch, ev));
+        ts_ns += 500_000;
+
+        // Queue a second recovery command ("ok\n") BEFORE the reader drains the first line,
+        // and flood the generic gamepad queue well past MAX_EVENT_QUEUE (256) again.
+        let second_usages: [u8; 3] = [0x12, 0x0e, 0x28]; // o k Enter
+        for usage in second_usages {
+            type_ascii_usage(&mut kbd, &mut queues, usage, &mut ts_ns);
+            for _ in 0..40 {
+                pad_tick = pad_tick.wrapping_add(1);
+                let report = [pad_tick, pad_tick ^ 0x55, (pad_tick & 0x03) << 2];
+                gamepad.decode_report(&report, ts_ns, |ch, ev| queues.push(ch, ev));
+                ts_ns += 500_000;
+            }
+        }
+
+        // Generic queue must be saturated at MAX_EVENT_QUEUE while keyboard queue kept every event
+        // (8 keys * 4 events each: key down + SYN + key up + SYN = 32 events).
+        assert_eq!(queues.len(HidChannel::Generic), MAX_EVENT_QUEUE);
+        assert_eq!(queues.len(HidChannel::Keyboard), 32);
+        assert!(queues.len(HidChannel::Pointer) >= 3);
+
+        // Delayed recovery console reader drains the first line, pauses while more gamepad
+        // traffic arrives, then drains the second line.
+        while !console.readable() {
+            let ev = queues.pop_keyboard().expect("first line keys preserved");
+            console.key(ev);
+        }
+        let mut line1 = [0u8; 32];
+        let n1 = console.read(&mut line1);
+        assert_eq!(&line1[..n1], b"help\n");
+
+        // Another burst of gamepad reports while reader processes line 1.
+        for _ in 0..100 {
+            pad_tick = pad_tick.wrapping_add(1);
+            let report = [pad_tick, 255 - pad_tick, pad_tick & 0x07];
+            gamepad.decode_report(&report, ts_ns, |ch, ev| queues.push(ch, ev));
+            ts_ns += 500_000;
+        }
+        while !console.readable() {
+            let ev = queues.pop_keyboard().expect("second line keys preserved");
+            console.key(ev);
+        }
+        let mut line2 = [0u8; 32];
+        let n2 = console.read(&mut line2);
+        assert_eq!(&line2[..n2], b"ok\n");
+        // Drain the trailing SYN + Enter key-release + SYN events that arrived after Enter press.
+        while let Some(ev) = queues.pop_keyboard() {
+            console.key(ev);
+        }
+        assert!(!console.readable());
+        assert!(!queues.has_events(0));
+
+        // Pointer and gamepad streams remain readable on their own evdev indices.
+        let mut ptr_buf = [0u8; 24 * 8];
+        let ptr_bytes = queues.try_read(1, &mut ptr_buf).unwrap();
+        let ptr_events = decode_evdev_records(&ptr_buf[..ptr_bytes]);
+        assert!(
+            ptr_events
+                .iter()
+                .any(|e| e.kind == ev_type::EV_ABS && e.code == ev_code::ABS_X)
+        );
+        assert!(
+            ptr_events
+                .iter()
+                .any(|e| e.kind == ev_type::EV_KEY && e.code == ev_code::BTN_LEFT)
+        );
+
+        let mut pad_buf = [0u8; 24 * MAX_EVENT_QUEUE];
+        let pad_bytes = queues.try_read(2, &mut pad_buf).unwrap();
+        assert_eq!(pad_bytes, 24 * MAX_EVENT_QUEUE);
+        let pad_events = decode_evdev_records(&pad_buf[..pad_bytes]);
+        assert!(
+            pad_events
+                .iter()
+                .any(|e| e.kind == ev_type::EV_ABS && e.code == ev_code::ABS_X)
+        );
+        assert!(
+            pad_events
+                .iter()
+                .any(|e| e.kind == ev_type::EV_KEY && e.code >= 0x130)
+        );
+    }
+
+    #[test]
+    fn root_handoff_and_post_handoff_evdev_preserve_all_three_streams() {
+        let mut queues = HidEventQueues::default();
+        let mut kbd = HidDecoder::Keyboard(BootKeyboardState::new());
+        let mut mouse = HidDecoder::Mouse(BootMouseState::new(1024, 768));
+        let mut gamepad = HidDecoder::Generic(HidReportLayout::default_gamepad());
+        let mut ts_ns = 10_000_000u64;
+
+        // Short boot reports are safely ignored.
+        kbd.decode_report(&[0; 4], ts_ns, |ch, ev| queues.push(ch, ev));
+        mouse.decode_report(&[0; 2], ts_ns, |ch, ev| queues.push(ch, ev));
+        assert!(!queues.has_events(0));
+        assert!(!queues.has_events(1));
+
+        // Pre-handoff keyboard event is cleared by discard_keyboard().
+        type_ascii_usage(&mut kbd, &mut queues, 0x04, &mut ts_ns);
+        assert!(queues.has_events(0));
+        queues.discard_keyboard();
+        assert!(!queues.has_events(0));
+        let mut buf = [0u8; 24 * 16];
+        assert_eq!(queues.try_read(0, &mut buf), Err(-errno::EAGAIN));
+
+        // Post-handoff: interleaved keyboard, mouse, and sustained gamepad traffic.
+        kbd.decode_report(&[0, 0, 0x28, 0, 0, 0, 0, 0], ts_ns, |ch, ev| {
+            queues.push(ch, ev);
+        });
+        mouse.decode_report(&[0x02, 5, (-5i8).cast_unsigned()], ts_ns, |ch, ev| {
+            queues.push(ch, ev);
+        });
+        for i in 0..120u8 {
+            gamepad.decode_report(&[i, i.wrapping_add(1), 0x01], ts_ns, |ch, ev| {
+                queues.push(ch, ev);
+            });
+            ts_ns += 1_000;
+        }
+
+        // Keyboard /dev/input/event0 delivers Enter press cleanly, and disconnect releases it.
+        let kbd_n = queues.try_read(0, &mut buf).unwrap();
+        let kbd_evs = decode_evdev_records(&buf[..kbd_n]);
+        assert_eq!(kbd_evs.len(), 2);
+        assert_eq!(
+            (kbd_evs[0].kind, kbd_evs[0].code, kbd_evs[0].value),
+            (1, 28, 1)
+        );
+        kbd.release_all(ts_ns, |ch, ev| queues.push(ch, ev));
+        let kbd_rel_n = queues.try_read(0, &mut buf).unwrap();
+        let kbd_rel_evs = decode_evdev_records(&buf[..kbd_rel_n]);
+        assert_eq!(
+            (
+                kbd_rel_evs[0].kind,
+                kbd_rel_evs[0].code,
+                kbd_rel_evs[0].value
+            ),
+            (1, 28, 0)
+        );
+
+        // Pointer /dev/input/event1 delivers right-click + motion and disconnect releases button.
+        let ptr_n = queues.try_read(1, &mut buf).unwrap();
+        let ptr_evs = decode_evdev_records(&buf[..ptr_n]);
+        assert!(
+            ptr_evs
+                .iter()
+                .any(|e| e.kind == ev_type::EV_KEY && e.code == ev_code::BTN_RIGHT)
+        );
+        mouse.release_all(ts_ns, |ch, ev| queues.push(ch, ev));
+        let ptr_rel_n = queues.try_read(1, &mut buf).unwrap();
+        let ptr_rel_evs = decode_evdev_records(&buf[..ptr_rel_n]);
+        assert_eq!(
+            (
+                ptr_rel_evs[0].kind,
+                ptr_rel_evs[0].code,
+                ptr_rel_evs[0].value
+            ),
+            (1, ev_code::BTN_RIGHT, 0)
+        );
+
+        // Gamepad disconnect releases held buttons on /dev/input/event2; second release is a no-op.
+        let mut drain = [0u8; 24 * MAX_EVENT_QUEUE];
+        assert!(queues.try_read(2, &mut drain).unwrap() > 0);
+        assert_eq!(queues.try_read(2, &mut drain), Err(-errno::EAGAIN));
+        gamepad.release_all(ts_ns, |ch, ev| queues.push(ch, ev));
+        let rel_n = queues.try_read(2, &mut buf).unwrap();
+        let rel_evs = decode_evdev_records(&buf[..rel_n]);
+        assert_eq!(rel_evs.len(), 2);
+        assert_eq!(
+            (rel_evs[0].kind, rel_evs[0].code, rel_evs[0].value),
+            (1, 0x130, 0)
+        );
+        assert_eq!(rel_evs[1].kind, ev_type::EV_SYN);
+        gamepad.release_all(ts_ns, |ch, ev| queues.push(ch, ev));
+        assert_eq!(queues.try_read(2, &mut buf), Err(-errno::EAGAIN));
+
+        // Channel metadata and error handling.
+        assert_eq!(kbd.channel(), HidChannel::Keyboard);
+        assert_eq!(mouse.channel(), HidChannel::Pointer);
+        assert_eq!(gamepad.channel(), HidChannel::Generic);
+        assert_eq!(
+            HidChannel::from_index(0).map(HidChannel::device_name),
+            Some("HATOS USB Keyboard")
+        );
+        assert_eq!(
+            HidChannel::from_index(1).map(HidChannel::device_name),
+            Some("HATOS USB Pointer")
+        );
+        assert_eq!(
+            HidChannel::from_index(2).map(HidChannel::device_name),
+            Some("HATOS USB Gamepad")
+        );
+        assert_eq!(HidChannel::from_index(3), None);
+        assert_eq!(queues.try_read(0, &mut [0u8; 23]), Err(-errno::EINVAL));
+        assert_eq!(queues.try_read(3, &mut buf), Err(-errno::EBADF));
     }
 }

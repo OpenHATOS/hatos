@@ -2041,7 +2041,7 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             Ok(st)
         }
         FileObject::Evdev { index } => {
-            let mut st = synthetic_stat(20 + u64::from(*index), 5, file_mode::S_IFCHR | 0o660, 0);
+            let mut st = synthetic_stat(dev::evdev_ino(*index), 5, file_mode::S_IFCHR | 0o660, 0);
             st.st_rdev = (13 << 8) | (64 + u64::from(*index));
             Ok(st)
         }

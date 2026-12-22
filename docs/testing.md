@@ -1236,7 +1236,8 @@ and bench webcam (`bench.sh boards`).
 
 `just smoke-rust-hid` runs [scripts/smoke-rust-hid.py](../scripts/smoke-rust-hid.py)
 against QEMU (`--target qemu`) with `-device usb-kbd`, verifying DWC2 USB
-keyboard enumeration, `/dev/input/event0` `evdev` delivery, `Enter` launching
+keyboard enumeration, `/dev/input/event{0,1,2}` `evdev` discovery (boot keyboard,
+boot pointer, and isolated generic HID/gamepad queues), `Enter` launching
 Console, `Super` returning to the launcher, and framebuffer pixel diff.
 `just smoke-pi3-hid` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3`), verifying `/dev/input/event{0,1}`, ESP32-S3 hotplug

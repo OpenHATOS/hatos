@@ -721,6 +721,51 @@ impl HidReportLayout {
         }
         count
     }
+
+    /// Release any currently held buttons (e.g. on USB disconnect) so buttons never stick.
+    pub fn release_buttons(&mut self, ts_ns: u64, out: &mut [InputEvent]) -> usize {
+        if self.prev_buttons == 0 {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut emit = |ev: InputEvent| {
+            if count < out.len() {
+                out[count] = ev;
+                count += 1;
+            }
+        };
+        let mut emitted_any = false;
+        for field in self.fields.into_iter().flatten() {
+            if let HidFieldKind::Buttons {
+                count: btn_n,
+                base_code,
+            } = field.kind
+            {
+                for idx in 0..btn_n {
+                    let mask = 1u32 << idx;
+                    if (self.prev_buttons & mask) != 0 {
+                        emit(InputEvent::new(
+                            ts_ns,
+                            ev_type::EV_KEY,
+                            base_code + u16::from(idx),
+                            0,
+                        ));
+                        emitted_any = true;
+                    }
+                }
+            }
+        }
+        self.prev_buttons = 0;
+        if emitted_any {
+            emit(InputEvent::new(
+                ts_ns,
+                ev_type::EV_SYN,
+                ev_code::SYN_REPORT,
+                0,
+            ));
+        }
+        count
+    }
 }
 
 #[cfg(test)]

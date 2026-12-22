@@ -273,13 +273,18 @@ pub(super) fn open(
             ]);
             if drivers::hid::is_enabled() {
                 entries.push(DirEntry {
-                    ino: 20,
+                    ino: evdev_ino(0),
                     name: "event0".into(),
                     kind: d_type::DT_CHR,
                 });
                 entries.push(DirEntry {
-                    ino: 21,
+                    ino: evdev_ino(1),
                     name: "event1".into(),
+                    kind: d_type::DT_CHR,
+                });
+                entries.push(DirEntry {
+                    ino: evdev_ino(2),
+                    name: "event2".into(),
                     kind: d_type::DT_CHR,
                 });
             }
@@ -294,17 +299,14 @@ pub(super) fn open(
                 flags,
             ))
         }
-        "/input/event0" if drivers::hid::is_enabled() => {
-            Ok(OpenFile::new(FileObject::Evdev { index: 0 }, flags))
-        }
-        "/input/event1" if drivers::hid::is_enabled() => {
-            Ok(OpenFile::new(FileObject::Evdev { index: 1 }, flags))
-        }
         "/ptmx" => Ok(OpenFile::new(
             FileObject::PtyMaster(ipc::pty::alloc_pty()?),
             flags,
         )),
         other => {
+            if let Some(index) = evdev_index(other) {
+                return Ok(OpenFile::new(FileObject::Evdev { index }, flags));
+            }
             if let Some(num_str) = other.strip_prefix("/pts/")
                 && let Ok(idx) = num_str.parse::<u32>()
             {
@@ -393,17 +395,12 @@ pub(super) fn stat(sub: &str) -> Result<Stat, i64> {
             st.st_rdev = (81 << 8) | 1;
             Ok(st)
         }
-        "/input/event0" if drivers::hid::is_enabled() => {
-            let mut st = synthetic_stat(20, 5, file_mode::S_IFCHR | 0o660, 0);
-            st.st_rdev = (13 << 8) | 0x40;
-            Ok(st)
-        }
-        "/input/event1" if drivers::hid::is_enabled() => {
-            let mut st = synthetic_stat(21, 5, file_mode::S_IFCHR | 0o660, 0);
-            st.st_rdev = (13 << 8) | 0x41;
-            Ok(st)
-        }
         other => {
+            if let Some(index) = evdev_index(other) {
+                let mut st = synthetic_stat(evdev_ino(index), 5, file_mode::S_IFCHR | 0o660, 0);
+                st.st_rdev = (13 << 8) | (0x40 + u64::from(index));
+                return Ok(st);
+            }
             if let Some(num_str) = other.strip_prefix("/pts/")
                 && let Ok(idx) = num_str.parse::<u32>()
                 && ipc::pty::exists(idx)
@@ -414,6 +411,26 @@ pub(super) fn stat(sub: &str) -> Result<Stat, i64> {
             }
             Err(-errno::ENOENT)
         }
+    }
+}
+
+fn evdev_index(sub: &str) -> Option<u8> {
+    if !drivers::hid::is_enabled() {
+        return None;
+    }
+    match sub {
+        "/input/event0" => Some(0),
+        "/input/event1" => Some(1),
+        "/input/event2" => Some(2),
+        _ => None,
+    }
+}
+
+pub(super) fn evdev_ino(index: u8) -> u64 {
+    match index {
+        0 => 20,
+        1 => 21,
+        _ => 22 + u64::from(index),
     }
 }
 

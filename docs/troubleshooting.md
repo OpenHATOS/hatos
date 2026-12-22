@@ -70,8 +70,10 @@ type `help` with the virtual USB keyboard. Use `/bin/hatosctl poweroff` to exit.
 On the Rust kernel, the last `console=` argument selects the input device.
 The direct Pi SD staging recipe lists serial last. With `tty1` last and a USB
 boot keyboard detected at startup, the embedded archive mirrors output to the
-1024×768 RGB565 framebuffer and serial. Only the USB keyboard supplies input
-during graphical recovery. With no keyboard detected at startup, input and
+1024×768 RGB565 framebuffer and serial. Only the USB boot keyboard queue (`/dev/input/event0`) supplies input during
+graphical recovery; pointer (`/dev/input/event1`) and generic HID/gamepad
+(`/dev/input/event2`) events stay on separate queues so they cannot displace
+pending recovery keystrokes. With no keyboard detected at startup, input and
 output stay on serial. Selection is fixed until the root switch or reboot.
 The recovery console supports printable US ASCII, Shift, Backspace, Ctrl-U
 (clear line), and Enter, with up to 255 input bytes per line. A successful root
