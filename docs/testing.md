@@ -1266,17 +1266,21 @@ the block device types, sysfs attributes, root label, partition-end
 short read, write refusal, and absence of a legacy mount.
 The ext2 tests in `just check-kernel` also use `mke2fs`, `debugfs`, and
 `e2fsck` from e2fsprogs to validate conversion and mutations of a real HTree
-directory, including refusal of invalid records, oversized layouts, overlong
-names, nonempty directories with non-UTF-8 or duplicate dot names,
-cross-parent directory moves and empty-directory replacements (verifying `..`,
-parent link counts, HTree preservation, and `EINVAL`/`ENOTEMPTY`/`ENOTDIR`/
-`EISDIR`/`EMLINK`/`EROFS`/`EIO` refusals), and `EFBIG`/`ENOSPC` capacity
-failures (covering `create`, `mkdir`, `symlink`, `create_fifo`, `link`,
-partial indirect-block allocations, and in-place `rename` replacements while
-verifying preserved HTree flags, metadata, and directory contents). The QEMU
-storage smoke populates an indexed ext2 directory, changes entries and performs
-cross-parent directory renames (including replacement and refusal checks)
-through the guest, and checks the resulting partition with `e2fsck -fn`.
+directory (including double-indirect HTree directories), refusal of invalid
+records, holes, overlong names, nonempty directories with non-UTF-8 or
+duplicate dot names, cross-parent directory moves and empty-directory
+replacements (verifying `..`, parent link counts, HTree preservation, and
+`EINVAL`/`ENOTEMPTY`/`ENOTDIR`/`EISDIR`/`EMLINK`/`EROFS`/`EIO` refusals),
+double- and triple-indirect files across 1 KiB and 4 KiB images (existing
+`debugfs` files, sparse writes, remount, progressive truncation, and deletion),
+and `EFBIG`/`ENOSPC` capacity failures (covering `create`, `mkdir`, `symlink`,
+`create_fifo`, `link`, partial indirect-block allocations, and in-place
+`rename` replacements while verifying preserved HTree flags, metadata, and
+directory contents). The QEMU storage smoke populates an indexed ext2
+directory, changes entries, performs cross-parent directory renames (including
+replacement and refusal checks), and writes/deletes double- and
+triple-indirect files through the guest, then checks the resulting partition
+with `e2fsck -fn`.
 `just smoke-pi3-storage` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3 --reboot`), writing a timestamped token and 32 KiB binary blob to
 `/data/smoke/`, triggering a real BCM2835 watchdog reboot + netboot redeploy,

@@ -181,7 +181,10 @@ def check_legacy_ext2_card(image: Path, dtb: Path, fixture: Path) -> None:
          "mkdir /data/indexed/sub && printf cross-parent-ok > /data/indexed/sub/hello && mv /data/indexed/sub /data/moved-sub",
          "mkdir /data/dest && mkdir /data/dest/replace-me && mv -T /data/moved-sub /data/dest/replace-me",
          "if mv -T /data/dest /data/dest/replace-me/cycle 2>/dev/null; then exit 1; fi",
-         "mkdir /data/nonempty && printf keep > /data/nonempty/f && mkdir /data/src-dir && if mv -T /data/src-dir /data/nonempty 2>/dev/null; then exit 1; fi"],
+         "mkdir /data/nonempty && printf keep > /data/nonempty/f && mkdir /data/src-dir && if mv -T /data/src-dir /data/nonempty 2>/dev/null; then exit 1; fi",
+         "printf DIND_OK | dd of=/data/dind.bin bs=1024 seek=268 status=none && test \"$(dd if=/data/dind.bin bs=1024 skip=268 count=1 status=none)\" = DIND_OK",
+         "printf TIND_OK | dd of=/data/tind.bin bs=1024 seek=65804 status=none && test \"$(dd if=/data/tind.bin bs=1024 skip=65804 count=1 status=none)\" = TIND_OK",
+         "printf TIND_RM | dd of=/data/tind-rm.bin bs=1024 seek=65804 status=none && rm /data/tind-rm.bin"],
     )
     if "mounted=true driver=bcm2835-sdhost mount=/data fs=ext2 part=2" not in out:
         raise RuntimeError(f"Legacy ext2 did not auto-mount:\n{out[-2500:]}")
@@ -204,8 +207,18 @@ def check_legacy_ext2_card(image: Path, dtb: Path, fixture: Path) -> None:
     )
     if marker != "cross-parent-ok":
         raise RuntimeError("Cross-parent ext2 directory rename did not persist")
+    dind_stat = subprocess.check_output(
+        ["debugfs", "-R", "stat /dind.bin", volume], text=True, stderr=subprocess.PIPE
+    )
+    if "DIND" not in dind_stat:
+        raise RuntimeError(f"Expected double-indirect block on /dind.bin:\n{dind_stat}")
+    tind_stat = subprocess.check_output(
+        ["debugfs", "-R", "stat /tind.bin", volume], text=True, stderr=subprocess.PIPE
+    )
+    if "TIND" not in tind_stat:
+        raise RuntimeError(f"Expected triple-indirect block on /tind.bin:\n{tind_stat}")
     subprocess.run(["e2fsck", "-fn", volume], check=True, stdout=subprocess.DEVNULL)
-    print("PASS [qemu]: ext2 auto-mount, indexed directory mutations, cross-parent directory renames and e2fsck")
+    print("PASS [qemu]: ext2 auto-mount, indexed/indirect mutations, cross-parent directory renames and e2fsck")
 
 
 def check_hatos_card(image: Path, dtb: Path, fixture: Path) -> None:

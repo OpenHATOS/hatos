@@ -1,7 +1,7 @@
 //! Pure-Rust `#![no_std]` read/write `ext2` filesystem (`EXT2_SUPER_MAGIC = 0xef53`) over [`BlockDevice`].
 //!
-//! Supports 1024-byte blocks (default for compact partitions/tests) and 4096-byte blocks,
-//! 12 direct blocks + single indirect block per file, POSIX ownership/permissions, symlinks,
+//! Supports 1024-, 2048-, and 4096-byte blocks, 12 direct blocks plus single-, double-, and
+//! triple-indirect blocks per file/directory, POSIX ownership/permissions, symlinks,
 //! directory CRUD, and persistent writes back to the underlying block device.
 
 #![expect(
@@ -149,7 +149,25 @@ const FT_DIR: u8 = 2;
 const FT_FIFO: u8 = 5;
 const FT_SYMLINK: u8 = 7;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockPath {
+    Direct(usize),
+    Single(usize),
+    Double(usize, usize),
+    Triple(usize, usize, usize),
+}
+
 #[derive(Debug, Clone, Copy)]
+enum IndirectLookup {
+    Present(u32),
+    Missing {
+        attach: Option<(u32, usize)>,
+        new_table_indices: [usize; 3],
+        new_tables: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirInsertSlot {
     Reuse {
         phys_blk: u32,
@@ -163,7 +181,7 @@ enum DirInsertSlot {
     },
     Append {
         logical_blk: usize,
-        needs_indirect: bool,
+        indirect_blocks: usize,
     },
 }
 
@@ -171,13 +189,9 @@ impl DirInsertSlot {
     const fn blocks_needed(self) -> usize {
         match self {
             Self::Reuse { .. } | Self::Split { .. } => 0,
-            Self::Append { needs_indirect, .. } => {
-                if needs_indirect {
-                    2
-                } else {
-                    1
-                }
-            }
+            Self::Append {
+                indirect_blocks, ..
+            } => 1 + indirect_blocks,
         }
     }
 }
@@ -196,7 +210,8 @@ enum AllocatedDirInsert {
     },
     Append {
         logical_blk: usize,
-        indirect_blk: Option<u32>,
+        indirect_blks: [u32; 3],
+        indirect_count: usize,
         new_blk: u32,
     },
 }
@@ -212,6 +227,7 @@ struct Superblock {
     blocks_per_group: u32,
     inodes_per_group: u32,
     inode_size: usize,
+    has_large_file: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -224,17 +240,20 @@ struct GroupDesc {
     used_dirs_count: u16,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Ext2Inode {
     mode: u16,
     uid: u16,
     size: u32,
+    size_high: u32,
     gid: u16,
     links_count: u16,
     blocks_512: u32,
     flags: u32,
     direct: [u32; 12],
     indirect: u32,
+    double_indirect: u32,
+    triple_indirect: u32,
 }
 
 impl Ext2Inode {
@@ -248,12 +267,15 @@ impl Ext2Inode {
             mode: u16::from_le_bytes(raw[0..2].try_into().unwrap_or_default()),
             uid: u16::from_le_bytes(raw[2..4].try_into().unwrap_or_default()),
             size: u32::from_le_bytes(raw[4..8].try_into().unwrap_or_default()),
+            size_high: u32::from_le_bytes(raw[108..112].try_into().unwrap_or_default()),
             gid: u16::from_le_bytes(raw[24..26].try_into().unwrap_or_default()),
             links_count: u16::from_le_bytes(raw[26..28].try_into().unwrap_or_default()),
             blocks_512: u32::from_le_bytes(raw[28..32].try_into().unwrap_or_default()),
             flags: u32::from_le_bytes(raw[32..36].try_into().unwrap_or_default()),
             direct,
             indirect: u32::from_le_bytes(raw[88..92].try_into().unwrap_or_default()),
+            double_indirect: u32::from_le_bytes(raw[92..96].try_into().unwrap_or_default()),
+            triple_indirect: u32::from_le_bytes(raw[96..100].try_into().unwrap_or_default()),
         }
     }
 
@@ -270,6 +292,26 @@ impl Ext2Inode {
             raw[off..off + 4].copy_from_slice(&val.to_le_bytes());
         }
         raw[88..92].copy_from_slice(&self.indirect.to_le_bytes());
+        raw[92..96].copy_from_slice(&self.double_indirect.to_le_bytes());
+        raw[96..100].copy_from_slice(&self.triple_indirect.to_le_bytes());
+        if !self.is_dir() {
+            raw[108..112].copy_from_slice(&self.size_high.to_le_bytes());
+        }
+    }
+
+    fn file_size(&self) -> u64 {
+        if self.is_dir() {
+            u64::from(self.size)
+        } else {
+            (u64::from(self.size_high) << 32) | u64::from(self.size)
+        }
+    }
+
+    fn set_file_size(&mut self, len: u64) {
+        self.size = len as u32;
+        if !self.is_dir() {
+            self.size_high = (len >> 32) as u32;
+        }
     }
 
     fn is_dir(&self) -> bool {
@@ -436,14 +478,11 @@ pub fn format_ext2<D: BlockDevice>(
     let root_mode = (file_mode::S_IFDIR | 0o755) as u16;
     let root_ino = Ext2Inode {
         mode: root_mode,
-        uid: 0,
         size: BSIZE as u32,
-        gid: 0,
         links_count: 2,
         blocks_512: 2,
-        flags: 0,
         direct,
-        indirect: 0,
+        ..Ext2Inode::default()
     };
     root_ino.write_to(&mut root_ino_bytes);
     write_sectors(
@@ -497,6 +536,8 @@ impl<D: BlockDevice> Ext2Fs<D> {
         } else {
             128
         };
+        let has_large_file = rev >= 1
+            && (u32::from_le_bytes(raw_sb[0x64..0x68].try_into().unwrap_or_default()) & 0x2) != 0;
         let sb = Superblock {
             inodes_count: u32::from_le_bytes(raw_sb[0..4].try_into().unwrap_or_default()),
             blocks_count: u32::from_le_bytes(raw_sb[4..8].try_into().unwrap_or_default()),
@@ -509,6 +550,7 @@ impl<D: BlockDevice> Ext2Fs<D> {
             inodes_per_group: u32::from_le_bytes(raw_sb[40..44].try_into().unwrap_or_default())
                 .max(1),
             inode_size,
+            has_large_file,
         };
         let group_count = sb.blocks_count.div_ceil(sb.blocks_per_group).max(1) as usize;
         let bgdt_byte = (sb.first_data_block as usize + 1) * sb.block_size;
@@ -766,21 +808,186 @@ impl<D: BlockDevice> Ext2Fs<D> {
         Ok(())
     }
 
-    fn data_block_get(&mut self, node: &Ext2Inode, logical_blk: usize) -> Result<u32, i64> {
-        if logical_blk < 12 {
-            return Ok(node.direct[logical_blk]);
+    fn max_tree_blocks(&self) -> u64 {
+        let p = (self.sb.block_size / 4) as u64;
+        12u64
+            .saturating_add(p)
+            .saturating_add(p.saturating_mul(p))
+            .saturating_add(p.saturating_mul(p).saturating_mul(p))
+    }
+
+    fn max_dir_blocks(&self) -> usize {
+        let tree_cap = usize::try_from(self.max_tree_blocks()).unwrap_or(usize::MAX);
+        let size_cap = (u32::MAX as usize) / self.sb.block_size;
+        tree_cap.min(size_cap)
+    }
+
+    fn max_file_size(&self) -> u64 {
+        let tree_bytes = self
+            .max_tree_blocks()
+            .saturating_mul(self.sb.block_size as u64)
+            .min(i64::MAX as u64);
+        if self.sb.has_large_file {
+            tree_bytes
+        } else {
+            tree_bytes.min(u64::from(i32::MAX as u32))
         }
-        let ptrs_per_blk = self.sb.block_size / 4;
-        let ind_idx = logical_blk - 12;
-        if ind_idx >= ptrs_per_blk || node.indirect == 0 {
+    }
+
+    fn block_path(&self, logical_blk: usize) -> Result<BlockPath, i64> {
+        if logical_blk < 12 {
+            return Ok(BlockPath::Direct(logical_blk));
+        }
+        let p = self.sb.block_size / 4;
+        let rem = logical_blk - 12;
+        if rem < p {
+            return Ok(BlockPath::Single(rem));
+        }
+        let rem = rem - p;
+        let p2 = p.checked_mul(p).ok_or(-errno::EFBIG)?;
+        if rem < p2 {
+            return Ok(BlockPath::Double(rem / p, rem % p));
+        }
+        let rem = rem - p2;
+        let p3 = p2.checked_mul(p).ok_or(-errno::EFBIG)?;
+        if rem < p3 {
+            let i0 = rem / p2;
+            let sub = rem % p2;
+            return Ok(BlockPath::Triple(i0, sub / p, sub % p));
+        }
+        Err(-errno::EFBIG)
+    }
+
+    fn read_block_ptr(&mut self, table_blk: u32, idx: usize) -> Result<u32, i64> {
+        if table_blk == 0 {
             return Ok(0);
         }
         let mut blk_buf = vec![0u8; self.sb.block_size];
-        self.read_block(node.indirect, &mut blk_buf)?;
-        let off = ind_idx * 4;
+        self.read_block(table_blk, &mut blk_buf)?;
+        let off = idx * 4;
         Ok(u32::from_le_bytes(
             blk_buf[off..off + 4].try_into().unwrap_or_default(),
         ))
+    }
+
+    fn inspect_indirect_path(
+        &mut self,
+        root_blk: u32,
+        indices: &[usize],
+    ) -> Result<IndirectLookup, i64> {
+        if root_blk == 0 {
+            let mut new_table_indices = [0usize; 3];
+            new_table_indices[..indices.len()].copy_from_slice(indices);
+            return Ok(IndirectLookup::Missing {
+                attach: None,
+                new_table_indices,
+                new_tables: indices.len(),
+            });
+        }
+        let mut cur_tbl = root_blk;
+        for (level, &idx) in indices.iter().enumerate() {
+            let next = self.read_block_ptr(cur_tbl, idx)?;
+            let remaining = indices.len() - 1 - level;
+            if next == 0 {
+                let mut new_table_indices = [0usize; 3];
+                new_table_indices[..remaining].copy_from_slice(&indices[level + 1..]);
+                return Ok(IndirectLookup::Missing {
+                    attach: Some((cur_tbl, idx)),
+                    new_table_indices,
+                    new_tables: remaining,
+                });
+            }
+            if remaining == 0 {
+                return Ok(IndirectLookup::Present(next));
+            }
+            cur_tbl = next;
+        }
+        Err(-errno::EIO)
+    }
+
+    fn inspect_block(&mut self, node: &Ext2Inode, path: BlockPath) -> Result<IndirectLookup, i64> {
+        match path {
+            BlockPath::Direct(i) => {
+                let blk = node.direct[i];
+                if blk != 0 {
+                    Ok(IndirectLookup::Present(blk))
+                } else {
+                    Ok(IndirectLookup::Missing {
+                        attach: None,
+                        new_table_indices: [0; 3],
+                        new_tables: 0,
+                    })
+                }
+            }
+            BlockPath::Single(i0) => self.inspect_indirect_path(node.indirect, &[i0]),
+            BlockPath::Double(i0, i1) => {
+                self.inspect_indirect_path(node.double_indirect, &[i0, i1])
+            }
+            BlockPath::Triple(i0, i1, i2) => {
+                self.inspect_indirect_path(node.triple_indirect, &[i0, i1, i2])
+            }
+        }
+    }
+
+    fn attach_indirect_chain(
+        &mut self,
+        root_slot: &mut u32,
+        attach: Option<(u32, usize)>,
+        new_table_indices: &[usize],
+        new_tables: &[u32],
+        new_data: u32,
+    ) -> Result<(), i64> {
+        let bsz = self.sb.block_size;
+        let mut child_ptr = new_data;
+        let mut buf = vec![0u8; bsz];
+        for (&tbl_blk, &idx) in new_tables.iter().zip(new_table_indices).rev() {
+            buf.fill(0);
+            let off = idx * 4;
+            buf[off..off + 4].copy_from_slice(&child_ptr.to_le_bytes());
+            if let Err(err) = self.write_block(tbl_blk, &buf) {
+                let _ = self.free_block(new_data);
+                for &blk in new_tables {
+                    let _ = self.free_block(blk);
+                }
+                return Err(err);
+            }
+            child_ptr = tbl_blk;
+        }
+        if let Some((parent_tbl, parent_idx)) = attach {
+            if let Err(err) = self.read_block(parent_tbl, &mut buf) {
+                let _ = self.free_block(new_data);
+                for &blk in new_tables {
+                    let _ = self.free_block(blk);
+                }
+                return Err(err);
+            }
+            let off = parent_idx * 4;
+            buf[off..off + 4].copy_from_slice(&child_ptr.to_le_bytes());
+            if let Err(err) = self.write_block(parent_tbl, &buf) {
+                // An existing indirect table may already have persisted the new pointer
+                // in an earlier sector; restore zero before releasing blocks, and retain
+                // the allocations if restoration fails so free space is never referenced.
+                buf[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+                if self.write_block(parent_tbl, &buf).is_ok() {
+                    let _ = self.free_block(new_data);
+                    for &blk in new_tables {
+                        let _ = self.free_block(blk);
+                    }
+                }
+                return Err(err);
+            }
+        } else {
+            *root_slot = child_ptr;
+        }
+        Ok(())
+    }
+
+    fn data_block_get(&mut self, node: &Ext2Inode, logical_blk: usize) -> Result<u32, i64> {
+        let path = self.block_path(logical_blk)?;
+        match self.inspect_block(node, path)? {
+            IndirectLookup::Present(blk) => Ok(blk),
+            IndirectLookup::Missing { .. } => Ok(0),
+        }
     }
 
     fn has_allocatable_blocks(&mut self, needed: usize) -> Result<bool, i64> {
@@ -856,75 +1063,76 @@ impl<D: BlockDevice> Ext2Fs<D> {
 
     fn data_block_ensure(&mut self, node: &mut Ext2Inode, logical_blk: usize) -> Result<u32, i64> {
         let block_sectors = (self.sb.block_size / 512) as u32;
-        if logical_blk < 12 {
-            if node.direct[logical_blk] == 0 {
-                let blk = self.alloc_block()?;
-                node.direct[logical_blk] = blk;
-                node.blocks_512 = node.blocks_512.saturating_add(block_sectors);
-            }
-            return Ok(node.direct[logical_blk]);
-        }
-        let ptrs_per_blk = self.sb.block_size / 4;
-        let ind_idx = logical_blk - 12;
-        if ind_idx >= ptrs_per_blk {
-            return Err(-errno::EFBIG);
-        }
-        let allocated_indirect = if node.indirect == 0 {
-            if !self.has_allocatable_blocks(2)? {
-                return Err(-errno::ENOSPC);
-            }
-            let ind_blk = self.alloc_block()?;
-            node.indirect = ind_blk;
-            node.blocks_512 = node.blocks_512.saturating_add(block_sectors);
-            Some(ind_blk)
-        } else {
-            None
+        let path = self.block_path(logical_blk)?;
+        let (attach, new_table_indices, new_tables_needed) = match self.inspect_block(node, path)? {
+            IndirectLookup::Present(blk) => return Ok(blk),
+            IndirectLookup::Missing {
+                attach,
+                new_table_indices,
+                new_tables,
+            } => (attach, new_table_indices, new_tables),
         };
-        let mut blk_buf = vec![0u8; self.sb.block_size];
-        if let Err(err) = self.read_block(node.indirect, &mut blk_buf) {
-            if let Some(ind_blk) = allocated_indirect {
-                node.indirect = 0;
-                node.blocks_512 = node.blocks_512.saturating_sub(block_sectors);
-                let _ = self.free_block(ind_blk);
+        let total_needed = 1 + new_tables_needed;
+        if !self.has_allocatable_blocks(total_needed)? {
+            return Err(-errno::ENOSPC);
+        }
+        let mut table_blks = [0u32; 3];
+        for idx in 0..new_tables_needed {
+            match self.alloc_block() {
+                Ok(blk) => table_blks[idx] = blk,
+                Err(err) => {
+                    for &prev in &table_blks[..idx] {
+                        let _ = self.free_block(prev);
+                    }
+                    return Err(err);
+                }
             }
-            return Err(err);
         }
-        let off = ind_idx * 4;
-        let cur = u32::from_le_bytes(blk_buf[off..off + 4].try_into().unwrap_or_default());
-        if cur != 0 {
-            return Ok(cur);
-        }
-        let new_blk = match self.alloc_block() {
+        let new_data = match self.alloc_block() {
             Ok(blk) => blk,
             Err(err) => {
-                if let Some(ind_blk) = allocated_indirect {
-                    node.indirect = 0;
-                    node.blocks_512 = node.blocks_512.saturating_sub(block_sectors);
-                    let _ = self.free_block(ind_blk);
+                for &prev in &table_blks[..new_tables_needed] {
+                    let _ = self.free_block(prev);
                 }
                 return Err(err);
             }
         };
-        blk_buf[off..off + 4].copy_from_slice(&new_blk.to_le_bytes());
-        if let Err(err) = self.write_block(node.indirect, &blk_buf) {
-            if let Some(ind_blk) = allocated_indirect {
-                node.indirect = 0;
-                node.blocks_512 = node.blocks_512.saturating_sub(block_sectors);
-                let _ = self.free_block(new_blk);
-                let _ = self.free_block(ind_blk);
-            } else {
-                // An existing indirect table may already have persisted the new pointer
-                // in an earlier sector; restore zero before releasing new_blk, and retain
-                // the allocation if restoration fails so free space is never referenced.
-                blk_buf[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
-                if self.write_block(node.indirect, &blk_buf).is_ok() {
-                    let _ = self.free_block(new_blk);
-                }
+        match path {
+            BlockPath::Direct(i) => {
+                node.direct[i] = new_data;
             }
-            return Err(err);
+            BlockPath::Single(_) => {
+                self.attach_indirect_chain(
+                    &mut node.indirect,
+                    attach,
+                    &new_table_indices[..new_tables_needed],
+                    &table_blks[..new_tables_needed],
+                    new_data,
+                )?;
+            }
+            BlockPath::Double(_, _) => {
+                self.attach_indirect_chain(
+                    &mut node.double_indirect,
+                    attach,
+                    &new_table_indices[..new_tables_needed],
+                    &table_blks[..new_tables_needed],
+                    new_data,
+                )?;
+            }
+            BlockPath::Triple(_, _, _) => {
+                self.attach_indirect_chain(
+                    &mut node.triple_indirect,
+                    attach,
+                    &new_table_indices[..new_tables_needed],
+                    &table_blks[..new_tables_needed],
+                    new_data,
+                )?;
+            }
         }
-        node.blocks_512 = node.blocks_512.saturating_add(block_sectors);
-        Ok(new_blk)
+        node.blocks_512 = node
+            .blocks_512
+            .saturating_add(block_sectors.saturating_mul(total_needed as u32));
+        Ok(new_data)
     }
 
     fn split_parent_and_leaf(rel_path: &str) -> Result<(Vec<String>, String), i64> {
@@ -1043,12 +1251,17 @@ impl<D: BlockDevice> Ext2Fs<D> {
                 pos += rec_len;
             }
         }
-        if num_blks >= 12 + bsz / 4 {
+        if num_blks >= self.max_dir_blocks() {
             return Err(-errno::EFBIG);
         }
+        let path = self.block_path(num_blks)?;
+        let indirect_blocks = match self.inspect_block(&dir, path)? {
+            IndirectLookup::Present(_) => 0,
+            IndirectLookup::Missing { new_tables, .. } => new_tables,
+        };
         Ok(DirInsertSlot::Append {
             logical_blk: num_blks,
-            needs_indirect: num_blks >= 12 && dir.indirect == 0,
+            indirect_blocks,
         })
     }
 
@@ -1091,25 +1304,33 @@ impl<D: BlockDevice> Ext2Fs<D> {
             }),
             DirInsertSlot::Append {
                 logical_blk,
-                needs_indirect,
+                indirect_blocks,
             } => {
-                let indirect_blk = if needs_indirect {
-                    Some(self.alloc_block()?)
-                } else {
-                    None
-                };
+                let mut indirect_blks = [0u32; 3];
+                for idx in 0..indirect_blocks {
+                    match self.alloc_block() {
+                        Ok(blk) => indirect_blks[idx] = blk,
+                        Err(err) => {
+                            for &prev in &indirect_blks[..idx] {
+                                let _ = self.free_block(prev);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
                 let new_blk = match self.alloc_block() {
                     Ok(blk) => blk,
                     Err(err) => {
-                        if let Some(ib) = indirect_blk {
-                            let _ = self.free_block(ib);
+                        for &prev in &indirect_blks[..indirect_blocks] {
+                            let _ = self.free_block(prev);
                         }
                         return Err(err);
                     }
                 };
                 Ok(AllocatedDirInsert::Append {
                     logical_blk,
-                    indirect_blk,
+                    indirect_blks,
+                    indirect_count: indirect_blocks,
                     new_blk,
                 })
             }
@@ -1118,14 +1339,15 @@ impl<D: BlockDevice> Ext2Fs<D> {
 
     fn rollback_dir_insert(&mut self, alloc: AllocatedDirInsert) {
         if let AllocatedDirInsert::Append {
-            indirect_blk,
+            indirect_blks,
+            indirect_count,
             new_blk,
             ..
         } = alloc
         {
             let _ = self.free_block(new_blk);
-            if let Some(ib) = indirect_blk {
-                let _ = self.free_block(ib);
+            for &blk in &indirect_blks[..indirect_count] {
+                let _ = self.free_block(blk);
             }
         }
     }
@@ -1190,13 +1412,15 @@ impl<D: BlockDevice> Ext2Fs<D> {
             }
             AllocatedDirInsert::Append {
                 logical_blk,
-                indirect_blk,
+                indirect_blks,
+                indirect_count,
                 new_blk,
             } => self.commit_dir_append(
                 dir_ino,
                 &mut dir,
                 logical_blk,
-                indirect_blk,
+                indirect_blks,
+                indirect_count,
                 new_blk,
                 child_ino,
                 name_bytes,
@@ -1214,7 +1438,8 @@ impl<D: BlockDevice> Ext2Fs<D> {
         dir_ino: u32,
         dir: &mut Ext2Inode,
         logical_blk: usize,
-        indirect_blk: Option<u32>,
+        indirect_blks: [u32; 3],
+        indirect_count: usize,
         new_blk: u32,
         child_ino: u32,
         name_bytes: &[u8],
@@ -1222,7 +1447,8 @@ impl<D: BlockDevice> Ext2Fs<D> {
     ) -> Result<(), i64> {
         let alloc = AllocatedDirInsert::Append {
             logical_blk,
-            indirect_blk,
+            indirect_blks,
+            indirect_count,
             new_blk,
         };
         let bsz = self.sb.block_size;
@@ -1237,39 +1463,63 @@ impl<D: BlockDevice> Ext2Fs<D> {
             self.rollback_dir_insert(alloc);
             return Err(err);
         }
-        if logical_blk < 12 {
-            dir.direct[logical_blk] = new_blk;
-            dir.blocks_512 = dir.blocks_512.saturating_add(block_sectors);
-        } else {
-            let off = (logical_blk - 12) * 4;
-            let mut ind_buf = vec![0u8; bsz];
-            let ind_blk = if let Some(ib) = indirect_blk {
-                dir.indirect = ib;
-                dir.blocks_512 = dir.blocks_512.saturating_add(block_sectors * 2);
-                ib
-            } else {
-                if dir.indirect == 0 {
-                    self.rollback_dir_insert(alloc);
-                    return Err(-errno::EIO);
-                }
-                if let Err(err) = self.read_block(dir.indirect, &mut ind_buf) {
-                    self.rollback_dir_insert(alloc);
-                    return Err(err);
-                }
-                dir.blocks_512 = dir.blocks_512.saturating_add(block_sectors);
-                dir.indirect
-            };
-            ind_buf[off..off + 4].copy_from_slice(&new_blk.to_le_bytes());
-            if let Err(err) = self.write_block(ind_blk, &ind_buf) {
-                if indirect_blk.is_some() {
-                    self.rollback_dir_insert(alloc);
-                } else {
-                    ind_buf[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
-                    if self.write_block(ind_blk, &ind_buf).is_ok() {
-                        let _ = self.free_block(new_blk);
-                    }
-                }
+        let path = match self.block_path(logical_blk) {
+            Ok(path) => path,
+            Err(err) => {
+                self.rollback_dir_insert(alloc);
                 return Err(err);
+            }
+        };
+        match path {
+            BlockPath::Direct(i) => {
+                dir.direct[i] = new_blk;
+                dir.blocks_512 = dir.blocks_512.saturating_add(block_sectors);
+            }
+            BlockPath::Single(_) | BlockPath::Double(_, _) | BlockPath::Triple(_, _, _) => {
+                let (attach, new_table_indices, expected_tables) = match self
+                    .inspect_block(dir, path)
+                {
+                    Ok(IndirectLookup::Missing {
+                        attach,
+                        new_table_indices,
+                        new_tables,
+                    }) if new_tables == indirect_count => (attach, new_table_indices, new_tables),
+                    Ok(_) => {
+                        self.rollback_dir_insert(alloc);
+                        return Err(-errno::EIO);
+                    }
+                    Err(err) => {
+                        self.rollback_dir_insert(alloc);
+                        return Err(err);
+                    }
+                };
+                match path {
+                    BlockPath::Single(_) => self.attach_indirect_chain(
+                        &mut dir.indirect,
+                        attach,
+                        &new_table_indices[..expected_tables],
+                        &indirect_blks[..expected_tables],
+                        new_blk,
+                    )?,
+                    BlockPath::Double(_, _) => self.attach_indirect_chain(
+                        &mut dir.double_indirect,
+                        attach,
+                        &new_table_indices[..expected_tables],
+                        &indirect_blks[..expected_tables],
+                        new_blk,
+                    )?,
+                    BlockPath::Triple(_, _, _) => self.attach_indirect_chain(
+                        &mut dir.triple_indirect,
+                        attach,
+                        &new_table_indices[..expected_tables],
+                        &indirect_blks[..expected_tables],
+                        new_blk,
+                    )?,
+                    BlockPath::Direct(_) => unreachable!(),
+                }
+                dir.blocks_512 = dir
+                    .blocks_512
+                    .saturating_add(block_sectors.saturating_mul((1 + expected_tables) as u32));
             }
         }
         dir.size = ((logical_blk + 1) * bsz) as u32;
@@ -1415,7 +1665,7 @@ impl<D: BlockDevice> Ext2Fs<D> {
             st_nlink: u32::from(node.links_count),
             st_uid: u32::from(node.uid),
             st_gid: u32::from(node.gid),
-            st_size: i64::from(node.size),
+            st_size: i64::try_from(node.file_size()).unwrap_or(i64::MAX),
             st_blksize: self.sb.block_size as i32,
             st_blocks: i64::from(node.blocks_512),
             ..Stat::default()
@@ -1427,7 +1677,11 @@ impl<D: BlockDevice> Ext2Fs<D> {
     fn directory_is_empty(&mut self, dir: &Ext2Inode) -> Result<bool, i64> {
         let bsz = self.sb.block_size;
         let size = dir.size as usize;
-        if !dir.is_dir() || size == 0 || !size.is_multiple_of(bsz) || size / bsz > 12 + bsz / 4 {
+        if !dir.is_dir()
+            || size == 0
+            || !size.is_multiple_of(bsz)
+            || size / bsz > self.max_dir_blocks()
+        {
             return Err(-errno::EROFS);
         }
         let mut empty = true;
@@ -1510,12 +1764,15 @@ impl<D: BlockDevice> Ext2Fs<D> {
             mode,
             uid,
             size: 0,
+            size_high: 0,
             gid,
             links_count: 1,
             blocks_512: 0,
             flags: 0,
             direct: [0; 12],
             indirect: 0,
+            double_indirect: 0,
+            triple_indirect: 0,
         };
         if let Err(err) = self.write_inode(new_ino, &node) {
             let _ = self.free_inode(new_ino, false);
@@ -1585,7 +1842,7 @@ impl<D: BlockDevice> Ext2Fs<D> {
         if node.is_dir() {
             return Err(-errno::EISDIR);
         }
-        let fsize = node.size as usize;
+        let fsize = usize::try_from(node.file_size()).unwrap_or(usize::MAX);
         if offset >= fsize || dst.is_empty() {
             return Ok(0);
         }
@@ -1623,6 +1880,12 @@ impl<D: BlockDevice> Ext2Fs<D> {
         if src.is_empty() {
             return Ok(0);
         }
+        let end = (offset as u64)
+            .checked_add(src.len() as u64)
+            .ok_or(-errno::EFBIG)?;
+        if end > self.max_file_size() {
+            return Err(-errno::EFBIG);
+        }
         let bsz = self.sb.block_size;
         let mut buf = vec![0u8; bsz];
         let mut done = 0usize;
@@ -1631,7 +1894,20 @@ impl<D: BlockDevice> Ext2Fs<D> {
             let lb = cur / bsz;
             let in_blk = cur % bsz;
             let put = (bsz - in_blk).min(src.len() - done);
-            let pb = self.data_block_ensure(&mut node, lb)?;
+            let pb = match self.data_block_ensure(&mut node, lb) {
+                Ok(pb) => pb,
+                Err(err) => {
+                    if done > 0 {
+                        let written_end = (offset + done) as u64;
+                        if written_end > node.file_size() {
+                            node.set_file_size(written_end);
+                        }
+                        self.write_inode(ino, &node)?;
+                        return Ok(done);
+                    }
+                    return Err(err);
+                }
+            };
             if in_blk != 0 || put < bsz {
                 self.read_block(pb, &mut buf)?;
             }
@@ -1639,58 +1915,123 @@ impl<D: BlockDevice> Ext2Fs<D> {
             self.write_block(pb, &buf)?;
             done += put;
         }
-        let end = u32::try_from(offset + done).map_err(|_| -errno::EFBIG)?;
-        if end > node.size {
-            node.size = end;
+        if end > node.file_size() {
+            node.set_file_size(end);
         }
         self.write_inode(ino, &node)?;
         Ok(done)
     }
 
+    fn truncate_indirect_tree(
+        &mut self,
+        tbl_blk: &mut u32,
+        depth: u8,
+        keep_from: usize,
+    ) -> Result<u32, i64> {
+        if *tbl_blk == 0 {
+            return Ok(0);
+        }
+        let bsz = self.sb.block_size;
+        let p = bsz / 4;
+        let stride = p.saturating_pow(u32::from(depth - 1));
+        let total_span = p.saturating_mul(stride);
+        if keep_from >= total_span {
+            return Ok(0);
+        }
+        let mut buf = vec![0u8; bsz];
+        self.read_block(*tbl_blk, &mut buf)?;
+        let mut freed = 0u32;
+        let mut modified = false;
+        let start_slot = keep_from / stride;
+        for slot in start_slot..p {
+            let off = slot * 4;
+            let mut child = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or_default());
+            if child == 0 {
+                continue;
+            }
+            if depth == 1 {
+                buf[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+                modified = true;
+                self.free_block(child)?;
+                freed = freed.saturating_add(1);
+            } else {
+                let child_keep = keep_from.saturating_sub(slot * stride);
+                freed = freed.saturating_add(self.truncate_indirect_tree(
+                    &mut child,
+                    depth - 1,
+                    child_keep,
+                )?);
+                if child == 0 {
+                    buf[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+                    modified = true;
+                }
+            }
+        }
+        let any_remaining = buf.as_chunks::<4>().0.iter().any(|&chunk| chunk != [0; 4]);
+        if !any_remaining {
+            let old = *tbl_blk;
+            *tbl_blk = 0;
+            self.free_block(old)?;
+            freed = freed.saturating_add(1);
+        } else if modified {
+            self.write_block(*tbl_blk, &buf)?;
+        }
+        Ok(freed)
+    }
+
+    fn truncate_inode_blocks(&mut self, node: &mut Ext2Inode, keep_blks: usize) -> Result<(), i64> {
+        let bsz = self.sb.block_size;
+        let block_sectors = (bsz / 512) as u32;
+        let p = bsz / 4;
+        let mut freed = 0u32;
+        for slot in node.direct.iter_mut().skip(keep_blks) {
+            let pb = *slot;
+            if pb != 0 {
+                *slot = 0;
+                self.free_block(pb)?;
+                freed = freed.saturating_add(1);
+            }
+        }
+        let single_keep = keep_blks.saturating_sub(12);
+        freed = freed.saturating_add(self.truncate_indirect_tree(
+            &mut node.indirect,
+            1,
+            single_keep,
+        )?);
+        let double_keep = keep_blks.saturating_sub(12 + p);
+        freed = freed.saturating_add(self.truncate_indirect_tree(
+            &mut node.double_indirect,
+            2,
+            double_keep,
+        )?);
+        let triple_keep = keep_blks.saturating_sub(12 + p + p.saturating_mul(p));
+        freed = freed.saturating_add(self.truncate_indirect_tree(
+            &mut node.triple_indirect,
+            3,
+            triple_keep,
+        )?);
+        node.blocks_512 = node
+            .blocks_512
+            .saturating_sub(freed.saturating_mul(block_sectors));
+        Ok(())
+    }
+
     /// Truncate `rel_path` to `new_len` bytes, freeing trailing blocks on shrink.
     ///
     /// # Errors
-    /// Returns `-ENOENT`, `-EISDIR`, `-ENOSPC`, or `-EIO`.
+    /// Returns `-ENOENT`, `-EISDIR`, `-EFBIG`, `-ENOSPC`, or `-EIO`.
     pub fn truncate_file(&mut self, rel_path: &str, new_len: usize) -> Result<(), i64> {
         let ino = self.resolve_path(rel_path)?;
         let mut node = self.read_inode(ino)?;
         if node.is_dir() {
             return Err(-errno::EISDIR);
         }
-        let bsz = self.sb.block_size;
-        let keep_blks = new_len.div_ceil(bsz);
-        for lb in keep_blks..12 {
-            let pb = node.direct[lb];
-            if pb != 0 {
-                node.direct[lb] = 0;
-                self.free_block(pb)?;
-                node.blocks_512 = node.blocks_512.saturating_sub((bsz / 512) as u32);
-            }
+        if (new_len as u64) > self.max_file_size() {
+            return Err(-errno::EFBIG);
         }
-        if node.indirect != 0 {
-            let ptrs = bsz / 4;
-            let mut ind = vec![0u8; bsz];
-            self.read_block(node.indirect, &mut ind)?;
-            let start_idx = keep_blks.saturating_sub(12);
-            for idx in start_idx..ptrs {
-                let off = idx * 4;
-                let pb = u32::from_le_bytes(ind[off..off + 4].try_into().unwrap_or_default());
-                if pb != 0 {
-                    ind[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
-                    self.free_block(pb)?;
-                    node.blocks_512 = node.blocks_512.saturating_sub((bsz / 512) as u32);
-                }
-            }
-            if start_idx == 0 {
-                let ind_blk = node.indirect;
-                node.indirect = 0;
-                self.free_block(ind_blk)?;
-                node.blocks_512 = node.blocks_512.saturating_sub((bsz / 512) as u32);
-            } else {
-                self.write_block(node.indirect, &ind)?;
-            }
-        }
-        node.size = u32::try_from(new_len).map_err(|_| -errno::EFBIG)?;
+        let keep_blks = new_len.div_ceil(self.sb.block_size);
+        self.truncate_inode_blocks(&mut node, keep_blks)?;
+        node.set_file_size(new_len as u64);
         self.write_inode(ino, &node)
     }
 
@@ -1747,12 +2088,15 @@ impl<D: BlockDevice> Ext2Fs<D> {
             mode,
             uid: 0,
             size: bsz as u32,
+            size_high: 0,
             gid: 0,
             links_count: 2,
             blocks_512: (bsz / 512) as u32,
             flags: 0,
             direct,
             indirect: 0,
+            double_indirect: 0,
+            triple_indirect: 0,
         };
         if let Err(err) = self.write_inode(dir_ino, &node) {
             let _ = self.free_block(blk);
@@ -1793,12 +2137,15 @@ impl<D: BlockDevice> Ext2Fs<D> {
             mode,
             uid: 0,
             size: u32::try_from(bytes.len()).map_err(|_| -errno::EINVAL)?,
+            size_high: 0,
             gid: 0,
             links_count: 1,
             blocks_512: 0,
             flags: 0,
             direct: [0; 12],
             indirect: 0,
+            double_indirect: 0,
+            triple_indirect: 0,
         };
         let target_blk = if needs_target_block {
             match self.alloc_block() {
@@ -1958,25 +2305,9 @@ impl<D: BlockDevice> Ext2Fs<D> {
     }
 
     fn truncate_file_inode(&mut self, ino: u32) -> Result<(), i64> {
-        let node = self.read_inode(ino)?;
-        for pb in node.direct {
-            if pb != 0 {
-                self.free_block(pb)?;
-            }
-        }
-        if node.indirect != 0 {
-            let bsz = self.sb.block_size;
-            let mut ind = vec![0u8; bsz];
-            self.read_block(node.indirect, &mut ind)?;
-            for off in (0..bsz).step_by(4) {
-                let pb = u32::from_le_bytes(ind[off..off + 4].try_into().unwrap_or_default());
-                if pb != 0 {
-                    self.free_block(pb)?;
-                }
-            }
-            self.free_block(node.indirect)?;
-        }
-        Ok(())
+        let mut node = self.read_inode(ino)?;
+        self.truncate_inode_blocks(&mut node, 0)?;
+        self.write_inode(ino, &node)
     }
 
     fn is_ancestor_dir(&mut self, ancestor_ino: u32, mut dir_ino: u32) -> Result<bool, i64> {
@@ -2914,50 +3245,110 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "real-image double-indirect directory growth, ENOSPC, EFBIG, and replacement checks"
+    )]
     fn ext2_directory_efbig_preserves_index_and_metadata_and_allows_replacement() {
         let fixture = RealExt2Fixture::create("efbig", "1024", "4096", &["-N", "1024"]);
         fixture.populate_indexed_dir(
             600,
-            "mkdir /maxdir\nwrite payload /t0\nwrite payload /t1\nwrite payload /t2\nwrite payload /t3",
+            "mkdir /maxdir\nmkdir /drain\nwrite payload /t0\nwrite payload /t1\nwrite payload /t2\nwrite payload /t3",
         );
         let mut fs = fixture.mount();
         let indexed_ino = fs.resolve_path("indexed").unwrap();
         assert_ne!(fs.read_inode(indexed_ino).unwrap().flags & EXT2_INDEX_FL, 0);
 
-        // Pack /maxdir to the exact 1 KiB direct + single-indirect limit (12 + 256 = 268 blocks).
+        // Pack /maxdir to the single-indirect boundary (12 + 256 = 268 blocks).
         let first_entry = pack_1k_dir(&mut fs, "maxdir", &["t0", "t1", "t2", "t3"], 268, None);
         let maxdir_ino = fs.resolve_path("maxdir").unwrap();
+        assert_eq!(fs.read_inode(maxdir_ino).unwrap().double_indirect, 0);
         fixture.write_and_fsck(&fs);
 
+        // 1. Growing /maxdir past 268 blocks allocates double_indirect + L1 + data (3 blocks).
+        // First verify partial-allocation ENOSPC when only 2 free blocks remain.
+        let mut drain_idx = 0usize;
+        while fs.statfs().f_bfree > 2 {
+            let name = format!("drain/d{drain_idx}");
+            fs.create_file(&name, true).unwrap();
+            let mut off = 0usize;
+            while fs.statfs().f_bfree > 2 && off < 12 * 1024 {
+                fs.write_file(&name, off, &[0x44u8; 1024]).unwrap();
+                off += 1024;
+            }
+            drain_idx += 1;
+        }
+        assert_eq!(fs.statfs().f_bfree, 2);
+        let before = fs.dev.sectors.clone();
+        assert_eq!(
+            fs.create_file("maxdir/dind-fail", true),
+            Err(-errno::ENOSPC)
+        );
+        assert_eq!(
+            fs.link("outside", "maxdir/dind-fail-hl"),
+            Err(-errno::ENOSPC)
+        );
+        assert_eq!(
+            fs.rename("indexed/file", "maxdir/dind-fail-mv"),
+            Err(-errno::ENOSPC)
+        );
+        assert_eq!(fs.dev.sectors, before);
+        assert_ne!(fs.read_inode(indexed_ino).unwrap().flags & EXT2_INDEX_FL, 0);
+        assert_eq!(fs.read_inode(maxdir_ino).unwrap().double_indirect, 0);
+
+        // Free space and grow /maxdir into its first double-indirect block (block 268).
+        for idx in 0..drain_idx {
+            fs.unlink(&format!("drain/d{idx}"), false).unwrap();
+        }
+        fs.create_file("maxdir/in-double-indirect", true).unwrap();
+        let maxdir_node = fs.read_inode(maxdir_ino).unwrap();
+        assert_ne!(maxdir_node.double_indirect, 0);
+        assert_eq!(maxdir_node.size as usize, 269 * 1024);
+        assert!(fs.stat("maxdir/in-double-indirect").is_ok());
+        fixture.write_and_fsck(&fs);
+
+        // 2. Verify EFBIG at the true max_dir_blocks limit preserves HTree flags and metadata.
+        // Pack /maxdir's 269th block too so no slot has slack, then simulate max_dir_blocks size.
+        fs.unlink("maxdir/in-double-indirect", false).unwrap();
+        let saved_maxdir = fs.read_inode(maxdir_ino).unwrap();
+        let max_dir_bytes = (fs.max_dir_blocks() * fs.sb.block_size) as u32;
+        // Build a compact 1-block packed directory at /fullcap with size set to max_dir_bytes.
+        fs.mkdir("fullcap").unwrap();
+        let fullcap_first = pack_1k_dir(&mut fs, "fullcap", &["t0"], 1, None);
+        let fullcap_ino = fs.resolve_path("fullcap").unwrap();
+        let saved_fullcap = fs.read_inode(fullcap_ino).unwrap();
+        let mut at_limit = saved_fullcap;
+        at_limit.size = max_dir_bytes;
+        fs.write_inode(fullcap_ino, &at_limit).unwrap();
+        assert_eq!(
+            fs.plan_dir_insert(fullcap_ino, "overflow"),
+            Err(-errno::EFBIG)
+        );
         let before = fs.dev.sectors.clone();
         let before_statfs = fs.statfs();
         let before_outside = fs.stat("outside").unwrap();
-        let before_maxdir_len = fs.list_dir("maxdir").unwrap().len();
-        let before_indexed_len = fs.list_dir("indexed").unwrap().len();
-
-        assert_eq!(fs.create_file("maxdir/overflow", true), Err(-errno::EFBIG));
-        assert_eq!(fs.mkdir("maxdir/overflow-dir"), Err(-errno::EFBIG));
+        assert_eq!(fs.create_file("fullcap/overflow", true), Err(-errno::EFBIG));
+        assert_eq!(fs.mkdir("fullcap/overflow-dir"), Err(-errno::EFBIG));
         assert_eq!(
-            fs.symlink("maxdir/overflow-fast", "short"),
+            fs.symlink("fullcap/overflow-fast", "short"),
             Err(-errno::EFBIG)
         );
         assert_eq!(
-            fs.symlink("maxdir/overflow-slow", &"s".repeat(80)),
+            fs.symlink("fullcap/overflow-slow", &"s".repeat(80)),
             Err(-errno::EFBIG)
         );
         assert_eq!(
-            fs.create_fifo("maxdir/overflow-fifo", 0o600),
+            fs.create_fifo("fullcap/overflow-fifo", 0o600),
             Err(-errno::EFBIG)
         );
         assert_eq!(
-            fs.link("outside", "maxdir/overflow-link"),
+            fs.link("outside", "fullcap/overflow-link"),
             Err(-errno::EFBIG)
         );
         assert_eq!(
-            fs.rename("indexed/file", "maxdir/overflow-move"),
+            fs.rename("indexed/file", "fullcap/overflow-move"),
             Err(-errno::EFBIG)
         );
-
         assert_eq!(fs.dev.sectors, before);
         assert_ne!(fs.read_inode(indexed_ino).unwrap().flags & EXT2_INDEX_FL, 0);
         assert_eq!(
@@ -2966,37 +3357,19 @@ mod tests {
         );
         assert_eq!(fs.statfs().f_bfree, before_statfs.f_bfree);
         assert_eq!(fs.statfs().f_ffree, before_statfs.f_ffree);
-        assert_eq!(fs.list_dir("maxdir").unwrap().len(), before_maxdir_len);
-        assert_eq!(fs.list_dir("indexed").unwrap().len(), before_indexed_len);
-
-        // Also verify that an indexed parent directly at the EFBIG limit keeps EXT2_INDEX_FL.
-        let saved_maxdir = fs.read_inode(maxdir_ino).unwrap();
-        let mut flagged = saved_maxdir;
-        flagged.flags |= EXT2_INDEX_FL;
-        fs.write_inode(maxdir_ino, &flagged).unwrap();
-        let before_flagged = fs.dev.sectors.clone();
-        assert_eq!(fs.create_file("maxdir/overflow", true), Err(-errno::EFBIG));
-        assert_eq!(
-            fs.link("outside", "maxdir/overflow-link"),
-            Err(-errno::EFBIG)
-        );
-        assert_eq!(
-            fs.rename("indexed/file", "maxdir/overflow-move"),
-            Err(-errno::EFBIG)
-        );
-        assert_eq!(fs.dev.sectors, before_flagged);
-        assert_ne!(fs.read_inode(maxdir_ino).unwrap().flags & EXT2_INDEX_FL, 0);
+        // Restore valid size before replacement and e2fsck.
+        fs.write_inode(fullcap_ino, &saved_fullcap).unwrap();
         fs.write_inode(maxdir_ino, &saved_maxdir).unwrap();
         fixture.write_and_fsck(&fs);
 
-        // Replacement rename into a full EFBIG directory succeeds in place without growing it.
+        // Replacement rename into a packed double-indirect directory succeeds in place.
         let dst_path = format!("maxdir/{first_entry}");
         fs.rename("indexed/file", &dst_path).unwrap();
         assert_eq!(fs.stat("indexed/file").err(), Some(-errno::ENOENT));
         let mut content = [0u8; 12];
         assert_eq!(fs.read_file(&dst_path, 0, &mut content), Ok(12));
         assert_eq!(&content, b"fixture-data");
-        assert_eq!(fs.read_inode(maxdir_ino).unwrap().size as usize, 268 * 1024);
+        assert!(fs.stat(&format!("fullcap/{fullcap_first}")).is_ok());
         fixture.write_and_fsck(&fs);
     }
 
@@ -3058,7 +3431,7 @@ mod tests {
         assert_eq!(
             fs.alloc_dir_insert(DirInsertSlot::Append {
                 logical_blk: 12,
-                needs_indirect: true,
+                indirect_blocks: 1,
             }),
             Err(-errno::ENOSPC)
         );
@@ -3070,7 +3443,7 @@ mod tests {
         let alloc = fs
             .alloc_dir_insert(DirInsertSlot::Append {
                 logical_blk: 12,
-                needs_indirect: true,
+                indirect_blocks: 1,
             })
             .unwrap();
         assert_eq!(fs.statfs().f_bfree, free_before - 2);
@@ -3082,12 +3455,15 @@ mod tests {
             mode: (file_mode::S_IFREG | 0o644) as u16,
             uid: 0,
             size: 12 * 1024,
+            size_high: 0,
             gid: 0,
             links_count: 1,
             blocks_512: 24,
             flags: 0,
             direct: [0; 12],
             indirect: 0,
+            double_indirect: 0,
+            triple_indirect: 0,
         };
         let fail_disk = FailWriteDisk {
             inner: fs.dev,
@@ -3166,7 +3542,7 @@ mod tests {
         let alloc = fs_fail
             .alloc_dir_insert(DirInsertSlot::Append {
                 logical_blk: 1,
-                needs_indirect: false,
+                indirect_blocks: 0,
             })
             .unwrap();
         assert_eq!(fs_fail.statfs().f_bfree, free_before - 1);
@@ -3387,5 +3763,164 @@ mod tests {
         assert_eq!(fs_io.stat("io-dst/sub").err(), Some(-errno::ENOENT));
         assert_eq!(fs_io.lookup_in_dir(io_sub_ino, ".."), Ok(io_src_ino));
         assert_eq!(fs_io.read_inode(io_dst_ino).unwrap().links_count, dst_links);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "real-image 1 KiB and 4 KiB double/triple-indirect file, directory, remount and deletion checks"
+    )]
+    fn ext2_double_and_triple_indirect_files_and_dirs_pass_e2fsck() {
+        // 1. Real 1 KiB image: existing double-indirect file written by debugfs,
+        // newly allocated sparse file across direct/single/double/triple-indirect,
+        // remount, progressive truncation, deletion, and a real >268-block HTree directory.
+        let fixture = RealExt2Fixture::create("indirect1k", "1024", "4096", &["-N", "2048"]);
+        let mut dense = vec![0u8; 300 * 1024];
+        dense[0..11].copy_from_slice(b"DIRECT-DATA");
+        dense[12 * 1024..12 * 1024 + 11].copy_from_slice(b"SINGLE-DATA");
+        dense[268 * 1024..268 * 1024 + 11].copy_from_slice(b"DOUBLE-DATA");
+        dense[299 * 1024..299 * 1024 + 11].copy_from_slice(b"DOUBLE-TAIL");
+        std::fs::write(fixture.dir.join("dense.bin"), &dense).unwrap();
+        std::fs::write(fixture.dir.join("p"), b"").unwrap();
+        let mut cmds = std::fs::File::create(fixture.dir.join("setup")).unwrap();
+        {
+            use std::io::Write;
+            writeln!(cmds, "write dense.bin /dense.bin").unwrap();
+            writeln!(cmds, "mkdir /bigidx").unwrap();
+            // Create >268 blocks of long-named empty files in /bigidx so e2fsck -fyD builds a
+            // real double-indirect HTree directory on 1 KiB blocks.
+            for n in 0..1200 {
+                writeln!(cmds, "write p /bigidx/d{n:04}-{}", "z".repeat(220)).unwrap();
+            }
+        }
+        drop(cmds);
+        fixture.run("debugfs", &["-w", "-f", "setup", "card.img"], false);
+        fixture.run("e2fsck", &["-fyD", "card.img"], true);
+
+        let mut fs = fixture.mount();
+        let dense_ino = fs.resolve_path("dense.bin").unwrap();
+        assert_ne!(fs.read_inode(dense_ino).unwrap().double_indirect, 0);
+        for (off, expected) in [
+            (0usize, b"DIRECT-DATA"),
+            (12 * 1024, b"SINGLE-DATA"),
+            (268 * 1024, b"DOUBLE-DATA"),
+            (299 * 1024, b"DOUBLE-TAIL"),
+        ] {
+            let mut got = [0u8; 11];
+            assert_eq!(fs.read_file("dense.bin", off, &mut got), Ok(11));
+            assert_eq!(&got, expected);
+        }
+
+        // Verify /bigidx is a real double-indirect HTree directory, mutate it, and fsck.
+        let bigidx_ino = fs.resolve_path("bigidx").unwrap();
+        let bigidx_node = fs.read_inode(bigidx_ino).unwrap();
+        assert_ne!(bigidx_node.flags & EXT2_INDEX_FL, 0);
+        assert_ne!(bigidx_node.double_indirect, 0);
+        assert!(bigidx_node.size as usize > 268 * 1024);
+        fs.create_file("bigidx/added-in-double-indirect-htree", true)
+            .unwrap();
+        assert!(fs.stat("bigidx/added-in-double-indirect-htree").is_ok());
+        fixture.write_and_fsck(&fs);
+
+        // Allocate a sparse file spanning direct, single, double, and triple indirect blocks.
+        let free_before_sparse = fs.statfs().f_bfree;
+        fs.create_file("sparse4.bin", true).unwrap();
+        let sparse_offsets: &[(usize, &[u8; 8])] = &[
+            (0, b"LVL0-DIR"),
+            (12 * 1024, b"LVL1-SGL"),
+            (268 * 1024, b"LVL2-000"),
+            (529 * 1024, b"LVL2-105"),
+            (65_804 * 1024, b"LVL3-000"),
+            (66_062 * 1024, b"LVL3-012"),
+            (131_340 * 1024, b"LVL3-100"),
+        ];
+        for &(off, tag) in sparse_offsets {
+            assert_eq!(fs.write_file("sparse4.bin", off, tag), Ok(8));
+        }
+        let sparse_ino = fs.resolve_path("sparse4.bin").unwrap();
+        let sparse_node = fs.read_inode(sparse_ino).unwrap();
+        assert_ne!(sparse_node.direct[0], 0);
+        assert_ne!(sparse_node.indirect, 0);
+        assert_ne!(sparse_node.double_indirect, 0);
+        assert_ne!(sparse_node.triple_indirect, 0);
+        assert_eq!(
+            fs.stat("sparse4.bin").unwrap().st_size,
+            i64::from(131_340 * 1024 + 8)
+        );
+        fixture.write_and_fsck(&fs);
+
+        // Remount and verify every level and an unallocated hole.
+        let mut fs = fixture.mount();
+        for &(off, tag) in sparse_offsets {
+            let mut got = [0u8; 8];
+            assert_eq!(fs.read_file("sparse4.bin", off, &mut got), Ok(8));
+            assert_eq!(&got, tag);
+        }
+        let mut hole = [0xffu8; 16];
+        assert_eq!(
+            fs.read_file("sparse4.bin", 65_900 * 1024, &mut hole),
+            Ok(16)
+        );
+        assert_eq!(hole, [0u8; 16]);
+
+        // Verify EFBIG beyond max_file_size.
+        let too_far = usize::try_from(fs.max_file_size()).unwrap();
+        assert_eq!(
+            fs.write_file("sparse4.bin", too_far, b"x"),
+            Err(-errno::EFBIG)
+        );
+        assert_eq!(
+            fs.truncate_file("sparse4.bin", too_far + 1),
+            Err(-errno::EFBIG)
+        );
+
+        // Progressive truncation across triple -> double -> single, checking e2fsck each step.
+        fs.truncate_file("sparse4.bin", 66_063 * 1024).unwrap();
+        assert_ne!(fs.read_inode(sparse_ino).unwrap().triple_indirect, 0);
+        fixture.write_and_fsck(&fs);
+
+        fs.truncate_file("sparse4.bin", 269 * 1024).unwrap();
+        assert_eq!(fs.read_inode(sparse_ino).unwrap().triple_indirect, 0);
+        assert_ne!(fs.read_inode(sparse_ino).unwrap().double_indirect, 0);
+        fixture.write_and_fsck(&fs);
+
+        fs.truncate_file("sparse4.bin", 13 * 1024).unwrap();
+        assert_eq!(fs.read_inode(sparse_ino).unwrap().double_indirect, 0);
+        assert_ne!(fs.read_inode(sparse_ino).unwrap().indirect, 0);
+        fixture.write_and_fsck(&fs);
+
+        // Deleting both files must return all allocated blocks cleanly.
+        fs.unlink("sparse4.bin", false).unwrap();
+        assert_eq!(fs.statfs().f_bfree, free_before_sparse);
+        fs.unlink("dense.bin", false).unwrap();
+        fixture.write_and_fsck(&fs);
+
+        // 2. Real 4 KiB image with large_file: sparse file crossing 4 GiB into triple-indirect.
+        let fixture4k = RealExt2Fixture::create("indirect4k", "4096", "1024", &[]);
+        let mut fs4k = fixture4k.mount();
+        let free4k = fs4k.statfs().f_bfree;
+        fs4k.create_file("huge.bin", true).unwrap();
+        let dind_4k = (12 + 1024) * 4096; // First double-indirect block on 4 KiB (~4 MiB)
+        let tind_4k = (12 + 1024 + 1024 * 1024) * 4096; // First triple-indirect block (> 4 GiB)
+        assert_eq!(fs4k.write_file("huge.bin", dind_4k, b"4K-DIND!"), Ok(8));
+        assert_eq!(fs4k.write_file("huge.bin", tind_4k, b"4K-TIND!"), Ok(8));
+        let huge_ino = fs4k.resolve_path("huge.bin").unwrap();
+        assert_ne!(fs4k.read_inode(huge_ino).unwrap().double_indirect, 0);
+        assert_ne!(fs4k.read_inode(huge_ino).unwrap().triple_indirect, 0);
+        assert_eq!(
+            fs4k.stat("huge.bin").unwrap().st_size,
+            i64::try_from(tind_4k + 8).unwrap()
+        );
+        fixture4k.write_and_fsck(&fs4k);
+
+        let mut fs4k = fixture4k.mount();
+        let mut got = [0u8; 8];
+        assert_eq!(fs4k.read_file("huge.bin", dind_4k, &mut got), Ok(8));
+        assert_eq!(&got, b"4K-DIND!");
+        assert_eq!(fs4k.read_file("huge.bin", tind_4k, &mut got), Ok(8));
+        assert_eq!(&got, b"4K-TIND!");
+        fs4k.unlink("huge.bin", false).unwrap();
+        assert_eq!(fs4k.statfs().f_bfree, free4k);
+        fixture4k.write_and_fsck(&fs4k);
     }
 }
