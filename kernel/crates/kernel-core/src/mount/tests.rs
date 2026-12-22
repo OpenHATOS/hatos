@@ -551,3 +551,138 @@ fn pivot_puts_the_old_root_below_the_new_one() {
     ns.tree.umount(old.mount, true, |_| 0).unwrap();
     assert_eq!(ns.lookup("/b/outer"), Err(-errno::ENOENT));
 }
+
+#[test]
+fn refused_umount_never_runs_before_remove_sync() {
+    let mut ns = Namespace::new();
+    let target = ns.lookup("/target").unwrap();
+    let attached = ns.tree.attach(target, spec(2)).unwrap();
+    // Root mount is EBUSY and must not sync.
+    let mut syncs = 0;
+    assert_eq!(
+        ns.tree.umount_with(
+            ns.tree.root().mount,
+            false,
+            |_| 0,
+            |_| {
+                syncs += 1;
+                Ok(())
+            }
+        ),
+        Err(-errno::EBUSY)
+    );
+    assert_eq!(syncs, 0);
+
+    // Busy non-detach mount is EBUSY and must not sync.
+    assert_eq!(
+        ns.tree.umount_with(
+            attached,
+            false,
+            |_| 1,
+            |_| {
+                syncs += 1;
+                Ok(())
+            }
+        ),
+        Err(-errno::EBUSY)
+    );
+    assert_eq!(syncs, 0);
+
+    // Locked mount in a child user namespace is EINVAL and must not sync (#616).
+    let mut locked_tree = ns.tree.copy_namespace(true);
+    assert_eq!(
+        locked_tree.umount_with(
+            attached,
+            true,
+            |_| 0,
+            |_| {
+                syncs += 1;
+                Ok(())
+            }
+        ),
+        Err(-errno::EINVAL)
+    );
+    assert_eq!(syncs, 0);
+
+    // Failing sync leaves an allowed mount attached in the tree.
+    assert_eq!(
+        ns.tree.umount_with(
+            attached,
+            false,
+            |_| 0,
+            |_| {
+                syncs += 1;
+                Err(-errno::EIO)
+            }
+        ),
+        Err(-errno::EIO)
+    );
+    assert_eq!(syncs, 1);
+    assert!(ns.tree.spec(attached).is_some());
+
+    // Once sync succeeds, the mount is removed.
+    let removed = ns
+        .tree
+        .umount_with(
+            attached,
+            false,
+            |_| 0,
+            |_| {
+                syncs += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(syncs, 2);
+    assert_eq!(removed, vec![FsId(2)]);
+    assert!(ns.tree.spec(attached).is_none());
+}
+
+#[test]
+fn reap_sync_failures_retains_volume_until_retry_succeeds() {
+    let mut failures = ReapSyncFailures::new();
+    assert!(failures.is_empty());
+
+    // A clean sync never enters the failure table.
+    assert_eq!(
+        failures.record(FsId(2), Ok(())),
+        ReapSyncOutcome::Synced { recovered: false }
+    );
+    assert!(failures.is_empty());
+
+    // First failure reports first_failure = true and records errno; repeated same failure does not spam.
+    assert_eq!(
+        failures.record(FsId(3), Err(-errno::EIO)),
+        ReapSyncOutcome::Failed {
+            errno: -errno::EIO,
+            first_failure: true,
+        }
+    );
+    assert!(!failures.is_empty());
+    assert_eq!(failures.last_error(FsId(3)), Some(-errno::EIO));
+    assert_eq!(
+        failures.record(FsId(3), Err(-errno::EIO)),
+        ReapSyncOutcome::Failed {
+            errno: -errno::EIO,
+            first_failure: false,
+        }
+    );
+
+    // A different error code logs again.
+    assert_eq!(
+        failures.record(FsId(3), Err(-errno::EROFS)),
+        ReapSyncOutcome::Failed {
+            errno: -errno::EROFS,
+            first_failure: true,
+        }
+    );
+    assert_eq!(failures.last_error(FsId(3)), Some(-errno::EROFS));
+
+    // Subsequent success clears the record and reports recovery.
+    assert_eq!(
+        failures.record(FsId(3), Ok(())),
+        ReapSyncOutcome::Synced { recovered: true }
+    );
+    assert!(failures.is_empty());
+    assert_eq!(failures.last_error(FsId(3)), None);
+}

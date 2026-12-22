@@ -40,6 +40,7 @@ const SYS_WAIT4: c_long = 61;
 const SYS_CHDIR: c_long = 80;
 const SYS_FCHDIR: c_long = 81;
 const SYS_MKDIR: c_long = 83;
+const SYS_UNLINK: c_long = 87;
 const SYS_READLINK: c_long = 89;
 const SYS_CHMOD: c_long = 90;
 const SYS_SETUID: c_long = 105;
@@ -427,6 +428,52 @@ fn mapped_files(checks: &mut Checks) {
     checks.is(call(SYS_WRITE, [created, b"x".as_ptr() as c_long, 1, 0, 0]), Ok(1), b"write a new file");
     checks.is(map(created, PROT_READ | PROT_EXEC, MAP_PRIVATE), Err(EPERM), b"mmap of a new file for execution");
     close(created);
+
+    // An untouched file mapping retains its inode across unlink, close, fork, and child exit (#616).
+    static UNLINKED_MAP: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    let unlinked_fd = open(b"/n/unlinked\0", O_CREAT_RDWR).unwrap_or(-1);
+    checks.that(unlinked_fd >= 0, b"create /n/unlinked");
+    let mut two_pages = [b'A'; 4096];
+    checks.is(
+        call(SYS_WRITE, [unlinked_fd, two_pages.as_ptr() as c_long, PAGE, 0, 0]),
+        Ok(PAGE),
+        b"write page 0 of unlinked file",
+    );
+    two_pages.fill(b'B');
+    checks.is(
+        call(SYS_WRITE, [unlinked_fd, two_pages.as_ptr() as c_long, PAGE, 0, 0]),
+        Ok(PAGE),
+        b"write page 1 of unlinked file",
+    );
+    let unlinked_map = call(
+        SYS_MMAP,
+        [0, 2 * PAGE, PROT_READ, MAP_PRIVATE, unlinked_fd],
+    )
+    .unwrap_or(0);
+    checks.that(unlinked_map > 0, b"map two untouched pages of /n/unlinked");
+    UNLINKED_MAP.store(unlinked_map.cast_unsigned() as usize, core::sync::atomic::Ordering::Release);
+    checks.is(
+        call(SYS_UNLINK, [text(b"/n/unlinked\0"), 0, 0, 0, 0]),
+        Ok(0),
+        b"unlink mapped file before first touch",
+    );
+    close(unlinked_fd);
+    let child_ok = finished(start(0, |child_checks| {
+        let addr = UNLINKED_MAP.load(core::sync::atomic::Ordering::Acquire);
+        if addr != 0 {
+            // SAFETY: Page 0 was mapped for reading; first touch happens in the forked child.
+            let b0 = unsafe { core::ptr::read_volatile(addr as *const u8) };
+            child_checks.that(b0 == b'A', b"forked child reads untouched page 0 after unlink+close");
+        }
+    }));
+    checks.that(child_ok, b"forked child reads unlinked mapped file and exits");
+    if unlinked_map > 0 {
+        // SAFETY: Page 1 was never touched before child exit; parent's own inode hold keeps it live.
+        let b1 = unsafe { core::ptr::read_volatile((unlinked_map + PAGE) as *const u8) };
+        checks.that(b1 == b'B', b"parent reads untouched page 1 after child exit");
+        checks.is(call(SYS_MUNMAP, [unlinked_map, 2 * PAGE, 0, 0, 0]), Ok(0), b"munmap unlinked file");
+    }
 
     // The page is not touched before the file, the mount and another namespace have gone.
     let page = map(fd, PROT_READ, MAP_SHARED).unwrap_or(0);
