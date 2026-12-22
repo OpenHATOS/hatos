@@ -234,9 +234,11 @@ fn raise_at(depth: usize) -> bool {
     handled
 }
 
-/// The signal checks run in a forked child. The kernel refuses every signal aimed at PID 1, and
-/// this fixture is PID 1, so `raise` must come from an ordinary process.
+/// Checks handled `raise(SIGUSR1)` directly in PID 1 (#573) and deep in a forked child's stack.
 fn signal_checks() -> bool {
+    // SAFETY: The handler is a plain function, and it is installed before the raise.
+    unsafe { signal(SIGUSR1, on_signal) };
+    let pid1_shallow = verdict(b"signal-pid1", raise_at(0));
     // SAFETY: fork has no pointer arguments.
     let child = unsafe { fork() };
     if child == 0 {
@@ -253,7 +255,7 @@ fn signal_checks() -> bool {
     let mut status: c_int = -1;
     // SAFETY: waitpid receives a valid pid and writable status storage.
     let waited = unsafe { waitpid(child, &raw mut status, 0) };
-    waited == child && status == 0
+    pid1_shallow && waited == child && status == 0
 }
 
 fn is_heavy(argument: *const c_char) -> bool {

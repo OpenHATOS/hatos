@@ -1085,18 +1085,22 @@ See [the combined VM test in #357](https://github.com/OpenHATOS/hatos/issues/357
     on that processor still returned the thread's own buffer. The cause is not established, so the
     fixture does not yet show that the application-processor write matters. Physical x86 hardware
     has not been tested.
-  - `kill(2)` delivers only the control signals HATOS supports, and it refuses PID 1. The signal check
-    therefore runs in a fork child with SIGINT. SIGUSR1 is one of the control signals from K18 on, so
-    `kill(2)` no longer returns `EOPNOTSUPP` for it
+  - `kill(2)` delivers the control signals HATOS supports (plus SIGSEGV from K26). Global init
+    (PID 1) follows Linux `SIGNAL_UNKILLABLE` rules: handled signals are delivered, `SIG_DFL` and
+    `SIGKILL` are silently ignored (returning `0` when permitted), and unprivileged senders get
+    `EPERM` (#573). The K15 signal check runs in a fork child with SIGINT so the child can take
+    the default disposition. SIGUSR1 is one of the control signals from K18 on, so `kill(2)` no
+    longer returns `EOPNOTSUPP` for it
     ([signal wait and delivery](#signal-wait-and-delivery-to-processes-and-threads-contract-k18)).
 
 ### Signal wait and delivery to processes and threads (contract K18)
 
 - `kernel/crates/kernel-core/src/sigmask.rs` holds the pure rules, with unit tests run by
   `just check-kernel`: the bit of each signal in a set, the `sigprocmask` change (`apply_how`;
-  SIGKILL and SIGSTOP are never blocked), the mask a signal frame restores (`restore_mask`), and
+  SIGKILL and SIGSTOP are never blocked), the mask a signal frame restores (`restore_mask`),
   which pending signals may end a wait (`deliverable`) or are dropped because they are ignored and
-  not blocked (`discardable`).
+  not blocked (`discardable`), and PID 1 (`SIGNAL_UNKILLABLE`) send/termination rules
+  (`init_ignores_send`, `default_terminates`, #573).
 - `kernel/crates/hatos-kernel/src/x86_64/user.rs` holds the state and the calls. `CONTROL_SIGNALS`
   lists the signals that `kill`, `tkill` and `tgkill` deliver: SIGHUP, SIGINT, SIGABRT, SIGUSR1,
   SIGUSR2, SIGTERM and SIGRTMIN. Each has its own disposition in `SIGNALS`, and its `rt_sigaction`
@@ -1118,13 +1122,16 @@ See [the combined VM test in #357](https://github.com/OpenHATOS/hatos/issues/357
 - Checked by `tests/x86-k18-sigsuspend.rs` (contract `k18`) in `just smoke-x86-rust-uefi`. A signal
   that the parent sends to a child waiting in `rt_sigsuspend` is blocked in the child until that
   wait, so the outcome does not depend on whether the signal lands before or during the wait. The
-  fixture checks nine things: a wait in a fork child that a SIGUSR1 ends, with the handler's mask and the mask after
+  fixture checks ten things: a wait in a fork child that a SIGUSR1 ends, with the handler's mask and the mask after
   `EINTR`; a blocked SIGUSR2 that stays pending until it is unblocked; an ignored SIGUSR2 that does
   not end a wait, followed by SIGUSR1 that does; a signal already pending when the wait starts; a
   running process that takes SIGUSR1 at its next system call; SIGTERM with no handler ending a
   waiting child, which `wait4` reports; the `EINVAL` and `EFAULT` refusals; `ESRCH` from `kill`,
-  `tkill` and `tgkill` for a missing target; and `tgkill` to a worker thread that waits in
-  `rt_sigsuspend`, which runs the handler in that thread and returns `EINTR`.
+  `tkill` and `tgkill` for a missing target; `tgkill` to a worker thread that waits in
+  `rt_sigsuspend`, which runs the handler in that thread and returns `EINTR`; and PID 1 signal
+  delivery (`#573`: handled self-signals via `tgkill`/`kill`, handled signals from a root child,
+  silent ignore of `SIG_DFL`/`SIGKILL`, `EPERM` from an unprivileged child, and blocked `SIG_DFL`
+  staying pending until a handler is installed and unblocked).
   `HATOS_X86_SMOKE_CONTRACT=k18` runs this fixture alone.
 - Mutation checks, run by hand against the k18 fixture and then reverted (`user.rs` was restored
   byte for byte): dropping the discard of ignored signals fails 1 of the 9 checks (the ignored-signal
@@ -1186,8 +1193,8 @@ These contracts cover the calls and paths that Firefox reaches after K20. Clause
   `x86_64/clock.rs` (`clock_getres`), `x86_64/fs.rs` (procfs entries, `/dev/random` and
   `/dev/urandom` as `File::Random` on devtmpfs, `fchown`) and `x86_64/procself.rs` (text of
   `/proc/self/comm` and `/sys/crypto/fips_enabled`).
-- The `epoll_pwait` and signal checks of K22 run in a forked child. `kill` refuses every signal to
-  pid 1, and a contract fixture is pid 1.
+- The `epoll_pwait` and signal checks of K22 run in a forked child so their signal-mask changes
+  and `SIGKILL` termination tests do not run in PID 1 (which ignores `SIG_DFL` and `SIGKILL`).
 - Limits: `umask` and `nice` are per task, copied on fork and clone, and are not shared by threads
   of one process. `getrusage` is zero-filled. `WSTOPPED` and `WCONTINUED` never report. Futex
   operations are reported in the Firefox measurement (research R14). `fchownat` (260) is routed in

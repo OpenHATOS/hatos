@@ -539,6 +539,7 @@ struct Identity {
 const CONTROL_SIGNALS: [u8; 7] = [1, 2, 6, 10, 12, 15, 34];
 const SIGINT: u8 = 2;
 const SIGKILL: u8 = 9;
+const SIGSTOP: u8 = 19;
 
 fn control_mask(signal: u8) -> u64 {
     if signal == 0 { 0 } else { 1 << (signal - 1) }
@@ -2704,9 +2705,11 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
         return Err(-errno::EINVAL);
     }
     // HATOS: K26. SIGSEGV is the one fault signal that `kill` delivers; its disposition is the
-    // process table's, as a fault's is.
+    // process table's, as a fault's is. SIGSTOP is checked after target lookup so PID 1 follows
+    // Linux's SIGNAL_UNKILLABLE ignore rule while non-init targets still report EOPNOTSUPP (#573).
     if signal != 0
         && signal != SIGKILL
+        && signal != SIGSTOP
         && signal != super::signal::SIGSEGV
         && control_index(signal).is_none()
     {
@@ -2714,7 +2717,6 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
     }
     let caller = current_credentials();
     let sender = (current_pid(), caller.uid);
-    let same_group_thread = thread.is_some() && pid == current_pid();
     let matches = |id: &Identity| {
         if let Some(thread) = thread {
             id.pid == thread && id.tgid == pid
@@ -2725,7 +2727,55 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
     // SAFETY: Only the synchronous dispatcher can access active and queued tasks.
     unsafe {
         let active = &mut *addr_of_mut!(ACTIVE);
-        let target = if matches(active) {
+        let active_tgid = active.tgid;
+        let is_active = matches(active);
+        let (target_tgid, target_cred, target_mask, target_control_actions) = if is_active {
+            (
+                active.tgid,
+                active.credentials,
+                SIGNAL_MASK,
+                SIGNALS.control_actions,
+            )
+        } else {
+            let task = (*addr_of_mut!(RUNNABLE))
+                .iter()
+                .find(|task| matches(&task.context.id))
+                .ok_or(-errno::ESRCH)?;
+            (
+                task.context.id.tgid,
+                task.context.id.credentials,
+                task.context.signal_mask,
+                task.context.signals.control_actions,
+            )
+        };
+        if !caller.can_signal(&target_cred) {
+            return Err(-errno::EPERM);
+        }
+        if signal == 0 {
+            return Ok(0);
+        }
+        if target_tgid == 1 {
+            let handler = if signal == SIGKILL || signal == SIGSTOP {
+                0
+            } else if let Some(index) = control_index(signal) {
+                target_control_actions[index][0]
+            } else if target_tgid == active_tgid {
+                HANDLERS[usize::from(signal)][0]
+            } else {
+                (*addr_of_mut!(RUNNABLE))
+                    .iter()
+                    .find(|task| task.context.id.tgid == target_tgid && task.image.is_some())
+                    .and_then(|task| task.image.as_ref())
+                    .map_or(0, |img| img.handlers[usize::from(signal)][0])
+            };
+            if sigmask::init_ignores_send(signal, handler, target_mask) {
+                return Ok(0);
+            }
+        }
+        if signal == SIGSTOP {
+            return Err(-errno::EOPNOTSUPP);
+        }
+        let target = if is_active {
             active
         } else {
             (*addr_of_mut!(RUNNABLE))
@@ -2734,11 +2784,6 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
                 .map(|task| &mut task.context.id)
                 .ok_or(-errno::ESRCH)?
         };
-        if !caller.can_signal(&target.credentials)
-            || (target.pid == 1 && signal != 0 && !(signal == 34 && same_group_thread))
-        {
-            return Err(-errno::EPERM);
-        }
         if let Some(index) = control_index(signal)
             && target.pending_control & control_mask(signal) == 0
         {
@@ -3078,12 +3123,28 @@ fn take_alarm() {
     }
 }
 
+/// Whether SIGALRM is ignored for the active task (`SIG_IGN`, or `SIG_DFL` in PID 1).
+fn alarm_ignored() -> bool {
+    // SAFETY: The dispatcher owns the active task's identity and signal configuration.
+    let (is_init, handler) = unsafe { (ACTIVE.tgid == 1, SIGNALS.alarm_action[0]) };
+    handler == 1 || (is_init && handler == 0)
+}
+
 /// Whether SIGALRM is pending for a thread that can take it: its disposition is not blocked, no
-/// handler is running, and the timer is due.
+/// handler is running, and the timer is due. When the active task ignores SIGALRM (`SIG_IGN`, or
+/// `SIG_DFL` in PID 1), an expired timer is consumed (advancing a periodic grid) and returns
+/// `false` so waits are not spuriously interrupted with `EINTR`.
 fn alarm_due() -> bool {
     // SAFETY: The active timer and mask are owned by the syscall dispatcher.
     let (timer, mask, depth) = unsafe { (SIGNALS.itimer, SIGNAL_MASK, SIGNALS.handler_depth) };
-    mask & ALARM_MASK == 0 && depth == 0 && itimer_now().is_ok_and(|now| timer.is_due(now))
+    if mask & ALARM_MASK != 0 || depth != 0 || !itimer_now().is_ok_and(|now| timer.is_due(now)) {
+        return false;
+    }
+    if alarm_ignored() {
+        take_alarm();
+        return false;
+    }
+    true
 }
 
 fn child_signal_due() -> bool {
@@ -3240,7 +3301,7 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
     };
     let [handler, flags, _, _] = action;
     if handler <= 1 {
-        return if handler == 0 && signal != SIGCHLD {
+        return if sigmask::default_terminates(current_pid() == 1, signal, handler) {
             Err(i32::from(signal))
         } else {
             Ok(())
@@ -3362,9 +3423,11 @@ fn sigsuspend(frame: &mut SyscallFrame) -> Result<i64, i64> {
 fn suspend_wake() -> bool {
     // SAFETY: The dispatcher owns the active thread's pending signals, mask and dispositions.
     unsafe {
+        let is_init = ACTIVE.tgid == 1;
         let mut ignored = 0;
         for signal in kill_signals() {
-            if delivered_action(signal)[0] == 1 {
+            let handler = delivered_action(signal)[0];
+            if handler == 1 || (is_init && handler == 0) {
                 ignored |= control_mask(signal);
             }
         }
@@ -3374,9 +3437,6 @@ fn suspend_wake() -> bool {
             if dropped & control_mask(signal) != 0 {
                 ACTIVE.control_senders[index] = (0, 0);
             }
-        }
-        if SIGNALS.alarm_action[0] == 1 && alarm_due() {
-            take_alarm();
         }
     }
     pending_control_signal().is_some() || alarm_due() || child_signal_due()

@@ -18,6 +18,9 @@
 //! - `kill`, `tkill` and `tgkill` to a process or thread that does not exist return ESRCH.
 //! - `tgkill` delivers SIGUSR2 to a thread waiting in `rt_sigsuspend`. The handler runs in that
 //!   thread, and the thread returns EINTR.
+//! - PID 1 (this fixture) receives handled self-signals (`tgkill`/`kill`) and root-child signals,
+//!   ignores `SIG_DFL` and `SIGKILL` without dying, keeps a blocked `SIG_DFL` signal pending until
+//!   a handler is installed and unblocked, and refuses unprivileged senders with EPERM (#573).
 #![no_std]
 #![no_main]
 
@@ -55,6 +58,7 @@ const RT_SIGPROCMASK: c_long = 14;
 const RT_SIGSUSPEND: c_long = 130;
 const SCHED_YIELD: c_long = 24;
 const GETPID: c_long = 39;
+const SETUID: c_long = 105;
 const GETTID: c_long = 186;
 const TKILL: c_long = 200;
 const TGKILL: c_long = 234;
@@ -66,9 +70,12 @@ const SIGUSR1: c_int = 10;
 const SIGUSR2: c_int = 12;
 const SIGTERM: c_int = 15;
 const SIGKILL: c_int = 9;
+const SIGSTOP: c_int = 19;
+const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
 const SA_SIGINFO: u64 = 0x4;
 const SA_RESTORER: u64 = 0x0400_0000;
+const EPERM: c_int = 1;
 const EINTR: c_int = 4;
 const ESRCH: c_int = 3;
 const EFAULT: c_int = 14;
@@ -185,6 +192,26 @@ fn install(signal: c_int, handler: Handler) -> c_long {
         handler: handler as *const () as usize,
         flags: SA_SIGINFO | SA_RESTORER,
         restorer: restorer as *const () as usize,
+        mask: 0,
+    };
+    // SAFETY: The action is a complete kernel sigaction for an 8-byte mask.
+    unsafe {
+        syscall(
+            RT_SIGACTION,
+            c_long::from(signal),
+            &raw const action,
+            ptr::null::<SigAction>(),
+            8 as c_long,
+        )
+    }
+}
+
+/// Sets `signal` back to its default disposition (`SIG_DFL`).
+fn reset_default(signal: c_int) -> c_long {
+    let action = SigAction {
+        handler: SIG_DFL,
+        flags: 0,
+        restorer: 0,
         mask: 0,
     };
     // SAFETY: The action is a complete kernel sigaction for an 8-byte mask.
@@ -680,6 +707,88 @@ fn check_tgkill_thread() -> bool {
     still_waiting && sent && joined && WORKER_OK.load(Ordering::Acquire) == 1
 }
 
+/// PID 1 signal delivery rules matching Linux `SIGNAL_UNKILLABLE` (#573).
+fn check_pid1_signals() -> bool {
+    if getpid() != 1 || set_mask(SIG_SETMASK, 0) != 0 || install(SIGUSR1, record) != 0 {
+        return false;
+    }
+    RUNS.store(0, Ordering::Relaxed);
+    SEEN_SIGNAL.store(0, Ordering::Relaxed);
+
+    // 1. Handled self-signals via tgkill (what musl raise() invokes) and kill(1, SIGUSR1).
+    let tid = gettid();
+    // SAFETY: tgkill takes integers and reads no user memory.
+    let self_tgkill = unsafe { syscall(TGKILL, 1 as c_long, c_long::from(tid), c_long::from(SIGUSR1)) } == 0
+        && RUNS.load(Ordering::Relaxed) == 1
+        && SEEN_SIGNAL.load(Ordering::Relaxed) == SIGUSR1;
+    let self_kill = kill(1, c_long::from(SIGUSR1)) == 0
+        && RUNS.load(Ordering::Relaxed) == 2
+        && SEEN_SIGNAL.load(Ordering::Relaxed) == SIGUSR1;
+
+    // 2. Root child sending a handled signal to PID 1 delivers it.
+    // SAFETY: fork takes no pointer arguments.
+    let root_child = unsafe { fork() };
+    if root_child == 0 {
+        let ok = kill(1, c_long::from(SIGUSR1)) == 0;
+        // SAFETY: Ends this child with its status.
+        unsafe { _exit(if ok { 0 } else { 1 }) }
+    }
+    let child_reaped = root_child > 0 && reaped_with_status(root_child, 0);
+    let from_root_child = child_reaped
+        && RUNS.load(Ordering::Relaxed) == 3
+        && SEEN_SIGNAL.load(Ordering::Relaxed) == SIGUSR1;
+
+    // 3. Default-action signals, SIGKILL, and SIGSTOP to PID 1 succeed (0) and are ignored without dying.
+    let reset_ok = reset_default(SIGUSR1) == 0;
+    let dfl_self = kill(1, c_long::from(SIGUSR1)) == 0
+        && kill(1, c_long::from(SIGKILL)) == 0
+        && kill(1, c_long::from(SIGSTOP)) == 0;
+    // SAFETY: fork takes no pointer arguments.
+    let killer = unsafe { fork() };
+    if killer == 0 {
+        let ok = kill(1, c_long::from(SIGUSR1)) == 0
+            && kill(1, c_long::from(SIGKILL)) == 0
+            && kill(1, c_long::from(SIGSTOP)) == 0;
+        // SAFETY: Ends this child with its status.
+        unsafe { _exit(if ok { 0 } else { 2 }) }
+    }
+    let dfl_child = killer > 0 && reaped_with_status(killer, 0);
+    let ignored_cleanly = RUNS.load(Ordering::Relaxed) == 3;
+
+    // 4. An unprivileged child still gets EPERM when signalling PID 1.
+    // SAFETY: fork takes no pointer arguments.
+    let unpriv = unsafe { fork() };
+    if unpriv == 0 {
+        // SAFETY: setuid takes one integer uid and reads no user memory.
+        let dropped = unsafe { syscall(SETUID, 1000 as c_long) } == 0;
+        let refused = kill(1, c_long::from(SIGUSR1)) == -1 && errno() == EPERM;
+        // SAFETY: Ends this child with its status.
+        unsafe { _exit(if dropped && refused { 0 } else { 3 }) }
+    }
+    let unpriv_eperm = unpriv > 0 && reaped_with_status(unpriv, 0);
+
+    // 5. Blocked SIG_DFL signal stays pending in PID 1; installing a handler and unblocking runs it.
+    let blocked_pending = reset_default(SIGTERM) == 0
+        && set_mask(SIG_SETMASK, TERM) == 0
+        && kill(1, c_long::from(SIGTERM)) == 0
+        && RUNS.load(Ordering::Relaxed) == 3
+        && install(SIGTERM, record) == 0
+        && set_mask(SIG_UNBLOCK, TERM) == 0
+        && RUNS.load(Ordering::Relaxed) == 4
+        && SEEN_SIGNAL.load(Ordering::Relaxed) == SIGTERM
+        && reset_default(SIGTERM) == 0;
+
+    self_tgkill
+        && self_kill
+        && from_root_child
+        && reset_ok
+        && dfl_self
+        && dfl_child
+        && ignored_cleanly
+        && unpriv_eperm
+        && blocked_pending
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *const c_char) -> c_int {
     let mut passed = true;
@@ -692,6 +801,7 @@ extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *cons
     passed &= check(b"rt_sigsuspend refuses a set size other than 8 and an unreadable set", check_refusals());
     passed &= check(b"kill, tkill and tgkill to a missing process or thread are ESRCH", check_missing());
     passed &= check(b"tgkill delivers to a thread waiting in rt_sigsuspend, which returns EINTR", check_tgkill_thread());
+    passed &= check(b"PID 1 delivers handled signals, ignores SIG_DFL/SIGKILL, and rejects unprivileged EPERM", check_pid1_signals());
     if passed {
         say(b"HATOS K18 sigsuspend: PASS\n");
         // SAFETY: Ends the fixture.
