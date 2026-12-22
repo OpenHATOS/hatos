@@ -656,8 +656,9 @@ the measured gap list are appended as K9 onwards during implementation.
   discarded, and the timer still reloads.
 - A periodic timer that delivers late moves to the next point on its original grid, so the period
   does not drift. Periods that were missed are not replayed: one expiry is one signal.
-- The timer is not inherited by a `fork` or `vfork` child or by a new thread. It is preserved across
-  `execve`, as `alarm(2)` says (maintainer decision 2026-12-19: Linux wins).
+- `fork` and `vfork` children start disarmed; a new thread shares the existing process timer
+  (`#586`). It is preserved across `execve`, as `alarm(2)` says (maintainer decision 2026-12-19:
+  Linux wins).
 - `ITIMER_VIRTUAL` (1) and `ITIMER_PROF` (2) are not implemented. `getitimer` and `setitimer` refuse
   them with `EINVAL`, and each refusal is a gap-log line, `kind=option` named `36:0:<which>` or
   `38:0:<which>` (K8).

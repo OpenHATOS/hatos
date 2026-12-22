@@ -1387,12 +1387,13 @@ Clause: [K29](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k29-interval
   run in `just check-kernel`. The `EINVAL` names for the unsupported timers are in
   `kernel-core/src/gap_log.rs` (`option_name`), with their own tests.
 - Kernel side, in `x86_64/user.rs`: `getitimer_call`, `setitimer_call` and `alarm_call` are the
-  dispatch functions for 36, 38 and 37. The timer lives in `PROCESS_ITIMERS` keyed by `tgid`
-  (`#586`), so threads of one process share a single `ITIMER_REAL` that survives individual thread
-  exit and `execve`, while `fork` and `vfork` children start disarmed and last-thread exit removes
-  the entry. `sigaction` and `SA_RESETHAND` also synchronize `SIGALRM` disposition across sibling
-  threads. A `SIGALRM` that is delivered, discarded or read through a signalfd calls `take_alarm`,
-  which moves a periodic timer to its next expiry.
+  dispatch functions for 36, 38 and 37. The timer lives in a fixed-size `PROCESS_ITIMERS` table
+  keyed by `tgid` (`#586`, no heap allocation on arm), so threads of one process share a single
+  `ITIMER_REAL` that survives individual thread exit and `execve`, while `fork` and `vfork`
+  children start disarmed and last-thread exit clears the slot. `sigaction` and `SA_RESETHAND`
+  also synchronize `SIGALRM` disposition across sibling threads, and `futex` waits wake on a due
+  `SIGALRM`. A `SIGALRM` that is delivered, discarded or read through a signalfd calls
+  `take_alarm`, which moves a periodic timer to its next expiry.
 - Fixture: `tests/x86-k29-itimer.rs` (contract `k29`) expects one failure record for SIGALRM, from
   the child whose SIGALRM has its default action.
 - Check: `HATOS_X86_SMOKE_CONTRACT=k29 python3 scripts/smoke-x86-rust-uefi.py`. The plain

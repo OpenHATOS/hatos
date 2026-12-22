@@ -56,6 +56,7 @@ const GETITIMER: c_long = 36;
 const ALARM: c_long = 37;
 const WAIT4: c_long = 61;
 const KILL: c_long = 62;
+const RT_SIGSUSPEND: c_long = 130;
 const GETTID: c_long = 186;
 const EXECVE: c_long = 59;
 const CLOCK_GETTIME: c_long = 228;
@@ -763,33 +764,34 @@ extern "C" fn itimer_worker(_arg: *mut c_void) -> *mut c_void {
     let replaced = setitimer(ITIMER_REAL, &raw const short, &raw mut old) == 0
         && (3..=4).contains(&old.value.sec);
 
-    // 3. Unblock SIGALRM in this thread (main thread keeps it blocked) and wait in pause().
-    let alarm_bit: u64 = 1 << (SIGALRM - 1);
+    // 3. Atomically unblock SIGALRM via rt_sigsuspend while main keeps SIGALRM blocked.
+    //    rt_sigsuspend restores SIGALRM to blocked on return, preventing this worker from
+    //    consuming the exit timer armed in step 4 before exiting.
+    let empty_mask: u64 = 0;
     let before = runs();
-    // SAFETY: `alarm_bit` is a valid 8-byte signal mask.
-    let unblocked = unsafe {
-        syscall(
-            RT_SIGPROCMASK,
-            SIG_UNBLOCK,
-            &raw const alarm_bit,
-            ptr::null_mut::<u64>(),
-            8 as c_long,
-        )
-    } == 0;
-    let paused = pause_call() == -1 && errno() == EINTR;
+    // SAFETY: `empty_mask` is a valid readable 8-byte signal set.
+    let suspended =
+        unsafe { syscall(RT_SIGSUSPEND, &raw const empty_mask, 8 as c_long) } == -1
+            && errno() == EINTR;
     let delivered_here = runs() == before + 1 && ALARM_TID.load(Ordering::Relaxed) == my_tid;
     let mut after = ZERO_TIMER;
     let disarmed_after = getitimer(ITIMER_REAL, &raw mut after) == 0
         && after.value.sec == 0
         && after.value.usec == 0;
 
-    // 4. Arm another 80 ms timer and exit; the main thread must receive SIGALRM after join.
+    // 4. With SIGALRM still blocked on both worker and main, arm an exit timer and exit;
+    //    the main thread must receive SIGALRM after pthread_join.
     let exit_timer = ITimerVal {
         interval: ZERO_TIME,
         value: timeval_ms(80),
     };
     let rearmed = setitimer(ITIMER_REAL, &raw const exit_timer, ptr::null_mut()) == 0;
-    let ok = saw_parent_timer && replaced && unblocked && paused && delivered_here && disarmed_after && rearmed;
+    let ok = saw_parent_timer
+        && replaced
+        && suspended
+        && delivered_here
+        && disarmed_after
+        && rearmed;
     THREAD_CHECK_OK.store(usize::from(ok), Ordering::Release);
     ptr::null_mut()
 }
@@ -821,14 +823,21 @@ fn check_process_shared_itimer() -> bool {
     }
     let mut thread: c_ulong = 0;
     // SAFETY: `thread` is writable and `itimer_worker` needs no argument.
-    let created = unsafe { pthread_create(&raw mut thread, ptr::null(), itimer_worker, ptr::null_mut()) } == 0;
+    let created =
+        unsafe { pthread_create(&raw mut thread, ptr::null(), itimer_worker, ptr::null_mut()) }
+            == 0;
     let joined = created && unsafe { pthread_join(thread, ptr::null_mut()) } == 0;
     let worker_ok = THREAD_CHECK_OK.load(Ordering::Acquire) == 1;
 
-    // The worker armed an 80 ms timer right before exiting; unblock SIGALRM on the main thread
-    // and confirm the process timer survives the worker's exit and delivers SIGALRM to main
-    // (either during rt_sigprocmask if it already expired or by waking pause()).
+    // The worker armed an 80 ms timer while SIGALRM was blocked on both threads, then exited.
+    // Atomically unblock SIGALRM via rt_sigsuspend so the expiry cannot be missed.
     let before = runs();
+    let empty_mask: u64 = 0;
+    // SAFETY: `empty_mask` is a valid readable 8-byte signal set.
+    let main_woke = unsafe { syscall(RT_SIGSUSPEND, &raw const empty_mask, 8 as c_long) } == -1
+        && errno() == EINTR
+        && runs() == before + 1;
+    // Restore SIGALRM unblocked for subsequent checks.
     // SAFETY: `alarm_bit` is a valid 8-byte signal mask.
     let unblocked = unsafe {
         syscall(
@@ -839,14 +848,8 @@ fn check_process_shared_itimer() -> bool {
             8 as c_long,
         )
     } == 0;
-    let waited = if runs() == before {
-        pause_call() == -1 && errno() == EINTR
-    } else {
-        true
-    };
-    let main_woke = waited && runs() == before + 1;
     disarm();
-    created && joined && worker_ok && unblocked && main_woke
+    created && joined && worker_ok && main_woke && unblocked
 }
 
 #[unsafe(no_mangle)]

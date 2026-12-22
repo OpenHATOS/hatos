@@ -726,10 +726,13 @@ static mut EXITED_CHILDREN: Vec<ChildExit> = Vec::new();
 /// The argument vector of each live process, as `/proc/<pid>/cmdline` returns it (contract K27),
 /// keyed by process id. Boot and exec set it, fork copies it, and the process's end removes it.
 static mut COMMAND_LINES: BTreeMap<i32, Vec<u8>> = BTreeMap::new();
-/// Per-process `ITIMER_REAL` state keyed by thread-group ID (`tgid`, contract K29, #586).
-/// Disarmed processes have no entry, so fork/vfork children start disarmed and threads of one
-/// process share a single timer that survives `execve` and individual thread exit.
-static mut PROCESS_ITIMERS: BTreeMap<i32, RealItimer> = BTreeMap::new();
+/// Per-process `ITIMER_REAL` table keyed by thread-group ID (`tgid`, contract K29, #586).
+/// Sized for every live process (`PROCESS_SLOTS` non-init groups + PID 1 + one `vfork` parent)
+/// so arming a timer never allocates on the kernel heap. Disarmed entries stay `None`, so
+/// `fork`/`vfork` children start disarmed and threads of one process share a single timer that
+/// survives `execve` and individual thread exit.
+const ITIMER_SLOTS: usize = PROCESS_SLOTS + 2;
+static mut PROCESS_ITIMERS: [Option<(i32, RealItimer)>; ITIMER_SLOTS] = [None; ITIMER_SLOTS];
 
 /// A new image with an empty address space, for a fork.
 fn new_image() -> Result<Image, i64> {
@@ -3066,21 +3069,43 @@ fn process_itimer(tgid: i32) -> RealItimer {
     // SAFETY: Only the synchronous syscall dispatcher accesses `PROCESS_ITIMERS`.
     unsafe {
         (*core::ptr::addr_of!(PROCESS_ITIMERS))
-            .get(&tgid)
-            .copied()
+            .iter()
+            .flatten()
+            .find_map(|&(id, timer)| (id == tgid).then_some(timer))
             .unwrap_or(RealItimer::DISARMED)
     }
 }
 
-/// Stores `timer` for `tgid`, removing the entry when disarmed so idle processes keep no entry.
+/// Removes any `ITIMER_REAL` slot owned by `tgid`.
+fn clear_process_itimer(tgid: i32) {
+    // SAFETY: Only the synchronous syscall dispatcher mutates `PROCESS_ITIMERS`.
+    unsafe {
+        for slot in &mut *addr_of_mut!(PROCESS_ITIMERS) {
+            if matches!(*slot, Some((id, _)) if id == tgid) {
+                *slot = None;
+                return;
+            }
+        }
+    }
+}
+
+/// Stores `timer` for `tgid` without heap allocation, freeing the slot when disarmed.
 fn store_process_itimer(tgid: i32, timer: RealItimer) {
+    if timer == RealItimer::DISARMED {
+        clear_process_itimer(tgid);
+        return;
+    }
     // SAFETY: Only the synchronous syscall dispatcher mutates `PROCESS_ITIMERS`.
     unsafe {
         let timers = &mut *addr_of_mut!(PROCESS_ITIMERS);
-        if timer == RealItimer::DISARMED {
-            timers.remove(&tgid);
-        } else {
-            timers.insert(tgid, timer);
+        for slot in timers.iter_mut() {
+            if matches!(*slot, Some((id, _)) if id == tgid) {
+                *slot = Some((tgid, timer));
+                return;
+            }
+        }
+        if let Some(empty) = timers.iter_mut().find(|slot| slot.is_none()) {
+            *empty = Some((tgid, timer));
         }
     }
 }
@@ -5699,7 +5724,7 @@ fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
             });
         }
         loop {
-            if pending_control_signal().is_some() || child_signal_due() {
+            if pending_control_signal().is_some() || alarm_due() || child_signal_due() {
                 FUTEX_WAIT = None;
                 return Err(-errno::EINTR);
             }
@@ -5776,8 +5801,8 @@ pub(super) fn finish_task(
     unsafe {
         let tgid = ACTIVE.tgid;
         (*addr_of_mut!(COMMAND_LINES)).remove(&tgid);
-        (*addr_of_mut!(PROCESS_ITIMERS)).remove(&tgid);
     }
+    clear_process_itimer(current_pid());
     if let Some(result) = exit_child(frame, wait_status) {
         return result;
     }
