@@ -529,6 +529,9 @@ struct Identity {
     /// The user namespace this task is in (ADR 0011, stage 1). 0 is the initial namespace. Entering
     /// one never changes the credentials, so no global check passes because of it.
     userns: u32,
+    /// The effective and permitted capabilities the task holds inside `userns`, and nowhere else.
+    /// Entering a namespace fills them; `capset` and an `exec` by a user other than its root clear them.
+    namespace_caps: [u64; 2],
 }
 
 /// The signals `kill`, `tkill` and `tgkill` deliver (contract K18): SIGHUP, SIGINT, SIGABRT,
@@ -665,6 +668,7 @@ static mut ACTIVE: Identity = Identity {
     umask: 0o022,
     nice: 0,
     userns: 0,
+    namespace_caps: [0; 2],
 };
 /// Every user namespace that was made by `unshare` or `clone` (ADR 0011).
 static mut USERNS: kernel_core::userns::Table = kernel_core::userns::Table::new();
@@ -1258,13 +1262,21 @@ fn census(runnable: &VecDeque<Task>) -> String {
     )
 }
 
+/// The namespaces that a new process starts in, if not its parent's (ADR 0011).
+#[derive(Clone, Copy, Default)]
+struct NewNamespaces {
+    user: Option<u32>,
+    /// The user namespace that owns the new mount namespace.
+    mount_owner: Option<u32>,
+}
+
 /// `fork` (57), and `clone(SIGCHLD, stack)` (56, contract K28). `number` names the call for the
 /// refusal log. A non-zero `stack` is the child's stack pointer, as Linux's `clone` gives it.
 fn fork_child(
     frame: &SyscallFrame,
     number: u64,
     stack: Option<u64>,
-    userns: Option<u32>,
+    namespaces: NewNamespaces,
 ) -> Result<i64, i64> {
     // SAFETY: The dispatcher owns the task records and address space on this CPU.
     unsafe {
@@ -1308,8 +1320,9 @@ fn fork_child(
         context.id.pending_control = 0;
         context.id.control_senders = [(0, 0); CONTROL_SIGNALS.len()];
         context.id.tgid = pid;
-        if let Some(namespace) = userns {
+        if let Some(namespace) = namespaces.user {
             context.id.userns = namespace;
+            context.id.namespace_caps = [kernel_core::userns::ALL_CAPS; 2];
         }
         context.id.parent = ACTIVE.tgid;
         context.clear_child_tid = 0;
@@ -1317,7 +1330,7 @@ fn fork_child(
         context.wait_deadline = None;
         inherit_command_line(ACTIVE.tgid, pid)
             .map_err(|error| refuse(number, reason::RESERVE, error, runnable))?;
-        super::fs::queue_child(pid)
+        super::fs::queue_child(pid, namespaces.mount_owner)
             .map_err(|error| refuse(number, reason::FILES, error, runnable))?;
         runnable.push_back(Task {
             context,
@@ -1400,23 +1413,22 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
     if flags & !CLONE_DETACHED == PTHREAD_FLAGS {
         return clone_thread(frame).unwrap_or_else(|error| error);
     }
-    // `clone(CLONE_NEWUSER|SIGCHLD, stack)`: a fork whose child is in a new user namespace (ADR 0011).
-    if flags & kernel_core::userns::CLONE_NEWUSER != 0
-        && flags & !kernel_core::userns::CLONE_NEWUSER == u64::from(proc::SIGCHLD)
-    {
+    // `clone(CLONE_NEWUSER|CLONE_NEWNS|SIGCHLD, stack)`, with either flag or both: a fork whose child
+    // is in new namespaces (ADR 0011).
+    let namespaces =
+        flags & (kernel_core::userns::CLONE_NEWUSER | kernel_core::userns::CLONE_NEWNS);
+    if namespaces != 0 && flags & !namespaces == u64::from(proc::SIGCHLD) {
         let stack = (stack != 0).then_some(stack);
-        return match new_user_namespace() {
-            Ok(namespace) => {
-                fork_child(frame, 56, stack, Some(namespace)).unwrap_or_else(|error| error)
-            }
-            Err(error) => error,
-        };
+        return new_namespaces(namespaces)
+            .and_then(|namespaces| fork_child(frame, 56, stack, namespaces))
+            .unwrap_or_else(|error| error);
     }
     // `clone(SIGCHLD, stack)` is `fork` (contract K28): the child is a copy, on `stack` if one is
     // given. The vfork form below keeps its own checks.
     if flags == u64::from(proc::SIGCHLD) {
         let stack = (stack != 0).then_some(stack);
-        return fork_child(frame, 56, stack, None).unwrap_or_else(|error| error);
+        return fork_child(frame, 56, stack, NewNamespaces::default())
+            .unwrap_or_else(|error| error);
     }
     // SAFETY: These globals are private to the synchronous dispatcher on one CPU. The refusals
     // read the run queue only, and no mutable reference to it is live here.
@@ -1570,8 +1582,10 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     let interpreter = load_interpreter(&image, &elf, &executable)
         .map_err(|error| refuse(59, reason::LOAD, error, runnable))?;
     let set_group = program.set_group.filter(|_| {
+        // A task in a user namespace can mount its own files over the ones that a set-group-ID
+        // program reads, so the program gets no group there (ADR 0011).
         // SAFETY: Exec is the sole dispatcher operating on this identity.
-        !unsafe { ACTIVE.no_new_privileges }
+        !unsafe { ACTIVE.no_new_privileges || ACTIVE.userns != 0 }
             && interpreter
                 .as_ref()
                 .is_none_or(|(loader, _)| loader.trusted)
@@ -1635,6 +1649,10 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     // SAFETY: The dispatcher now owns the active task's state, and the exec has succeeded.
     unsafe {
         install_credentials(&credentials);
+        // As on Linux, only the root of a user namespace keeps its powers there over an exec.
+        if !(*addr_of_mut!(USERNS)).is_root_in(ACTIVE.userns, credentials.euid) {
+            ACTIVE.namespace_caps = [0; 2];
+        }
         // Exec clears the expedited membarrier registrations, as on Linux (contract K10).
         ACTIVE.membarrier = advisory::Registration::NONE;
         *frame = SyscallFrame {
@@ -1763,6 +1781,7 @@ fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
                 parent.signals.child_exit.get_or_insert(notice);
             }
             super::fs::switch_task(ACTIVE.tgid, parent.id.tgid, true);
+            super::fs::reap_after_exit();
             HANDLERS = parent.saved_handlers;
             return Some(restore_context(frame, &parent));
         }
@@ -1771,7 +1790,8 @@ fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
             .pop_front()
             .unwrap_or_else(|| fail("no runnable task after child exit"));
         super::fs::switch_task(ACTIVE.tgid, next.context.id.tgid, true);
-        switch_image(&mut next, runnable);
+        drop(switch_image(&mut next, runnable));
+        super::fs::reap_after_exit();
         Some(restore_context(frame, &next.context))
     }
 }
@@ -2125,7 +2145,7 @@ fn populate_file(
 /// every other mapping of the file and read on first touch (research R4). A writable shared mapping
 /// is refused, because the file is not written through the mapping.
 fn map_shared_file(
-    file: kernel_core::filemap::FileId,
+    file: (kernel_core::filemap::FileId, bool),
     length: u64,
     writable: bool,
     offset: u64,
@@ -2194,6 +2214,9 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
         let probe = super::fs::pread(fd, &mut [], 0);
         if probe < 0 {
             return Err(probe);
+        }
+        if prot.bits() & Prot::EXEC.bits() != 0 && super::fs::opened_noexec(fd) {
+            return Err(-errno::EPERM);
         }
     }
     if !anonymous && let Some(file) = super::fs::mapped_file(fd)? {
@@ -2594,17 +2617,22 @@ fn unlink_call(number: u64, args: [u64; 6]) -> i64 {
     )
 }
 
+/// A path or word argument of `mount`, which may be a null pointer.
+fn read_optional(address: u64) -> Result<String, i64> {
+    if address == 0 {
+        Ok(String::new())
+    } else {
+        read_path(address)
+    }
+}
+
 fn mount(args: &[u64; 6]) -> i64 {
     let [source, target, kind, flags, data, _] = *args;
     let mount = || {
-        let source = read_path(source)?;
+        let source = read_optional(source)?;
         let target = read_path(target)?;
-        let kind = read_path(kind)?;
-        let data = if data == 0 {
-            alloc::string::String::new()
-        } else {
-            read_path(data)?
-        };
+        let kind = read_optional(kind)?;
+        let data = read_optional(data)?;
         Ok(super::fs::mount(&source, &target, &kind, flags, &data))
     };
     mount().unwrap_or_else(|error| error)
@@ -4325,6 +4353,18 @@ fn process_capabilities(number: u64, [header, data, ..]: [u64; 6]) -> Result<i64
     }
     let len = words * caps::DATA_BYTES;
     let credentials = current_credentials();
+    // Inside a user namespace the call is about the capabilities held there.
+    // SAFETY: The current identity is owned by the synchronous syscall dispatcher.
+    let (namespaced, [old_effective, old_permitted]) = unsafe {
+        if ACTIVE.userns == 0 {
+            (
+                false,
+                [credentials.caps_effective, credentials.caps_permitted],
+            )
+        } else {
+            (true, ACTIVE.namespace_caps)
+        }
+    };
     if number == 125 {
         if data != 0 {
             let output = user_buffer(data, len, true)
@@ -4335,10 +4375,10 @@ fn process_capabilities(number: u64, [header, data, ..]: [u64; 6]) -> Result<i64
                 unsafe {
                     output
                         .add(index * 3)
-                        .write_unaligned(caps::word(credentials.caps_effective, index));
+                        .write_unaligned(caps::word(old_effective, index));
                     output
                         .add(index * 3 + 1)
-                        .write_unaligned(caps::word(credentials.caps_permitted, index));
+                        .write_unaligned(caps::word(old_permitted, index));
                     output.add(index * 3 + 2).write_unaligned(0);
                 }
             }
@@ -4358,18 +4398,20 @@ fn process_capabilities(number: u64, [header, data, ..]: [u64; 6]) -> Result<i64
     let effective = caps::set_from_words(sets[0][0], sets[1][0]);
     let permitted = caps::set_from_words(sets[0][1], sets[1][1]);
     let inheritable = caps::set_from_words(sets[0][2], sets[1][2]);
-    if !caps::capset_allowed(
-        credentials.caps_permitted,
-        effective,
-        permitted,
-        inheritable,
-    ) {
+    if !caps::capset_allowed(old_permitted, effective, permitted, inheritable) {
         return Err(-errno::EPERM);
     }
     // SAFETY: The current identity is owned by the synchronous syscall dispatcher.
     unsafe {
-        ACTIVE.credentials.caps_effective = effective;
-        ACTIVE.credentials.caps_permitted = permitted;
+        if namespaced {
+            // A capability dropped here is dropped globally too. None is ever gained.
+            ACTIVE.namespace_caps = [effective, permitted];
+            ACTIVE.credentials.caps_effective &= effective;
+            ACTIVE.credentials.caps_permitted &= permitted;
+        } else {
+            ACTIVE.credentials.caps_effective = effective;
+            ACTIVE.credentials.caps_permitted = permitted;
+        }
     }
     Ok(0)
 }
@@ -4463,20 +4505,89 @@ fn new_user_namespace() -> Result<u32, i64> {
     }
 }
 
-/// `unshare` (272). Only `CLONE_NEWUSER` is implemented (ADR 0011, stage 1). The task keeps its
-/// credentials, so entering the namespace gives no power over any global resource.
+/// Whether a file on `filesystem` is mapped in any process. Every inactive address space is in the
+/// run queue, except while a switch is under way.
+pub(super) fn maps_filesystem(filesystem: kernel_core::mount::FsId) -> bool {
+    // SAFETY: The synchronous dispatcher owns the run queue and the active space.
+    let runnable = unsafe { &*addr_of_mut!(RUNNABLE) };
+    active().uses_filesystem(filesystem)
+        || runnable
+            .iter()
+            .filter_map(|task| task.image.as_ref())
+            .any(|image| image.space.uses_filesystem(filesystem))
+}
+
+/// The user namespace of the caller. 0 is the initial one.
+pub(super) fn current_userns() -> u32 {
+    // SAFETY: The synchronous dispatcher owns the active identity.
+    unsafe { ACTIVE.userns }
+}
+
+/// Whether the caller may change a mount tree that user namespace `owner` owns: it holds
+/// `CAP_SYS_ADMIN` globally, or it is in that namespace and holds it there (ADR 0011).
+pub(super) fn holds_mount_admin(owner: u32) -> bool {
+    use kernel_core::cred::CAP_SYS_ADMIN;
+    // SAFETY: The synchronous dispatcher owns the namespace table and the active identity.
+    unsafe {
+        let credentials = ACTIVE.credentials;
+        credentials.is_privileged(CAP_SYS_ADMIN)
+            || (ACTIVE.namespace_caps[0] & CAP_SYS_ADMIN != 0
+                && (*addr_of_mut!(USERNS)).holds_in(ACTIVE.userns, owner))
+    }
+}
+
+/// Makes the namespaces that `flags` (`CLONE_NEWUSER`, `CLONE_NEWNS`) ask for, or says who will own
+/// them. A new mount namespace needs `CAP_SYS_ADMIN` in the user namespace that owns it, which is the
+/// new one if both are asked for. The caller is not moved.
+fn new_namespaces(flags: u64) -> Result<NewNamespaces, i64> {
+    use kernel_core::userns::{CLONE_NEWNS, CLONE_NEWUSER};
+    let user = if flags & CLONE_NEWUSER != 0 {
+        Some(new_user_namespace()?)
+    } else {
+        None
+    };
+    let mount_owner = if flags & CLONE_NEWNS != 0 {
+        let owner = user.unwrap_or_else(current_userns);
+        if user.is_none() && !holds_mount_admin(owner) {
+            return Err(-errno::EPERM);
+        }
+        Some(owner)
+    } else {
+        None
+    };
+    Ok(NewNamespaces { user, mount_owner })
+}
+
+/// `unshare` (272). `CLONE_NEWUSER` and `CLONE_NEWNS` are implemented (ADR 0011, stages 1 and 2). The
+/// task keeps its credentials, so entering a namespace gives no power over any global resource.
 fn process_unshare([flags, ..]: [u64; 6]) -> Result<i64, i64> {
-    use kernel_core::userns::{CLONE_NEW_OTHER, CLONE_NEWUSER};
-    if flags & !(CLONE_NEWUSER | CLONE_NEW_OTHER) != 0 {
+    use kernel_core::userns::{ALL_CAPS, CLONE_NEW_OTHER, CLONE_NEWNS, CLONE_NEWUSER};
+    if flags & !(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEW_OTHER) != 0 {
         return Err(-errno::EINVAL);
     }
     if flags & CLONE_NEW_OTHER != 0 {
         return Err(-errno::ENOSYS);
     }
-    if flags & CLONE_NEWUSER != 0 {
-        let namespace = new_user_namespace()?;
+    // The mount tree and the working directory belong to the process here, not to a thread.
+    // SAFETY: The synchronous dispatcher owns the task records.
+    let threaded = unsafe {
+        (*addr_of_mut!(RUNNABLE))
+            .iter()
+            .any(|task| task.context.id.tgid == ACTIVE.tgid)
+    };
+    if flags != 0 && threaded {
+        return Err(-errno::EINVAL);
+    }
+    let namespaces = new_namespaces(flags)?;
+    if let Some(owner) = namespaces.mount_owner {
+        super::fs::unshare_mounts(owner)?;
+    }
+    if let Some(namespace) = namespaces.user {
         // SAFETY: The current identity is owned by the synchronous syscall dispatcher.
-        unsafe { ACTIVE.userns = namespace };
+        unsafe {
+            ACTIVE.userns = namespace;
+            ACTIVE.namespace_caps = [ALL_CAPS; 2];
+        }
     }
     Ok(0)
 }
@@ -4563,6 +4674,13 @@ fn install_credentials(cred: &kernel_core::cred::Credentials) {
         {
             ACTIVE.parent_death_signal = 0;
         }
+        // Leaving the root of a user namespace drops the capabilities held there, as globally.
+        ACTIVE.namespace_caps = (*addr_of_mut!(USERNS)).caps_after_uid_change(
+            ACTIVE.userns,
+            ACTIVE.namespace_caps,
+            [old.uid, old.euid, old.suid],
+            [cred.uid, cred.euid, cred.suid],
+        );
         ACTIVE.credentials = *cred;
     }
 }
@@ -5888,6 +6006,13 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
             pid_arg(args[2]).cast_unsigned(),
         ),
         165 => mount(&args),
+        166 => read_path(args[0])
+            .and_then(|path| super::fs::umount(&path, args[1]))
+            .map_or_else(|error| error, |()| 0),
+        155 => read_path(args[0])
+            .and_then(|new_root| super::fs::pivot_root(&new_root, &read_path(args[1])?))
+            .map_or_else(|error| error, |()| 0),
+        81 => super::fs::fchdir(args[0]).map_or_else(|error| error, |()| 0),
         258 => mkdir(dirfd(args[0]), args[1], args[2]),
         217 => getdents64(args[0], args[1], args[2]),
         228 => read_clock(frame),
@@ -5931,7 +6056,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         // SAFETY: Parent identity changes only at a syscall boundary.
         110 => i64::from(unsafe { ACTIVE.parent }),
         56 => clone_child(frame),
-        57 => fork_child(frame, 57, None, None).unwrap_or_else(|error| error),
+        57 => fork_child(frame, 57, None, NewNamespaces::default()).unwrap_or_else(|error| error),
         59 => exec_child(frame).unwrap_or_else(|error| error),
         61 => wait_child(frame),
         62 => kill_task(pid_arg(args[0]), None, pid_arg(args[1])).unwrap_or_else(|error| error),

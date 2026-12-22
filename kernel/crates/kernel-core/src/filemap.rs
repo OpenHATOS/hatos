@@ -32,6 +32,8 @@ pub struct Run {
     pub offset: u64,
     /// Whether the mapping is `MAP_SHARED`. A shared mapping cannot be made writable.
     pub shared: bool,
+    /// Whether the file was opened on a `noexec` mount. Its pages cannot be made executable.
+    pub noexec: bool,
 }
 
 /// The file runs of one address space, keyed by start address. Runs never overlap.
@@ -139,12 +141,30 @@ impl FileRuns {
     /// Whether any shared file page lies in `[start, end)`.
     #[must_use]
     pub fn any_shared(&self, start: u64, end: u64) -> bool {
+        self.any(start, end, |run| run.shared)
+    }
+
+    /// Whether any page in `[start, end)` is of a file that was opened on a `noexec` mount.
+    #[must_use]
+    pub fn any_noexec(&self, start: u64, end: u64) -> bool {
+        self.any(start, end, |run| run.noexec)
+    }
+
+    /// Whether any page is of a file on `filesystem`, which must then stay alive.
+    #[must_use]
+    pub fn uses(&self, filesystem: FsId) -> bool {
+        self.runs
+            .values()
+            .any(|run| run.file.filesystem == filesystem)
+    }
+
+    fn any(&self, start: u64, end: u64, wanted: impl Fn(&Run) -> bool) -> bool {
         let reaches_in = self
             .runs
             .range(..start)
             .next_back()
-            .is_some_and(|(&key, run)| run.shared && key + run.length > start);
-        reaches_in || self.runs.range(start..end).any(|(_, run)| run.shared)
+            .is_some_and(|(&key, run)| wanted(run) && key + run.length > start);
+        reaches_in || self.runs.range(start..end).any(|(_, run)| wanted(run))
     }
 
     /// Whether there are no file pages at all.
@@ -171,6 +191,7 @@ mod tests {
             file: file(inode),
             offset,
             shared,
+            noexec: false,
         }
     }
 
@@ -277,5 +298,26 @@ mod tests {
         assert!(!runs.is_empty());
         runs.clear(0, u64::MAX);
         assert!(runs.is_empty());
+    }
+
+    #[test]
+    fn noexec_and_the_filesystem_stay_with_every_piece_of_a_run() {
+        let mut runs = FileRuns::new();
+        let mut plain = run(PAGE, 8, 0, false);
+        plain.file.filesystem = FsId(3);
+        runs.insert(0x20_0000, plain);
+        let noexec = Run {
+            noexec: true,
+            ..run(4 * PAGE, 7, 0, true)
+        };
+        runs.insert(0x10_0000, noexec);
+        runs.clear(0x10_0000 + PAGE, 0x10_0000 + 2 * PAGE);
+        assert!(runs.any_noexec(0x10_0000, 0x10_0000 + PAGE));
+        assert!(!runs.any_noexec(0x10_0000 + PAGE, 0x10_0000 + 2 * PAGE));
+        assert!(runs.any_noexec(0x10_0000 + 3 * PAGE, 0x10_0000 + 4 * PAGE));
+        assert!(!runs.any_noexec(0x20_0000, 0x20_0000 + PAGE));
+        assert!(runs.uses(FsId(2)) && runs.uses(FsId(3)));
+        runs.clear(0x10_0000, 0x10_0000 + 4 * PAGE);
+        assert!(!runs.uses(FsId(2)) && runs.uses(FsId(3)));
     }
 }

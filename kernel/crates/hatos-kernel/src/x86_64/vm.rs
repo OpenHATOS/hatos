@@ -157,12 +157,20 @@ impl Space {
     }
 
     /// Sets the protection of a mapped range. Decommitting (`PROT_NONE`) returns the frames. A
-    /// shared file mapping cannot become writable (`EACCES`, as on Linux).
+    /// shared file mapping cannot become writable, and a file from a `noexec` mount cannot become
+    /// executable (`EACCES`, as on Linux).
     pub(super) fn protect(&mut self, address: u64, length: u64, prot: Prot) -> Result<(), i64> {
         if prot.bits() & 2 != 0
             && self
                 .files
                 .any_shared(address, address.saturating_add(round_up(length)?))
+        {
+            return Err(-kernel_core::abi::errno::EACCES);
+        }
+        if prot.bits() & Prot::EXEC.bits() != 0
+            && self
+                .files
+                .any_noexec(address, address.saturating_add(round_up(length)?))
         {
             return Err(-kernel_core::abi::errno::EACCES);
         }
@@ -344,6 +352,11 @@ impl Space {
         true
     }
 
+    /// Whether a page of this space is of a file on `filesystem`.
+    pub(super) fn uses_filesystem(&self, filesystem: kernel_core::mount::FsId) -> bool {
+        self.files.uses(filesystem)
+    }
+
     /// Maps `length` bytes of `file` from file byte `offset` as file pages. A page takes its
     /// frame from the file cache when it is first touched, so the mapping costs no frame (research
     /// R4). A shared mapping stays read-only, and a write to a private one copies its page.
@@ -352,7 +365,7 @@ impl Space {
         placement: Placement,
         length: u64,
         prot: Prot,
-        file: FileId,
+        (file, noexec): (FileId, bool),
         offset: u64,
         shared: bool,
     ) -> Result<u64, i64> {
@@ -369,6 +382,7 @@ impl Space {
                 file,
                 offset,
                 shared,
+                noexec,
             },
         );
         Ok(start)

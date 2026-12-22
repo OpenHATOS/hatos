@@ -53,12 +53,23 @@ A user namespace gives its creator every capability **inside** the namespace. Th
 * A task in the initial user namespace behaves as it does now. No existing check changes.
 * The first namespace-scoped operation lands in the same pull request as the check that scopes it, and a fixture proves that a process in a new user namespace still gets `EPERM` for a global `mount`.
 
+### Stage 2 as built (2026-12-21)
+
+The mount namespace follows the plan above, with these decisions:
+
+* The active tree stays in the one `Namespace`, and the others wait beside it, by namespace number. Path code did not change.
+* Mount IDs are kept in a copy and are unique over all trees, so a working directory or a directory descriptor stays valid in the copy.
+* Each tree is owned by a user namespace. A tree copied into another user namespace is locked, as with Linux's `MNT_LOCKED`. Without that rule, a nested namespace could make a sandbox's read-only bind writable.
+* The capabilities a task holds in its user namespace are dropped by `capset` and by an `exec` of a user who is not root inside. Without that rule, the sandboxed program could undo the sandbox.
+* A user namespace cannot mount `devtmpfs`. This answers the open question on `bwrap --dev`, which binds single device nodes into a `tmpfs`.
+* `chroot` is left out, because `bwrap` does not call it.
+
 ### Consequences
 
 * Good: Firefox images load, with `bwrap` as written by upstream. The loader gets an isolated mount view, which is a real restriction.
 * Bad: a large kernel change in `fs.rs`, `user.rs`, the process table and the `proc` files. Four staged pull requests, each with a QEMU fixture (static musl `/init`, as for K20) and a host unit test in `kernel-core`.
 * Bad: the pid, ipc, uts, net and cgroup namespaces give no isolation. A sandbox claim must name that. The sandbox is a mount-view restriction.
-* Open: whether `devtmpfs` inside a mount namespace is the global device set or a copy (`bwrap --dev`); how `/proc` shows a task whose namespace has another mount tree; the memory cost of a second tree.
+* Open: how `/proc` shows a task whose namespace has another mount tree; the memory cost of a second tree.
 
 ### Confirmation
 

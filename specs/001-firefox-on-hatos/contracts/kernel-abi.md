@@ -97,7 +97,8 @@ the measured gap list are appended as K9 onwards during implementation.
 - `/proc/self/task` lists the process's threads.
 - `/proc/self/maps`, `/proc/self/stat`, `/proc/self/status`, `/proc/cpuinfo` and
   `/proc/meminfo` exist in Linux format. Fields HATOS cannot supply are zero, not absent.
-- `/proc/self/ns/user` does not exist while HATOS has no user namespaces.
+- `/proc/self/ns/user` and `/proc/self/ns/mnt` read as links in Linux form, such as
+  `user:[4026531837]`. They did not exist before HATOS had these namespaces (#605).
 
 ## K7. Probes for features HATOS does not have
 
@@ -215,7 +216,8 @@ the measured gap list are appended as K9 onwards during implementation.
 - K6 says `/proc/self/stat` and `/proc/self/task/<tid>/stat` exist in Linux format.
 - Measured: `firefox-esr` got `ENOENT` for `/proc/self/stat` and `/proc/self/task/17/stat`.
   This contradicts K6.
-- `/proc/self/ns/user` returns `ENOENT`, which K6 states is correct.
+- `/proc/self/ns/user` returned `ENOENT` in that run, which was correct until #605 added
+  user namespaces.
 - Status: in run `...034722Z` `/proc/self/stat` is not refused. Other procfs and sysfs
   misses are listed in K16. Tracked by #101.
 

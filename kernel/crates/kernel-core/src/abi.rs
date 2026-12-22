@@ -310,6 +310,12 @@ pub mod mount_flags {
     pub const MS_BIND: u64 = 4096;
     pub const MS_MOVE: u64 = 8192;
     pub const MS_REC: u64 = 16384;
+    pub const MS_SILENT: u64 = 32768;
+    pub const MS_UNBINDABLE: u64 = 1 << 17;
+    pub const MS_PRIVATE: u64 = 1 << 18;
+    pub const MS_SLAVE: u64 = 1 << 19;
+    pub const MS_SHARED: u64 = 1 << 20;
+    pub const MS_RELATIME: u64 = 1 << 21;
     pub const MNT_FORCE: u64 = 1;
     pub const MNT_DETACH: u64 = 2;
 }

@@ -14,7 +14,7 @@
 //! - `/proc/self/maps` parses line by line. It has the stack as `rw-p` and a shared memfd
 //!   mapping as `rw-s`, at the addresses this process holds.
 //! - `/proc/cpuinfo` starts with a `processor` line, and `/proc/meminfo` has its keys in kB.
-//! - `/proc/self/ns/user` does not exist, because HATOS has no user namespaces.
+//! - `/proc/self/ns/user` and `/proc/self/ns/mnt` read as links such as `user:[4026531837]`.
 //!
 //! Fields HATOS cannot supply are zero, not absent, so the fixture checks the presence and count
 //! of fields. It does not check their values. The fixture passes on the x86-64 kernel once
@@ -55,12 +55,12 @@ unsafe extern "C" {
         fd: c_int,
         offset: i64,
     ) -> *mut c_void;
-    fn __errno_location() -> *mut c_int;
     fn _exit(status: c_int) -> !;
 }
 
 const SYS_GETDENTS64: c_long = 217;
 const SYS_GETTID: c_long = 186;
+const SYS_READLINK: c_long = 89;
 const SYS_MEMFD_CREATE: c_long = 319;
 const O_RDONLY: c_int = 0;
 const O_DIRECTORY: c_int = 0o200000;
@@ -68,7 +68,6 @@ const O_CLOEXEC: c_int = 0o2000000;
 const PROT_READ_WRITE: c_int = 3;
 const MAP_SHARED: c_int = 1;
 const MAP_FAILED: usize = usize::MAX;
-const ENOENT: c_int = 2;
 const PAGE: usize = 4096;
 /// Fields of `/proc/<pid>/stat` as `proc(5)` numbers them.
 const STAT_FIELDS: usize = 52;
@@ -116,11 +115,6 @@ fn mount_proc() -> bool {
         )
     };
     mounted == 0
-}
-
-fn errno() -> c_int {
-    // SAFETY: musl returns a pointer to this thread's errno, which is always valid.
-    unsafe { *__errno_location() }
 }
 
 /// Formats `value` in decimal at the end of `buffer`, and returns the digits.
@@ -431,19 +425,28 @@ fn check_task_files(pid: i32, tid: i32, parent: i32) -> bool {
         & check_stat(path, tid, parent)
 }
 
-/// `/proc/self/ns/user` does not exist without user namespaces (K6).
-fn check_no_user_namespace() -> bool {
-    // SAFETY: The path ends with a NUL and lives for the call. open reads only the path.
-    let fd = unsafe {
-        open(
-            b"/proc/self/ns/user\0".as_ptr().cast(),
-            O_RDONLY | O_CLOEXEC,
-        )
-    };
+/// `/proc/self/ns/user` and `/proc/self/ns/mnt` name the namespaces in Linux form (K6).
+fn check_namespaces() -> bool {
     check(
-        b"/proc/self/ns/user does not exist",
-        fd == -1 && errno() == ENOENT,
+        b"/proc/self/ns/user names the user namespace",
+        names_namespace(b"/proc/self/ns/user\0", b"user:["),
+    ) & check(
+        b"/proc/self/ns/mnt names the mount namespace",
+        names_namespace(b"/proc/self/ns/mnt\0", b"mnt:["),
     )
+}
+
+/// Whether the link at `path` reads as `prefix`, a decimal number and `]`.
+fn names_namespace(path: &[u8], prefix: &[u8]) -> bool {
+    let mut link = [0_u8; 64];
+    // SAFETY: The path ends with a NUL. readlink writes at most the length of the buffer.
+    let length = unsafe { syscall(SYS_READLINK, path.as_ptr(), link.as_mut_ptr(), link.len()) };
+    let Some(text) = usize::try_from(length).ok().and_then(|end| link.get(..end)) else {
+        return false;
+    };
+    text.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(b"]"))
+        .is_some_and(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
 }
 
 /// Maps one page of a memfd shared and returns its address, for the maps check.
@@ -497,7 +500,7 @@ extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *cons
         && check_status(pid, parent)
         && check_maps(stack, shared)
         && check_hardware_files()
-        && check_no_user_namespace();
+        && check_namespaces();
     if passed {
         say(b"HATOS K6 procfs: PASS\n");
         // SAFETY: Ends the fixture.
