@@ -31,6 +31,7 @@ pub const EXT2_SUPER_MAGIC: u64 = 0xef53;
 const EXT2_ROOT_INO: u32 = 2;
 const EXT2_FIRST_INO: u32 = 11;
 const EXT2_INODE_SIZE: usize = 128;
+const EXT2_LINK_MAX: u16 = 32_000;
 
 const EXT2_INDEX_FL: u32 = 0x1000;
 const SUPERBLOCK_SIZE: usize = 1024;
@@ -1995,10 +1996,57 @@ impl<D: BlockDevice> Ext2Fs<D> {
         Err(-errno::EIO)
     }
 
+    fn decrement_links_count(&mut self, ino: u32) -> Result<(), i64> {
+        let mut node = self.read_inode(ino)?;
+        node.links_count = node.links_count.saturating_sub(1);
+        self.write_inode(ino, &node)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper coordinates in-place rename replacement and rollback"
+    )]
+    fn rename_replace_existing(
+        &mut self,
+        old_parent: u32,
+        old_leaf: &str,
+        new_parent: u32,
+        new_leaf: &str,
+        child_ino: u32,
+        dst_ino: u32,
+        ftype: u8,
+        cross_parent_dir: bool,
+    ) -> Result<(), i64> {
+        self.validate_dir_writable(new_parent)?;
+        self.clear_dir_index(old_parent)?;
+        if new_parent != old_parent {
+            self.clear_dir_index(new_parent)?;
+        }
+        let dst_ftype = self.read_inode(dst_ino)?.dir_entry_type();
+        let _ = self.replace_dir_entry(new_parent, new_leaf, child_ino, ftype)?;
+        if cross_parent_dir
+            && let Err(err) = self.replace_dir_entry(child_ino, "..", new_parent, FT_DIR)
+        {
+            let _ = self.replace_dir_entry(new_parent, new_leaf, dst_ino, dst_ftype);
+            return Err(err);
+        }
+        if let Err(err) = self.remove_dir_entry(old_parent, old_leaf) {
+            if cross_parent_dir {
+                let _ = self.replace_dir_entry(child_ino, "..", old_parent, FT_DIR);
+            }
+            let _ = self.replace_dir_entry(new_parent, new_leaf, dst_ino, dst_ftype);
+            return Err(err);
+        }
+        // For directory replacements (both same-parent and cross-parent), old_parent loses
+        // one subdirectory link while new_parent's net link count is unchanged when distinct.
+        self.release_unlinked_inode(old_parent, dst_ino)
+    }
+
     /// Rename/move an entry cleanly within the mounted `ext2` partition.
     ///
     /// # Errors
-    /// Returns `-ENOENT`, `-EINVAL`, `-EISDIR`, `-ENOTDIR`, `-ENOTEMPTY`, `-ENOSPC`, or `-EIO`.
+    /// Returns `-ENOENT`, `-EINVAL`, `-EISDIR`, `-ENOTDIR`, `-ENOTEMPTY`, `-EMLINK`,
+    /// `-EFBIG`, `-ENOSPC`, `-EROFS`, or `-EIO`.
     pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i64> {
         let (old_parent, old_leaf) = self.resolve_parent(old_path)?;
         let (new_parent, new_leaf) = self.resolve_parent(new_path)?;
@@ -2009,9 +2057,6 @@ impl<D: BlockDevice> Ext2Fs<D> {
         }
         if child.is_dir() && self.is_ancestor_dir(child_ino, new_parent)? {
             return Err(-errno::EINVAL);
-        }
-        if child.is_dir() && old_parent != new_parent {
-            return Err(-errno::EOPNOTSUPP);
         }
         let existing_ino = self.lookup_in_dir(new_parent, &new_leaf).ok();
         if existing_ino == Some(child_ino) {
@@ -2032,27 +2077,29 @@ impl<D: BlockDevice> Ext2Fs<D> {
                 self.validate_dir_writable(dst_ino)?;
             }
         }
+        let cross_parent_dir = child.is_dir() && old_parent != new_parent;
+        if cross_parent_dir {
+            self.validate_dir_writable(child_ino)?;
+            if self.lookup_in_dir(child_ino, "..").is_err() {
+                return Err(-errno::EIO);
+            }
+            if existing_ino.is_none() && self.read_inode(new_parent)?.links_count >= EXT2_LINK_MAX {
+                return Err(-errno::EMLINK);
+            }
+        }
         self.validate_dir_writable(old_parent)?;
         let ftype = child.dir_entry_type();
         if let Some(dst_ino) = existing_ino {
-            self.validate_dir_writable(new_parent)?;
-            self.clear_dir_index(old_parent)?;
-            if new_parent != old_parent {
-                self.clear_dir_index(new_parent)?;
-            }
-            let _ = self.replace_dir_entry(new_parent, &new_leaf, child_ino, ftype)?;
-            if let Err(err) = self.remove_dir_entry(old_parent, &old_leaf) {
-                if let Ok(dst) = self.read_inode(dst_ino) {
-                    let _ = self.replace_dir_entry(
-                        new_parent,
-                        &new_leaf,
-                        dst_ino,
-                        dst.dir_entry_type(),
-                    );
-                }
-                return Err(err);
-            }
-            return self.release_unlinked_inode(new_parent, dst_ino);
+            return self.rename_replace_existing(
+                old_parent,
+                &old_leaf,
+                new_parent,
+                &new_leaf,
+                child_ino,
+                dst_ino,
+                ftype,
+                cross_parent_dir,
+            );
         }
         let slot = self.prepare_dir_insert(new_parent, &new_leaf, false, 0)?;
         let dir_alloc = self.alloc_dir_insert(slot)?;
@@ -2060,10 +2107,33 @@ impl<D: BlockDevice> Ext2Fs<D> {
             self.rollback_dir_insert(dir_alloc);
             return Err(err);
         }
-        self.commit_dir_insert(new_parent, dir_alloc, child_ino, &new_leaf, ftype, false)?;
-        if let Err(err) = self.remove_dir_entry(old_parent, &old_leaf) {
+        self.commit_dir_insert(
+            new_parent,
+            dir_alloc,
+            child_ino,
+            &new_leaf,
+            ftype,
+            cross_parent_dir,
+        )?;
+        if cross_parent_dir
+            && let Err(err) = self.replace_dir_entry(child_ino, "..", new_parent, FT_DIR)
+        {
             let _ = self.remove_dir_entry(new_parent, &new_leaf);
+            let _ = self.decrement_links_count(new_parent);
             return Err(err);
+        }
+        if let Err(err) = self.remove_dir_entry(old_parent, &old_leaf) {
+            if cross_parent_dir {
+                let _ = self.replace_dir_entry(child_ino, "..", old_parent, FT_DIR);
+            }
+            let _ = self.remove_dir_entry(new_parent, &new_leaf);
+            if cross_parent_dir {
+                let _ = self.decrement_links_count(new_parent);
+            }
+            return Err(err);
+        }
+        if cross_parent_dir {
+            self.decrement_links_count(old_parent)?;
         }
         Ok(())
     }
@@ -2313,8 +2383,8 @@ mod tests {
         assert_eq!(fs.dev.sectors, before);
         assert_eq!(fs.rename("indexed/file", "indexed/file"), Ok(()));
         assert_eq!(
-            fs.rename("indexed/empty", "moved-dir"),
-            Err(-errno::EOPNOTSUPP)
+            fs.rename("indexed", "indexed/empty/cycle"),
+            Err(-errno::EINVAL)
         );
         assert_eq!(fs.dev.sectors, before);
 
@@ -3141,5 +3211,181 @@ mod tests {
             fs_fail.read_inode(src_ino).unwrap().flags & EXT2_INDEX_FL,
             0
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "real-image cross-parent directory moves, replacements, refusals and e2fsck checks"
+    )]
+    fn ext2_cross_parent_directory_renames_and_refusals_pass_e2fsck() {
+        let fixture = RealExt2Fixture::create("crossdir", "1024", "4096", &["-N", "1024"]);
+        fixture.populate_indexed_dir(
+            400,
+            "mkdir /dest\nmkdir /dest/empty-target\nmkdir /dest/nonempty-target\n\
+             write payload /dest/nonempty-target/keep\nwrite payload /dest/reg\n\
+             mkdir /indexed/tree\nmkdir /indexed/tree/child\n\
+             write payload /indexed/tree/child/note\nmkdir /holder",
+        );
+        let mut fs = fixture.mount();
+        let indexed_ino = fs.resolve_path("indexed").unwrap();
+        let dest_ino = fs.resolve_path("dest").unwrap();
+        let tree_ino = fs.resolve_path("indexed/tree").unwrap();
+        assert_ne!(fs.read_inode(indexed_ino).unwrap().flags & EXT2_INDEX_FL, 0);
+
+        // 1. Refusal paths must leave disk byte-for-byte unchanged and keep HTree flags intact.
+        let before = fs.dev.sectors.clone();
+        assert_eq!(
+            fs.rename("indexed", "indexed/tree/child/cycle"),
+            Err(-errno::EINVAL)
+        );
+        assert_eq!(
+            fs.rename("indexed/tree", "dest/nonempty-target"),
+            Err(-errno::ENOTEMPTY)
+        );
+        assert_eq!(fs.rename("indexed/tree", "dest/reg"), Err(-errno::ENOTDIR));
+        assert_eq!(
+            fs.rename("indexed/file", "dest/empty-target"),
+            Err(-errno::EISDIR)
+        );
+        assert_eq!(fs.dev.sectors, before);
+        assert_ne!(fs.read_inode(indexed_ino).unwrap().flags & EXT2_INDEX_FL, 0);
+
+        // EMLINK refusal when destination parent is at EXT2_LINK_MAX (non-replacing only).
+        let saved_dest = fs.read_inode(dest_ino).unwrap();
+        let mut maxed_dest = saved_dest;
+        maxed_dest.links_count = EXT2_LINK_MAX;
+        fs.write_inode(dest_ino, &maxed_dest).unwrap();
+        let before_maxed = fs.dev.sectors.clone();
+        assert_eq!(
+            fs.rename("indexed/tree", "dest/new-dir"),
+            Err(-errno::EMLINK)
+        );
+        assert_eq!(fs.dev.sectors, before_maxed);
+        fs.write_inode(dest_ino, &saved_dest).unwrap();
+
+        // Corrupt indexed child refuses cross-parent move with EROFS before touching parents.
+        let saved_tree = fs.read_inode(tree_ino).unwrap();
+        let mut corrupt_tree = saved_tree;
+        corrupt_tree.flags |= EXT2_INDEX_FL;
+        fs.write_inode(tree_ino, &corrupt_tree).unwrap();
+        let mut tree_blk = vec![0u8; fs.sb.block_size];
+        fs.read_block(saved_tree.direct[0], &mut tree_blk).unwrap();
+        let saved_tree_blk = tree_blk.clone();
+        tree_blk[4..6].copy_from_slice(&0u16.to_le_bytes());
+        fs.write_block(saved_tree.direct[0], &tree_blk).unwrap();
+        let before_corrupt = fs.dev.sectors.clone();
+        assert_eq!(
+            fs.rename("indexed/tree", "dest/new-dir"),
+            Err(-errno::EROFS)
+        );
+        assert_eq!(fs.dev.sectors, before_corrupt);
+        fs.write_block(saved_tree.direct[0], &saved_tree_blk)
+            .unwrap();
+        fs.write_inode(tree_ino, &saved_tree).unwrap();
+
+        // Missing ".." entry in moved directory refuses with EIO before touching parents.
+        let mut no_dotdot = saved_tree_blk.clone();
+        no_dotdot[12..16].copy_from_slice(&0u32.to_le_bytes());
+        fs.write_block(saved_tree.direct[0], &no_dotdot).unwrap();
+        let before_missing = fs.dev.sectors.clone();
+        assert_eq!(fs.rename("indexed/tree", "dest/new-dir"), Err(-errno::EIO));
+        assert_eq!(fs.dev.sectors, before_missing);
+        fs.write_block(saved_tree.direct[0], &saved_tree_blk)
+            .unwrap();
+
+        // 2. Non-replacing cross-parent move: HTree parent -> linear /dest.
+        let old_links = fs.read_inode(indexed_ino).unwrap().links_count;
+        let new_links = fs.read_inode(dest_ino).unwrap().links_count;
+        fs.rename("indexed/tree", "dest/moved-tree").unwrap();
+        assert_eq!(fs.stat("indexed/tree").err(), Some(-errno::ENOENT));
+        assert_eq!(fs.resolve_path("dest/moved-tree"), Ok(tree_ino));
+        assert_eq!(fs.lookup_in_dir(tree_ino, ".."), Ok(dest_ino));
+        assert_eq!(
+            fs.read_inode(indexed_ino).unwrap().links_count,
+            old_links - 1
+        );
+        assert_eq!(fs.read_inode(dest_ino).unwrap().links_count, new_links + 1);
+        let mut note = [0u8; 12];
+        assert_eq!(
+            fs.read_file("dest/moved-tree/child/note", 0, &mut note),
+            Ok(12)
+        );
+        assert_eq!(&note, b"fixture-data");
+        // Verify cycle detection reflects updated ".." (dest is now ancestor of moved-tree).
+        assert_eq!(
+            fs.rename("dest", "dest/moved-tree/child/cycle"),
+            Err(-errno::EINVAL)
+        );
+        fixture.write_and_fsck(&fs);
+
+        // 3. Cross-parent replacement of an empty directory: /dest/moved-tree -> /holder/slot.
+        fs.mkdir("holder/slot").unwrap();
+        let holder_ino = fs.resolve_path("holder").unwrap();
+        let dest_links_before = fs.read_inode(dest_ino).unwrap().links_count;
+        let holder_links_before = fs.read_inode(holder_ino).unwrap().links_count;
+        let free_inodes_before = fs.statfs().f_ffree;
+        fs.rename("dest/moved-tree", "holder/slot").unwrap();
+        assert_eq!(fs.stat("dest/moved-tree").err(), Some(-errno::ENOENT));
+        assert_eq!(fs.resolve_path("holder/slot"), Ok(tree_ino));
+        assert_eq!(fs.lookup_in_dir(tree_ino, ".."), Ok(holder_ino));
+        assert_eq!(
+            fs.read_inode(dest_ino).unwrap().links_count,
+            dest_links_before - 1
+        );
+        assert_eq!(
+            fs.read_inode(holder_ino).unwrap().links_count,
+            holder_links_before
+        );
+        assert_eq!(fs.statfs().f_ffree, free_inodes_before + 1);
+        fixture.write_and_fsck(&fs);
+
+        // 4. Moving a real HTree-indexed directory itself across parents preserves its HTree.
+        // Re-index /indexed with e2fsck -fyD first, then move /indexed into /holder/rehomed.
+        fixture.run("e2fsck", &["-fyD", "card.img"], true);
+        let mut fs = fixture.mount();
+        let indexed_ino = fs.resolve_path("indexed").unwrap();
+        let holder_ino = fs.resolve_path("holder").unwrap();
+        assert_ne!(fs.read_inode(indexed_ino).unwrap().flags & EXT2_INDEX_FL, 0);
+        let root_links_before = fs.read_inode(EXT2_ROOT_INO).unwrap().links_count;
+        let holder_links_before = fs.read_inode(holder_ino).unwrap().links_count;
+        fs.rename("indexed", "holder/rehomed").unwrap();
+        assert_eq!(fs.resolve_path("holder/rehomed"), Ok(indexed_ino));
+        assert_eq!(fs.lookup_in_dir(indexed_ino, ".."), Ok(holder_ino));
+        assert_ne!(fs.read_inode(indexed_ino).unwrap().flags & EXT2_INDEX_FL, 0);
+        assert_eq!(
+            fs.read_inode(EXT2_ROOT_INO).unwrap().links_count,
+            root_links_before - 1
+        );
+        assert_eq!(
+            fs.read_inode(holder_ino).unwrap().links_count,
+            holder_links_before + 1
+        );
+        fixture.write_and_fsck(&fs);
+
+        // 5. Rollback when updating ".." fails on I/O during cross-parent rename.
+        let fail_disk = FailWriteDisk {
+            inner: fs.dev,
+            fail_range: None,
+            writes_seen: 0,
+        };
+        let mut fs_io = Ext2Fs::mount(fail_disk, 0).unwrap();
+        fs_io.mkdir("io-src").unwrap();
+        fs_io.mkdir("io-src/sub").unwrap();
+        fs_io.mkdir("io-dst").unwrap();
+        let io_src_ino = fs_io.resolve_path("io-src").unwrap();
+        let io_dst_ino = fs_io.resolve_path("io-dst").unwrap();
+        let io_sub_ino = fs_io.resolve_path("io-src/sub").unwrap();
+        let dst_links = fs_io.read_inode(io_dst_ino).unwrap().links_count;
+        // commit_dir_insert writes: 1 sector for io_dst inode (links_count) + 2 sectors for io_dst block;
+        // write index 3 is sector 0 of io_sub's ".." update.
+        fs_io.dev.writes_seen = 0;
+        fs_io.dev.fail_range = Some((3, 4));
+        assert_eq!(fs_io.rename("io-src/sub", "io-dst/sub"), Err(-errno::EIO));
+        fs_io.dev.fail_range = None;
+        assert_eq!(fs_io.resolve_path("io-src/sub"), Ok(io_sub_ino));
+        assert_eq!(fs_io.stat("io-dst/sub").err(), Some(-errno::ENOENT));
+        assert_eq!(fs_io.lookup_in_dir(io_sub_ino, ".."), Ok(io_src_ino));
+        assert_eq!(fs_io.read_inode(io_dst_ino).unwrap().links_count, dst_links);
     }
 }
