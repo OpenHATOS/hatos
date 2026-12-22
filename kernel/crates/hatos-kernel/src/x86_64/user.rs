@@ -3372,8 +3372,36 @@ fn sigprocmask(args: &[u64; 6]) -> i64 {
     0
 }
 
+/// `pause` on x86-64 (issue #587).
+const PAUSE: i64 = 34;
+
 /// `rt_sigsuspend` on x86-64 (contract K18).
 const RT_SIGSUSPEND: i64 = 130;
+
+/// Suspends the active thread until `suspend_wake` finds a deliverable signal, yielding to
+/// runnable tasks by restarting `syscall_number`.
+fn suspend_wait(frame: &mut SyscallFrame, syscall_number: i64) -> Result<i64, i64> {
+    loop {
+        if suspend_wake() {
+            return Err(-errno::EINTR);
+        }
+        // SAFETY: Only the dispatcher reads and changes the run queue and the vfork state.
+        unsafe {
+            if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
+                READINESS_RESTART = true;
+                frame.instruction -= 2;
+                return Ok(schedule(frame, syscall_number));
+            }
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// `pause` (34, issue #587). Waits with the caller's existing signal mask until a signal is
+/// delivered that either runs a handler (returning `EINTR` afterwards) or terminates the process.
+fn pause_task(frame: &mut SyscallFrame) -> Result<i64, i64> {
+    suspend_wait(frame, PAUSE)
+}
 
 /// `rt_sigsuspend` (contract K18). The thread runs with the set at `args[0]` as its mask and
 /// waits until `suspend_wake` finds a signal for it. The wait ends in one of two ways. A
@@ -3400,20 +3428,7 @@ fn sigsuspend(frame: &mut SyscallFrame) -> Result<i64, i64> {
             SIGNAL_MASK = sigmask::sanitize(next);
         }
     }
-    loop {
-        if suspend_wake() {
-            return Err(-errno::EINTR);
-        }
-        // SAFETY: Only the dispatcher reads and changes the run queue and the vfork state.
-        unsafe {
-            if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
-                READINESS_RESTART = true;
-                frame.instruction -= 2;
-                return Ok(schedule(frame, RT_SIGSUSPEND));
-            }
-        }
-        core::hint::spin_loop();
-    }
+    suspend_wait(frame, RT_SIGSUSPEND)
 }
 
 /// Whether a thread that waits in `rt_sigsuspend` has a signal to take. A pending signal that
@@ -6100,6 +6115,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         14 => sigprocmask(&args),
         15 => super::signal::return_from_handler(frame),
         130 => sigsuspend(frame).unwrap_or_else(|error| error),
+        34 => pause_task(frame).unwrap_or_else(|error| error),
         131 => sigaltstack(args[0], args[1], frame.stack).unwrap_or_else(|error| error),
         36 => getitimer_call(args[0], args[1]).unwrap_or_else(|error| error),
         37 => alarm_call(pid_arg(args[0]).cast_unsigned()).unwrap_or_else(|error| error),

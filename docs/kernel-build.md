@@ -1147,9 +1147,9 @@ See [the combined VM test in #357](https://github.com/OpenHATOS/hatos/issues/357
     way.
   - A signal sent by `kill` has `si_code` `SI_KERNEL` and no `si_pid`. Linux reports `SI_USER` and
     the sender's pid.
-  - `rt_sigtimedwait`, `rt_sigpending` and `pause` (34) are not implemented, and the rest of the
-    signals outside `CONTROL_SIGNALS` still return `EOPNOTSUPP` from `kill`, except SIGSEGV, which
-    K26 adds. Issue
+  - `rt_sigtimedwait` and `rt_sigpending` are not implemented (`pause` (34) is implemented,
+    `#587`), and the rest of the signals outside `CONTROL_SIGNALS` still return `EOPNOTSUPP` from
+    `kill`, except SIGSEGV, which K26 adds. Issue
     [#474](https://github.com/OpenHATOS/hatos/issues/474) tracks `rt_sigtimedwait`.
   - Only the x86-64 Rust kernel has this. The Linux fallback kernel does not run the fixture.
 
@@ -1396,7 +1396,8 @@ Clause: [K29](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k29-interval
 - Check: `HATOS_X86_SMOKE_CONTRACT=k29 python3 scripts/smoke-x86-rust-uefi.py`. The plain
   `just smoke-x86-rust-uefi` runs every fixture.
 - Limits: the timer is per task, not per process, as the K29 clause describes. `ITIMER_VIRTUAL` and
-  `ITIMER_PROF` are `EINVAL`. `pause` (34) is not implemented. `execve` keeps the timer, as Linux does (see K29).
+  `ITIMER_PROF` are `EINVAL`. `pause` (34) is implemented (`#587`) and checked by `k29`. `execve`
+  keeps the timer, as Linux does (see K29).
 
 ### Process, task and descriptor limits (T053)
 
