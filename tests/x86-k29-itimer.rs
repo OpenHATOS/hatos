@@ -22,10 +22,10 @@
 
 use core::{
     arch::naked_asm,
-    ffi::{c_char, c_int, c_long, c_void},
+    ffi::{c_char, c_int, c_long, c_ulong, c_void},
     panic::PanicInfo,
     ptr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicI32, AtomicUsize, Ordering},
 };
 
 #[link(name = "c")]
@@ -36,6 +36,13 @@ unsafe extern "C" {
     fn read(fd: c_int, buffer: *mut u8, length: usize) -> isize;
     fn write(fd: c_int, data: *const u8, length: usize) -> isize;
     fn close(fd: c_int) -> c_int;
+    fn pthread_create(
+        thread: *mut c_ulong,
+        attr: *const c_void,
+        start: extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+    ) -> c_int;
+    fn pthread_join(thread: c_ulong, value: *mut *mut c_void) -> c_int;
     fn _exit(status: c_int) -> !;
     fn __errno_location() -> *mut c_int;
 }
@@ -49,6 +56,7 @@ const GETITIMER: c_long = 36;
 const ALARM: c_long = 37;
 const WAIT4: c_long = 61;
 const KILL: c_long = 62;
+const GETTID: c_long = 186;
 const EXECVE: c_long = 59;
 const CLOCK_GETTIME: c_long = 228;
 
@@ -75,7 +83,9 @@ const MS: u64 = 1_000_000;
 
 /// The alarm handler's runs. Each fork child has its own copy.
 static ALARM_RUNS: AtomicUsize = AtomicUsize::new(0);
+static ALARM_TID: AtomicI32 = AtomicI32::new(0);
 static USR1_RUNS: AtomicUsize = AtomicUsize::new(0);
+static THREAD_CHECK_OK: AtomicUsize = AtomicUsize::new(0);
 
 /// The kernel's `struct timeval`.
 #[repr(C)]
@@ -138,8 +148,11 @@ unsafe extern "C" fn restorer() {
     naked_asm!("mov eax, 15", "syscall")
 }
 
-/// The SIGALRM handler. It counts runs and does nothing else.
+/// The SIGALRM handler. It counts runs and records which thread ran it.
 unsafe extern "C" fn on_alarm(_signal: c_int, _info: *mut c_void, _context: *mut c_void) {
+    // SAFETY: gettid takes no arguments and reads no user memory.
+    let tid = unsafe { syscall(GETTID) } as i32;
+    ALARM_TID.store(tid, Ordering::Relaxed);
     ALARM_RUNS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -734,6 +747,108 @@ fn check_null_new_value_disarms() -> bool {
     disarmed && had_time && zero
 }
 
+extern "C" fn itimer_worker(_arg: *mut c_void) -> *mut c_void {
+    // SAFETY: gettid takes no arguments.
+    let my_tid = unsafe { syscall(GETTID) } as i32;
+    // 1. Must observe the 4-second timer armed by the main thread.
+    let mut seen = ZERO_TIMER;
+    let saw_parent_timer = getitimer(ITIMER_REAL, &raw mut seen) == 0 && (3..=4).contains(&seen.value.sec);
+
+    // 2. Replace it with a 30 ms timer; old value must report the main thread's ~4 s timer.
+    let mut old = ZERO_TIMER;
+    let short = ITimerVal {
+        interval: ZERO_TIME,
+        value: timeval_ms(30),
+    };
+    let replaced = setitimer(ITIMER_REAL, &raw const short, &raw mut old) == 0
+        && (3..=4).contains(&old.value.sec);
+
+    // 3. Unblock SIGALRM in this thread (main thread keeps it blocked) and wait in pause().
+    let alarm_bit: u64 = 1 << (SIGALRM - 1);
+    let before = runs();
+    // SAFETY: `alarm_bit` is a valid 8-byte signal mask.
+    let unblocked = unsafe {
+        syscall(
+            RT_SIGPROCMASK,
+            SIG_UNBLOCK,
+            &raw const alarm_bit,
+            ptr::null_mut::<u64>(),
+            8 as c_long,
+        )
+    } == 0;
+    let paused = pause_call() == -1 && errno() == EINTR;
+    let delivered_here = runs() == before + 1 && ALARM_TID.load(Ordering::Relaxed) == my_tid;
+    let mut after = ZERO_TIMER;
+    let disarmed_after = getitimer(ITIMER_REAL, &raw mut after) == 0
+        && after.value.sec == 0
+        && after.value.usec == 0;
+
+    // 4. Arm another 80 ms timer and exit; the main thread must receive SIGALRM after join.
+    let exit_timer = ITimerVal {
+        interval: ZERO_TIME,
+        value: timeval_ms(80),
+    };
+    let rearmed = setitimer(ITIMER_REAL, &raw const exit_timer, ptr::null_mut()) == 0;
+    let ok = saw_parent_timer && replaced && unblocked && paused && delivered_here && disarmed_after && rearmed;
+    THREAD_CHECK_OK.store(usize::from(ok), Ordering::Release);
+    ptr::null_mut()
+}
+
+fn check_process_shared_itimer() -> bool {
+    disarm();
+    THREAD_CHECK_OK.store(0, Ordering::Release);
+    let alarm_bit: u64 = 1 << (SIGALRM - 1);
+    // Block SIGALRM on the main thread so the worker thread receives the first expiry.
+    // SAFETY: `alarm_bit` is a valid 8-byte signal mask.
+    if unsafe {
+        syscall(
+            RT_SIGPROCMASK,
+            SIG_BLOCK,
+            &raw const alarm_bit,
+            ptr::null_mut::<u64>(),
+            8 as c_long,
+        )
+    } != 0
+    {
+        return false;
+    }
+    let four_seconds = ITimerVal {
+        interval: ZERO_TIME,
+        value: timeval_ms(4000),
+    };
+    if setitimer(ITIMER_REAL, &raw const four_seconds, ptr::null_mut()) != 0 {
+        return false;
+    }
+    let mut thread: c_ulong = 0;
+    // SAFETY: `thread` is writable and `itimer_worker` needs no argument.
+    let created = unsafe { pthread_create(&raw mut thread, ptr::null(), itimer_worker, ptr::null_mut()) } == 0;
+    let joined = created && unsafe { pthread_join(thread, ptr::null_mut()) } == 0;
+    let worker_ok = THREAD_CHECK_OK.load(Ordering::Acquire) == 1;
+
+    // The worker armed an 80 ms timer right before exiting; unblock SIGALRM on the main thread
+    // and confirm the process timer survives the worker's exit and delivers SIGALRM to main
+    // (either during rt_sigprocmask if it already expired or by waking pause()).
+    let before = runs();
+    // SAFETY: `alarm_bit` is a valid 8-byte signal mask.
+    let unblocked = unsafe {
+        syscall(
+            RT_SIGPROCMASK,
+            SIG_UNBLOCK,
+            &raw const alarm_bit,
+            ptr::null_mut::<u64>(),
+            8 as c_long,
+        )
+    } == 0;
+    let waited = if runs() == before {
+        pause_call() == -1 && errno() == EINTR
+    } else {
+        true
+    };
+    let main_woke = waited && runs() == before + 1;
+    disarm();
+    created && joined && worker_ok && unblocked && main_woke
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main(argc: c_int, argv: *const *const c_char, _env: *const *const c_char) -> c_int {
     if argc == 2 && arg_is(argv, 1, b"k29-exec") {
@@ -792,6 +907,10 @@ extern "C" fn main(argc: c_int, argv: *const *const c_char, _env: *const *const 
     passed &= check(
         b"a null new value disarms and returns the old value",
         check_null_new_value_disarms(),
+    );
+    passed &= check(
+        b"ITIMER_REAL is shared across threads of one process and survives thread exit (#586)",
+        check_process_shared_itimer(),
     );
     if passed {
         say(b"HATOS K29 itimer: PASS\n");

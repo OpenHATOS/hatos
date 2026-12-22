@@ -669,17 +669,17 @@ the measured gap list are appended as K9 onwards during implementation.
 - Status (x86-64 Rust kernel): implemented. The state machine is `kernel_core::itimer::RealItimer`,
   with unit tests for arm, rearm, disarm, the old value, interval reload, catch-up after missed
   periods, and rounding (`just check-kernel`). The kernel side is in `x86_64/user.rs`: the timer
-  is part of each task's signal state, and a delivered, discarded or signalfd-read SIGALRM takes the
-  expiry. The fixture `tests/x86-k29-itimer.rs` (contract `k29`) checks the delay and the interval,
-  the old values and the `getitimer` remainder, `alarm`, cancel, the EINTR of a blocking `read`, the
-  fork child, the default action, the exec clearing, and the refusals. It does not check the
-  grid and catch-up rules (unit tests do), the ignored-SIGALRM reload, or signalfd. It runs in the
-  plain smoke, and the failure record it expects is SIGALRM.
-- Limits: the timer belongs to the task that armed it, so another thread of the same process does
-  not see it, and SIGALRM goes to that thread. Linux keeps the timer per process and delivers the
-  signal to the process. A process that runs without making a system call takes SIGALRM at its next
-  system call or timer tick, as K18 describes. `pause` (34) is implemented (`#587`) and checked
-  alongside the blocking `read` in `k29`. The timer is not measured in Firefox yet.
+  lives in `PROCESS_ITIMERS` keyed by `tgid` (`#586`), shared across threads of one process, and a
+  delivered, discarded or signalfd-read SIGALRM takes the expiry. The fixture
+  `tests/x86-k29-itimer.rs` (contract `k29`) checks the delay and the interval, the old values and
+  the `getitimer` remainder, `alarm`, cancel, the EINTR of a blocking `read` and `pause` (`#587`),
+  per-process timer sharing across threads (`#586`), the fork child, the default action, the exec
+  preservation, and the refusals. It does not check the grid and catch-up rules (unit tests do),
+  the ignored-SIGALRM reload, or signalfd. It runs in the plain smoke, and the failure record it
+  expects is SIGALRM.
+- Limits: a process that runs without making a system call takes SIGALRM at its next system call or
+  timer tick, as K18 describes. `pause` (34) is implemented (`#587`) and `ITIMER_REAL` is per
+  process (`#586`), both checked in `k29`. The timer is not measured in Firefox yet.
 
 ## Gap-list scope for K9 to K12
 
