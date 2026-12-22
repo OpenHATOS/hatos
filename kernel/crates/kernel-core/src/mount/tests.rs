@@ -413,3 +413,96 @@ fn mount_tables_report_bind_roots_options_and_escaped_paths() {
             .contains("/new\\040root")
     );
 }
+
+#[test]
+fn a_locked_copy_keeps_ids_and_cannot_reveal_or_loosen_what_it_got() {
+    let mut ns = Namespace::new();
+    let target = ns.lookup("/target").unwrap();
+    let mut nosuid = spec(2);
+    nosuid.flags = MountFlags::from_bits(mount_flags::MS_RDONLY | mount_flags::MS_NOSUID);
+    let outer = ns.tree.attach(target.clone(), nosuid).unwrap();
+    let nested = ns.lookup("/target/sub/child").unwrap();
+    let child = ns.tree.attach(nested, spec(3)).unwrap();
+
+    let mut copy = Namespace {
+        tree: ns.tree.copy_namespace(true),
+        filesystems: ns.filesystems,
+    };
+    assert_eq!(copy.lookup("/target").unwrap().mount, outer);
+    // Neither an unmount nor a move nor a pivot removes a locked mount.
+    assert_eq!(copy.tree.umount(outer, true, |_| 0), Err(-errno::EINVAL));
+    let elsewhere = copy.lookup("/target2").unwrap();
+    assert_eq!(
+        copy.tree.move_mount(outer, elsewhere.clone()),
+        Err(-errno::EINVAL)
+    );
+    assert_eq!(copy.tree.pivot_dot(outer), Err(-errno::EINVAL));
+    // A remount may add a restriction, and may not clear a locked one.
+    let read_only = MountFlags::from_bits(mount_flags::MS_RDONLY);
+    assert_eq!(copy.tree.remount(outer, read_only), Err(-errno::EPERM));
+    let more = MountFlags::from_bits(
+        mount_flags::MS_RDONLY | mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+    );
+    copy.tree.remount(outer, more).unwrap();
+
+    // A plain bind would show what the locked child hides. One beside it, or a recursive one, is
+    // allowed, and the copy keeps the locked restrictions while its top can be unmounted.
+    let source = copy.lookup("/target/sub").unwrap();
+    let query = &mut copy.filesystems.0;
+    assert_eq!(
+        copy.tree.bind(&source, elsewhere.clone(), false, query),
+        Err(-errno::EINVAL)
+    );
+    let bind = copy
+        .tree
+        .bind(&source, elsewhere.clone(), true, query)
+        .unwrap();
+    assert_eq!(
+        copy.tree.remount(bind, MountFlags::default()),
+        Err(-errno::EPERM)
+    );
+    let hidden = copy.lookup("/target2/child").unwrap().mount;
+    assert_ne!(hidden, child);
+    assert_eq!(copy.tree.umount(hidden, true, |_| 0), Err(-errno::EINVAL));
+    copy.tree.umount(bind, true, |_| 0).unwrap();
+    let beside = copy.lookup("/target/b").unwrap();
+    copy.tree
+        .bind(&beside, elsewhere, false, &mut copy.filesystems.0)
+        .unwrap();
+    // The original namespace is untouched.
+    assert_eq!(ns.tree.count(), 3);
+    ns.tree.remount(outer, MountFlags::default()).unwrap();
+    ns.tree.umount(outer, true, |_| 0).unwrap();
+}
+
+#[test]
+fn trees_used_in_turn_do_not_reuse_a_mount_id() {
+    let mut ns = Namespace::new();
+    let target = ns.lookup("/target").unwrap();
+    let mut copy = ns.tree.copy_namespace(false);
+    let first = ns.tree.attach(target.clone(), spec(2)).unwrap();
+    copy.continue_ids(&ns.tree);
+    let second = copy.attach(target, spec(3)).unwrap();
+    assert_ne!(first, second);
+    assert!(copy.spec(first).is_none());
+    copy.umount(second, false, |_| 0).unwrap();
+}
+
+#[test]
+fn pivot_puts_the_old_root_below_the_new_one() {
+    let mut ns = Namespace::new();
+    let target = ns.lookup("/target").unwrap();
+    let new = ns.tree.attach(target, spec(2)).unwrap();
+    let old = ns.tree.root();
+    let outside = ns.lookup("/target2").unwrap();
+    assert_eq!(ns.tree.pivot(new, outside), Err(-errno::EINVAL));
+    assert_eq!(ns.tree.pivot(old.mount, old.clone()), Err(-errno::EINVAL));
+    let put_old = ns.lookup("/target/b").unwrap();
+    ns.tree.pivot(new, put_old).unwrap();
+    assert_eq!(ns.tree.root().mount, new);
+    assert_eq!(ns.lookup("/b").unwrap(), old);
+    assert_eq!(ns.lookup("/b/outer/a").unwrap().mount, old.mount);
+    assert_eq!(ns.lookup("/outer"), Err(-errno::ENOENT));
+    ns.tree.umount(old.mount, true, |_| 0).unwrap();
+    assert_eq!(ns.lookup("/b/outer"), Err(-errno::ENOENT));
+}

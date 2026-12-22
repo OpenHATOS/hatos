@@ -970,7 +970,7 @@ caller’s own process and IDs. Receivers obtain the peer identity from
 `SO_PEERCRED`. Receiving per-message credentials with `SO_PASSCRED` is
 currently unsupported. The COSMIC init mounts procfs if it is absent.
 The x86 kernel resolves read-only opens of `/proc/<pid>/root` and
-`/proc/self/root` for live processes in the shared mount namespace. Root can
+`/proc/self/root` for live processes in the caller's mount namespace. Root can
 open these handles. For other callers, the target’s real, effective, and
 saved user and group IDs must match the caller’s filesystem credentials.
 Relative paths opened from the directory handle still use the caller’s
@@ -1344,13 +1344,30 @@ or bounding sets, so a program cannot raise a capability.
 
 Implemented 2026-12-20, the first stage of [ADR 0011](adr/0011-kernel-namespaces-for-the-glycin-bwrap-sandbox-on-x86-64.md), which is still `proposed`:
 
-- `unshare(CLONE_NEWUSER)` (272) and `clone(CLONE_NEWUSER|SIGCHLD)` put the task, or the child, in a new user namespace, owned by the effective uid of the creator. Other `CLONE_NEW*` flags are `ENOSYS`, an unknown flag is `EINVAL`.
-- **Entering a namespace never changes the credentials.** Every global check (`is_privileged`, for example in `mount`) reads the same bits as before, so a namespace gives no power over the global mount tree or devices. A namespace-scoped check asks `userns::Table::holds_in`, which is true only inside the namespace that owns the resource. No scoped operation exists yet.
+- `unshare(CLONE_NEWUSER)` (272) and `clone(CLONE_NEWUSER|SIGCHLD)` put the task, or the child, in a new user namespace, owned by the effective uid of the creator. `CLONE_NEWNS` is stage 2, below. The other `CLONE_NEW*` flags are `ENOSYS`, and an unknown flag is `EINVAL`.
+- **Entering a namespace never changes the credentials.** Every global check (`is_privileged`, for example in `mount`) reads the same bits as before, so a namespace gives no power over the global mount tree or devices. A namespace-scoped check asks `userns::Table::holds_in`, which is true only inside the namespace that owns the resource. The scoped operations are the mount calls of stage 2, below.
 - Reclaim and limits: a namespace that no live task is in (and that is not the parent of one) is freed when the next one is made, with no hook at exit. At most 64 namespaces, 16 per effective uid and 32 deep. A task that nests without end gets `ENOSPC` after 16.
 - Rules for writing a map (`Table::write_map`, `write_setgroups`) are implemented and unit-tested in `kernel/crates/kernel-core/src/userns.rs`: one extent, written once, and without a capability only the writer's own id with count 1 and `setgroups deny` first for a gid map.
 - Fixture: `tests/x86-k30-userns.rs`, run with `HATOS_X86_SMOKE_CONTRACT=k30 python3 scripts/smoke-x86-rust-uefi.py`. It passed in QEMU. As a negative control, a kernel that granted the global capabilities on `unshare` failed the two "global mount is still `EPERM`" checks.
 - **Maps (added after the first merge):** `/proc/self/{uid_map,gid_map,setgroups}` and `/proc/<pid>/…` exist, read as text and take one-line writes even though the proc mount is read-only. The files are mode 0666 and `userns_file_write` decides: the writer must be in the target namespace or its parent, and either hold `CAP_SETUID`/`CAP_SETGID` or be the namespace's owner mapping only its own id with count 1 (a gid map needs `setgroups deny` first). A map is written once. Fixture k30 checks the refusals, the read-back, and a parent writing its child's map as `bwrap` does. The map is stored but `getuid` and file ownership do not translate through it yet.
-- **Not done:** the mount namespace, so `bwrap` still cannot finish and Firefox still aborts. The mount namespace, `pivot_root`, `/proc/self/mountinfo`, mount flags and the recorded-only namespaces are stages 2 to 4. `getuid` does not translate ids through a map. `unshare` does not refuse a multithreaded caller, as Linux does.
+- Capabilities inside a namespace are a separate pair of sets in the task (`namespace_caps`). Entering a user namespace fills them, `capget` and `capset` act on them there, and an `exec` clears them unless the uid map makes the caller root inside, as on Linux. A `capset` inside a namespace also drops the same global capabilities and never adds one.
+- A set-group-ID program gets no group inside a user namespace, because the caller can mount its own files over the ones the program reads. No fixture covers this rule yet.
+- `unshare` refuses a caller with more than one thread (`EINVAL`). `getuid` and file ownership do not translate through a map.
+
+### Mount namespaces, stage 2 (ADR 0011, [#605](https://github.com/OpenHATOS/hatos/issues/605))
+
+- `unshare(CLONE_NEWNS)` and `clone` with `CLONE_NEWNS`, `CLONE_NEWUSER` or both (plus `SIGCHLD`) give the task, or the child, a copy of the mount tree. One tree is active, and a process switch swaps it with the descriptors and the working directory (`x86_64/mount_ns.rs`). A new mount namespace needs `CAP_SYS_ADMIN` globally or in the user namespace that will own it.
+- **Who may change a tree:** a task that holds `CAP_SYS_ADMIN` globally, or that holds it inside the user namespace that owns the tree. The initial tree is owned by the initial user namespace, so a user namespace still gives no power over it.
+- **Locked mounts:** a tree copied into another user namespace cannot have its inherited mounts moved or unmounted one by one (`EINVAL`), nor their `ro`, `nosuid`, `nodev`, `noexec` or `noatime` cleared (`EPERM`), and a plain bind that would show what an inherited mount hides is `EINVAL`. This is Linux's `MNT_LOCKED` rule, in `kernel-core/src/mount.rs`, with unit tests.
+- `mount` (165) takes a new filesystem with those five flags, `MS_BIND` with `MS_REC`, `MS_REMOUNT` (always for one mount), `MS_MOVE`, and `MS_PRIVATE`, `MS_SLAVE` or `MS_UNBINDABLE`, which change nothing because no mount event leaves its tree. `MS_SHARED` is `EINVAL`. Outside the initial namespace a new mount may stack on a mount root. In the initial one it is `EBUSY`.
+- A task without global privilege may mount `tmpfs` (at most 16 MiB, owned by the caller), `proc`, and `devpts` (an empty instance with no `ptmx`). `devtmpfs` and `sysfs` are `EPERM`.
+- `umount2` (166) with `MNT_DETACH`, `MNT_FORCE` (no effect) and `UMOUNT_NOFOLLOW`, `pivot_root` (155) with any `put_old` at or below the new root, and `fchdir` (81).
+- `/proc/self/mountinfo` shows the caller's tree, and each open gets its own snapshot. `/proc/self/ns/user` and `/proc/self/ns/mnt` can be read with `readlink` to compare namespaces. They are plain files, and `setns` does not exist.
+- The volume of an unmounted filesystem is synced and dropped when no tree and no open file uses it. The x86-64 images do not unmount `/data` at shutdown: PID 1 runs its storage teardown only after a switch to a `hatos.root=` root, which they do not make.
+- Limits: 64 mount namespaces, 1024 mounts in a tree and 256 filesystems at once. These bound the number of private tmpfs mounts, not their memory per user.
+- Differences from Linux: a directory descriptor from another namespace resolves only if this tree has the same mount, else `ENOENT`. An open file records no mount, so `fchmod`, `fchown` and `futimens` on a file opened for reading are `EROFS` if any mount of its filesystem in this namespace is read-only. A normal `umount2` is `EBUSY` for an open file only on the last mount of the filesystem. `/proc/<pid>/root` of a process in another mount namespace is `EACCES`. `chroot` does not exist.
+- Fixture: `tests/x86-k31-mountns.rs`, run with `HATOS_X86_SMOKE_CONTRACT=k31 python3 scripts/smoke-x86-rust-uefi.py`. It makes the calls `bwrap` makes, in its order, and checks the refusals above.
+- **Not done:** `bwrap` itself does not run yet. It also needs `O_PATH`, `readlink` of `/proc/self/fd/N`, a loopback set-up through netlink, and the pid, ipc, uts, net and cgroup flags (stage 3) and `seccomp` (stage 4). Firefox still shows no window.
 
 ### Interval timers (contract K29)
 

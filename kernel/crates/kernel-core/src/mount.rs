@@ -124,13 +124,30 @@ enum Placement {
     Detached,
 }
 
+#[derive(Clone)]
 struct Mount {
     spec: MountSpec,
     placement: Placement,
+    /// The mount came from a more privileged namespace, so it cannot be moved or unmounted alone.
+    locked: bool,
+    /// Restrictions that a remount cannot clear, for the same reason.
+    locked_flags: MountFlags,
+}
+
+impl Mount {
+    fn new(spec: MountSpec, placement: Placement) -> Self {
+        Self {
+            spec,
+            placement,
+            locked: false,
+            locked_flags: MountFlags::default(),
+        }
+    }
 }
 
 type MountStacks = BTreeMap<VnodeKey, Vec<MountId>>;
 
+#[derive(Clone)]
 pub struct MountTree {
     root: MountId,
     next: u32,
@@ -214,13 +231,7 @@ impl MountTree {
         Self {
             root: id,
             next: 2,
-            mounts: BTreeMap::from([(
-                id,
-                Mount {
-                    spec: root,
-                    placement: Placement::Root,
-                },
-            )]),
+            mounts: BTreeMap::from([(id, Mount::new(root, Placement::Root))]),
             children: BTreeMap::new(),
         }
     }
@@ -295,14 +306,37 @@ impl MountTree {
         let id = MountId(self.next);
         self.next += 1;
         self.index_attachment(&at, id);
-        self.mounts.insert(
-            id,
-            Mount {
-                spec,
-                placement: Placement::Attached(at),
-            },
-        );
+        self.mounts
+            .insert(id, Mount::new(spec, Placement::Attached(at)));
         id
+    }
+
+    /// A copy of the tree for a new mount namespace. Mount IDs are kept, so a location held by a
+    /// task (its cwd) means the same place in the copy. With `lock`, the new namespace is less
+    /// privileged than this one: the copied mounts cannot be moved or unmounted one by one, and
+    /// their restrictions cannot be cleared, as with Linux's `MNT_LOCKED`.
+    #[must_use]
+    pub fn copy_namespace(&self, lock: bool) -> Self {
+        let mut copy = self.clone();
+        if lock {
+            for mount in copy.mounts.values_mut() {
+                mount.locked = matches!(mount.placement, Placement::Attached(_));
+                mount.locked_flags = mount.spec.flags;
+            }
+        }
+        copy
+    }
+
+    /// Continues mount ID allocation after `other`, so trees that are used in turn never give the
+    /// same ID to different mounts.
+    pub fn continue_ids(&mut self, other: &Self) {
+        self.next = self.next.max(other.next);
+    }
+
+    /// How many mounts the tree holds, detached ones included.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.mounts.len()
     }
 
     fn index_attachment(&mut self, at: &Loc, id: MountId) {
@@ -353,8 +387,8 @@ impl MountTree {
     /// attachment points inside the selected source subtree.
     ///
     /// # Errors
-    /// Returns an error for detached endpoints, failed backend lookup, or
-    /// exhausted mount IDs. Failure leaves the tree unchanged.
+    /// Returns an error for detached endpoints, a non-recursive bind that would
+    /// reveal what a locked mount hides, failed backend lookup, or exhausted mount IDs. Failure leaves the tree unchanged.
     ///
     /// # Panics
     /// Panics if a descendant is missing its indexed attachment.
@@ -374,7 +408,8 @@ impl MountTree {
         // Collect before attaching anything. The destination may be inside the
         // source, and must not appear in the cloned subtree.
         let mut roots = Vec::new();
-        if recursive {
+        let hidden = |id: &MountId| self.mounts[id].locked;
+        if recursive || self.direct_children(source.mount).any(|id| hidden(&id)) {
             let base = query.path(source_spec.fs, &source.vnode)?;
             for id in self.direct_children(source.mount) {
                 let at = self.parent(id).expect("child has attachment");
@@ -384,9 +419,20 @@ impl MountTree {
                 }
             }
         }
+        if !recursive {
+            if roots.iter().any(hidden) {
+                return Err(-errno::EINVAL);
+            }
+            roots.clear();
+        }
         let children = self.subtree(roots);
         self.check_space(1 + children.len())?;
+        let locked_flags = self.mounts[&source.mount].locked_flags;
         let bind = self.add(destination, source_spec);
+        self.mounts
+            .get_mut(&bind)
+            .expect("new bind mount")
+            .locked_flags = locked_flags;
         let mut copies = BTreeMap::from([(source.mount, bind)]);
         for original in children {
             let node = &self.mounts[&original];
@@ -395,7 +441,11 @@ impl MountTree {
                 mount: copies[&at.mount],
                 vnode: at.vnode.clone(),
             };
+            let (locked, locked_flags) = (node.locked, node.locked_flags);
             let copy = self.add(destination, node.spec.clone());
+            let record = self.mounts.get_mut(&copy).expect("new bind mount");
+            record.locked = locked;
+            record.locked_flags = locked_flags;
             copies.insert(original, copy);
         }
         Ok(bind)
@@ -404,13 +454,16 @@ impl MountTree {
     /// Move a mount and its descendants without changing their identities.
     ///
     /// # Errors
-    /// Returns `-EINVAL` if the source is the namespace root or the destination
+    /// Returns `-EINVAL` if the source is the namespace root or locked, or the destination
     /// is missing, detached, or within the source mount tree.
     ///
     /// # Panics
     /// Panics if the indexed source mount is missing.
     pub fn move_mount(&mut self, mount: MountId, destination: Loc) -> Result<(), i64> {
-        if self.parent(mount).is_none() || !self.is_attached(destination.mount) {
+        if self.parent(mount).is_none()
+            || self.mounts[&mount].locked
+            || !self.is_attached(destination.mount)
+        {
             return Err(-errno::EINVAL);
         }
         let mut ancestor = Some(destination.mount);
@@ -432,11 +485,15 @@ impl MountTree {
     /// Replace the restrictions on one mount, leaving other binds unchanged.
     ///
     /// # Errors
-    /// Returns `-EINVAL` if the mount is missing or detached.
+    /// Returns `-EINVAL` if the mount is missing or detached, or `-EPERM` if `flags`
+    /// clears a restriction that is locked.
     pub fn remount(&mut self, mount: MountId, flags: MountFlags) -> Result<(), i64> {
         let record = self.mounts.get_mut(&mount).ok_or(-errno::EINVAL)?;
         if record.placement == Placement::Detached {
             return Err(-errno::EINVAL);
+        }
+        if record.locked_flags.bits() & !flags.bits() != 0 {
+            return Err(-errno::EPERM);
         }
         record.spec.flags = flags;
         Ok(())
@@ -460,7 +517,7 @@ impl MountTree {
     /// are disconnected from the namespace but keep their filesystem identity.
     ///
     /// # Errors
-    /// Returns `-EINVAL` for a missing or already detached mount, or `-EBUSY`
+    /// Returns `-EINVAL` for a missing, locked or already detached mount, or `-EBUSY`
     /// for the root or a normal unmount with descendants or references.
     ///
     /// # Panics
@@ -474,7 +531,7 @@ impl MountTree {
         if mount == self.root {
             return Err(-errno::EBUSY);
         }
-        if self.parent(mount).is_none() {
+        if self.parent(mount).is_none() || self.mounts[&mount].locked {
             return Err(-errno::EINVAL);
         }
         if !detach && (self.children.contains_key(&mount) || references(mount) != 0) {
@@ -520,13 +577,32 @@ impl MountTree {
     /// Panics if the root mount records are missing.
     pub fn pivot_dot(&mut self, new_root: MountId) -> Result<(), i64> {
         let new = self.root_loc(new_root).ok_or(-errno::EINVAL)?;
-        if self.parent(new_root).is_none() || self.overmount(&new).is_some() {
+        if self.overmount(&new).is_some() {
             return Err(-errno::EINVAL);
+        }
+        self.pivot(new_root, new)
+    }
+
+    /// Make `new_root` the namespace root and attach the old root at `put_old`.
+    ///
+    /// # Errors
+    /// Returns `-EINVAL` if the proposed root is the current root, locked or detached,
+    /// or if `put_old` is not at or below it.
+    ///
+    /// # Panics
+    /// Panics if the root mount records are missing.
+    pub fn pivot(&mut self, new_root: MountId, put_old: Loc) -> Result<(), i64> {
+        if self.parent(new_root).is_none() || self.mounts[&new_root].locked {
+            return Err(-errno::EINVAL);
+        }
+        let mut at = put_old.mount;
+        while at != new_root {
+            at = self.parent(at).ok_or(-errno::EINVAL)?.mount;
         }
         let old_root = self.root;
         self.remove_attachment(new_root);
-        self.index_attachment(&new, old_root);
-        self.mounts.get_mut(&old_root).expect("old root").placement = Placement::Attached(new);
+        self.index_attachment(&put_old, old_root);
+        self.mounts.get_mut(&old_root).expect("old root").placement = Placement::Attached(put_old);
         self.mounts.get_mut(&new_root).expect("new root").placement = Placement::Root;
         self.root = new_root;
         Ok(())

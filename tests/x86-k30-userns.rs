@@ -6,7 +6,7 @@
 //! - `unshare(CLONE_NEWUSER)` succeeds, and the task keeps its uid.
 //! - **The safety rule:** before and after entering the namespace, a global `mount` is `EPERM`.
 //!   The namespace gives no power over the global mount tree.
-//! - `unshare(CLONE_NEWNS)` is `ENOSYS` (not implemented in this stage), and an unknown flag is
+//! - `unshare(CLONE_NEWNET)` is `ENOSYS` (not implemented), and an unknown flag is
 //!   `EINVAL`.
 //! - `clone(CLONE_NEWUSER|SIGCHLD)` makes a child in a new namespace that `wait4` reports.
 //! - `/proc/self/uid_map`, `gid_map` and `setgroups` take the maps an unprivileged owner may write, and
@@ -45,7 +45,7 @@ const SYS_UNSHARE: c_long = 272;
 
 const SIGCHLD: c_long = 17;
 const CLONE_NEWUSER: c_long = 0x1000_0000;
-const CLONE_NEWNS: c_long = 0x0002_0000;
+const CLONE_NEWNET: c_long = 0x4000_0000;
 const USER: c_long = 1000;
 
 const O_RDWR: c_int = 2;
@@ -159,7 +159,7 @@ fn child_checks() -> c_int {
     note(call(SYS_UNSHARE, [CLONE_NEWUSER, 0, 0, 0, 0, 0]) == Ok(0), b"unshare(CLONE_NEWUSER) succeeds");
     note(call(SYS_GETUID, [0; 6]) == Ok(USER), b"the uid is unchanged inside the namespace");
     note(global_mount() == Err(EPERM), b"a global mount is still EPERM inside the namespace");
-    note(call(SYS_UNSHARE, [CLONE_NEWNS, 0, 0, 0, 0, 0]) == Err(ENOSYS), b"unshare(CLONE_NEWNS) is ENOSYS");
+    note(call(SYS_UNSHARE, [CLONE_NEWNET, 0, 0, 0, 0, 0]) == Err(ENOSYS), b"unshare(CLONE_NEWNET) is ENOSYS");
     note(call(SYS_UNSHARE, [0x0000_0001, 0, 0, 0, 0, 0]) == Err(EINVAL), b"an unknown unshare flag is EINVAL");
     note(call(SYS_UNSHARE, [CLONE_NEWUSER, 0, 0, 0, 0, 0]) == Ok(0), b"a namespace nests");
     note(global_mount() == Err(EPERM), b"a global mount is EPERM in a nested namespace");

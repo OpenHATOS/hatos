@@ -299,6 +299,8 @@ enum File {
     },
     Directory {
         location: Loc,
+        /// The filesystem of `location`, whose mount can be in another namespace's tree.
+        filesystem: FsId,
         entries: Vec<DirEntry>,
         cursor: usize,
     },
@@ -505,15 +507,26 @@ fn console_device(rdev: u64, flags: u32) -> Result<File, i64> {
 pub(super) const TIOCGPTN: u32 = 0x8004_5430;
 pub(super) const TIOCSPTLCK: u32 = 0x4004_5431;
 
+mod mount_ns;
+use mount_ns::{NewMount, PrivateMount, SavedTrees};
+pub(super) use mount_ns::{mount, pivot_root, umount, unshare_mounts};
+
 struct SuspendedFiles {
     descriptors: BTreeMap<u64, Descriptor>,
+    mount_ns: u32,
     cwd: Loc,
     umask: u32,
     executable: String,
 }
 
 struct Namespace {
+    /// The mount tree of the running process, in mount namespace `mount_ns` (0 is the initial one),
+    /// which user namespace `mount_owner` owns. `trees` holds the others (ADR 0011).
     tree: MountTree,
+    mount_ns: u32,
+    mount_owner: u32,
+    trees: SavedTrees,
+    next_mount_ns: u32,
     volumes: Volumes,
     files: BTreeMap<u64, File>,
     locks: LockTable,
@@ -608,6 +621,10 @@ pub(super) fn init(
     unsafe {
         ROOT.0.get().write(Some(Namespace {
             tree,
+            mount_ns: 0,
+            mount_owner: 0,
+            trees: SavedTrees::new(),
+            next_mount_ns: 1,
             volumes: Volumes(BTreeMap::from([(BOOT_ROOT, root)])),
             locks: LockTable::new(),
             files: BTreeMap::from([
@@ -699,6 +716,8 @@ fn write_event_counter(value: &mut u64, input: &[u8]) -> Result<usize, i64> {
 const PROCESS_FILES: [&str; 3] = ["stat", "status", "cmdline"];
 /// The user-namespace files of a process (ADR 0011). Unlike the others, a task may write them: the mode is open to all, and `userns_file_write` decides.
 const NAMESPACE_FILES: [&str; 3] = ["uid_map", "gid_map", "setgroups"];
+/// The mount table of the caller's namespace, under the root of the proc filesystem.
+const MOUNTINFO: &str = "/self/mountinfo";
 
 /// Whether `path` is the proc root or lies under it, which is when the per-process directories
 /// are made current (contract K27).
@@ -749,8 +768,8 @@ impl Namespace {
     }
 
     fn stat_at(&mut self, fd: Option<u64>, path: &str, follow: bool) -> Result<Stat, i64> {
-        if is_proc_path(path) {
-            self.refresh_process_directories()?;
+        if let Some(proc) = self.proc_filesystem(fd, path) {
+            self.refresh_process_directories(proc)?;
         }
         let location = self.lookup_at(fd, path, follow)?;
         self.stat_location(&location)
@@ -769,52 +788,51 @@ impl Namespace {
         Ok((fs, id))
     }
 
-    fn fd_inode(&self, fd: u64) -> Result<(FsId, u64), i64> {
-        match self.file(fd)? {
-            File::Regular {
-                filesystem, inode, ..
-            } => Ok((*filesystem, *inode)),
-            File::Directory { location, .. } => self.location_inode(location),
-            _ => Err(-errno::EINVAL),
-        }
-    }
-
     fn chmod(&mut self, path: &str, mode: u32) -> Result<(), i64> {
         let location = self.lookup(path)?;
         let (filesystem, inode) = self.location_inode(&location)?;
-        self.chmod_inode(filesystem, inode, mode)
+        self.volume_through(filesystem, location.mount)?.chmod(
+            inode,
+            mode,
+            &super::user::current_credentials(),
+        )
     }
 
-    fn chmod_inode(&mut self, filesystem: FsId, inode: u64, mode: u32) -> Result<(), i64> {
-        self.writable_volume(filesystem)?
-            .chmod(inode, mode, &super::user::current_credentials())
-    }
-
-    fn writable_volume(&mut self, filesystem: FsId) -> Result<&mut Volume, i64> {
-        // Native mounts do not create read-only aliases for writable filesystems.
-        if self.tree.mounts_of(filesystem).into_iter().any(|mount| {
-            self.tree
-                .spec(mount)
-                .is_some_and(|spec| spec.flags.bits() & mount_flags::MS_RDONLY != 0)
-        }) {
-            return Err(-errno::EROFS);
+    /// The volume that descriptor `fd` is on, for a change to the metadata or size of its file. An
+    /// open file does not record its mount, so one opened for reading is refused if any mount of
+    /// its filesystem in this namespace is read-only. One opened for writing passed that check.
+    fn writable_volume(&mut self, fd: u64) -> Result<(&mut Volume, u64), i64> {
+        match self.file(fd)? {
+            File::Regular {
+                filesystem,
+                inode,
+                flags,
+                ..
+            } => {
+                let (filesystem, inode) = (*filesystem, *inode);
+                if flags & open_flags::O_ACCMODE == open_flags::O_RDONLY
+                    && self.tree.mounts_of(filesystem).into_iter().any(|mount| {
+                        self.tree
+                            .spec(mount)
+                            .is_some_and(|spec| spec.flags.bits() & mount_flags::MS_RDONLY != 0)
+                    })
+                {
+                    return Err(-errno::EROFS);
+                }
+                let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
+                Ok((volume, inode))
+            }
+            File::Directory {
+                location,
+                filesystem,
+                ..
+            } => {
+                let (filesystem, mount) = (*filesystem, location.mount);
+                let inode = Self::vnode_inode(&location.vnode)?;
+                Ok((self.volume_through(filesystem, mount)?, inode))
+            }
+            _ => Err(-errno::EINVAL),
         }
-        self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)
-    }
-
-    fn chown_inode(&mut self, filesystem: FsId, inode: u64, uid: u32, gid: u32) -> Result<(), i64> {
-        // Same read-only rule as `chmod_inode`: no writable alias of a read-only mount.
-        if self.tree.mounts_of(filesystem).into_iter().any(|mount| {
-            self.tree
-                .spec(mount)
-                .is_some_and(|spec| spec.flags.bits() & mount_flags::MS_RDONLY != 0)
-        }) {
-            return Err(-errno::EROFS);
-        }
-        self.volumes
-            .get_mut(filesystem)
-            .ok_or(-errno::ENOENT)?
-            .chown(inode, uid, gid, &super::user::current_credentials())
     }
 
     fn stat_inode(&self, filesystem: FsId, inode: u64) -> Result<Stat, i64> {
@@ -910,7 +928,11 @@ impl Namespace {
                 filesystem, inode, ..
             } => self.stat_inode(*filesystem, *inode),
             File::Terminal { stat, .. } => Ok(*stat),
-            File::Directory { location, .. } => self.stat_location(location),
+            File::Directory {
+                location,
+                filesystem,
+                ..
+            } => self.stat_inode(*filesystem, Self::vnode_inode(&location.vnode)?),
             File::Stream { flags, .. } => Ok(Stat {
                 st_mode: if flags & open_flags::O_ACCMODE == open_flags::O_RDWR {
                     file_mode::S_IFSOCK | 0o777
@@ -940,10 +962,19 @@ impl Namespace {
         }
     }
 
-    fn mount(&mut self, target: &str, kind: &str, data: &str) -> Result<(), i64> {
+    /// Mounts a new filesystem of `kind` on the directory `target` of the active tree.
+    fn mount(&mut self, target: &str, request: &NewMount<'_>) -> Result<(), i64> {
+        let NewMount {
+            kind,
+            data,
+            restrictions,
+            private,
+        } = *request;
         let location = self.lookup(target)?;
         let mounted = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
-        if location.vnode == mounted.root {
+        // Linux stacks a new filesystem here. The initial namespace refuses, so that a repeated boot
+        // mount cannot hide the first one.
+        if self.mount_ns == 0 && location.vnode == mounted.root {
             return Err(-errno::EBUSY);
         }
         if self.volumes.kind(mounted.fs, &location.vnode)? != NodeKind::Directory {
@@ -951,16 +982,21 @@ impl Namespace {
         }
         let id = FsId(self.next_fs);
         let next_fs = self.next_fs.checked_add(1).ok_or(-errno::ENOSPC)?;
+        let tmpfs_limit = private.map_or(TMPFS_MAX_BYTES, |private| private.limit);
         let (magic, flags, limit) = match (kind, data) {
+            // These two show the devices of the machine, which a user namespace does not own.
+            ("devtmpfs" | "sysfs", _) if private.is_some() => return Err(-errno::EPERM),
             ("proc", "") => (0x9fa0, mount_flags::MS_RDONLY, None),
             ("sysfs", "") => (0x6265_6572, mount_flags::MS_RDONLY, None),
             ("devtmpfs", "") => (0x0102_1994, 0, Some(TMPFS_MAX_BYTES)),
-            ("devpts", _) if self.devpts.is_none() => (0x1cd1, 0, None),
+            // Pseudo-terminals live in the instance that the initial namespace mounts. Another
+            // namespace gets an empty instance of its own.
+            ("devpts", _) if self.mount_ns != 0 || self.devpts.is_none() => (0x1cd1, 0, None),
             ("devpts", _) => return Err(-errno::EBUSY),
             ("tmpfs", _) => (
                 0x0102_1994,
                 0,
-                Some(parse_tmpfs_size(data, TMPFS_MAX_BYTES).unwrap_or(TMPFS_MAX_BYTES)),
+                Some(parse_tmpfs_size(data, tmpfs_limit).unwrap_or(tmpfs_limit)),
             ),
             ("proc" | "sysfs" | "devtmpfs", _) => return Err(-errno::EINVAL),
             _ => return Err(-errno::ENOSYS),
@@ -977,6 +1013,11 @@ impl Namespace {
                 volume.create_file("/self/comm", 0o444, false)?;
                 for file in NAMESPACE_FILES {
                     volume.create_file(&alloc::format!("/self/{file}"), 0o666, false)?;
+                }
+                volume.create_file(MOUNTINFO, 0o444, false)?;
+                volume.mkdir_all("/self/ns", 0o555)?;
+                for name in ["mnt", "user"] {
+                    volume.create_file(&alloc::format!("/self/ns/{name}"), 0o444, false)?;
                 }
                 // HATOS has no cgroups, so the membership file is empty (contract K16).
                 volume.create_file("/self/cgroup", 0o444, false)?;
@@ -1040,6 +1081,11 @@ impl Namespace {
                 }
             }
             "tmpfs" => {
+                // As on Linux, the root belongs to the task that mounts it.
+                if let Some(PrivateMount { uid, gid, .. }) = private {
+                    volume.chmod(1, 0o1777, &Credentials::root())?;
+                    volume.chown(1, uid, gid, &Credentials::root())?;
+                }
                 if let Some(mode) = data
                     .split(',')
                     .find_map(|option| option.strip_prefix("mode="))
@@ -1055,7 +1101,7 @@ impl Namespace {
             for option in data.split(',').filter(|option| !option.is_empty()) {
                 if let Some(value) = option.strip_prefix("mode=") {
                     mode = u32::from_str_radix(value, 8).map_err(|_| -errno::EINVAL)? & 0o777;
-                } else if option != "ptmxmode=0666" {
+                } else if !matches!(option, "ptmxmode=0666" | "newinstance") {
                     return Err(-errno::EINVAL);
                 }
             }
@@ -1063,10 +1109,14 @@ impl Namespace {
         } else {
             None
         };
-        self.tree
-            .attach(location, spec(id, kind, MountFlags::from_bits(flags)))?;
+        self.tree.attach(
+            location,
+            spec(id, kind, MountFlags::from_bits(flags | restrictions)),
+        )?;
         self.volumes.0.insert(id, Volume::Memory(volume));
-        if let Some(mode) = pts_mode {
+        if let Some(mode) = pts_mode
+            && self.mount_ns == 0
+        {
             self.devpts = Some((id, mode));
         }
         self.next_fs = next_fs;
@@ -1554,11 +1604,13 @@ impl Namespace {
         if !follow {
             return Err(-errno::ELOOP);
         }
-        // Every x86 process shares this mount namespace and filesystem root.
+        // A location in another process's mount tree means nothing in this one.
+        if !self.shares_mounts(pid) {
+            return Err(-errno::EACCES);
+        }
         Ok(Some(self.tree.root()))
     }
 
-    /// Whether the proc filesystem is mounted at `/proc`.
     /// The process and file name when node `inode` of volume `filesystem` is a user-namespace file
     /// of the proc filesystem (`/proc/self/uid_map`, `/proc/<pid>/gid_map`, ...).
     fn namespace_write_target(
@@ -1566,9 +1618,7 @@ impl Namespace {
         filesystem: FsId,
         inode: u64,
     ) -> Option<(i32, &'static str)> {
-        let mount = self.lookup("/proc").ok()?.mount;
-        let spec = self.tree.spec(mount)?;
-        if spec.fstype != "proc" || spec.fs != filesystem {
+        if !self.is_proc(filesystem) {
             return None;
         }
         let path = self.volumes.get(filesystem)?.node_path(inode).ok()?;
@@ -1577,6 +1627,7 @@ impl Namespace {
         Some((pid, file))
     }
 
+    /// Whether the proc filesystem is mounted at `/proc`.
     fn proc_mounted(&mut self) -> bool {
         self.lookup("/proc")
             .ok()
@@ -1601,12 +1652,7 @@ impl Namespace {
     /// and `cmdline` files, and removes the directories of processes that have ended (contract
     /// K27). `open` and `stat` call it for an absolute `/proc` path, so a listing or a lookup sees
     /// the processes that are live when it is made.
-    fn refresh_process_directories(&mut self) -> Result<(), i64> {
-        if !self.proc_mounted() {
-            return Ok(());
-        }
-        let mount = self.lookup("/proc")?.mount;
-        let filesystem = self.tree.spec(mount).ok_or(-errno::ENOENT)?.fs;
+    fn refresh_process_directories(&mut self, filesystem: FsId) -> Result<(), i64> {
         let live = super::user::live_process_ids();
         let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
         let root = volume.lookup("/")?;
@@ -1680,8 +1726,8 @@ impl Namespace {
     fn open(&mut self, dir: Option<u64>, path: &str, flags: u32, mode: u32) -> Result<u64, i64> {
         let access = flags & open_flags::O_ACCMODE;
         let exclusive = flags & open_flags::O_CREAT != 0 && flags & open_flags::O_EXCL != 0;
-        if is_proc_path(path) {
-            self.refresh_process_directories()?;
+        if let Some(proc) = self.proc_filesystem(dir, path) {
+            self.refresh_process_directories(proc)?;
         }
         // HATOS: `/proc/self/fd/N` reopens a descriptor, and `/proc/self/task/<tid>` names a thread.
         if self.proc_mounted() {
@@ -1702,7 +1748,7 @@ impl Namespace {
             Some(root) => Ok(root),
             None => self.lookup_at(dir, path, follow),
         };
-        let (filesystem, inode, read_only, fstype, location) = match location {
+        let (filesystem, inode, restrictions, fstype, location) = match location {
             Ok(location) => {
                 if exclusive {
                     return Err(-errno::EEXIST);
@@ -1714,7 +1760,7 @@ impl Namespace {
                 (
                     spec.fs,
                     inode,
-                    spec.flags.bits() & mount_flags::MS_RDONLY != 0,
+                    spec.flags.bits(),
                     spec.fstype.as_str(),
                     Some(location),
                 )
@@ -1728,10 +1774,24 @@ impl Namespace {
             {
                 let (filesystem, entry) = self.writable_entry(dir, path)?;
                 let inode = self.create_watched_file(filesystem, &entry, mode & !self.umask)?;
-                (filesystem, inode, false, "", None)
+                (filesystem, inode, 0, "", None)
             }
             Err(error) => return Err(error),
         };
+        let read_only = restrictions & mount_flags::MS_RDONLY != 0;
+        let no_devices = restrictions & mount_flags::MS_NODEV != 0;
+        if fstype == "proc"
+            && self
+                .volumes
+                .get(filesystem)
+                .ok_or(-errno::ENOENT)?
+                .node_path(inode)?
+                == MOUNTINFO
+        {
+            let file = self.open_mountinfo(filesystem, flags)?;
+            self.install(fd, file, flags & open_flags::O_CLOEXEC != 0);
+            return Ok(fd);
+        }
         // HATOS: The descriptors of the caller, for the generated `/proc/self/fd` listing.
         let descriptors: Vec<u64> = self.descriptors.keys().copied().collect();
         let open_files = u32::try_from(descriptors.len()).unwrap_or(u32::MAX);
@@ -1777,6 +1837,7 @@ impl Namespace {
                     flags,
                 }
             }
+            NodeKind::Device if no_devices => return Err(-errno::EACCES),
             NodeKind::Device if fstype == "devtmpfs" && volume.node_path(inode)? == "/ptmx" => {
                 let stat = self.stat_inode(filesystem, inode)?;
                 self.open_master(flags, stat)?
@@ -1824,6 +1885,7 @@ impl Namespace {
                     None
                 };
                 File::Directory {
+                    filesystem,
                     location: location.ok_or(-errno::ENOENT)?,
                     entries: match generated {
                         Some(entries) => entries,
@@ -2456,10 +2518,14 @@ impl Namespace {
             }
         }
         match &file {
-            File::Directory { location, .. } => {
-                let (filesystem, inode) = self.location_inode(location)?;
+            File::Directory {
+                location,
+                filesystem,
+                ..
+            } => {
+                let inode = Self::vnode_inode(&location.vnode)?;
                 self.volumes
-                    .get_mut(filesystem)
+                    .get_mut(*filesystem)
                     .ok_or(-errno::ENOENT)?
                     .release(inode)?;
             }
@@ -2548,6 +2614,25 @@ pub(super) fn chdir(path: &str) -> i64 {
         Ok(0)
     })
     .unwrap_or_else(|error| error)
+}
+
+/// `fchdir` (81).
+pub(super) fn fchdir(fd: u64) -> Result<(), i64> {
+    with_root(|ns| {
+        let File::Directory { location, .. } = ns.file(fd)? else {
+            return Err(-errno::ENOTDIR);
+        };
+        let location = location.clone();
+        check_access(
+            ns.stat_location(&location)?,
+            &super::user::current_credentials(),
+            false,
+            false,
+            true,
+        )?;
+        ns.cwd = location;
+        Ok(())
+    })
 }
 
 pub(super) fn cwd() -> Result<String, i64> {
@@ -2660,15 +2745,22 @@ pub(super) fn finish_exec(executable: String) {
     });
 }
 
-fn save_child_files(key: i32) -> Result<(), i64> {
+/// Saves a copy of the caller's files under `key`. `mounts` puts the copy in a new mount namespace
+/// that the given user namespace owns.
+fn save_child_files(key: i32, mounts: Option<u32>) -> Result<(), i64> {
     with_root(|ns| {
         if ns.suspended.contains_key(&key) {
             return Err(-errno::EAGAIN);
         }
+        let mount_ns = match mounts {
+            Some(owner) => ns.copy_mount_namespace(owner)?,
+            None => ns.mount_ns,
+        };
         ns.suspended.insert(
             key,
             SuspendedFiles {
                 descriptors: ns.descriptors.clone(),
+                mount_ns,
                 cwd: ns.cwd.clone(),
                 umask: ns.umask,
                 executable: ns.executable.clone(),
@@ -2679,11 +2771,11 @@ fn save_child_files(key: i32) -> Result<(), i64> {
 }
 
 pub(super) fn begin_child(parent: i32) -> Result<(), i64> {
-    save_child_files(parent)
+    save_child_files(parent, None)
 }
 
-pub(super) fn queue_child(child: i32) -> Result<(), i64> {
-    save_child_files(child)
+pub(super) fn queue_child(child: i32, mounts: Option<u32>) -> Result<(), i64> {
+    save_child_files(child, mounts)
 }
 
 pub(super) fn switch_task(from: i32, to: i32, exiting: bool) {
@@ -2695,7 +2787,10 @@ pub(super) fn switch_task(from: i32, to: i32, exiting: bool) {
             }
         }
         let next = ns.suspended.remove(&to).ok_or(-errno::ESRCH)?;
+        let mount_ns = ns.mount_ns;
+        ns.activate(next.mount_ns)?;
         let previous = SuspendedFiles {
+            mount_ns,
             descriptors: core::mem::replace(&mut ns.descriptors, next.descriptors),
             cwd: core::mem::replace(&mut ns.cwd, next.cwd),
             umask: core::mem::replace(&mut ns.umask, next.umask),
@@ -2703,26 +2798,12 @@ pub(super) fn switch_task(from: i32, to: i32, exiting: bool) {
         };
         if !exiting {
             ns.suspended.insert(from, previous);
+        } else if !ns.trees.is_empty() {
+            ns.reap_mounts();
         }
         Ok(())
     })
     .unwrap_or_else(|_| super::fail("task has no descriptor context"));
-}
-
-pub(super) fn mount(source: &str, target: &str, kind: &str, flags: u64, data: &str) -> i64 {
-    if !super::user::current_credentials().is_privileged(kernel_core::cred::CAP_SYS_ADMIN) {
-        return -errno::EPERM;
-    }
-    if source != kind || flags != 0 {
-        return -errno::EINVAL;
-    }
-    let result = with_root(|ns| ns.mount(target, kind, data));
-    if result == Err(-errno::ENOSYS) {
-        super::serial("HATOS x86 kernel: mount filesystem unsupported: ");
-        super::serial(kind);
-        super::serial("\r\n");
-    }
-    result.map_or_else(|error| error, |()| 0)
 }
 
 // Disabled until the persistent namespace is mounted.
@@ -2817,10 +2898,7 @@ pub(super) fn statfs(path: &str) -> Result<StatFs, i64> {
 pub(super) fn fstatfs(fd: u64) -> Result<StatFs, i64> {
     with_root(|ns| {
         let fs = match ns.file(fd)? {
-            File::Regular { filesystem, .. } => *filesystem,
-            File::Directory { location, .. } => {
-                ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs
-            }
+            File::Regular { filesystem, .. } | File::Directory { filesystem, .. } => *filesystem,
             _ => return Err(-errno::ENODEV),
         };
         ns.volumes.get(fs).map(Volume::statfs).ok_or(-errno::ENOENT)
@@ -2860,8 +2938,8 @@ pub(super) fn chmod(path: &str, mode: u32) -> i64 {
 
 pub(super) fn fchmod(fd: u64, mode: u32) -> i64 {
     with_root(|ns| {
-        let (fs, inode) = ns.fd_inode(fd)?;
-        ns.chmod_inode(fs, inode, mode)
+        let (volume, inode) = ns.writable_volume(fd)?;
+        volume.chmod(inode, mode, &super::user::current_credentials())
     })
     .map_or_else(|error| error, |()| 0)
 }
@@ -2923,15 +3001,17 @@ pub(super) fn set_times(
     current: bool,
 ) -> Result<(), i64> {
     with_root(|ns| {
-        let (fs, id) = if let Some(path) = path {
-            let loc = ns.lookup_at(fd, path, follow)?;
-            ns.location_inode(&loc)?
-        } else if let Some(fd) = fd {
-            ns.fd_inode(fd)?
-        } else {
-            ns.location_inode(&ns.cwd)?
+        let (volume, id) = match (path, fd) {
+            (None, Some(fd)) => ns.writable_volume(fd)?,
+            (path, fd) => {
+                let loc = match path {
+                    Some(path) => ns.lookup_at(fd, path, follow)?,
+                    None => ns.cwd.clone(),
+                };
+                let (fs, id) = ns.location_inode(&loc)?;
+                (ns.volume_through(fs, loc.mount)?, id)
+            }
         };
-        let volume = ns.writable_volume(fs)?;
         let stat = volume.stat(id)?;
         let cred = super::user::current_credentials();
         if !cred.may_chmod(stat.st_uid) {
@@ -2948,20 +3028,8 @@ pub(super) fn set_times(
 /// leaves that id as it is; the volume checks the caller's privilege.
 pub(super) fn fchown(fd: u64, uid: u32, gid: u32) -> i64 {
     with_root(|ns| {
-        let (fs, inode) = match ns.file(fd)? {
-            File::Regular {
-                filesystem, inode, ..
-            } => (*filesystem, *inode),
-            File::Directory { location, .. } => {
-                let fs = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
-                let VnodeKey::Ino(inode) = location.vnode else {
-                    return Err(-errno::EINVAL);
-                };
-                (fs, inode)
-            }
-            _ => return Err(-errno::EINVAL),
-        };
-        ns.chown_inode(fs, inode, uid, gid)
+        let (volume, inode) = ns.writable_volume(fd)?;
+        volume.chown(inode, uid, gid, &super::user::current_credentials())
     })
     .map_or_else(|error| error, |()| 0)
 }
@@ -3683,13 +3751,10 @@ pub(super) fn fallocate(fd: u64, mode: u32, offset: i64, length: i64) -> i64 {
             }
             return file.resize(usize::try_from(allocation.end).unwrap_or(usize::MAX), false);
         }
-        let File::Regular {
-            filesystem, inode, ..
-        } = *ns.file(fd)?
-        else {
+        if !matches!(ns.file(fd)?, File::Regular { .. }) {
             return Err(-errno::ENODEV);
-        };
-        let volume = ns.writable_volume(filesystem)?;
+        }
+        let (volume, inode) = ns.writable_volume(fd)?;
         let size = volume.stat(inode)?.st_size;
         if !allocation.keep_size && allocation.end > size {
             volume.truncate(inode, usize::try_from(allocation.end).unwrap_or(usize::MAX))?;
@@ -3814,19 +3879,22 @@ pub(super) fn flock(fd: u64, operation: u32) -> Result<(), i64> {
 pub(super) fn readlink(fd: Option<u64>, path: &str) -> Result<String, i64> {
     with_root(|ns| {
         let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
-        if name == "exe" {
+        if matches!(name, "exe" | "mnt" | "user") {
             let parent = ns.lookup_at(fd, if parent.is_empty() { "/" } else { parent }, true)?;
             let spec = ns.tree.spec(parent.mount).ok_or(-errno::ENOENT)?;
             if spec.fstype == "proc"
                 && let VnodeKey::Ino(inode) = parent.vnode
-                && ns
+            {
+                let directory = ns
                     .volumes
                     .get(spec.fs)
                     .ok_or(-errno::ENOENT)?
-                    .node_path(inode)?
-                    == "/self"
-            {
-                return Ok(ns.executable.clone());
+                    .node_path(inode)?;
+                match directory.as_str() {
+                    "/self" if name == "exe" => return Ok(ns.executable.clone()),
+                    "/self/ns" => return ns.namespace_link(name).ok_or(-errno::ENOENT),
+                    _ => {}
+                }
             }
         }
         let location = ns.lookup_at(fd, path, false)?;
@@ -3876,12 +3944,8 @@ pub(super) fn dma_buf(fd: u64, writable: bool) -> Result<alloc::rc::Rc<super::dr
 
 pub(super) fn sync_file(fd: u64) -> i64 {
     with_root(|ns| match ns.file(fd)? {
-        File::Regular { filesystem, .. } => {
+        File::Regular { filesystem, .. } | File::Directory { filesystem, .. } => {
             ns.volumes.get(*filesystem).ok_or(-errno::ENOENT)?.sync()
-        }
-        File::Directory { location, .. } => {
-            let fs = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
-            ns.volumes.get(fs).ok_or(-errno::ENOENT)?.sync()
         }
         #[cfg(feature = "x86-installed")]
         File::Update(file) => file.device.borrow_mut().flush(),

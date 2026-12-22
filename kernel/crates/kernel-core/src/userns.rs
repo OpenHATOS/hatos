@@ -20,9 +20,13 @@ use alloc::vec::Vec;
 
 /// `CLONE_NEWUSER`.
 pub const CLONE_NEWUSER: u64 = 0x1000_0000;
-/// The other `CLONE_NEW*` flags (mount, cgroup, uts, ipc, pid, net), not implemented in this stage.
+/// `CLONE_NEWNS`: a new mount namespace.
+pub const CLONE_NEWNS: u64 = 0x0002_0000;
+/// The other `CLONE_NEW*` flags (cgroup, uts, ipc, pid, net), not implemented in this stage.
 pub const CLONE_NEW_OTHER: u64 =
-    0x0002_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000 | 0x2000_0000 | 0x4000_0000;
+    0x0200_0000 | 0x0400_0000 | 0x0800_0000 | 0x2000_0000 | 0x4000_0000;
+/// Every capability Linux defines (0 to 40): what a task holds inside a namespace it has just entered.
+pub const ALL_CAPS: u64 = (1 << 41) - 1;
 /// Most user namespaces alive at once.
 pub const MAX_NAMESPACES: usize = 64;
 /// Deepest nesting of user namespaces, as on Linux.
@@ -146,6 +150,15 @@ impl Table {
     #[must_use]
     pub fn holds_in(&self, task: u32, owner: u32) -> bool {
         task != 0 && task == owner && self.get(task).is_some()
+    }
+
+    /// Whether `uid` is root inside namespace `id`, so that its program keeps the capabilities it
+    /// holds there over an `exec`. An unmapped uid is nobody inside.
+    #[must_use]
+    pub fn is_root_in(&self, id: u32, uid: u32) -> bool {
+        self.get(id)
+            .and_then(|space| space.uid_map)
+            .is_some_and(|map| map.inner == 0 && map.outer == uid)
     }
 
     /// Records `setgroups deny` for `id`.
@@ -324,6 +337,21 @@ mod tests {
         assert_eq!(table.create(0, 1000), Ok(c), "the freed slot is reused");
         table.retain_live(&[]);
         assert!(table.get(a).is_none() && table.get(b).is_none());
+    }
+
+    #[test]
+    fn only_the_mapped_root_is_root_inside() {
+        let mut table = Table::new();
+        let id = table.create(0, 1000).unwrap();
+        assert!(!table.is_root_in(id, 1000), "no map yet");
+        table.write_map(id, false, 1000, false, "0 1000 1").unwrap();
+        assert!(table.is_root_in(id, 1000));
+        assert!(!table.is_root_in(id, 1001) && !table.is_root_in(0, 0));
+        let user = table.create(0, 1000).unwrap();
+        table
+            .write_map(user, false, 1000, false, "1000 1000 1")
+            .unwrap();
+        assert!(!table.is_root_in(user, 1000));
     }
 
     #[test]
