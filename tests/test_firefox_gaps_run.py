@@ -6,6 +6,7 @@ and stop logic (with a fake VM), and argument checks. They never start QEMU.
 """
 import contextlib
 import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -72,8 +73,139 @@ class FaultLineTests(unittest.TestCase):
                 "HATOS fault: pid=4 tid=4 comm=firefox-esr signal=SIGSEGV cause=bad_address\n")
         self.assertEqual(run_module.fault_lines(text), [])
 
+    def test_sigsegv_failure_records_are_reported_in_fault_lines(self):
+        failure = (
+            'HATOS failure: time=122954945 pid=4 tid=4 command=firefox-esr '
+            'signal=11 SIGSEGV cause="bad address" address=0000000000000000 pc=00000001000013f4'
+        )
+        text = f"boot\n{failure}\nFIREFOX PROBE END status=139\n"
+        self.assertEqual(run_module.fault_lines(text), [failure])
+        self.assertEqual(run_module.kernel_fault_lines(text), [])
+
     def test_clean_log_has_no_fault_lines(self):
         self.assertEqual(run_module.fault_lines("FIREFOX PROBE END status=0\n"), [])
+
+
+class TruncatedLineTests(unittest.TestCase):
+    def test_drops_final_line_without_newline_when_probe_ended(self):
+        text = (
+            "HATOS gap: kind=syscall name=318 result=ENOSYS pid=12 comm=firefox\n"
+            "FIREFOX PROBE END status=0\n"
+            "HATOS gap: kind=path na"
+        )
+        cleaned, dropped = run_module.strip_truncated_last_line(text, ended=True)
+        self.assertEqual(dropped, "HATOS gap: kind=path na")
+        self.assertTrue(cleaned.endswith("FIREFOX PROBE END status=0\n"))
+
+    def test_keeps_final_line_when_probe_did_not_end(self):
+        text = "HATOS gap: kind=path na"
+        cleaned, dropped = run_module.strip_truncated_last_line(text, ended=False)
+        self.assertEqual(cleaned, text)
+        self.assertIsNone(dropped)
+
+    def test_keeps_complete_lines_and_unterminated_end_marker(self):
+        complete = "FIREFOX PROBE END status=0\nHATOS gap: kind=path na\n"
+        self.assertEqual(run_module.strip_truncated_last_line(complete, ended=True), (complete, None))
+        end_only = "boot\nFIREFOX PROBE END status=0"
+        self.assertEqual(run_module.strip_truncated_last_line(end_only, ended=True), (end_only, None))
+
+
+class WriteOutputsTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="firefox-gaps-out-")
+        self.root = Path(self.directory.name)
+        self.image = self.root / "boot.efi"
+        self.image.write_bytes(b"fake-efi")
+        self.gaps_dir = self.root / "gaps"
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def test_truncated_last_line_after_probe_end_still_writes_gap_list_and_reports_it(self):
+        text = (
+            "HATOS gap: kind=syscall name=318 result=ENOSYS pid=12 comm=firefox\n"
+            "FIREFOX PROBE END status=0\n"
+            "HATOS gap: kind=path na"
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = run_module.write_outputs(
+                "run-trunc", self.image, "ended", 12.3, text,
+                gaps_dir=self.gaps_dir, root=self.root,
+            )
+        self.assertEqual(rc, 0, stderr.getvalue())
+        self.assertIn("ignored truncated final line", stdout.getvalue())
+        self.assertIn("HATOS gap: kind=path na", stdout.getvalue())
+        gap_doc = json.loads((self.gaps_dir / "run-trunc.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(gap_doc["entries"]), 1)
+        self.assertEqual(gap_doc["entries"][0]["name"], "318")
+        summary = json.loads((self.gaps_dir / "run-trunc.summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["truncated_last_line"], "HATOS gap: kind=path na")
+        self.assertEqual(summary["fault_lines"], [])
+
+    def test_sigsegv_failure_line_is_recorded_in_summary_and_marks_run_unclean(self):
+        failure = (
+            'HATOS failure: time=122954945 pid=4 tid=4 command=firefox-esr '
+            'signal=11 SIGSEGV cause="bad address" address=0000000000000000 pc=00000001000013f4'
+        )
+        text = (
+            "HATOS gap: kind=syscall name=318 result=ENOSYS pid=4 comm=firefox-esr\n"
+            f"{failure}\n"
+            "FIREFOX PROBE END status=139\n"
+            "HATOS gap: kind=path na"
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = run_module.write_outputs(
+                "run-segv", self.image, "ended", 15.0, text,
+                gaps_dir=self.gaps_dir, root=self.root,
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("fault lines 1", stdout.getvalue())
+        self.assertTrue((self.gaps_dir / "run-segv.json").is_file())
+        summary = json.loads((self.gaps_dir / "run-segv.summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["fault_lines"], [failure])
+        self.assertEqual(summary["truncated_last_line"], "HATOS gap: kind=path na")
+
+    def test_malformed_terminated_gap_line_still_fails_with_exit_2(self):
+        text = (
+            "FIREFOX PROBE END status=0\n"
+            "HATOS gap: kind=path na\n"
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = run_module.write_outputs(
+                "run-bad", self.image, "ended", 2.0, text,
+                gaps_dir=self.gaps_dir, root=self.root,
+            )
+        self.assertEqual(rc, 2)
+        self.assertFalse((self.gaps_dir / "run-bad.json").exists())
+        self.assertIn("line 2", stderr.getvalue())
+
+    def test_timeout_writes_partial_gap_list_and_keeps_truncated_line_strict(self):
+        clean_partial = "HATOS gap: kind=syscall name=318 result=ENOSYS pid=12 comm=firefox\n"
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = run_module.write_outputs(
+                "run-timeout", self.image, "timeout", 60.0, clean_partial,
+                gaps_dir=self.gaps_dir, root=self.root,
+            )
+        self.assertEqual(rc, 1)
+        self.assertTrue((self.gaps_dir / "run-timeout.partial.json").is_file())
+        self.assertFalse((self.gaps_dir / "run-timeout.json").exists())
+
+        truncated_partial = "HATOS gap: kind=path na"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc_bad = run_module.write_outputs(
+                "run-timeout-trunc", self.image, "timeout", 60.0, truncated_partial,
+                gaps_dir=self.gaps_dir, root=self.root,
+            )
+        self.assertEqual(rc_bad, 2)
+        self.assertFalse((self.gaps_dir / "run-timeout-trunc.partial.json").exists())
 
 
 class FirefoxVersionTests(unittest.TestCase):
@@ -125,6 +257,22 @@ class WaitForProbeTests(unittest.TestCase):
     def test_kernel_exception_stops_the_wait_early(self):
         self.serial.write_text("boot\nHATOS x86 kernel: exception vector=0000000000000006 pid=12\n")
         self.assertEqual(run_module.wait_for_probe(FakeVm(), self.serial, 5, poll=0), "kernel-fault")
+
+    def test_user_failure_line_does_not_stop_wait_before_probe_end(self):
+        vm = FakeVm(exits_after=None)
+        failure = 'HATOS failure: time=1 pid=4 tid=4 command=firefox-esr signal=11 SIGSEGV cause="bad address"'
+        self.serial.write_text(f"boot\n{failure}\n")
+        calls = {"n": 0}
+        original = vm.poll
+
+        def poll_and_finish():
+            calls["n"] += 1
+            if calls["n"] == 3:
+                self.serial.write_text(f"boot\n{failure}\nFIREFOX PROBE END status=139\n")
+            return original()
+
+        vm.poll = poll_and_finish
+        self.assertEqual(run_module.wait_for_probe(vm, self.serial, 5, poll=0), "ended")
 
     def test_marker_written_later_is_seen(self):
         vm = FakeVm(exits_after=None)

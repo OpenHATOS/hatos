@@ -198,7 +198,11 @@ starts with `"disposition": null`; a person sets it to `implement`, `tolerated` 
 
 The gap list for Firefox is measured by `just firefox-gaps`, which boots the throwaway image
 (`build/x86-cosmic/boot-firefox-throwaway.efi`) and runs `firefox-esr --headless` for 60 seconds.
-Outputs are `build/firefox/gaps/<run>.json`, `<run>.summary.json` and `<run>.serial.log`.
+Outputs are `build/firefox/gaps/<run>.json`, `<run>.summary.json` and `<run>.serial.log`. Once the
+probe prints its end marker, the runner ignores an incomplete final serial line with no trailing
+newline (reporting it in stdout and `truncated_last_line`) so a line cut off when QEMU stops does
+not discard the gap list; `fault_lines` records both unresolved kernel exceptions and
+`HATOS failure:` `signal=` process crashes ([#483](https://github.com/OpenHATOS/hatos/issues/483)).
 The full analysis, with the before and after runs, is in
 [research.md R14](../specs/001-firefox-on-hatos/research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr),
 under "Re-measurement".

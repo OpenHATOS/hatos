@@ -17,9 +17,11 @@ Outputs, all under build/firefox/gaps/:
     vm-<pid>/             VM artifacts (ESP, firmware variables, QMP socket); short names keep the
                           QMP socket path under the 108-byte limit
 
-Exit status: 0 the probe ended and the log has no kernel fault line; 1 the probe did not end
-(no gap list is written) or the log has a kernel fault line (the gap list is written, and the
-run is not a clean result); 2 bad arguments or a malformed gap line (nothing is written).
+Exit status: 0 the probe ended and the log has no kernel exception or process signal failure line;
+1 the probe did not end (writes <run>.partial.json) or the log has a fault/failure line (the gap
+list is written, and the run is not a clean result); 2 bad arguments or a malformed gap line
+(nothing is written). When the probe has ended, a final serial line with no trailing newline
+(cut off when QEMU stopped) is ignored and reported so the gap list is still written.
 """
 from __future__ import annotations
 
@@ -48,6 +50,8 @@ LOCK = ROOT / "config/firefox/packages.lock"
 PROBE_END = re.compile(r"^FIREFOX PROBE END status=([0-9]+)\s*$", re.MULTILINE)
 # The x86 kernel reports every unresolved exception with this prefix, then halts (docs/firefox.md).
 FAULT_MARKER = "HATOS x86 kernel: exception vector="
+# Unhandled user-mode signal death records written by the x86 kernel (contract K26).
+FAILURE_RE = re.compile(r"^HATOS failure: .*\bsignal=[0-9]+\b")
 
 
 def probe_status(text: str) -> Optional[int]:
@@ -56,9 +60,32 @@ def probe_status(text: str) -> Optional[int]:
     return int(matches[-1]) if matches else None
 
 
-def fault_lines(text: str) -> list[str]:
-    """Serial lines that report an exception the kernel did not resolve."""
+def kernel_fault_lines(text: str) -> list[str]:
+    """Serial lines that report an unresolved kernel exception (halts the VM)."""
     return [line for line in text.splitlines() if line.startswith(FAULT_MARKER)]
+
+
+def fault_lines(text: str) -> list[str]:
+    """Serial lines reporting an unresolved kernel exception or a signaled process failure."""
+    return [
+        line for line in text.splitlines()
+        if line.startswith(FAULT_MARKER) or FAILURE_RE.match(line)
+    ]
+
+
+def strip_truncated_last_line(text: str, ended: bool) -> tuple[str, Optional[str]]:
+    """Ignore an incomplete final serial line (no trailing newline) once the probe has ended.
+
+    Stopping QEMU right after the probe's end marker can truncate a line in flight (such as
+    `HATOS gap: kind=path na`). Complete lines ending with `\\n`, logs where the probe did not
+    end, and a final `FIREFOX PROBE END` marker line are kept unchanged.
+    """
+    if not ended or not text or text.endswith("\n"):
+        return text, None
+    head, sep, tail = text.rpartition("\n")
+    if PROBE_END.fullmatch(tail.rstrip("\r")):
+        return text, None
+    return (head + sep) if sep else "", tail
 
 
 def firefox_version(lock_text: str) -> str:
@@ -88,7 +115,7 @@ def wait_for_probe(vm, serial: Path, timeout: float, poll: float = 0.5) -> str:
             text = serial.read_text(errors="replace")
             if probe_status(text) is not None:
                 return "ended"
-            if fault_lines(text):
+            if kernel_fault_lines(text):
                 return "kernel-fault"
         if vm.poll() is not None:
             return "exited"
@@ -127,6 +154,53 @@ def load_desktop_boot():
     return module.boot
 
 
+def write_outputs(
+    run: str,
+    image: Path,
+    outcome: str,
+    elapsed: float,
+    text: str,
+    gaps_dir: Path = GAPS,
+    root: Path = ROOT,
+) -> int:
+    """Write `<run>.serial.log`, `<run>.summary.json`, and the gap list; return the CLI exit code."""
+    gaps_dir.mkdir(parents=True, exist_ok=True)
+    serial_copy = gaps_dir / f"{run}.serial.log"
+    serial_copy.write_text(text, encoding="utf-8")
+    ended = outcome == "ended"
+    parse_text, truncated = strip_truncated_last_line(text, ended)
+    status = probe_status(text)
+    faults = fault_lines(parse_text)
+    image_label = str(image.relative_to(root)) if image.is_relative_to(root) else str(image)
+    serial_label = str(serial_copy.relative_to(root)) if serial_copy.is_relative_to(root) else str(serial_copy)
+    summary = {
+        "run": run,
+        "kernel": "rust",
+        "image": image_label,
+        "image_sha256": digest(image),
+        "probe_outcome": outcome,
+        "probe_status": status,
+        "fault_lines": faults,
+        "truncated_last_line": truncated,
+        "wall_seconds": round(elapsed, 1),
+        "serial_log": serial_label,
+    }
+    (gaps_dir / f"{run}.summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if truncated is not None:
+        print(f"firefox_gaps_run: ignored truncated final line without newline: {truncated!r}")
+    try:
+        document = firefox_gaps.build_gap_list(run, "rust", parse_text)
+    except ValueError as error:  # GapLineError is a ValueError: a malformed gap line.
+        print(f"firefox_gaps_run: {error}", file=sys.stderr)
+        return 2
+    output = gaps_dir / (f"{run}.json" if ended else f"{run}.partial.json")
+    output.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    out_label = str(output.relative_to(root)) if output.is_relative_to(root) else str(output)
+    print(f"gap list: {out_label} ({len(document['entries'])} entries; "
+          f"outcome {outcome}; probe status {status}; fault lines {len(faults)})")
+    return 0 if ended and not faults else 1
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--image", type=Path, default=IMAGE, help="throwaway COSMIC image to boot")
@@ -157,36 +231,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         stop(vm)
     elapsed = time.monotonic() - started
-    serial_copy = GAPS / f"{run}.serial.log"
     serial_source = directory / "serial.log"
-    serial_copy.write_text(serial_source.read_text(errors="replace") if serial_source.is_file() else "",
-                           encoding="utf-8")
-    text = serial_copy.read_text(errors="replace")
-    status = probe_status(text)
-    faults = fault_lines(text)
-    summary = {
-        "run": run,
-        "kernel": "rust",
-        "image": str(image.relative_to(ROOT)),
-        "image_sha256": digest(image),
-        "probe_outcome": outcome,
-        "probe_status": status,
-        "fault_lines": faults,
-        "wall_seconds": round(elapsed, 1),
-        "serial_log": str(serial_copy.relative_to(ROOT)),
-    }
-    (GAPS / f"{run}.summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    try:
-        document = firefox_gaps.build_gap_list(run, "rust", text)
-    except ValueError as error:  # GapLineError is a ValueError: a malformed gap line.
-        print(f"firefox_gaps_run: {error}", file=sys.stderr)
-        return 2
-    ended = outcome == "ended"
-    output = GAPS / (f"{run}.json" if ended else f"{run}.partial.json")
-    output.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
-    print(f"gap list: {output.relative_to(ROOT)} ({len(document['entries'])} entries; "
-          f"outcome {outcome}; probe status {status}; fault lines {len(faults)})")
-    return 0 if ended and not faults else 1
+    text = serial_source.read_text(errors="replace") if serial_source.is_file() else ""
+    return write_outputs(run, image, outcome, elapsed, text)
 
 
 if __name__ == "__main__":
