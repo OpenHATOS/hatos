@@ -543,9 +543,9 @@ fn epoll_checks(failures: &mut u32) {
 extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *const c_char) -> c_int {
     let mut failures = 0_u32;
     waitid_checks(&mut failures);
-    // The epoll checks run in a child. `kill_task` refuses every signal to pid 1 (EPERM), and this
-    // fixture is pid 1, so the signal test needs a process that is not init. The child reports
-    // its failures through its exit status, and each failed check has already been printed.
+    // The epoll checks run in a child so their signal masks and SIGKILL termination tests do not
+    // run in PID 1 (which ignores SIG_DFL and SIGKILL). The child reports its failures through
+    // its exit status, and each failed check has already been printed.
     // SAFETY: fork takes no arguments. The child runs the checks and exits.
     let worker = unsafe { fork() };
     if worker == 0 {

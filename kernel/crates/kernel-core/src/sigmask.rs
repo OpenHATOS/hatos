@@ -75,6 +75,38 @@ pub const fn discardable(pending: u64, mask: u64, ignored: u64) -> u64 {
     pending & !mask & ignored
 }
 
+/// Whether a signal sent to global init (`tgid == 1`) is ignored by Linux's `SIGNAL_UNKILLABLE`
+/// rule (see Linux `sig_task_ignored` / `sig_ignored`).
+///
+/// - `SIGKILL` (9) and `SIGSTOP` (19) are always ignored for PID 1.
+/// - Any other signal with `SIG_DFL` (`handler == 0`) or `SIG_IGN` (`handler == 1`) is ignored
+///   unless it is currently blocked, in which case it stays pending (for `signalfd`, or until a
+///   handler is installed and the signal is unblocked).
+/// - A signal with an installed user handler (`handler > 1`) is delivered normally.
+#[must_use]
+pub const fn init_ignores_send(signal: u8, handler: u64, blocked: u64) -> bool {
+    if matches!(signal, 9 | 19) {
+        return true;
+    }
+    let Some(mask) = bit(signal as u32) else {
+        return false;
+    };
+    if blocked & mask != 0 {
+        return false;
+    }
+    handler <= 1
+}
+
+/// Whether delivering an unblocked signal with disposition `handler` terminates the process.
+///
+/// On Linux, global init (`is_init`) ignores `SIG_DFL` (`handler == 0`) signals delivered through
+/// the signal queue instead of terminating. Non-init processes terminate on `SIG_DFL` except for
+/// `SIGCHLD` (17), whose default action is ignore.
+#[must_use]
+pub const fn default_terminates(is_init: bool, signal: u8, handler: u64) -> bool {
+    !is_init && handler == 0 && signal != 17
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +204,50 @@ mod tests {
         assert_eq!(taken & dropped, 0);
         // The blocked SIGTERM is neither taken nor dropped: it stays pending.
         assert_eq!(pending & !(taken | dropped), bit(SIGTERM).unwrap());
+    }
+
+    #[test]
+    fn pid_one_ignores_default_and_unkillable_signals_but_delivers_handled_ones() {
+        let handler = 0x0040_1000;
+        let usr1_mask = bit(SIGUSR1).unwrap();
+
+        // SIGKILL and SIGSTOP are always ignored for PID 1, even if a mask bit is set.
+        assert!(init_ignores_send(9, 0, 0));
+        assert!(init_ignores_send(9, handler, u64::MAX));
+        assert!(init_ignores_send(19, 0, 0));
+
+        // Unblocked SIG_DFL and SIG_IGN are ignored for PID 1.
+        assert!(init_ignores_send(10, 0, 0));
+        assert!(init_ignores_send(10, 1, 0));
+        assert!(init_ignores_send(15, 0, 0));
+
+        // Installed handlers are delivered to PID 1.
+        assert!(!init_ignores_send(10, handler, 0));
+        assert!(!init_ignores_send(15, handler, usr1_mask));
+
+        // Blocked SIG_DFL/SIG_IGN stays pending for signalfd or later handler install.
+        assert!(!init_ignores_send(10, 0, usr1_mask));
+        assert!(!init_ignores_send(10, 1, usr1_mask));
+
+        // Out-of-range signals return false.
+        assert!(!init_ignores_send(0, 0, 0));
+        assert!(!init_ignores_send(65, 0, 0));
+    }
+
+    #[test]
+    fn default_terminates_protects_pid_one_and_sigchld() {
+        // PID 1 never terminates on default-action queued signals.
+        assert!(!default_terminates(true, 10, 0));
+        assert!(!default_terminates(true, 15, 0));
+        assert!(!default_terminates(true, 9, 0));
+        assert!(!default_terminates(true, 17, 0));
+
+        // Non-init terminates on SIG_DFL except SIGCHLD.
+        assert!(default_terminates(false, 10, 0));
+        assert!(default_terminates(false, 15, 0));
+        assert!(default_terminates(false, 9, 0));
+        assert!(!default_terminates(false, 17, 0));
+        assert!(!default_terminates(false, 10, 1));
+        assert!(!default_terminates(false, 10, 0x0040_1000));
     }
 }

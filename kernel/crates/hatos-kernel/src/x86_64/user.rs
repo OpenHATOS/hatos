@@ -2714,7 +2714,6 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
     }
     let caller = current_credentials();
     let sender = (current_pid(), caller.uid);
-    let same_group_thread = thread.is_some() && pid == current_pid();
     let matches = |id: &Identity| {
         if let Some(thread) = thread {
             id.pid == thread && id.tgid == pid
@@ -2725,7 +2724,52 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
     // SAFETY: Only the synchronous dispatcher can access active and queued tasks.
     unsafe {
         let active = &mut *addr_of_mut!(ACTIVE);
-        let target = if matches(active) {
+        let active_tgid = active.tgid;
+        let is_active = matches(active);
+        let (target_tgid, target_cred, target_mask, target_control_actions) = if is_active {
+            (
+                active.tgid,
+                active.credentials,
+                SIGNAL_MASK,
+                SIGNALS.control_actions,
+            )
+        } else {
+            let task = (*addr_of_mut!(RUNNABLE))
+                .iter()
+                .find(|task| matches(&task.context.id))
+                .ok_or(-errno::ESRCH)?;
+            (
+                task.context.id.tgid,
+                task.context.id.credentials,
+                task.context.signal_mask,
+                task.context.signals.control_actions,
+            )
+        };
+        if !caller.can_signal(&target_cred) {
+            return Err(-errno::EPERM);
+        }
+        if signal == 0 {
+            return Ok(0);
+        }
+        if target_tgid == 1 {
+            let handler = if signal == SIGKILL {
+                0
+            } else if let Some(index) = control_index(signal) {
+                target_control_actions[index][0]
+            } else if target_tgid == active_tgid {
+                HANDLERS[usize::from(signal)][0]
+            } else {
+                (*addr_of_mut!(RUNNABLE))
+                    .iter()
+                    .find(|task| task.context.id.tgid == target_tgid && task.image.is_some())
+                    .and_then(|task| task.image.as_ref())
+                    .map_or(0, |img| img.handlers[usize::from(signal)][0])
+            };
+            if sigmask::init_ignores_send(signal, handler, target_mask) {
+                return Ok(0);
+            }
+        }
+        let target = if is_active {
             active
         } else {
             (*addr_of_mut!(RUNNABLE))
@@ -2734,11 +2778,6 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
                 .map(|task| &mut task.context.id)
                 .ok_or(-errno::ESRCH)?
         };
-        if !caller.can_signal(&target.credentials)
-            || (target.pid == 1 && signal != 0 && !(signal == 34 && same_group_thread))
-        {
-            return Err(-errno::EPERM);
-        }
         if let Some(index) = control_index(signal)
             && target.pending_control & control_mask(signal) == 0
         {
@@ -3240,7 +3279,7 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
     };
     let [handler, flags, _, _] = action;
     if handler <= 1 {
-        return if handler == 0 && signal != SIGCHLD {
+        return if sigmask::default_terminates(current_pid() == 1, signal, handler) {
             Err(i32::from(signal))
         } else {
             Ok(())
@@ -3362,9 +3401,11 @@ fn sigsuspend(frame: &mut SyscallFrame) -> Result<i64, i64> {
 fn suspend_wake() -> bool {
     // SAFETY: The dispatcher owns the active thread's pending signals, mask and dispositions.
     unsafe {
+        let is_init = ACTIVE.tgid == 1;
         let mut ignored = 0;
         for signal in kill_signals() {
-            if delivered_action(signal)[0] == 1 {
+            let handler = delivered_action(signal)[0];
+            if handler == 1 || (is_init && handler == 0) {
                 ignored |= control_mask(signal);
             }
         }
@@ -3375,7 +3416,9 @@ fn suspend_wake() -> bool {
                 ACTIVE.control_senders[index] = (0, 0);
             }
         }
-        if SIGNALS.alarm_action[0] == 1 && alarm_due() {
+        if (SIGNALS.alarm_action[0] == 1 || (is_init && SIGNALS.alarm_action[0] == 0))
+            && alarm_due()
+        {
             take_alarm();
         }
     }
