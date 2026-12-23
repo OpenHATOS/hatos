@@ -961,7 +961,6 @@ does not do yet. Planned work is not listed here. `just check-python` checks the
 | Firefox can request the smoke page after the 60-second window, because its start-up requests queue behind its cache. | [#512](https://github.com/OpenHATOS/hatos/issues/512) | [page-late](#page-late) | none |
 | Alpine can stop serving a pinned archive, which stops the package build until the lock is regenerated. | [#513](https://github.com/OpenHATOS/hatos/issues/513) | [pinned-archives](#pinned-archives) | `just firefox-lock-check`, then the lock regeneration in [UPDATING.md](../config/firefox/UPDATING.md) |
 | The measured syscall gap list is not proven complete, because the kernel keeps up to 1024 keys per process and does not count drops. | [#455](https://github.com/OpenHATOS/hatos/issues/455) | [gap-list-incomplete](#gap-list-incomplete) | none |
-| The GPU helper cannot load its libraries on HATOS, so GPU detection fails and Firefox renders in software. | [#488](https://github.com/OpenHATOS/hatos/issues/488) | [gpu-helper-libraries](#gpu-helper-libraries) | the software rendering defaults (see [software-rendering](#software-rendering)) |
 | The Firefox package includes C and C++ code, which HATOS does not allow yet. | [#452](https://github.com/OpenHATOS/hatos/issues/452) | [c-and-cpp](#c-and-cpp) | none; `just check-no-c` keeps its current scope |
 | A process that ends from a signal gets no HATOS failure record yet, so a Firefox crash record can be incomplete (FR-012). | [#516](https://github.com/OpenHATOS/hatos/issues/516) | [failure-record-signal](#failure-record-signal) | none |
 | Other processes cannot be read through `/proc` yet, so a tool cannot find a Firefox content process. | [#517](https://github.com/OpenHATOS/hatos/issues/517) | [procfs-other-processes](#procfs-other-processes) | none |
@@ -983,8 +982,8 @@ does not do yet. Planned work is not listed here. `just check-python` checks the
 <a id="software-rendering"></a>
 
 - **Software rendering only.** The defaults turn off the GPU buffer path and hardware video
-  decoding (see [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)). The GPU helper
-  cannot load its libraries: see [gpu-helper-libraries](#gpu-helper-libraries).
+  decoding (see [config/firefox/hatos-prefs.js](../config/firefox/hatos-prefs.js)). GPU
+  acceleration and hardware video decoding remain unimplemented ([#527](https://github.com/OpenHATOS/hatos/issues/527)).
 
 <a id="no-camera-microphone"></a>
 
@@ -1069,10 +1068,16 @@ does not do yet. Planned work is not listed here. `just check-python` checks the
 
 <a id="gpu-helper-libraries"></a>
 
-- **GPU helper.** Firefox starts its GPU probe (`glxtest`) with an interpreter at
-  `/lib/ld-musl-x86_64.so.1`, which the guest does not have. The kernel finds the package's loader
-  beside the probe (K24), so the probe starts (research R14, item 3). The GPU helper still cannot load
-  its libraries ([#488](https://github.com/OpenHATOS/hatos/issues/488)).
+- **GPU helper (resolved, [#488](https://github.com/OpenHATOS/hatos/issues/488)).** Firefox starts
+  its GPU probe (`glxtest`) with an interpreter at `/lib/ld-musl-x86_64.so.1`, which the kernel
+  finds beside the probe (ADR 0008, K24). Because the launcher now exports
+  `LD_LIBRARY_PATH=<payload>/firefox-esr:<payload>/lib` instead of passing `--library-path` to the
+  loader, Firefox passes `LD_LIBRARY_PATH` through to `glxtest`, which loads all five `DT_NEEDED`
+  libraries (`libXrandr.so.2`, `libX11.so.6`, `libgdk-3.so.0`, `libstdc++.so.6`,
+  `libc.musl-x86_64.so.1`) cleanly (`rc=0`). `scripts/firefox_payload_check.py` includes
+  `firefox-esr/glxtest` in `ROOTS` so its library closure is gated at build time and checked by the
+  launcher at start time. (Software-only rendering without `libGL.so.1` / `libpci` remains tracked
+  under [#527](https://github.com/OpenHATOS/hatos/issues/527).)
 
 <a id="c-and-cpp"></a>
 
@@ -1146,7 +1151,8 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Desktop entry and origin build date rules in the Python publishers | `python3 -m unittest tests/test_rack_pack.py tests/test_apk_build_date.py tests/test_firefox_desktop.py tests/test_cosmic_session.py` | Pass (2026-12-18) |
 | Build date of the pinned archive | `python3 scripts/apk_build_date.py build/firefox/apk/firefox-esr-153.8.0-r0.apk` | Pass: `1795540815` (2026-11-24 UTC), the same value recorded as `origin.built` |
 | Firefox package with the desktop entry and build date | `just build-firefox-package` | Pass (2026-12-18): 219,099,042 bytes; payload 1,518 files; `origin.built` 1795540815; `share/applications/hatos-firefox.desktop` present and Alpine's entry absent; import, install (publishes the entry) and verify in the pinned Alpine container |
-| Payload gate: fixture ELF closure, licence records and licence files, required list, build gate | `python3 -m unittest tests/test_firefox_package.py` (PayloadCheckTests, PackageBuildGateTests, LauncherStartFailureTests) | Pass (2026-12-18) |
+| Payload gate: fixture ELF closure (including `glxtest`), licence records and licence files, required list, build gate | `python3 -m unittest tests/test_firefox_package.py` (PayloadCheckTests, PackageBuildGateTests, LauncherStartFailureTests) | Pass (2026-12-23, [#488](https://github.com/OpenHATOS/hatos/issues/488)): `firefox-esr/glxtest` and its `DT_NEEDED` closure are included in `required-files.txt`, and missing `glxtest` or a `glxtest`-only library fails both the build gate and launcher start |
+| `glxtest` library resolution in clean Alpine container (no host X11/GTK libs) | `podman run --network none` on `build/firefox/payload` comparing `glxtest` without vs. with `LD_LIBRARY_PATH` and probing `bin/firefox --headless` spawn env | Pass (2026-12-23, [#488](https://github.com/OpenHATOS/hatos/issues/488)): without `LD_LIBRARY_PATH`, `glxtest` exits 127 missing `libXrandr.so.2`/`libX11.so.6`/`libgdk-3.so.0`/`libstdc++.so.6`; `bin/firefox` passes `LD_LIBRARY_PATH=<payload>/firefox-esr:<payload>/lib` through to `glxtest`, which loads all five libraries cleanly (`rc=0`, reporting only `libpci`/`libGL.so.1` missing for software-only mode) |
 | Package bytes do not depend on file times or creation order | `python3 -m unittest tests/test_firefox_package.py` (PackageBytesIgnoreFileTimesTests) | Pass (2026-12-18); a guard, it passed before the T094 change |
 | Two package builds from one revision are byte-identical (package and catalog) | `python3 -m unittest tests/test_firefox_package.py` (PackageDeterminismTests, 2 clean builds, one shared test key) | Pass (2026-12-18, 60 s; re-verified 2026-12-23 on `4035c50`, 109 s, [#584](https://github.com/OpenHATOS/hatos/issues/584)); it failed before the verify-path fix, see Build the package |
 | Two `just build-firefox-package` runs in one build directory give identical bytes | `just build-firefox-package` twice, then `cmp` on the package, the catalog and `release.json` | Pass (2026-12-18): both runs exit 0; `cmp` exit 0 for the package (219,476,377 bytes, SHA-256 `4de905609b3a67c33bf5526f79bec78dfb114f8ff14a0831c9987cedd304ed24`), the catalog (SHA-256 `806c146fa4450011c96dc2a6b4547cee2d683f7f309afd783a66a42005cae73f`) and `release.json`; 1,641 payload files |
