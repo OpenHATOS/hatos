@@ -2490,13 +2490,32 @@ fn ioprio_set(which: u64, who: u64, ioprio: u64) -> Result<i64, i64> {
         .iter()
         .filter(|id| ioprio_target(which, who, &caller, id))
     {
+        let (caller_permitted, target_permitted, has_ns_cap_sys_nice) = if id.userns == 0 {
+            (
+                caller.credentials.caps_permitted,
+                id.credentials.caps_permitted,
+                has_cap_sys_nice,
+            )
+        } else {
+            let caller_ns_perm = if caller.userns == id.userns {
+                caller.namespace_caps[1]
+            } else {
+                caller.credentials.caps_permitted
+            };
+            // SAFETY: Only the synchronous dispatcher accesses the user-namespace table.
+            let holds_ns = unsafe { (*addr_of_mut!(USERNS)).holds_in(caller.userns, id.userns) };
+            let ns_nice =
+                has_cap_sys_nice || (caller.namespace_caps[0] & CAP_SYS_NICE != 0 && holds_ns);
+            (caller_ns_perm, id.namespace_caps[1], ns_nice)
+        };
         if !may_set_target(
             caller.credentials.uid,
             caller.credentials.euid,
-            caller.credentials.caps_permitted,
+            caller_permitted,
             id.credentials.uid,
-            id.credentials.caps_permitted,
+            target_permitted,
             has_cap_sys_nice,
+            has_ns_cap_sys_nice,
         ) {
             return Err(-errno::EPERM);
         }

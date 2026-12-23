@@ -113,7 +113,8 @@ pub fn validate_ioprio(ioprio: i32, can_set_rt: bool) -> Result<u16, i64> {
 }
 
 /// Checks whether a caller may change the I/O priority of a target task, matching Linux's
-/// `set_task_ioprio` UID rule and `cap_safe_nice` permitted-capability subset rule.
+/// `set_task_ioprio` UID rule (`capable(CAP_SYS_NICE)`) and `cap_safe_nice` permitted-capability
+/// subset rule (`ns_capable(target_user_ns, CAP_SYS_NICE)`).
 #[must_use]
 pub const fn may_set_target(
     caller_real_uid: u32,
@@ -121,14 +122,16 @@ pub const fn may_set_target(
     caller_permitted: u64,
     target_uid: u32,
     target_permitted: u64,
-    has_cap_sys_nice: bool,
+    has_global_cap_sys_nice: bool,
+    has_target_ns_cap_sys_nice: bool,
 ) -> bool {
-    if has_cap_sys_nice {
-        return true;
-    }
-    let uid_match = target_uid == caller_effective_uid || target_uid == caller_real_uid;
-    let caps_subset = (target_permitted & !caller_permitted) == 0;
-    uid_match && caps_subset
+    let uid_ok = has_global_cap_sys_nice
+        || target_uid == caller_effective_uid
+        || target_uid == caller_real_uid;
+    let caps_ok = has_global_cap_sys_nice
+        || has_target_ns_cap_sys_nice
+        || (target_permitted & !caller_permitted) == 0;
+    uid_ok && caps_ok
 }
 
 /// Computes the effective I/O priority of a task for `IOPRIO_WHO_PGRP` and `IOPRIO_WHO_USER`
@@ -246,13 +249,24 @@ mod tests {
 
     #[test]
     fn may_set_target_enforces_uid_and_permitted_capability_subset() {
-        assert!(may_set_target(1000, 1000, 0, 1000, 0, false));
-        assert!(may_set_target(1000, 2000, 0, 1000, 0, false));
-        assert!(may_set_target(2000, 1000, 0, 1000, 0, false));
-        assert!(!may_set_target(1000, 1000, 0, 1001, 0, false));
-        assert!(!may_set_target(1000, 1000, 0, 1000, 1 << 5, false));
-        assert!(may_set_target(1000, 1000, 1 << 5, 1000, 1 << 5, false));
-        assert!(may_set_target(1000, 1000, 0, 0, u64::MAX, true));
+        assert!(may_set_target(1000, 1000, 0, 1000, 0, false, false));
+        assert!(may_set_target(1000, 2000, 0, 1000, 0, false, false));
+        assert!(may_set_target(2000, 1000, 0, 1000, 0, false, false));
+        assert!(!may_set_target(1000, 1000, 0, 1001, 0, false, false));
+        // Namespace-only CAP_SYS_NICE satisfies cap_safe_nice for same UID, not cross-UID.
+        assert!(!may_set_target(1000, 1000, 0, 1001, 0, false, true));
+        assert!(may_set_target(1000, 1000, 0, 1000, 1 << 5, false, true));
+        assert!(!may_set_target(1000, 1000, 0, 1000, 1 << 5, false, false));
+        assert!(may_set_target(
+            1000,
+            1000,
+            1 << 5,
+            1000,
+            1 << 5,
+            false,
+            false
+        ));
+        assert!(may_set_target(1000, 1000, 0, 0, u64::MAX, true, true));
     }
 
     #[test]

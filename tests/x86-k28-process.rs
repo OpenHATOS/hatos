@@ -264,6 +264,13 @@ fn ioprio_checks(failures: &mut u32) {
                 call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, be7, 0, 0, 0]) == Ok(0)
                     && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PGRP, 0, 0, 0, 0, 0]) == Ok(be6),
             );
+            check(
+                &mut child_failures,
+                b"ioprio_set on PGRP updates both child and parent processes",
+                call(SYS_IOPRIO_SET, [IOPRIO_WHO_PGRP, 0, be2, 0, 0, 0]) == Ok(0)
+                    && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(be2)
+                    && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, me, 0, 0, 0, 0]) == Ok(be2),
+            );
             // Drop privileges to UID 1000 and verify RT and cross-user EPERM.
             check(
                 &mut child_failures,
@@ -299,6 +306,10 @@ fn ioprio_checks(failures: &mut u32) {
     );
     match call(SYS_CLONE, [SIGCHLD, 0, 0, 0, 0, 0]) {
         Ok(0) => {
+            if call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) != Ok(be3) {
+                // SAFETY: Fail explicitly if child did not inherit BE/3 before execve.
+                unsafe { _exit(8) }
+            }
             let path = b"/exec-child\0";
             let flag = b"--check-ioprio-exec\0";
             let argv: [*const u8; 3] = [path.as_ptr(), flag.as_ptr(), core::ptr::null()];
