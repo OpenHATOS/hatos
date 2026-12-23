@@ -11,13 +11,53 @@ use alloc::{collections::BTreeMap, vec::Vec};
 
 use crate::mount::FsId;
 
-/// A regular file: the mounted filesystem it lives on and its inode number.
+/// A regular file: the mounted filesystem it lives on, its inode number, and its inode generation
+/// so an unlinked inode whose number is later reused never collides in the page cache (#465).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FileId {
     /// The mounted filesystem that holds the inode.
     pub filesystem: FsId,
     /// The inode number on that filesystem.
     pub inode: u64,
+    /// Inode generation counter distinguishing incarnations of a reused inode number.
+    pub generation: u64,
+}
+
+/// Inclusive `(first_page, last_page)` page indices covered by `[offset, offset + length)`,
+/// or `None` when `length == 0` or `page_size == 0` (#465).
+#[must_use]
+pub const fn page_span(offset: u64, length: u64, page_size: u64) -> Option<(u64, u64)> {
+    if length == 0 || page_size == 0 {
+        return None;
+    }
+    let last_byte = offset.saturating_add(length - 1);
+    Some((offset / page_size, last_byte / page_size))
+}
+
+/// Byte overlap between a cached page `page_index` (of size `page_size`) and the file byte range
+/// `[offset, offset + length)`. Returns `(src_offset, dst_offset_in_page, copy_len)` (#465).
+#[must_use]
+pub fn page_overlap(
+    page_index: u64,
+    offset: u64,
+    length: u64,
+    page_size: u64,
+) -> Option<(usize, usize, usize)> {
+    if length == 0 || page_size == 0 {
+        return None;
+    }
+    let page_start = page_index.checked_mul(page_size)?;
+    let page_end = page_start.checked_add(page_size)?;
+    let range_end = offset.saturating_add(length);
+    let overlap_start = page_start.max(offset);
+    let overlap_end = page_end.min(range_end);
+    if overlap_start >= overlap_end {
+        return None;
+    }
+    let src_offset = usize::try_from(overlap_start - offset).ok()?;
+    let dst_offset = usize::try_from(overlap_start - page_start).ok()?;
+    let copy_len = usize::try_from(overlap_end - overlap_start).ok()?;
+    Some((src_offset, dst_offset, copy_len))
 }
 
 /// `length` bytes of file pages, from the file byte `offset`. A run starts at its key in the
@@ -163,6 +203,25 @@ impl FileRuns {
         self.runs.values().map(|run| run.file)
     }
 
+    /// Virtual address ranges `[vstart, vend)` mapping `file` at file byte offsets
+    /// `>= first_byte_offset` (used to unmap cached pages past EOF on truncate, #465).
+    #[must_use]
+    pub fn file_ranges_from(&self, file: FileId, first_byte_offset: u64) -> Vec<(u64, u64)> {
+        let mut ranges = Vec::new();
+        for (&start, run) in &self.runs {
+            if run.file != file {
+                continue;
+            }
+            let run_file_end = run.offset.saturating_add(run.length);
+            if run_file_end <= first_byte_offset {
+                continue;
+            }
+            let skip = first_byte_offset.saturating_sub(run.offset);
+            ranges.push((start + skip, start + run.length));
+        }
+        ranges
+    }
+
     fn any(&self, start: u64, end: u64, wanted: impl Fn(&Run) -> bool) -> bool {
         let reaches_in = self
             .runs
@@ -187,6 +246,7 @@ mod tests {
         FileId {
             filesystem: FsId(2),
             inode,
+            generation: 1,
         }
     }
 
@@ -328,5 +388,67 @@ mod tests {
         assert!(!runs.uses(FsId(2)) && runs.uses(FsId(3)));
         let live: alloc::collections::BTreeSet<FileId> = runs.file_ids().collect();
         assert!(!live.contains(&file(7)));
+    }
+
+    #[test]
+    fn page_span_and_overlap_cover_unaligned_and_multi_page_writes() {
+        assert_eq!(page_span(0, 0, PAGE), None);
+        assert_eq!(page_span(0, 10, 0), None);
+        assert_eq!(page_span(100, 50, PAGE), Some((0, 0)));
+        assert_eq!(page_span(PAGE - 1, 2, PAGE), Some((0, 1)));
+        assert_eq!(page_span(PAGE - 10, PAGE + 20, PAGE), Some((0, 2)));
+
+        assert_eq!(page_overlap(0, 0, 0, PAGE), None);
+        assert_eq!(page_overlap(0, PAGE, 100, PAGE), None);
+        assert_eq!(
+            page_overlap(0, PAGE - 10, PAGE + 20, PAGE),
+            Some((0, 4086, 10))
+        );
+        assert_eq!(
+            page_overlap(1, PAGE - 10, PAGE + 20, PAGE),
+            Some((10, 0, 4096))
+        );
+        assert_eq!(
+            page_overlap(2, PAGE - 10, PAGE + 20, PAGE),
+            Some((4106, 0, 10))
+        );
+        assert_eq!(page_overlap(3, PAGE - 10, PAGE + 20, PAGE), None);
+    }
+
+    #[test]
+    fn file_ranges_from_clips_only_matching_file_and_generation() {
+        let mut runs = FileRuns::new();
+        runs.insert(0x10_0000, run(4 * PAGE, 7, PAGE, true));
+        runs.insert(0x20_0000, run(2 * PAGE, 7, 0, false));
+        let reused = FileId {
+            filesystem: FsId(2),
+            inode: 7,
+            generation: 2,
+        };
+        runs.insert(
+            0x30_0000,
+            Run {
+                length: 4 * PAGE,
+                file: reused,
+                offset: 0,
+                shared: true,
+                noexec: false,
+            },
+        );
+        assert_eq!(
+            runs.file_ranges_from(file(7), 2 * PAGE),
+            alloc::vec![(0x10_0000 + PAGE, 0x10_0000 + 4 * PAGE)]
+        );
+        assert_eq!(
+            runs.file_ranges_from(file(7), PAGE),
+            alloc::vec![
+                (0x10_0000, 0x10_0000 + 4 * PAGE),
+                (0x20_0000 + PAGE, 0x20_0000 + 2 * PAGE),
+            ]
+        );
+        assert_eq!(
+            runs.file_ranges_from(reused, 2 * PAGE),
+            alloc::vec![(0x30_0000 + 2 * PAGE, 0x30_0000 + 4 * PAGE)]
+        );
     }
 }

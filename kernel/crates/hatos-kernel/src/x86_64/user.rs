@@ -2146,16 +2146,34 @@ fn populate_file(
 }
 
 /// `mmap(MAP_SHARED)` of a regular file outside the boot archive: read-only file pages, shared with
-/// every other mapping of the file and read on first touch (research R4). A writable shared mapping
-/// is refused, because the file is not written through the mapping.
+/// every other mapping of the file and read on first touch (research R4, #465). Supports advisory
+/// hints, `MAP_FIXED`, and `MAP_FIXED_NOREPLACE`. A writable shared mapping is refused, because
+/// the file is not written through the mapping.
 fn map_shared_file(
     file: (kernel_core::filemap::FileId, bool),
+    hint: u64,
     length: u64,
-    writable: bool,
+    protection: u64,
+    flags: u64,
     offset: u64,
 ) -> Result<i64, i64> {
-    if writable {
+    if flags
+        & !(MAP_SHARED
+            | MAP_FIXED
+            | MAP_FIXED_NOREPLACE
+            | MAP_DENYWRITE
+            | MAP_EXECUTABLE
+            | MAP_STACK)
+        != 0
+    {
+        return Err(-errno::EINVAL);
+    }
+    let prot = protection_of(protection)?;
+    if prot.bits() & 2 != 0 {
         return Err(-errno::EACCES);
+    }
+    if prot.bits() & Prot::EXEC.bits() != 0 && file.1 {
+        return Err(-errno::EPERM);
     }
     if length == 0 || !offset.is_multiple_of(PAGE_SIZE as u64) {
         return Err(-errno::EINVAL);
@@ -2163,14 +2181,16 @@ fn map_shared_file(
     let length = length
         .checked_next_multiple_of(PAGE_SIZE as u64)
         .ok_or(-errno::ENOMEM)?;
-    let address = active().map_file(
-        Placement::Any { hint: None },
-        length,
-        Prot::READ,
-        file,
-        offset,
-        true,
-    )?;
+    let placement = if flags & MAP_FIXED_NOREPLACE != 0 {
+        Placement::FixedNoReplace(hint)
+    } else if flags & MAP_FIXED != 0 {
+        Placement::Fixed(hint)
+    } else {
+        Placement::Any {
+            hint: (hint != 0).then_some(hint),
+        }
+    };
+    let address = active().map_file(placement, length, prot, file, offset, true)?;
     i64::try_from(address).map_err(|_| -errno::EOVERFLOW)
 }
 
@@ -2252,25 +2272,25 @@ fn mmap(arguments: &[u64; 6]) -> i64 {
     arguments[3] &= !MAP_NORESERVE;
     // HATOS: A hint is advisory for a shared mapping (contract K3), so a memfd or the framebuffer ignores it.
     let [hint, length, protection, flags, fd, offset] = arguments;
-    if matches!(protection, 1 | 3) && flags == MAP_SHARED {
-        if hint == 0 {
-            match super::fs::mapped_file(fd) {
-                Ok(Some(file)) => {
-                    return map_shared_file(file, length, protection == 3, offset)
-                        .unwrap_or_else(|error| error);
-                }
-                Err(error) => return error,
-                Ok(None) => {}
+    if flags & MAP_SHARED != 0 && flags & MAP_PRIVATE == 0 && flags & MAP_ANONYMOUS == 0 {
+        match super::fs::mapped_file(fd) {
+            Ok(Some(file)) => {
+                return map_shared_file(file, hint, length, protection, flags, offset)
+                    .unwrap_or_else(|error| error);
             }
+            Err(error) => return error,
+            Ok(None) => {}
         }
-        match map_framebuffer(fd, length, protection == 3, offset) {
-            Err(error) if error == -errno::ENODEV && protection == 1 => {
-                // Read-only file consumers can use a snapshot of the RAM file.
-                let mut snapshot = arguments;
-                snapshot[3] = MAP_PRIVATE;
-                return private_mmap(&snapshot).unwrap_or_else(|error| error);
+        if matches!(protection, 1 | 3) && flags == MAP_SHARED {
+            match map_framebuffer(fd, length, protection == 3, offset) {
+                Err(error) if error == -errno::ENODEV && protection == 1 => {
+                    // Read-only file consumers can use a snapshot of the RAM file.
+                    let mut snapshot = arguments;
+                    snapshot[3] = MAP_PRIVATE;
+                    return private_mmap(&snapshot).unwrap_or_else(|error| error);
+                }
+                result => return result.unwrap_or_else(|error| error),
             }
-            result => return result.unwrap_or_else(|error| error),
         }
     }
     private_mmap(&arguments).unwrap_or_else(|error| error)
@@ -4872,6 +4892,24 @@ fn new_user_namespace() -> Result<u32, i64> {
     }
 }
 
+/// Unmaps cached PTEs for `file` at file byte offsets `>= first_byte_offset` across every live
+/// address space after a truncate shrinks the file (#465).
+pub(super) fn invalidate_file_pages_from(
+    file: kernel_core::filemap::FileId,
+    first_byte_offset: u64,
+) {
+    active().invalidate_file_pages_from(file, first_byte_offset);
+    // SAFETY: The synchronous dispatcher owns the run queue and every inactive address space.
+    let runnable = unsafe { &mut *addr_of_mut!(RUNNABLE) };
+    for task in runnable.iter_mut() {
+        if let Some(image) = task.image.as_mut() {
+            image
+                .space
+                .invalidate_file_pages_from(file, first_byte_offset);
+        }
+    }
+}
+
 /// Whether a file on `filesystem` is mapped in any process. Every inactive address space is in the
 /// run queue, except while a switch is under way.
 pub(super) fn maps_filesystem(filesystem: kernel_core::mount::FsId) -> bool {
@@ -6885,7 +6923,7 @@ pub(super) fn user_address(address: u64) -> bool {
     (USER_BASE..USER_BASE + USER_SIZE).contains(&address) || super::lazy::contains(address)
 }
 
-pub(super) fn resolve_page_fault(address: u64, code: u64) -> bool {
+pub(super) fn resolve_page_fault(address: u64, code: u64) -> vm::FaultOutcome {
     if code & 4 != 0 {
         parallel::rendezvous();
     }
@@ -6895,15 +6933,19 @@ pub(super) fn resolve_page_fault(address: u64, code: u64) -> bool {
         // The lazy region is the kernel's own memory, and this CPU owns its tables.
         if !present {
             super::lazy::resolve(address as *const u8);
-            return true;
+            return vm::FaultOutcome::Resolved;
         }
-        return write && super::lazy::copy_on_write(address);
+        return if write && super::lazy::copy_on_write(address) {
+            vm::FaultOutcome::Resolved
+        } else {
+            vm::FaultOutcome::Segv
+        };
     }
     if vm::in_window(address) {
         // The active space is the one the faulting thread runs in, and only this CPU changes it.
         return active().fault(address, write, present);
     }
-    false
+    vm::FaultOutcome::Segv
 }
 
 pub(super) extern "sysv64" fn fault(vector: u64, code: u64, pc: u64) -> ! {

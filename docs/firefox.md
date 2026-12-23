@@ -942,7 +942,7 @@ does not do yet. Planned work is not listed here. `just check-python` checks the
 | The Firefox package includes C and C++ code, which HATOS does not allow yet. | [#452](https://github.com/OpenHATOS/hatos/issues/452) | [c-and-cpp](#c-and-cpp) | none; `just check-no-c` keeps its current scope |
 | A process that ends from a signal gets no HATOS failure record yet, so a Firefox crash record can be incomplete (FR-012). | [#516](https://github.com/OpenHATOS/hatos/issues/516) | [failure-record-signal](#failure-record-signal) | none |
 | Other processes cannot be read through `/proc` yet, so a tool cannot find a Firefox content process. | [#517](https://github.com/OpenHATOS/hatos/issues/517) | [procfs-other-processes](#procfs-other-processes) | none |
-| The file page cache can serve stale data after an inode is reused, and a failed read ends the process with SIGSEGV instead of returning an error. | [#465](https://github.com/OpenHATOS/hatos/issues/465) | [page-cache](#page-cache) | none |
+| The file page cache does not retain pages after a file's last mapping goes away (by design in ADR 0006). | [ADR 0006](adr/0006-shared-demand-paged-file-pages-with-a-reference-counted-page-cache.md) | [page-cache](#page-cache) | none |
 | Some syscalls and options that Firefox uses, including `PR_SET_NAME`, are not implemented on the x86-64 kernel. | [#470](https://github.com/OpenHATOS/hatos/issues/470) | [unimplemented-syscalls](#unimplemented-syscalls) | none |
 | Some `/proc`, `/sys` and `/dev` paths that Firefox reads are missing on the x86-64 kernel. | [#469](https://github.com/OpenHATOS/hatos/issues/469) | [missing-paths](#missing-paths) | none |
 | Ignored signals interrupt sleeps and waits with EINTR, and `kill` reports the wrong signal source. | [#478](https://github.com/OpenHATOS/hatos/issues/478) | [signal-eintr](#signal-eintr) | none |
@@ -1068,8 +1068,10 @@ does not do yet. Planned work is not listed here. `just check-python` checks the
 
 <a id="page-cache"></a>
 
-- **File page cache.** The file page cache can serve stale pages after an inode is reused, and a read
-  error gives SIGSEGV, not SIGBUS ([#465](https://github.com/OpenHATOS/hatos/issues/465)).
+- **File page cache.** Inode generation keying, `write(2)` / `pwrite(2)` / `ftruncate(2)` /
+  `PUNCH_HOLE` coherence, `SIGBUS` on beyond-EOF and read errors, uncharged file mappings, and
+  `MAP_SHARED` hints / `MAP_FIXED` are implemented ([#465](https://github.com/OpenHATOS/hatos/issues/465)).
+  By design in ADR 0006, pages are released once a file's last mapping goes away.
 
 <a id="unimplemented-syscalls"></a>
 

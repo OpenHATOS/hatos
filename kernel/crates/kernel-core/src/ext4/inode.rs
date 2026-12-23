@@ -22,6 +22,7 @@ pub(super) struct Inode {
     pub sectors: u64,
     pub flags: u32,
     pub block_map: [u8; 60],
+    pub generation: u32,
     pub seed: u32,
     pub file_acl: u64,
     pub delete_next: u32,
@@ -111,7 +112,8 @@ impl<D: BlockDevice> Ext4Fs<D> {
         if extra_size % 4 != 0 || GOOD_OLD_SIZE + extra_size > raw.len() {
             return Err(corrupt);
         }
-        let seed = csum::inode_seed(self.seed, number, le32(&raw, 100));
+        let generation = le32(&raw, 100);
+        let seed = csum::inode_seed(self.seed, number, generation);
         if sb.ro_compat & features::METADATA_CSUM != 0
             && !csum::verify_inode(seed, &raw, extra_size)
         {
@@ -155,6 +157,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
             sectors,
             flags,
             block_map,
+            generation,
             seed,
             delete_next: le32(&raw, 20),
             file_acl: u64::from(le32(&raw, 104)) | u64::from(le16(&raw, 118)) << 32,
@@ -162,6 +165,14 @@ impl<D: BlockDevice> Ext4Fs<D> {
             ctime: Timestamp::parse(&raw, extra_size, 12, 132),
             mtime: Timestamp::parse(&raw, extra_size, 16, 136),
         })
+    }
+
+    /// Read the on-disk inode generation counter (`i_generation`, #465).
+    ///
+    /// # Errors
+    /// Returns an error if the inode is missing, corrupt or unreadable.
+    pub fn generation(&mut self, number: u32) -> Result<u32, Error> {
+        self.inode(number).map(|inode| inode.generation)
     }
 
     /// Read POSIX metadata for an inode.

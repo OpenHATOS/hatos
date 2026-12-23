@@ -240,7 +240,7 @@ CONTRACT_FIXTURES = {
     "k3": ("tests/x86-k3-address-space.rs", "HATOS K3 address space: PASS", [11]),
     "k4": ("tests/x86-k4-shared-memory.rs", "HATOS K4 shared memory: PASS", []),
     "k6": ("tests/x86-k6-procfs.rs", "HATOS K6 procfs: PASS", []),
-    "shared-file-map": ("tests/x86-shared-file-map.rs", "HATOS shared file map: PASS", []),
+    "shared-file-map": ("tests/x86-shared-file-map.rs", "HATOS shared file map: PASS", [7, 7]),
     "k10": ("tests/x86-k10-advisory.rs", "HATOS K10 advisory and barrier: PASS", []),
     "k13": ("tests/x86-k13-socket-options.rs", "HATOS K13 socket options: PASS", []),
     "k14": ("tests/x86-k14-blocking-receive.rs", "HATOS K14 blocking receive: PASS", []),

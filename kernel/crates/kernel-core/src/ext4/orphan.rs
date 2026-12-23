@@ -258,6 +258,9 @@ impl<D: BlockDevice> Ext4Fs<D> {
             if dead {
                 raw.fill(0);
                 put32(raw, ORPHAN_NEXT, deleted_at);
+                // Preserve `i_generation` across deletion so reusing this inode slot advances
+                // to a fresh generation (#465).
+                put32(raw, 100, inode.generation);
             } else {
                 put32(raw, ORPHAN_NEXT, 0);
             }

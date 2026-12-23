@@ -233,33 +233,42 @@ extern "sysv64" fn exception(frame: *mut SyscallFrame, vector: u64, code: u64, c
     // entry does not return until this call does.
     let frame = unsafe { &mut *frame };
     let from_user = frame.cs & 3 == 3;
-    if vector == 14 && user::resolve_page_fault(cr2, code) {
-        return;
+    let mut bus_code = None;
+    if vector == 14 {
+        match user::resolve_page_fault(cr2, code) {
+            super::vm::FaultOutcome::Resolved => return,
+            super::vm::FaultOutcome::Segv => {}
+            super::vm::FaultOutcome::Bus(si_code) => bus_code = Some(si_code),
+        }
     }
     if !from_user {
         user::fault(vector, code, frame.instruction);
     }
-    user_fault(frame, vector, code, cr2);
+    user_fault(frame, vector, code, cr2, bus_code);
 }
 
 /// Delivers a user-mode fault: to the handler when one is installed and the signal is not
 /// blocked, otherwise by the default action, which ends the process.
-fn user_fault(frame: &mut SyscallFrame, vector: u64, code: u64, cr2: u64) {
-    // An address outside the user window and the on-demand regions has no mapping for the
-    // process, so it is `SEGV_MAPERR` even when the hardware reports the page present.
-    let classified = if vector == 14 && !user::user_address(cr2) {
-        code & !PF_PRESENT
+fn user_fault(frame: &mut SyscallFrame, vector: u64, code: u64, cr2: u64, bus_code: Option<i32>) {
+    let fault = if let Some(si_code) = bus_code {
+        Fault::bus(si_code, cr2)
     } else {
-        code
+        // An address outside the user window and the on-demand regions has no mapping for the
+        // process, so it is `SEGV_MAPERR` even when the hardware reports the page present.
+        let classified = if vector == 14 && !user::user_address(cr2) {
+            code & !PF_PRESENT
+        } else {
+            code
+        };
+        fault::classify_exception(
+            u8::try_from(vector).unwrap_or(u8::MAX),
+            classified,
+            cr2,
+            frame.instruction,
+            true,
+        )
+        .unwrap_or(UNMAPPED_USER_VECTOR)
     };
-    let fault = fault::classify_exception(
-        u8::try_from(vector).unwrap_or(u8::MAX),
-        classified,
-        cr2,
-        frame.instruction,
-        true,
-    )
-    .unwrap_or(UNMAPPED_USER_VECTOR);
     let signal = u8::try_from(fault.signal.number()).unwrap_or(SIGSEGV);
     let action = user::handler_action(signal);
     if action[0] > 1 && !user::signal_blocked(signal) {

@@ -819,7 +819,19 @@ impl<D: BlockDevice> Mutation<'_, D> {
         time: WriteTime,
     ) -> Result<u8, Error> {
         let group = (number - 1) / self.geometry.superblock.inodes_per_group;
-        let seed = csum::inode_seed(self.seed, number, 0);
+        // Advance `i_generation` on every allocation so a reused inode number gets a distinct
+        // cache identity (#465) while keeping metadata checksums valid for e2fsck.
+        let generation = {
+            let offset = self.geometry.inode_offset(self.groups, number)?;
+            let block = u32::try_from(offset / BLOCK_BYTES).map_err(|_| Error::Io(-errno::EIO))?;
+            let at = (offset % BLOCK_BYTES) as usize;
+            let mut existing = [0; BLOCK_SIZE];
+            self.step
+                .read(self.dev, block, &mut existing)
+                .map_err(Error::Io)?;
+            le32(&existing[at..at + INODE_SIZE], 100).wrapping_add(1)
+        };
+        let seed = csum::inode_seed(self.seed, number, generation);
         let mut sectors = 0;
         let mut flags = EXTENTS;
         let mut mapping = edit_extent::empty_root();
@@ -869,6 +881,7 @@ impl<D: BlockDevice> Mutation<'_, D> {
             put32(raw, 28, sectors);
             put32(raw, 32, flags);
             raw[40..100].copy_from_slice(&mapping);
+            put32(raw, 100, generation);
             set_size(raw, size);
             for (base, extra) in [(8, 140), (12, 132), (16, 136), (144, 148)] {
                 set_time(raw, base, extra, time.unix_seconds);
