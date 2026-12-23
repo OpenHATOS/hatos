@@ -1131,10 +1131,11 @@ For a new interactive behavior, exercise it in `just gui` as well.
 
 ```sh
 just check-kernel
-just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys, smoke-rust-pselect6 and smoke-rust-epoll-et)
+just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys, smoke-rust-pselect6, smoke-rust-epoll-et and smoke-rust-siglongjmp)
 just smoke-rust-enosys   # 1000x unimplemented syscall ENOSYS + zero UART spam
 just smoke-rust-pselect6 # AArch64 pselect6 / select validation, fd sets, timeout writeback, atomic sigmask/EINTR
 just smoke-rust-epoll-et # AArch64 edge-triggered epoll eventfd and async child-exit wakeups
+just smoke-rust-siglongjmp # AArch64 stateless rt_sigreturn (>64 distinct siglongjmp frames + forged frame rejection)
 just smoke-gui           # or: just smoke-rust-gui
 just smoke-hid           # or: just smoke-rust-hid
 just smoke-ssh           # or: just smoke-rust-ssh
@@ -1170,6 +1171,13 @@ into a 3-entry disposable `-initrd` and runs
 watch reports every write while the counter stays readable and that a SIGCHLD
 handler wakes an async child waiter for two successive children; its log is
 saved to `build/rust-epoll-et-smoke.log`.
+`just smoke-rust-siglongjmp` packs [tests/rust-siglongjmp.rs](../tests/rust-siglongjmp.rs)
+into a 3-entry disposable `-initrd` and runs
+[scripts/smoke-rust-siglongjmp.py](../scripts/smoke-rust-siglongjmp.py) against
+`build/rust-kernel/Image-slim`, verifying 80 distinct `siglongjmp` signal
+recoveries without `rt_sigreturn`, subsequent normal `rt_sigreturn` delivery,
+and `SIGSEGV` rejection of misaligned or forged `rt_sigreturn` frames; its log
+is saved to `build/rust-siglongjmp-smoke.log`.
 
 `just smoke-posix-utilities` compiles the static guest PID 1 fixture
 [tests/rust-posix-utilities-init.rs](../tests/rust-posix-utilities-init.rs),
@@ -1179,7 +1187,7 @@ against `build/rust-kernel/Image` to verify `diffutils` (`diff`, `cmp`,
 `diffutils.txt`), `coreutils --list`, and Brush builtins. The recipe saves its log to
 `build/posix-utilities-smoke.log`.
 
-`just smoke-rust-kernel` runs `just smoke-rust-enosys`, `just smoke-rust-pselect6`, and `just smoke-rust-epoll-et` first and then runs
+`just smoke-rust-kernel` runs `just smoke-rust-enosys`, `just smoke-rust-pselect6`, `just smoke-rust-epoll-et`, and `just smoke-rust-siglongjmp` first and then runs
 [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) with the full
 HATOS initramfs, verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init`
 (`hatos-init` PID 1) activating `console.target`, spawning `hatos-console` →
