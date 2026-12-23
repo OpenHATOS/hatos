@@ -428,25 +428,20 @@ fi
 echo "FIREFOX SMOKE NET route=default via=10.0.2.2 status=$route_default_status"
 echo "FIREFOX SMOKE NET table-after=$(echo $(/bin/busybox route -n 2>&1))"
 mkdir -p /run/hatos
-echo "nameserver 10.0.2.3" > /run/hatos/resolv.conf
-echo "nameserver 10.0.2.3" > /etc/resolv.conf 2>/dev/null
-echo "FIREFOX SMOKE NET resolv=/etc/resolv.conf status=$? nameserver=10.0.2.3"
+# Point the guest resolver at the harness's isolated UDP DNS server on 127.0.0.1:53 (guest 10.0.2.2:53, #556).
+echo "nameserver 10.0.2.2" > /run/hatos/resolv.conf
+echo "nameserver 10.0.2.2" > /etc/resolv.conf 2>/dev/null
+echo "FIREFOX SMOKE NET resolv=/etc/resolv.conf status=$? nameserver=10.0.2.2"
 
-# The test names (T082). The isolated network answers no DNS query, so each test name is mapped in
-# /etc/hosts to the gateway 10.0.2.2, where the test servers listen (the port in the URL picks the server). The package's own libc (musl) reads that file, so
-# a lookup of a test name from the package is a real name resolution, and the HTTPS test checks the
-# certificate against the name.
-echo "10.0.2.2 hatos-smoke.test" >> /etc/hosts
-echo "10.0.2.2 hatos-untrusted.test" >> /etc/hosts
-
-# T082: the name lookup by the package's own libc: busybox is the package's musl binary, and musl's
-# getaddrinfo reads /etc/hosts. Fetching the test page by name is the check: the name resolves and the
-# server answers. The DNS server (diagnostic only) is asked as well, to record what the network does.
+# T082 (#556): real DNS resolution through the package's own libc (musl). Neither test name is placed
+# in /etc/hosts; musl's getaddrinfo queries 10.0.2.2:53 (the isolated namespace DnsServer) and receives
+# 10.0.2.2 for hatos-smoke.test and hatos-untrusted.test. Fetching the test page by name proves the
+# package's DNS resolver path works end to end.
 if [ -n "$pkg_root" ]; then
     name_out=$(LD_LIBRARY_PATH="$pkg_root/firefox-esr:$pkg_root/lib" "$pkg_loader" "$pkg_root/bin/busybox" \
         wget -q -O /dev/null -T 10 "http://hatos-smoke.test:$GUEST_HTTP_PORT/diag" 2>&1)
     name_status=$?
-    echo "FIREFOX SMOKE NAME host=hatos-smoke.test status=$name_status via=package-libc-hosts out=$(echo $name_out)"
+    echo "FIREFOX SMOKE NAME host=hatos-smoke.test status=$name_status via=package-libc-dns out=$(echo $name_out)"
     # Diagnostics (not checks): the same fetch by address through the package's busybox, and through the base's
     # busybox by name, to separate the name lookup from the package's socket use.
     pkg_ip=$(LD_LIBRARY_PATH="$pkg_root/firefox-esr:$pkg_root/lib" "$pkg_loader" "$pkg_root/bin/busybox" \
@@ -455,10 +450,10 @@ if [ -n "$pkg_root" ]; then
     base_name=$(/bin/busybox wget -q -O /dev/null -T 10 "http://hatos-smoke.test:$GUEST_HTTP_PORT/diag" 2>&1)
     echo "FIREFOX SMOKE NET base-busybox-name status=$?"
     dns=$(LD_LIBRARY_PATH="$pkg_root/firefox-esr:$pkg_root/lib" "$pkg_loader" "$pkg_root/bin/busybox" \
-        nslookup localhost 10.0.2.3 2>&1)
+        nslookup hatos-smoke.test 10.0.2.2 2>&1)
 else
-    echo "FIREFOX SMOKE NAME host=hatos-smoke.test status=1 via=package-libc-hosts out=no package root"
-    dns=$(/bin/busybox nslookup localhost 10.0.2.3 2>&1)
+    echo "FIREFOX SMOKE NAME host=hatos-smoke.test status=1 via=package-libc-dns out=no package root"
+    dns=$(/bin/busybox nslookup hatos-smoke.test 10.0.2.2 2>&1)
 fi
 dns_status=$?
 # The first IPv4 address after the answer's `Name:` line (busybox nslookup prints `Address 1: <ip> <name>`).
@@ -470,7 +465,7 @@ for word in $dns; do
     fi
     if [ "$word" = "Name:" ]; then after_name=yes; fi
 done
-echo "FIREFOX SMOKE DNS server=10.0.2.3 name=localhost status=$dns_status addr=${dns_addr:-none} diagnostic=yes"
+echo "FIREFOX SMOKE DNS server=10.0.2.2 name=hatos-smoke.test status=$dns_status addr=${dns_addr:-none} diagnostic=yes"
 
 # Diagnostic, not a check: whether the isolated network carries a TCP connection to the page server.
 # It fetches /diag, a path the page checks ignore, so the probe's own fetch is never counted as Firefox's page request.
