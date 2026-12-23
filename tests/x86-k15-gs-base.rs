@@ -10,6 +10,10 @@
 //! - `ARCH_GET_GS` into an address that is not writable returns EFAULT.
 //! - Three threads on the four processors, each with its own base, keep it across `sched_yield`
 //!   and busy loops that the timer preempts. A new thread starts with its creator's base.
+//! - Four threads spin in pure userspace (no syscalls, so timer preemption dispatches workers to
+//!   application processors) and bracket `%gs:0`/`%gs:8` and `%fs:0` accesses with `cpuid` Local
+//!   APIC ID reads (`cpu_before != 0 && cpu_after == cpu_before`), proving AP execution without
+//!   `ap_fault` BSP fallback (#473).
 //! - A fork child inherits the base. A change in the child does not reach the parent.
 //! - An exec clears the base. The exec'd image is this binary with the argument
 //!   `gs-after-exec`, which must read base 0.
@@ -25,7 +29,7 @@ use core::{
     hint::spin_loop,
     panic::PanicInfo,
     ptr,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 #[link(name = "c")]
@@ -69,10 +73,15 @@ const AFTER_EXEC: &CStr = c"gs-after-exec";
 const ROUNDS: u64 = 200;
 const SPIN: usize = 20_000;
 const BUFFER_WORDS: usize = 8;
-const BUFFER_COUNT: usize = 4;
-/// Buffer 0: the main thread. Buffers 1 and 2: the two threads. Buffer 3: the fork child.
+const BUFFER_COUNT: usize = 5;
+/// Buffer 0: the main thread. Buffers 1..=3: worker threads. Buffer 4: the fork child.
 const MAIN: usize = 0;
-const CHILD: usize = 3;
+const CHILD: usize = 4;
+/// Uninterrupted same-AP `%gs`/`%fs` checks required from each verified worker (#473).
+const AP_REQUIRED_HITS: usize = 16;
+/// Syscall-free spin bound while waiting for timer-driven AP loans (#473).
+const AP_MAX_ITERS: u64 = 200_000;
+const AP_SPIN_STEP: usize = 64;
 
 /// One buffer per context. Word 0 holds the buffer's marker and word 1 is written through `%gs:8`.
 #[repr(C, align(64))]
@@ -92,6 +101,11 @@ struct SigAction {
 static SIGNAL_RUNS: AtomicUsize = AtomicUsize::new(0);
 static SIGNAL_BASE: AtomicU64 = AtomicU64::new(0);
 static SIGNAL_FIRST: AtomicU64 = AtomicU64::new(0);
+
+static AP_READY: AtomicUsize = AtomicUsize::new(0);
+static AP_VERIFIED: AtomicUsize = AtomicUsize::new(0);
+static AP_DONE: AtomicBool = AtomicBool::new(false);
+static AP_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn say(message: &[u8]) {
     // SAFETY: The buffer is readable for its whole length, and fd 1 is the console.
@@ -146,11 +160,49 @@ fn set_gs_base(base: u64) -> c_long {
 }
 
 /// Reads `%gs:0`. Only call it while the base is a buffer that this fixture set.
+/// Reads word 0 at `%gs:0`.
 fn gs_first() -> u64 {
     let value: u64;
     // SAFETY: Callers check that the base is a buffer first, so this reads that buffer's word 0.
     unsafe { asm!("mov {value}, gs:[0]", value = out(reg) value, options(nostack, readonly, preserves_flags)) };
     value
+}
+
+/// Writes word 1 at `%gs:8`.
+fn write_gs_second(value: u64) {
+    // SAFETY: Callers set the GS base to their own buffer, so `%gs:8` is their owned word 1.
+    unsafe { asm!("mov gs:[8], {value}", value = in(reg) value, options(nostack, preserves_flags)) };
+}
+
+/// Reads word 0 at `%fs:0` (musl's `pthread_self()` pointer on x86-64).
+fn fs_first() -> u64 {
+    let value: u64;
+    // SAFETY: musl keeps `%fs` pointed at the calling thread's `struct __pthread` whose word 0 is self.
+    unsafe { asm!("mov {value}, fs:[0]", value = out(reg) value, options(nostack, readonly, preserves_flags)) };
+    value
+}
+
+/// Returns the executing CPU's Local APIC ID (`cpuid` leaf 1, `EBX[31:24]`).
+/// On HATOS and QEMU x86-64 SMP, the BSP has APIC ID 0 and APs have non-zero APIC IDs (#473).
+fn apic_id() -> u32 {
+    let ebx: u32;
+    // SAFETY: `cpuid` is an unprivileged user-mode instruction on x86-64. `rbx` is preserved
+    // across `cpuid` via `xchg` because LLVM may reserve `rbx`.
+    unsafe {
+        asm!(
+            "xchg rbx, {tmp}",
+            "cpuid",
+            "mov {ebx:e}, ebx",
+            "xchg rbx, {tmp}",
+            tmp = inout(reg) 0_u64 => _,
+            inout("eax") 1_u32 => _,
+            ebx = out(reg) ebx,
+            out("ecx") _,
+            out("edx") _,
+            options(nostack, preserves_flags),
+        );
+    }
+    ebx >> 24
 }
 
 /// True when the base is buffer `index` and `%gs:0` and `%gs:8` access that buffer. Writes
@@ -261,6 +313,117 @@ fn check_threads() -> bool {
         pthread_join(first, &raw mut first_result) == 0 && pthread_join(second, &raw mut second_result) == 0
     };
     passed && joined && first_result.is_null() && second_result.is_null()
+}
+
+extern "C" fn ap_worker(argument: *mut c_void) -> *mut c_void {
+    let index = argument as usize;
+    store_marker(index);
+    if set_gs_base(buffer(index)) != 0 {
+        AP_FAILED.store(true, Ordering::Release);
+        AP_READY.fetch_add(1, Ordering::Release);
+        return 1 as *mut c_void;
+    }
+    let expected_fs = fs_first();
+    if expected_fs == 0 {
+        AP_FAILED.store(true, Ordering::Release);
+        AP_READY.fetch_add(1, Ordering::Release);
+        return 1 as *mut c_void;
+    }
+    AP_READY.fetch_add(1, Ordering::Release);
+    while AP_READY.load(Ordering::Acquire) < 4 && !AP_DONE.load(Ordering::Acquire) {
+        spin_loop();
+    }
+    let mut ap_hits = 0usize;
+    let mut iter = 1_u64;
+    while iter <= AP_MAX_ITERS && !AP_DONE.load(Ordering::Acquire) {
+        let cpu_before = apic_id();
+        let gs_val = gs_first();
+        write_gs_second(iter);
+        let stored = BUFFERS.0[index * BUFFER_WORDS + 1].load(Ordering::Relaxed);
+        let fs_val = fs_first();
+        let cpu_after = apic_id();
+        if gs_val != marker(index) || stored != iter || fs_val != expected_fs {
+            AP_FAILED.store(true, Ordering::Release);
+            return 1 as *mut c_void;
+        }
+        if cpu_before != 0 && cpu_after == cpu_before {
+            ap_hits += 1;
+            if ap_hits >= AP_REQUIRED_HITS {
+                AP_VERIFIED.fetch_add(1, Ordering::AcqRel);
+                break;
+            }
+        }
+        for _ in 0..AP_SPIN_STEP {
+            spin_loop();
+        }
+        iter += 1;
+    }
+    ptr::null_mut()
+}
+
+/// Proves that `%gs`- and `%fs`-relative user accesses actually execute on application
+/// processors without bouncing back to the BSP through `ap_fault` (#473).
+///
+/// All four threads spin in pure userspace (no syscalls, which would call `parallel::rendezvous`
+/// and park APs) until timer preemption (`parallel::launch`) dispatches the workers onto APs.
+/// Checking `cpuid` Local APIC ID immediately before and after `%gs` and `%fs` accesses guarantees
+/// that an unmapped/wrong AP base cannot hide behind an `ap_fault` retry on the BSP.
+fn check_ap_handoff() -> bool {
+    store_marker(MAIN);
+    if set_gs_base(buffer(MAIN)) != 0 {
+        return false;
+    }
+    let main_fs = fs_first();
+    if main_fs == 0 {
+        return false;
+    }
+    AP_READY.store(0, Ordering::Release);
+    AP_VERIFIED.store(0, Ordering::Release);
+    AP_DONE.store(false, Ordering::Release);
+    AP_FAILED.store(false, Ordering::Release);
+
+    let mut threads = [0 as c_ulong; 3];
+    for (slot, thread) in threads.iter_mut().enumerate() {
+        let index = slot + 1;
+        // SAFETY: `thread` is a live local and `ap_worker` is a valid start routine.
+        if unsafe { pthread_create(thread, ptr::null(), ap_worker, index as *mut c_void) } != 0 {
+            AP_DONE.store(true, Ordering::Release);
+            return false;
+        }
+    }
+
+    AP_READY.fetch_add(1, Ordering::Release);
+    while AP_READY.load(Ordering::Acquire) < 4 && !AP_FAILED.load(Ordering::Acquire) {
+        spin_loop();
+    }
+
+    let mut iter = 1_u64;
+    while iter <= AP_MAX_ITERS
+        && AP_VERIFIED.load(Ordering::Acquire) < 2
+        && !AP_FAILED.load(Ordering::Acquire)
+    {
+        write_gs_second(iter);
+        if gs_first() != marker(MAIN)
+            || BUFFERS.0[MAIN * BUFFER_WORDS + 1].load(Ordering::Relaxed) != iter
+            || fs_first() != main_fs
+        {
+            AP_FAILED.store(true, Ordering::Release);
+            break;
+        }
+        for _ in 0..AP_SPIN_STEP {
+            spin_loop();
+        }
+        iter += 1;
+    }
+    AP_DONE.store(true, Ordering::Release);
+
+    let mut joined = true;
+    for thread in threads {
+        let mut result: *mut c_void = ptr::null_mut();
+        // SAFETY: Each thread handle was created above and is joined once.
+        joined &= unsafe { pthread_join(thread, &raw mut result) } == 0 && result.is_null();
+    }
+    joined && !AP_FAILED.load(Ordering::Acquire) && AP_VERIFIED.load(Ordering::Acquire) >= 2
 }
 
 /// Waits for `pid` and returns true when it exited normally with status 0.
@@ -392,6 +555,7 @@ extern "C" fn main(argc: c_int, argv: *const *const c_char, _env: *const *const 
         & check(b"the highest base below TASK_SIZE_MAX is accepted", check_top_of_user())
         & check(b"ARCH_GET_GS into an unwritable address is EFAULT", check_get_bad_pointer())
         & check(b"threads keep their own bases and start with their creator's", check_threads())
+        & check(b"application processors execute %gs and %fs accesses without BSP fallback", check_ap_handoff())
         & check(b"a fork inherits the base and a change in the child stays there", check_fork())
         & check(b"exec clears the base", check_exec_clears())
         & check(b"a SIGINT handler in a fork child sees the base, and it is unchanged after sigreturn", check_signal());
