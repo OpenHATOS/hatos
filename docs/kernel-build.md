@@ -1904,7 +1904,10 @@ include:
     S16LE alternate with `select_uac1_alt` after SET_CONFIGURATION, and sends 48 kHz
     SET_CUR as a best effort (ignored if the device refuses it). Packets come from
     `/dev/hatos-pcm`, one per service interval, and are paced by the controller
-    through the ring. A USB device takes precedence over HD Audio and VirtIO sound
+    through the ring; the playback writer pumps the xHCI event ring directly via
+    `xhci::pump_events` (#552) rather than calling the PS/2 input path, buffering any
+    completed HID reports in `kernel_core::xhci_iso::HidReportQueue` until the input
+    driver polls them. A USB device takes precedence over HD Audio and VirtIO sound
     when attached. The smoke for this path is `just smoke-x86-rust-usb-audio`
     (QEMU `usb-audio`, full-speed UAC1), which checks the timing and sign pattern of
     `usb-audio.wav` and that no packet was lost. Its amplitude is read from the
