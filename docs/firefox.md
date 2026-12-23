@@ -164,6 +164,29 @@ closure (88 files, 211 MB decoded) and the runtime-only files are in
   `tests/test_firefox_package.py` runs two clean builds with one key and compares them. It found one
   real fault: the verification step built its volume path from the working directory, so an absolute
   `HATOS_FIREFOX_BUILD_DIR` failed. That is fixed.
+- **What changes the package and catalog digests** ([#584](https://github.com/OpenHATOS/hatos/issues/584)).
+  Two clean builds on the **same commit** with the same toolchain produce byte-identical package
+  (`.tar.gz`) bytes (verified by `PackageDeterminismTests` on 2026-12-23): file mtimes, directory
+  creation order, build directory path, wall-clock time, signing key, and `HATOS_FIREFOX_EXPIRES` do
+  not affect the package digest. The **package digest changes** when any packed input changes:
+  1. **Git `HEAD` (`source_revision`)**: `scripts/build-firefox-package.sh` writes `git rev-parse HEAD`
+     into `manifest.json` as `source_revision`. Building on a different commit changes `manifest.json`
+     and therefore changes the `.tar.gz` digest (often shifting the compressed size by a few bytes even
+     when zero payload files changed — that accounts for the 2026-12-18 `e50326…` / 219,476,385-byte
+     and 2026-12-19 `e7b9bef…` / 219,476,388-byte builds across `3baa15e..8a993fa`).
+  2. **Locked Alpine archives and base image**: re-pinning `config/firefox/packages.lock` (including
+     an updated `firefox-esr` archive or `origin.built` date) or changing the base image in
+     `config/firefox/Containerfile`.
+  3. **HATOS payload files, manifest template, or launcher toolchain**: edits to
+     `config/firefox/launcher.rs` (or a different host `rustc` version compiling static `bin/firefox`),
+     `config/firefox/hatos-prefs.js`, `config/firefox/hatos-firefox.desktop`,
+     `config/firefox/hatos-fonts.conf`, `config/firefox/manifest.json.in`,
+     `config/licenses/firefox-packages.spdx`, `config/licenses/firefox/*.txt`, or the required-file
+     list written by `scripts/firefox_payload_check.py`.
+  4. **Packer settings**: `scripts/rack-pack.py` compression level, USTAR layout, or host Python `zlib`.
+  The **catalog (`.tar`) digest** additionally changes when the signing key or algorithm changes (a new
+  development key, or non-deterministic ECDSA PIV signatures), or when `HATOS_FIREFOX_EXPIRES` or the
+  catalog revision changes.
 - Six paths contain `+`: `lib/libstdc++.so.6` (two files) and the glycin loaders under `2+/`.
   Hat Rack now accepts `+` in path components (T055). The upstream names are kept.
 - Symbolic links are copied as files, so some libraries appear twice in the package. Hat Rack
@@ -1125,7 +1148,7 @@ Hardware results (the mini PC) and QEMU regression results are reported separate
 | Firefox package with the desktop entry and build date | `just build-firefox-package` | Pass (2026-12-18): 219,099,042 bytes; payload 1,518 files; `origin.built` 1795540815; `share/applications/hatos-firefox.desktop` present and Alpine's entry absent; import, install (publishes the entry) and verify in the pinned Alpine container |
 | Payload gate: fixture ELF closure, licence records and licence files, required list, build gate | `python3 -m unittest tests/test_firefox_package.py` (PayloadCheckTests, PackageBuildGateTests, LauncherStartFailureTests) | Pass (2026-12-18) |
 | Package bytes do not depend on file times or creation order | `python3 -m unittest tests/test_firefox_package.py` (PackageBytesIgnoreFileTimesTests) | Pass (2026-12-18); a guard, it passed before the T094 change |
-| Two package builds from one revision are byte-identical (package and catalog) | `python3 -m unittest tests/test_firefox_package.py` (PackageDeterminismTests, 2 clean builds, one shared test key) | Pass (2026-12-18, 60 s); it failed before the verify-path fix, see Build the package |
+| Two package builds from one revision are byte-identical (package and catalog) | `python3 -m unittest tests/test_firefox_package.py` (PackageDeterminismTests, 2 clean builds, one shared test key) | Pass (2026-12-18, 60 s; re-verified 2026-12-23 on `4035c50`, 109 s, [#584](https://github.com/OpenHATOS/hatos/issues/584)); it failed before the verify-path fix, see Build the package |
 | Two `just build-firefox-package` runs in one build directory give identical bytes | `just build-firefox-package` twice, then `cmp` on the package, the catalog and `release.json` | Pass (2026-12-18): both runs exit 0; `cmp` exit 0 for the package (219,476,377 bytes, SHA-256 `4de905609b3a67c33bf5526f79bec78dfb114f8ff14a0831c9987cedd304ed24`), the catalog (SHA-256 `806c146fa4450011c96dc2a6b4547cee2d683f7f309afd783a66a42005cae73f`) and `release.json`; 1,641 payload files |
 | Licence file per locked package; committed files and records match the generator (7 tests) | `python3 -m unittest tests/test_firefox_licences.py` | Pass (2026-12-18) |
 | Limitation records: issue format, anchors, one issue per record (6 tests) | `python3 -m unittest tests/test_firefox_limits.py` | Pass (2026-12-18) |

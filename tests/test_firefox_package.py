@@ -9,6 +9,7 @@ The fixture ELF files are generated here: a 64-bit little-endian x86-64 file wit
 PT_INTERP, a PT_DYNAMIC and DT_NEEDED entries. They are never executed.
 """
 from pathlib import Path
+import hashlib
 import os
 import shutil
 import struct
@@ -396,7 +397,7 @@ class PackageBytesIgnoreFileTimesTests(unittest.TestCase):
     the times and the order are varied here.
     """
 
-    def build_package(self, root, files, times):
+    def build_package(self, root, files, times, source_revision="fixture"):
         payload = root / "payload"
         for relative in files:
             path = payload / relative
@@ -408,7 +409,7 @@ class PackageBytesIgnoreFileTimesTests(unittest.TestCase):
         subprocess.run(
             [sys.executable, str(SCRIPTS / "rack-pack.py"), "--id", "firefox", "--version", "1.0.0",
              "--base-min", "1", "--base-max", "1", "--licenses", "MIT",
-             "--source-revision", "fixture", "--cli", "firefox", "bin/firefox",
+             "--source-revision", source_revision, "--cli", "firefox", "bin/firefox",
              "--payload", str(payload), "--output", str(output)],
             check=True, capture_output=True, text=True)
         return output.read_bytes()
@@ -420,6 +421,21 @@ class PackageBytesIgnoreFileTimesTests(unittest.TestCase):
             two = self.build_package(Path(second), list(reversed(names)), 1_900_000_000)
 
         self.assertEqual(one, two)
+
+    def test_different_source_revision_changes_package_digest(self):
+        """A new git HEAD changes manifest.json's source_revision even with identical payload (#584)."""
+        names = ["bin/firefox", "share/a.txt", "etc/z.conf"]
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            one = self.build_package(
+                Path(first), names, 1_700_000_000,
+                source_revision="3baa15e000000000000000000000000000000000",
+            )
+            two = self.build_package(
+                Path(second), names, 1_700_000_000,
+                source_revision="8a993fa000000000000000000000000000000000",
+            )
+
+        self.assertNotEqual(hashlib.sha256(one).hexdigest(), hashlib.sha256(two).hexdigest())
 
 
 def missing_build_prerequisites():
