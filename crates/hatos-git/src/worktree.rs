@@ -5,8 +5,8 @@ use std::path::Path;
 
 pub(crate) enum Entry {
     Missing,
-    File { executable: bool },
-    Symlink(Vec<u8>),
+    File,
+    Symlink,
     Dir,
 }
 
@@ -105,6 +105,41 @@ pub(crate) fn classify(root: &Path, rel: &str) -> Result<Entry> {
 #[cfg(test)]
 thread_local! {
     static FAIL_ENTROPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_WRITE_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FAIL_INDEX_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_HEAD_UPDATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_write_after(count: Option<usize>) {
+    FAIL_WRITE_AFTER.set(count);
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_index_publish(fail: bool) {
+    FAIL_INDEX_PUBLISH.set(fail);
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_head_update(fail: bool) {
+    FAIL_HEAD_UPDATE.set(fail);
+}
+
+#[cfg(test)]
+pub(crate) fn take_fail_head_update() -> bool {
+    FAIL_HEAD_UPDATE.replace(false)
+}
+
+#[cfg(test)]
+fn check_injected_write_failure() -> Result<()> {
+    if let Some(remaining) = FAIL_WRITE_AFTER.get() {
+        if remaining == 0 {
+            FAIL_WRITE_AFTER.set(None);
+            return Err(Error::msg("injected worktree write I/O failure"));
+        }
+        FAIL_WRITE_AFTER.set(Some(remaining - 1));
+    }
+    Ok(())
 }
 
 fn staging_name() -> String {
@@ -192,7 +227,7 @@ impl Worktree {
     }
 
     pub(crate) fn classify(&self, rel: &str) -> Result<Entry> {
-        use rustix::fs::{AtFlags, FileType, readlinkat, statat};
+        use rustix::fs::{AtFlags, FileType, statat};
         if rel.is_empty() {
             rustix::fs::fstat(&self.0)?;
             return Ok(Entry::Dir);
@@ -208,10 +243,8 @@ impl Worktree {
             Err(e) => return Err(e.into()),
         };
         Ok(match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Symlink => Entry::Symlink(readlinkat(parent, leaf, Vec::new())?.into_bytes()),
-            FileType::RegularFile => Entry::File {
-                executable: stat.st_mode & 0o111 != 0,
-            },
+            FileType::Symlink => Entry::Symlink,
+            FileType::RegularFile => Entry::File,
             _ => Entry::Dir,
         })
     }
@@ -252,6 +285,97 @@ impl Worktree {
         }
     }
 
+    /// Descriptor-relative read of a regular file or symbolic link target (#30).
+    ///
+    /// Opens the leaf directly relative to the pinned parent directory descriptor using
+    /// `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, eliminating the pathname reopen race between
+    /// classification and reading and avoiding blocking on special files.
+    pub(crate) fn read_entry(&self, rel: &str) -> Result<Option<(Vec<u8>, bool)>> {
+        use rustix::fs::{FileType, Mode, OFlags, fstat, openat, readlinkat};
+        use std::io::Read;
+        if rel.is_empty() {
+            return Ok(None);
+        }
+        let Some(fds) = self.parents(rel, false)? else {
+            return Ok(None);
+        };
+        let parent = fds.last().unwrap_or(&self.0);
+        let leaf = rel.rsplit('/').next().unwrap();
+        let fd = match openat(
+            parent,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NXIO) => return Ok(None),
+            Err(rustix::io::Errno::LOOP) => {
+                let target = readlinkat(parent, leaf, Vec::new())?.into_bytes();
+                return Ok(Some((target, false)));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let stat = fstat(&fd)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Ok(None);
+        }
+        let executable = stat.st_mode & 0o111 != 0;
+        let mut file = std::fs::File::from(fd);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some((bytes, executable)))
+    }
+
+    pub(crate) fn ensure_dir(&self, rel: &str) -> Result<()> {
+        use rustix::fs::{Mode, mkdirat};
+        let fds = self.parents(rel, true)?.unwrap();
+        let parent = fds.last().unwrap_or(&self.0);
+        let leaf = rel.rsplit('/').next().unwrap();
+        match mkdirat(parent, leaf, Mode::from_raw_mode(0o777)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn snapshot(&self, rel: &str) -> Result<SavedEntry> {
+        use rustix::fs::{FileType, Mode, OFlags, fstat, openat, readlinkat};
+        use std::io::Read;
+        let Some(fds) = self.parents(rel, false)? else {
+            return Ok(SavedEntry::Missing);
+        };
+        let parent = fds.last().unwrap_or(&self.0);
+        let leaf = rel.rsplit('/').next().unwrap();
+        let fd = match openat(
+            parent,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NXIO) => {
+                return Ok(SavedEntry::Missing);
+            }
+            Err(rustix::io::Errno::LOOP) => {
+                return Ok(SavedEntry::Symlink(
+                    readlinkat(parent, leaf, Vec::new())?.into_bytes(),
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let stat = fstat(&fd)?;
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => {
+                let executable = stat.st_mode & 0o111 != 0;
+                let mut file = std::fs::File::from(fd);
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(SavedEntry::File { bytes, executable })
+            }
+            FileType::Directory => Ok(SavedEntry::EmptyDir),
+            _ => Ok(SavedEntry::Missing),
+        }
+    }
+
     pub(crate) fn write_blob(
         &self,
         repo: &gix::Repository,
@@ -259,7 +383,8 @@ impl Worktree {
         id: gix::ObjectId,
         mode: gix::index::entry::Mode,
     ) -> Result<gix::index::entry::Stat> {
-        self.write_blob_inner(repo, rel, id, mode, true)
+        let blob = repo.find_blob(id)?;
+        self.write_data_inner(rel, &blob.data, mode, true, true)
     }
 
     pub(crate) fn write_new_blob(
@@ -269,22 +394,28 @@ impl Worktree {
         id: gix::ObjectId,
         mode: gix::index::entry::Mode,
     ) -> Result<gix::index::entry::Stat> {
-        self.write_blob_inner(repo, rel, id, mode, false)
+        let blob = repo.find_blob(id)?;
+        self.write_data_inner(rel, &blob.data, mode, false, true)
     }
 
-    fn write_blob_inner(
+    fn write_data_inner(
         &self,
-        repo: &gix::Repository,
         rel: &str,
-        id: gix::ObjectId,
+        data: &[u8],
         mode: gix::index::entry::Mode,
         replace: bool,
+        allow_fault_injection: bool,
     ) -> Result<gix::index::entry::Stat> {
         use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, symlinkat, unlinkat};
         use std::{io::Write, os::unix::ffi::OsStrExt};
-        let blob = repo.find_blob(id)?;
+        #[cfg(test)]
+        if allow_fault_injection {
+            check_injected_write_failure()?;
+        }
+        #[cfg(not(test))]
+        let _ = allow_fault_injection;
         if mode == gix::index::entry::Mode::SYMLINK {
-            validate_symlink(&blob.data)?;
+            validate_symlink(data)?;
         }
         let fds = self.parents(rel, true)?.unwrap();
         let parent = fds.last().unwrap_or(&self.0);
@@ -294,12 +425,8 @@ impl Worktree {
             loop {
                 let name = staging_name();
                 let result = if mode == gix::index::entry::Mode::SYMLINK {
-                    symlinkat(
-                        std::ffi::OsStr::from_bytes(&blob.data),
-                        parent,
-                        name.as_str(),
-                    )
-                    .map(|()| None)
+                    symlinkat(std::ffi::OsStr::from_bytes(data), parent, name.as_str())
+                        .map(|()| None)
                 } else {
                     openat(
                         parent,
@@ -320,7 +447,7 @@ impl Worktree {
                 }
             }
         } else if mode == gix::index::entry::Mode::SYMLINK {
-            symlinkat(std::ffi::OsStr::from_bytes(&blob.data), parent, leaf)?;
+            symlinkat(std::ffi::OsStr::from_bytes(data), parent, leaf)?;
             (leaf.to_owned(), None)
         } else {
             let fd = openat(
@@ -339,7 +466,7 @@ impl Worktree {
         };
         let result = (|| -> Result<_> {
             let stat = if let Some(ref mut file) = file {
-                file.write_all(&blob.data)?;
+                file.write_all(data)?;
                 let bits = if mode == gix::index::entry::Mode::FILE_EXECUTABLE {
                     0o755
                 } else {
@@ -423,6 +550,126 @@ impl Worktree {
     }
 }
 
+enum SavedEntry {
+    Missing,
+    File { bytes: Vec<u8>, executable: bool },
+    Symlink(Vec<u8>),
+    EmptyDir,
+}
+
+/// Best-effort rollback journal for worktree mutations in `checkout` and `restore` (#30).
+///
+/// Each touched path is snapshotted once before its first modification; if the transaction is
+/// dropped without calling [`WorktreeTxn::commit`], all recorded paths are restored in reverse
+/// order so file-to-directory transitions and deleted files recover cleanly.
+pub(crate) struct WorktreeTxn<'a> {
+    worktree: &'a Worktree,
+    saved: Vec<(String, SavedEntry)>,
+    seen: std::collections::HashSet<String>,
+    committed: bool,
+}
+
+impl<'a> WorktreeTxn<'a> {
+    pub(crate) fn new(worktree: &'a Worktree) -> Self {
+        Self {
+            worktree,
+            saved: Vec::new(),
+            seen: std::collections::HashSet::new(),
+            committed: false,
+        }
+    }
+
+    fn record(&mut self, rel: &str) -> Result<()> {
+        if self.seen.contains(rel) {
+            return Ok(());
+        }
+        let saved = self.worktree.snapshot(rel)?;
+        self.seen.insert(rel.to_owned());
+        self.saved.push((rel.to_owned(), saved));
+        Ok(())
+    }
+
+    pub(crate) fn remove_and_prune(&mut self, rel: &str) -> Result<()> {
+        self.record(rel)?;
+        self.worktree.remove_and_prune(rel)
+    }
+
+    pub(crate) fn remove_dir(&mut self, rel: &str) -> Result<()> {
+        self.record(rel)?;
+        self.worktree.remove_dir(rel)
+    }
+
+    pub(crate) fn write_blob(
+        &mut self,
+        repo: &gix::Repository,
+        rel: &str,
+        id: gix::ObjectId,
+        mode: gix::index::entry::Mode,
+    ) -> Result<gix::index::entry::Stat> {
+        self.record(rel)?;
+        self.worktree.write_blob(repo, rel, id, mode)
+    }
+
+    pub(crate) fn write_new_blob(
+        &mut self,
+        repo: &gix::Repository,
+        rel: &str,
+        id: gix::ObjectId,
+        mode: gix::index::entry::Mode,
+    ) -> Result<gix::index::entry::Stat> {
+        self.record(rel)?;
+        self.worktree.write_new_blob(repo, rel, id, mode)
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+        self.saved.clear();
+    }
+
+    pub(crate) fn rollback(&mut self) {
+        if self.committed {
+            return;
+        }
+        self.committed = true;
+        for (rel, entry) in self.saved.drain(..).rev() {
+            match entry {
+                SavedEntry::Missing => {
+                    let _ = self.worktree.remove_and_prune(&rel);
+                }
+                SavedEntry::File { bytes, executable } => {
+                    let mode = if executable {
+                        gix::index::entry::Mode::FILE_EXECUTABLE
+                    } else {
+                        gix::index::entry::Mode::FILE
+                    };
+                    let _ = self
+                        .worktree
+                        .write_data_inner(&rel, &bytes, mode, true, false);
+                }
+                SavedEntry::Symlink(target) => {
+                    let _ = self.worktree.write_data_inner(
+                        &rel,
+                        &target,
+                        gix::index::entry::Mode::SYMLINK,
+                        true,
+                        false,
+                    );
+                }
+                SavedEntry::EmptyDir => {
+                    let _ = self.worktree.remove_and_prune(&rel);
+                    let _ = self.worktree.ensure_dir(&rel);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WorktreeTxn<'_> {
+    fn drop(&mut self) {
+        self.rollback();
+    }
+}
+
 /// A lock held from before reading the index until its atomic replacement.
 #[allow(dead_code)]
 pub(crate) struct IndexLock(gix::lock::File);
@@ -449,10 +696,36 @@ impl IndexLock {
 
     pub(crate) fn publish(mut self, index: &gix::index::File) -> Result<()> {
         use std::io::Write;
+        #[cfg(test)]
+        if FAIL_INDEX_PUBLISH.replace(false) {
+            return Err(Error::msg("injected index publish failure"));
+        }
         index.write_to(&mut self.0, gix::index::write::Options::default())?;
         self.0.flush()?;
         self.0.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn publish_bytes(mut self, bytes: &[u8]) -> Result<()> {
+        use std::io::Write;
+        self.0.write_all(bytes)?;
+        self.0.flush()?;
+        self.0.commit()?;
+        Ok(())
+    }
+}
+
+/// Best-effort restoration of `.git/index` from a prior byte snapshot after a failed HEAD update.
+pub(crate) fn restore_index_bytes(repo: &gix::Repository, previous: Option<&[u8]>) {
+    match previous {
+        Some(bytes) => {
+            if let Ok(lock) = IndexLock::acquire(repo) {
+                let _ = lock.publish_bytes(bytes);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(repo.index_path());
+        }
     }
 }
 
@@ -655,5 +928,121 @@ mod tests {
         assert!(check_parents(dir.path(), "link/evil").is_err());
         assert!(check_parents(dir.path(), ".git/hooks/pre-commit").is_err());
         assert!(check_parents(dir.path(), "../evil").is_err());
+    }
+
+    #[test]
+    fn read_entry_handles_files_symlinks_dirs_fifos_and_swapped_ancestors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("plain.txt"), b"hello\n").unwrap();
+        std::fs::write(root.path().join("run.sh"), b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            root.path().join("run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("dangling/target", root.path().join("link")).unwrap();
+        std::fs::create_dir(root.path().join("subdir")).unwrap();
+        std::fs::write(outside.path().join("secret"), b"outside").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("escaped")).unwrap();
+
+        let tree = Worktree::open(root.path()).unwrap();
+        assert_eq!(tree.read_entry("").unwrap(), None);
+        assert_eq!(tree.read_entry("missing").unwrap(), None);
+        assert_eq!(tree.read_entry("missing/child").unwrap(), None);
+        assert_eq!(tree.read_entry("subdir").unwrap(), None);
+        assert_eq!(
+            tree.read_entry("plain.txt").unwrap(),
+            Some((b"hello\n".to_vec(), false))
+        );
+        assert_eq!(
+            tree.read_entry("run.sh").unwrap(),
+            Some((b"#!/bin/sh\n".to_vec(), true))
+        );
+        assert_eq!(
+            tree.read_entry("link").unwrap(),
+            Some((b"dangling/target".to_vec(), false))
+        );
+        assert!(tree.read_entry("escaped/secret").is_err());
+
+        // Named pipe (FIFO) must return Ok(None) without blocking thanks to O_NONBLOCK.
+        rustix::fs::mknodat(
+            &tree.0,
+            "pipe",
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert_eq!(tree.read_entry("pipe").unwrap(), None);
+
+        // UNIX domain socket (openat -> ENXIO) must also return Ok(None).
+        let _listener = std::os::unix::net::UnixListener::bind(root.path().join("sock")).unwrap();
+        assert_eq!(tree.read_entry("sock").unwrap(), None);
+    }
+
+    #[test]
+    fn worktree_txn_rolls_back_files_symlinks_and_empty_dirs_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let blob_new = repo.write_blob(b"replaced\n").unwrap().detach();
+        let blob_link = repo.write_blob(b"new-target").unwrap().detach();
+
+        std::fs::write(dir.path().join("keep.sh"), b"orig-exec\n").unwrap();
+        std::fs::set_permissions(
+            dir.path().join("keep.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("orig-target", dir.path().join("sym")).unwrap();
+        std::fs::create_dir(dir.path().join("was_empty_dir")).unwrap();
+
+        let tree = Worktree::open(dir.path()).unwrap();
+        {
+            let mut txn = WorktreeTxn::new(&tree);
+            txn.write_blob(&repo, "keep.sh", blob_new, gix::index::entry::Mode::FILE)
+                .unwrap();
+            txn.write_blob(&repo, "sym", blob_link, gix::index::entry::Mode::SYMLINK)
+                .unwrap();
+            txn.remove_dir("was_empty_dir").unwrap();
+            txn.write_new_blob(
+                &repo,
+                "was_empty_dir",
+                blob_new,
+                gix::index::entry::Mode::FILE,
+            )
+            .unwrap();
+            txn.write_new_blob(
+                &repo,
+                "added/nested.txt",
+                blob_new,
+                gix::index::entry::Mode::FILE,
+            )
+            .unwrap();
+            // Drop without commit() -> automatic rollback in reverse order.
+        }
+
+        assert_eq!(
+            std::fs::read(dir.path().join("keep.sh")).unwrap(),
+            b"orig-exec\n"
+        );
+        assert_ne!(
+            std::fs::metadata(dir.path().join("keep.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        assert_eq!(
+            std::fs::read_link(dir.path().join("sym")).unwrap(),
+            std::path::Path::new("orig-target")
+        );
+        assert!(dir.path().join("was_empty_dir").is_dir());
+        assert!(!dir.path().join("added").exists());
     }
 }

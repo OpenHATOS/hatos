@@ -78,6 +78,10 @@ fn flatten(
 }
 
 fn set_head(repo: &gix::Repository, target: gix::refs::Target, message: String) -> Result<()> {
+    #[cfg(test)]
+    if worktree::take_fail_head_update() {
+        return Err(Error::msg("injected HEAD update failure"));
+    }
     repo.edit_reference(RefEdit {
         change: RefChange::Update {
             log: LogChange {
@@ -133,9 +137,15 @@ fn require_clean(repo: &gix::Repository) -> Result<()> {
     )))
 }
 
-/// Move the working tree from the `old` file set to `new`, byte for byte.
-fn apply(repo: &gix::Repository, root: &Path, old: &Files, new: &Files) -> Result<()> {
-    let worktree = worktree::Worktree::open(root)?;
+/// Move the working tree from the `old` file set to `new`, byte for byte, recording every
+/// mutation in `txn` so a mid-checkout I/O, index, or HEAD error rolls the worktree back (#30).
+fn apply(
+    repo: &gix::Repository,
+    worktree: &worktree::Worktree,
+    txn: &mut worktree::WorktreeTxn<'_>,
+    old: &Files,
+    new: &Files,
+) -> Result<()> {
     for (path, (id, mode)) in new {
         let mut parent = Path::new(path).parent();
         let mut blocked = false;
@@ -147,7 +157,7 @@ fn apply(repo: &gix::Repository, root: &Path, old: &Files, new: &Files) -> Resul
                 return Err(Error::msg(format!("'{name}' is in the way")));
             }
             if old.contains_key(name) && !new.contains_key(name) {
-                if !matches!(worktree.classify(name)?, worktree::Entry::File { .. }) {
+                if !matches!(worktree.classify(name)?, worktree::Entry::File) {
                     return Err(Error::msg(format!("'{name}' is in the way")));
                 }
                 blocked = true;
@@ -165,7 +175,7 @@ fn apply(repo: &gix::Repository, root: &Path, old: &Files, new: &Files) -> Resul
         }
     }
     for path in old.keys().filter(|path| !new.contains_key(*path)) {
-        worktree.remove_and_prune(path)?;
+        txn.remove_and_prune(path)?;
     }
     for (path, (id, mode)) in new {
         if old.get(path) == Some(&(*id, *mode)) {
@@ -173,20 +183,11 @@ fn apply(repo: &gix::Repository, root: &Path, old: &Files, new: &Files) -> Resul
         }
         let mode = gix::index::entry::Mode::from(*mode);
         if old.contains_key(path) {
-            worktree.write_blob(repo, path, *id, mode)?;
+            txn.write_blob(repo, path, *id, mode)?;
         } else {
-            worktree.write_new_blob(repo, path, *id, mode)?;
+            txn.write_new_blob(repo, path, *id, mode)?;
         }
     }
-    Ok(())
-}
-
-/// Rebuild the index from `tree` with empty stat records.
-fn rebuild_index(repo: &gix::Repository, tree: gix::ObjectId) -> Result<()> {
-    let mut index = repo.index_from_tree(&tree)?;
-    // Empty stat entries avoid re-resolving paths through replaced ancestors.
-    // Status checks contents but does not persist refreshed stat records.
-    crate::write_index(&mut index)?;
     Ok(())
 }
 
@@ -195,38 +196,56 @@ fn rebuild_index(repo: &gix::Repository, tree: gix::ObjectId) -> Result<()> {
 /// untracked file is in the way.
 ///
 /// Files are written byte for byte: no line-ending conversion, filters or
-/// submodule updates.
+/// submodule updates. On a mid-operation worktree, index, or HEAD failure, the
+/// worktree and index are rolled back to their pre-checkout state (#30).
 ///
 /// # Errors
 ///
 /// Returns an error if the target is unknown or the working tree is not clean.
 pub fn checkout(repo: &gix::Repository, target: &str, create: bool) -> Result<()> {
     if create {
+        let full = branch_name(target)?;
         create_branch(repo, target, None)?;
-        return set_head(
+        if let Err(error) = set_head(
             repo,
-            gix::refs::Target::Symbolic(branch_name(target)?),
+            gix::refs::Target::Symbolic(full.clone()),
             format!("checkout: moving to {target}"),
-        );
+        ) {
+            if let Ok(Some(reference)) = repo.try_find_reference(full.as_ref()) {
+                let _ = reference.delete();
+            }
+            return Err(error);
+        }
+        return Ok(());
     }
     let (branch, commit_id) = resolve(repo, target)?;
-    require_clean(repo)?;
-
     let root = workdir(repo)?;
+    let worktree = worktree::Worktree::open(&root)?;
+    let lock = worktree::IndexLock::acquire(repo)?;
+    require_clean(repo)?;
+    let old_index_bytes = match std::fs::read(repo.index_path()) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     let new_tree = repo.find_commit(commit_id)?.tree()?;
     let old = match repo.head_commit() {
         Ok(commit) => flatten(&commit.tree()?)?,
         Err(_) => BTreeMap::new(),
     };
-    // Validate the whole new tree before touching the working tree.
+    // Validate the whole new tree and prepare the replacement index before touching the worktree.
     let new = flatten(&new_tree)?;
+    let new_index = repo.index_from_tree(&new_tree.id)?;
     let tracked = old
         .keys()
         .map(std::path::PathBuf::from)
         .collect::<std::collections::HashSet<_>>();
     crate::net_safe_tree::check_checkout(repo, commit_id, &root, &tracked)?;
-    apply(repo, &root, &old, &new)?;
-    rebuild_index(repo, new_tree.id)?;
+
+    let mut txn = worktree::WorktreeTxn::new(&worktree);
+    apply(repo, &worktree, &mut txn, &old, &new)?;
+    // Empty stat entries avoid re-resolving paths through replaced ancestors.
+    lock.publish(&new_index)?;
 
     let (head, name) = match branch {
         Some(full) => (gix::refs::Target::Symbolic(full), target.to_owned()),
@@ -235,7 +254,13 @@ pub fn checkout(repo: &gix::Repository, target: &str, create: bool) -> Result<()
             commit_id.to_hex_with_len(7).to_string(),
         ),
     };
-    set_head(repo, head, format!("checkout: moving to {name}"))
+    if let Err(error) = set_head(repo, head, format!("checkout: moving to {name}")) {
+        worktree::restore_index_bytes(repo, old_index_bytes.as_deref());
+        txn.rollback();
+        return Err(error);
+    }
+    txn.commit();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -325,5 +350,100 @@ mod tests {
             std::fs::read_to_string(dir.join("extra.txt")).unwrap(),
             "extra\n"
         );
+    }
+
+    fn setup_rollback_repo(dir: &Path) -> gix::Repository {
+        git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["config", "user.email", "test@example.org"]);
+        std::fs::write(dir.join("a.txt"), "main-a\n").unwrap();
+        std::fs::write(dir.join("only_main.txt"), "gone-on-target\n").unwrap();
+        std::fs::write(dir.join("swap"), "file-on-main\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", "main"]);
+
+        git(dir, &["checkout", "-qb", "target"]);
+        std::fs::write(dir.join("a.txt"), "target-a\n").unwrap();
+        std::fs::remove_file(dir.join("only_main.txt")).unwrap();
+        std::fs::remove_file(dir.join("swap")).unwrap();
+        std::fs::create_dir(dir.join("swap")).unwrap();
+        std::fs::write(dir.join("swap/child.txt"), "dir-on-target\n").unwrap();
+        std::fs::write(dir.join("z_new.txt"), "target-z\n").unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", "target"]);
+
+        git(dir, &["checkout", "-q", "main"]);
+        gix::open(dir).unwrap()
+    }
+
+    fn assert_main_intact(dir: &Path, repo: &gix::Repository, index_before: &[u8]) {
+        assert_eq!(repo.head_name().unwrap().unwrap().shorten(), "main");
+        assert_eq!(std::fs::read(repo.index_path()).unwrap(), index_before);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "main-a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("only_main.txt")).unwrap(),
+            "gone-on-target\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("swap")).unwrap(),
+            "file-on-main\n"
+        );
+        assert!(!dir.join("z_new.txt").exists());
+        assert_eq!(status(repo).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn checkout_rolls_back_worktree_and_index_on_mid_write_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = setup_rollback_repo(tmp.path());
+        let index_before = std::fs::read(repo.index_path()).unwrap();
+
+        // Fail after writing a.txt and swap/child.txt (when writing z_new.txt).
+        worktree::set_fail_write_after(Some(2));
+        let err = checkout(&repo, "target", false).unwrap_err();
+        worktree::set_fail_write_after(None);
+        assert!(err.to_string().contains("injected worktree write"), "{err}");
+        assert_main_intact(tmp.path(), &repo, &index_before);
+    }
+
+    #[test]
+    fn checkout_rolls_back_worktree_on_index_publish_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = setup_rollback_repo(tmp.path());
+        let index_before = std::fs::read(repo.index_path()).unwrap();
+
+        worktree::set_fail_index_publish(true);
+        let err = checkout(&repo, "target", false).unwrap_err();
+        worktree::set_fail_index_publish(false);
+        assert!(err.to_string().contains("injected index publish"), "{err}");
+        assert_main_intact(tmp.path(), &repo, &index_before);
+    }
+
+    #[test]
+    fn checkout_rolls_back_worktree_and_index_on_head_update_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = setup_rollback_repo(tmp.path());
+        let index_before = std::fs::read(repo.index_path()).unwrap();
+
+        worktree::set_fail_head_update(true);
+        let err = checkout(&repo, "target", false).unwrap_err();
+        worktree::set_fail_head_update(false);
+        assert!(err.to_string().contains("injected HEAD update"), "{err}");
+        assert_main_intact(tmp.path(), &repo, &index_before);
+
+        // checkout -b also removes the created branch if HEAD update fails.
+        worktree::set_fail_head_update(true);
+        let err = checkout(&repo, "aborted-branch", true).unwrap_err();
+        worktree::set_fail_head_update(false);
+        assert!(err.to_string().contains("injected HEAD update"), "{err}");
+        assert!(
+            !branches(&repo)
+                .unwrap()
+                .contains(&"aborted-branch".to_owned())
+        );
+        assert_eq!(repo.head_name().unwrap().unwrap().shorten(), "main");
     }
 }
