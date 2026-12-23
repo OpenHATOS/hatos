@@ -269,8 +269,9 @@ the measured gap list are appended as K9 onwards during implementation.
   SIGSEGV at address 0. Run `...b77c933b6c57-20261216T050706Z` no longer logs this refusal, and
   it no longer stops at the abort. See [research.md R14](../research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr).
 - The design is recorded in [ADR 0007](../../../docs/adr/0007-per-thread-gs-base-on-x86-64.md).
-- Checked by `tests/x86-k15-gs-base.rs` (contract `k15`). Limit: the application-processor
-  handoff of the base is not proven by this fixture. See
+- Checked by `tests/x86-k15-gs-base.rs` (contract `k15`), including syscall-free `cpuid`
+  APIC-ID-bracketed `%gs` and `%fs` checks proving application-processor handoff without `ap_fault`
+  BSP fallback ([#473](https://github.com/OpenHATOS/hatos/issues/473)). See
   [docs/kernel-build.md](../../../docs/kernel-build.md#per-thread-gs-base-contract-k15).
 - The effect on Firefox is measured in [research.md R14](../research.md#r14-firefox-is-installed-outside-the-atomic-base-image-as-a-hat-rack-package-adr).
 

@@ -1079,21 +1079,30 @@ See [the combined VM test in #357](https://github.com/OpenHATOS/hatos/issues/357
 - Code: `kernel/crates/hatos-kernel/src/x86_64/gs_base.rs` (MSR access and the two codes) and
   `kernel/crates/kernel-core/src/thread_base.rs` (the codes and the `TASK_SIZE_MAX` rule). The pure
   rule has unit tests, run by `just check-kernel`.
-- Checked by `tests/x86-k15-gs-base.rs` (contract `k15`) in `just smoke-x86-rust-uefi`. It checks nine
+- Checked by `tests/x86-k15-gs-base.rs` (contract `k15`) in `just smoke-x86-rust-uefi`. It checks ten
   things: a new process has base 0; set, get and `%gs:0`/`%gs:8` access agree; `EPERM` at and above the
   limit, with the base unchanged; the highest base below the limit is accepted; `EFAULT` for an
-  unwritable output word; three threads, on four processors, keep their own bases across
-  `sched_yield`, busy loops and direct `%gs` accesses, and a new thread starts with its creator's
-  base; a fork inherits the base and a change in the child stays there; exec clears the base; a
-  SIGINT handler in a fork child sees the base, and the base is unchanged after `rt_sigreturn`.
+  unwritable output word; three threads keep their own bases across `sched_yield`, busy loops and
+  direct `%gs` accesses, and a new thread starts with its creator's base; four threads spin in pure
+  userspace (no syscalls) and bracket `%gs:0`/`%gs:8` and `%fs:0` accesses with `cpuid` Local APIC
+  ID reads (`cpu_before != 0 && cpu_after == cpu_before`) to prove AP execution without BSP
+  fallback (#473); a fork inherits the base and a change in the child stays there; exec clears the
+  base; a SIGINT handler in a fork child sees the base, and the base is unchanged after
+  `rt_sigreturn`.
+- Root cause of the earlier AP-mutation mystery (#473):
+  - Two interactions masked a wrong GS or FS base written in `parallel::park()`: (1) `ap_fault`
+    (`parallel.rs`) transparently returns any `#PF`/`#GP` on an AP to the BSP so the BSP retries
+    the faulting instruction with its own (correct) `restore_context` MSRs, so an unmapped AP base
+    like `0` still returned the thread's buffer after silently bouncing to the BSP; and (2) the
+    original `check_threads` loop called `sched_yield` and `ARCH_GET_GS` every ~0.05 ms, which
+    triggered `parallel::rendezvous()` (parking APs) far faster than the timer tick that runs
+    `parallel::launch()`.
+  - With the syscall-free `cpuid`-bracketed `check_ap_handoff` test in `k15`, temporary mutations
+    of `parallel::park()` to `gs_base::write(0)`, `write_msr(IA32_FS_BASE, 0)`, and
+    `gs_base::write(data.gs.wrapping_add(8))` are all caught by `k15` (`FAIL`), while the unmodified
+    kernel passes cleanly.
 - Known limits:
-  - The application-processor handoff is not proven. A mutation that removes the GS restore on the
-    BSP dispatcher is caught: the thread and fork checks fail. A mutation that writes a wrong base
-    on an application processor is not caught. The processor's `IA32_GS_BASE` does hold the value it
-    was given (a read-back shows it, and a kernel-mode `%gs` read through it works), but user `%gs`
-    on that processor still returned the thread's own buffer. The cause is not established, so the
-    fixture does not yet show that the application-processor write matters. Physical x86 hardware
-    has not been tested.
+  - Physical x86 hardware has not been tested yet for `k15` (verified in 4-vCPU QEMU).
   - `kill(2)` delivers the control signals HATOS supports (plus SIGSEGV from K26). Global init
     (PID 1) follows Linux `SIGNAL_UNKILLABLE` rules: handled signals are delivered, `SIG_DFL` and
     `SIGKILL` are silently ignored (returning `0` when permitted), and unprivileged senders get
