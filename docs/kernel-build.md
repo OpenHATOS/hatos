@@ -6,6 +6,10 @@
 
 HATOS defaults to its bare-metal AArch64 Linux-ABI Rust kernel
 (`HATOS_KERNEL=rust`), built by [scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh).
+The AArch64 linker scripts (`kernel/crates/{hatos-kernel,hatos-boot,hatos-uartboot}/linker.ld`)
+declare explicit `PHDRS` separating `.text` (`R+X`), `.rodata` (`R`), and `.data`/`.bss` (`R+W`)
+into distinct `PT_LOAD` segments so GNU `aarch64-linux-gnu-ld` produces no RWX `LOAD` segment
+warning ([#507](https://github.com/OpenHATOS/hatos/issues/507)).
 The pinned upstream Linux v7.3.7 submodule (`linux/`) stays clean and untouched;
 set `HATOS_KERNEL=linux` (or invoke `just build-linux`, `just gui-linux`,
 `just run-linux`, `just smoke-linux`) to build and boot the Linux fallback at
