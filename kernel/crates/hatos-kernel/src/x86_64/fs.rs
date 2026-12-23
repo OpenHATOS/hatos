@@ -3899,9 +3899,12 @@ pub(super) fn ftruncate(fd: u64, length: usize) -> i64 {
     )
 }
 
-/// `fallocate(2)` with mode 0 or `FALLOC_FL_KEEP_SIZE` (contract K28). HATOS reserves no blocks:
-/// mode 0 extends the file to `offset + length`, and the new bytes read as zeros. The argument
-/// checks, in Linux's order, are in `kernel_core::fallocate`.
+/// `fallocate(2)` with mode 0, `FALLOC_FL_KEEP_SIZE`, or `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`
+/// (contract K28, #540). On ext4, mode 0 and `KEEP_SIZE` reserve unwritten extents (failing with
+/// `ENOSPC` when free space is exhausted) and `PUNCH_HOLE | KEEP_SIZE` zeroes partial edge blocks
+/// and frees full interior blocks. On memory files and memfds, mode 0 grows the file and
+/// `PUNCH_HOLE | KEEP_SIZE` zeroes the range without changing size. The argument checks, in
+/// Linux's order, are in `kernel_core::fallocate`.
 pub(super) fn fallocate(fd: u64, mode: u32, offset: i64, length: i64) -> i64 {
     use kernel_core::fallocate::{Target, check};
     with_root(|ns| {
@@ -3924,7 +3927,16 @@ pub(super) fn fallocate(fd: u64, mode: u32, offset: i64, length: i64) -> i64 {
             _ => (Target::Other, true),
         };
         let allocation = check(mode, offset, length, target, writable)?;
+        let offset = u64::try_from(allocation.offset).map_err(|_| -errno::EINVAL)?;
+        let length =
+            u64::try_from(allocation.end - allocation.offset).map_err(|_| -errno::EINVAL)?;
         if let File::Memfd(file) = ns.file_mut(fd)? {
+            if allocation.punch_hole {
+                let offset = usize::try_from(offset).map_err(|_| -errno::EFBIG)?;
+                let length = usize::try_from(length).map_err(|_| -errno::EFBIG)?;
+                file.punch_hole(offset, length)?;
+                return Ok(false);
+            }
             let size = i64::try_from(file.length()).unwrap_or(i64::MAX);
             if allocation.keep_size || allocation.end <= size {
                 return Ok(false);
@@ -3935,10 +3947,13 @@ pub(super) fn fallocate(fd: u64, mode: u32, offset: i64, length: i64) -> i64 {
             return Err(-errno::ENODEV);
         }
         let (volume, inode) = ns.writable_volume(fd)?;
-        let size = volume.stat(inode)?.st_size;
-        if !allocation.keep_size && allocation.end > size {
-            volume.truncate(inode, usize::try_from(allocation.end).unwrap_or(usize::MAX))?;
-        }
+        volume.fallocate(
+            inode,
+            offset,
+            length,
+            allocation.keep_size,
+            allocation.punch_hole,
+        )?;
         Ok(false)
     })
     .map_or_else(

@@ -18,6 +18,8 @@ const RECORD: usize = 12;
 const INLINE: usize = 4;
 const LEAF: usize = (BLOCK_SIZE - HEADER - 4) / RECORD;
 pub(super) const MAX_EXTENT_LEN: u32 = 32_768;
+/// Maximum length of an unwritten extent (`ee_len` stores `len + 32768`, which must fit in `u16`).
+pub(super) const MAX_UNWRITTEN_LEN: u32 = MAX_EXTENT_LEN - 1;
 
 #[derive(Clone, Copy)]
 struct Extent {
@@ -141,7 +143,7 @@ impl ExtentPlan {
         Mapping::Hole {
             count: u32::try_from(next - position).unwrap_or(u32::MAX),
             after: previous
-                .filter(|entry| !entry.unwritten && entry.end() == position)
+                .filter(|entry| entry.end() == position)
                 .and_then(|entry| entry.physical.checked_add(entry.len)),
         }
     }
@@ -272,19 +274,48 @@ impl<D: BlockDevice> Mutation<'_, D> {
     pub(super) fn add_extent(
         &mut self,
         inode: &Inode,
-        mut plan: ExtentPlan,
+        plan: ExtentPlan,
         logical: u32,
         physical: u32,
         len: u32,
     ) -> Result<([u8; 60], u32), Error> {
+        self.add_extent_with(inode, plan, logical, physical, len, false)
+    }
+
+    pub(super) fn add_unwritten_extent(
+        &mut self,
+        inode: &Inode,
+        plan: ExtentPlan,
+        logical: u32,
+        physical: u32,
+        len: u32,
+    ) -> Result<([u8; 60], u32), Error> {
+        self.add_extent_with(inode, plan, logical, physical, len, true)
+    }
+
+    fn add_extent_with(
+        &mut self,
+        inode: &Inode,
+        mut plan: ExtentPlan,
+        logical: u32,
+        physical: u32,
+        len: u32,
+        unwritten: bool,
+    ) -> Result<([u8; 60], u32), Error> {
+        let max_len = if unwritten {
+            MAX_UNWRITTEN_LEN
+        } else {
+            MAX_EXTENT_LEN
+        };
         let mut entry = Extent {
             start: logical,
             physical,
             len,
-            unwritten: false,
+            unwritten,
         };
         let mut at = plan.entries.partition_point(|old| old.start < logical);
         if len == 0
+            || len > max_len
             || entry.end() > plan.ceiling
             || (at > 0 && plan.entries[at - 1].end() > u64::from(logical))
             || plan
@@ -312,13 +343,24 @@ impl<D: BlockDevice> Mutation<'_, D> {
         }
         plan.entries.insert(at, entry);
 
+        let (root, delta) = self.commit_extent_plan(inode, plan)?;
+        let new_blocks = u32::try_from(delta)
+            .map_err(|_| Error::Corrupt("extent tree growth underflow", u64::from(inode.number)))?;
+        Ok((root, new_blocks))
+    }
+
+    fn commit_extent_plan(
+        &mut self,
+        inode: &Inode,
+        mut plan: ExtentPlan,
+    ) -> Result<([u8; 60], i64), Error> {
         let mut root = [0; 60];
         if plan.indexes.is_empty() && plan.entries.len() <= INLINE {
             encode(&mut root, &plan.entries, INLINE);
             return Ok((root, 0));
         }
         let group = (inode.number - 1) / self.geometry.superblock.inodes_per_group;
-        let mut new_blocks = 0;
+        let mut delta: i64 = 0;
         if plan.indexes.is_empty() {
             let physical = self.allocate(Bitmap::Block, group, None, 1)?.start;
             plan.indexes
@@ -328,7 +370,30 @@ impl<D: BlockDevice> Mutation<'_, D> {
                 start: plan.entries[0].start,
                 physical,
             });
-            new_blocks += 1;
+            delta += 1;
+        }
+        if plan.indexes.len() == 1 && plan.entries.len() <= INLINE {
+            let leaf = plan.indexes.remove(0);
+            self.free_blocks(leaf.physical, 1)?;
+            delta -= 1;
+            encode(&mut root, &plan.entries, INLINE);
+            return Ok((root, delta));
+        }
+        if plan.entries.is_empty() {
+            let empty_leaf = plan.indexes.remove(plan.index);
+            self.free_blocks(empty_leaf.physical, 1)?;
+            delta -= 1;
+            write_header(&mut root, plan.indexes.len(), INLINE, 1);
+            for (record, index) in root[HEADER..]
+                .as_chunks_mut::<RECORD>()
+                .0
+                .iter_mut()
+                .zip(plan.indexes)
+            {
+                put32(record, 0, index.start);
+                put32(record, 4, index.physical);
+            }
+            return Ok((root, delta));
         }
         if plan.entries.len() > LEAF {
             if plan.indexes.len() == INLINE {
@@ -345,7 +410,7 @@ impl<D: BlockDevice> Mutation<'_, D> {
                 },
             );
             plan.entries.truncate(right);
-            new_blocks += 1;
+            delta += 1;
         }
         let index = &mut plan.indexes[plan.index];
         index.start = plan.entries[0].start;
@@ -360,7 +425,7 @@ impl<D: BlockDevice> Mutation<'_, D> {
             put32(record, 0, index.start);
             put32(record, 4, index.physical);
         }
-        Ok((root, new_blocks))
+        Ok((root, delta))
     }
 
     fn write_leaf(&mut self, inode: &Inode, home: u32, entries: &[Extent]) -> Result<(), Error> {
@@ -374,11 +439,15 @@ impl<D: BlockDevice> Mutation<'_, D> {
 }
 
 fn contiguous(left: Extent, right: Extent) -> bool {
-    !left.unwritten
-        && !right.unwritten
+    let limit = if left.unwritten {
+        MAX_UNWRITTEN_LEN
+    } else {
+        MAX_EXTENT_LEN
+    };
+    left.unwritten == right.unwritten
         && left.end() == u64::from(right.start)
         && left.physical.checked_add(left.len) == Some(right.physical)
-        && left.len + right.len <= MAX_EXTENT_LEN
+        && left.len + right.len <= limit
 }
 
 fn encode(raw: &mut [u8], entries: &[Extent], capacity: usize) {
@@ -461,5 +530,104 @@ impl<D: BlockDevice> Mutation<'_, D> {
             }
         }
         Ok(Some((root, released)))
+    }
+
+    /// Releases one block-group-bounded run of blocks overlapping `[start_block, end_block)` for
+    /// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` (#540).
+    ///
+    /// Returns `Ok(None)` when no extent overlaps `[start_block, end_block)`, or
+    /// `Ok(Some((new_root, net_block_delta)))` where `net_block_delta` accounts for freed data
+    /// blocks as well as any allocated or freed extent-tree leaf block.
+    pub(super) fn punch_step(
+        &mut self,
+        inode: &Inode,
+        start_block: u32,
+        end_block: u64,
+    ) -> Result<Option<([u8; 60], i64)>, Error> {
+        let mut cursor = u64::from(start_block);
+        while cursor < end_block {
+            let logical = u32::try_from(cursor).map_err(|_| Error::Io(-errno::EFBIG))?;
+            let mut plan = self.extent_plan(inode, logical)?;
+            let found = plan
+                .entries
+                .iter()
+                .position(|entry| u64::from(entry.start) < end_block && entry.end() > cursor);
+            let Some(at) = found else {
+                if plan.ceiling >= end_block {
+                    return Ok(None);
+                }
+                cursor = plan.ceiling;
+                continue;
+            };
+            let entry = plan.entries.remove(at);
+            let cut_start = entry.start.max(start_block);
+            let cut_end = entry.end().min(end_block);
+            let phys_start = entry.physical + (cut_start - entry.start);
+            let span = self.geometry.superblock.blocks_per_group;
+            let group_end = (u64::from(phys_start) / u64::from(span) + 1) * u64::from(span);
+            let release = u32::try_from(
+                (cut_end - u64::from(cut_start)).min(group_end - u64::from(phys_start)),
+            )
+            .map_err(|_| Error::Corrupt("extent length", u64::from(inode.number)))?;
+
+            let prefix_len = cut_start - entry.start;
+            let suffix_start = u64::from(cut_start) + u64::from(release);
+            let suffix_len = u32::try_from(entry.end() - suffix_start).unwrap_or(0);
+            if prefix_len != 0 {
+                plan.entries.insert(
+                    at,
+                    Extent {
+                        len: prefix_len,
+                        ..entry
+                    },
+                );
+            }
+            if suffix_len != 0 {
+                let suffix_start = u32::try_from(suffix_start)
+                    .map_err(|_| Error::Corrupt("extent start", u64::from(inode.number)))?;
+                plan.entries.insert(
+                    at + usize::from(prefix_len != 0),
+                    Extent {
+                        start: suffix_start,
+                        physical: phys_start + release,
+                        len: suffix_len,
+                        ..entry
+                    },
+                );
+            }
+            // Commit the updated extent tree before freeing data blocks so any leaf allocation
+            // needed for a middle split cannot reuse a block freed in the same transaction.
+            let (root, tree_delta) = self.commit_extent_plan(inode, plan)?;
+            self.free_blocks(phys_start, release)?;
+            return Ok(Some((root, tree_delta - i64::from(release))));
+        }
+        Ok(None)
+    }
+
+    /// Counts hole blocks in `[first_block, end_block)`, stopping early once `limit` is exceeded.
+    pub(super) fn count_holes_up_to(
+        &mut self,
+        inode: &Inode,
+        first_block: u32,
+        end_block: u64,
+        limit: u64,
+    ) -> Result<u64, Error> {
+        let mut holes = 0_u64;
+        let mut cursor = u64::from(first_block);
+        while cursor < end_block && holes <= limit {
+            let logical = u32::try_from(cursor).map_err(|_| Error::Io(-errno::EFBIG))?;
+            let plan = self.extent_plan(inode, logical)?;
+            match plan.mapping(logical) {
+                Mapping::Data { count, .. } | Mapping::Unwritten { count, .. } => {
+                    cursor += u64::from(count);
+                }
+                Mapping::Hole { count, .. } => {
+                    let take = u64::from(count).min(end_block - cursor);
+                    holes = holes.saturating_add(take);
+                    cursor += take;
+                }
+            }
+        }
+        Ok(holes)
     }
 }

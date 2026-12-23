@@ -355,3 +355,181 @@ fn clean_unmount_checkpoints_a_deferred_commit() {
     assert_eq!(reader.read(ino, 0, &mut result), Ok(result.len()));
     assert_eq!(&result, b"committed before checkpoint");
 }
+
+#[test]
+fn fallocate_reserves_unwritten_blocks_handles_enospc_and_punches_holes() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    {
+        let mut fs = writable(&mut bytes);
+        let ino = fs.create(ROOT_INO, "alloc", 0o644, (0, 0), TIME).unwrap();
+
+        // Mode 0: preallocate 3 blocks (12 KiB) -> st_size and st_blocks both grow, reads as zeros.
+        fs.fallocate(ino, 0, 12_288, false, false, TIME).unwrap();
+        let st = fs.stat(ino, 0).unwrap();
+        assert_eq!(st.st_size, 12_288);
+        assert_eq!(st.st_blocks, 24);
+        let mut buf = [0xaa; 12_288];
+        assert_eq!(fs.read(ino, 0, &mut buf), Ok(12_288));
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // KEEP_SIZE past EOF reserves blocks without changing st_size.
+        fs.fallocate(ino, 12_288, 8_192, true, false, TIME).unwrap();
+        let st = fs.stat(ino, 0).unwrap();
+        assert_eq!(st.st_size, 12_288);
+        assert_eq!(st.st_blocks, 40);
+
+        // Writing into preallocated unwritten extents initializes them without adding data blocks.
+        let pattern = [0x5a; 12_288];
+        assert_eq!(fs.write(ino, 0, &pattern, TIME), Ok(12_288));
+        let st = fs.stat(ino, 0).unwrap();
+        assert_eq!(st.st_size, 12_288);
+        assert_eq!(st.st_blocks, 40);
+
+        // Oversize fallocate fails with -ENOSPC and leaves size and blocks unchanged.
+        let huge = (fs.statfs().f_bfree + 64) * 4096;
+        assert_eq!(
+            fs.fallocate(ino, 0, huge, false, false, TIME),
+            Err(Error::Io(-errno::ENOSPC))
+        );
+        let st = fs.stat(ino, 0).unwrap();
+        assert_eq!(st.st_size, 12_288);
+        assert_eq!(st.st_blocks, 40);
+
+        // PUNCH_HOLE | KEEP_SIZE across partial head, full interior block, and partial tail.
+        fs.fallocate(ino, 2_048, 8_192, true, true, TIME).unwrap();
+        let st = fs.stat(ino, 0).unwrap();
+        assert_eq!(st.st_size, 12_288);
+        assert_eq!(st.st_blocks, 32);
+        assert_eq!(fs.read(ino, 0, &mut buf), Ok(12_288));
+        assert!(buf[..2_048].iter().all(|&b| b == 0x5a));
+        assert!(buf[2_048..10_240].iter().all(|&b| b == 0));
+        assert!(buf[10_240..12_288].iter().all(|&b| b == 0x5a));
+
+        // Punching unwritten extents past EOF frees those reserved blocks too.
+        fs.fallocate(ino, 12_288, 8_192, true, true, TIME).unwrap();
+        let st = fs.stat(ino, 0).unwrap();
+        assert_eq!(st.st_size, 12_288);
+        assert_eq!(st.st_blocks, 16);
+
+        // Punching a single-block partial slice zeroes only that slice.
+        fs.fallocate(ino, 100, 50, true, true, TIME).unwrap();
+        assert_eq!(fs.read(ino, 0, &mut buf), Ok(12_288));
+        assert!(buf[..100].iter().all(|&b| b == 0x5a));
+        assert!(buf[100..150].iter().all(|&b| b == 0));
+        assert!(buf[150..2_048].iter().all(|&b| b == 0x5a));
+
+        // Punching the whole file frees all data blocks while keeping st_size.
+        fs.fallocate(ino, 0, 12_288, true, true, TIME).unwrap();
+        let st = fs.stat(ino, 0).unwrap();
+        assert_eq!(st.st_size, 12_288);
+        assert_eq!(st.st_blocks, 0);
+        assert_eq!(fs.read(ino, 0, &mut buf), Ok(12_288));
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // Zero-length fallocate is a no-op; directories return -EISDIR.
+        assert_eq!(fs.fallocate(ino, 0, 0, false, false, TIME), Ok(()));
+        assert_eq!(
+            fs.fallocate(ROOT_INO, 0, 4096, false, false, TIME),
+            Err(Error::Io(-errno::EISDIR))
+        );
+        // Re-preallocating an already-allocated range skips existing extents cleanly.
+        fs.fallocate(ino, 0, 4096, false, false, TIME).unwrap();
+        assert_eq!(fs.write(ino, 0, b"hi", TIME), Ok(2));
+        fs.fallocate(ino, 0, 8192, false, false, TIME).unwrap();
+        assert_eq!(fs.stat(ino, 0).unwrap().st_blocks, 16);
+
+        fs.unmount(TIME.unix_seconds).unwrap();
+    }
+    fsck(&fixture, &bytes);
+}
+
+#[test]
+fn fallocate_punch_hole_promotes_inline_extents_to_depth_one_and_collapses_when_emptied() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    {
+        let mut fs = writable(&mut bytes);
+        let ino = fs.create(ROOT_INO, "promote", 0o644, (0, 0), TIME).unwrap();
+        let block = [0x3c; 4096];
+        // Create 4 disjoint inline extents: logical blocks 0..3, 6..9, 12..15, 18..21.
+        for start in [0_u64, 6, 12, 18] {
+            for delta in 0..3 {
+                assert_eq!(
+                    fs.write(ino, (start + delta) * 4096, &block, TIME),
+                    Ok(4096)
+                );
+            }
+        }
+        assert_eq!(fs.stat(ino, 0).unwrap().st_blocks, 12 * 8);
+
+        // Punching the middle block (logical 7) splits the 2nd extent -> 5 extents -> depth 1!
+        fs.fallocate(ino, 7 * 4096, 4096, true, true, TIME).unwrap();
+        // 11 data blocks + 1 leaf block = 12 blocks (96 sectors).
+        assert_eq!(fs.stat(ino, 0).unwrap().st_blocks, 12 * 8);
+        let mut out = [0_u8; 4096];
+        assert_eq!(fs.read(ino, 6 * 4096, &mut out), Ok(4096));
+        assert!(out.iter().all(|&b| b == 0x3c));
+        assert_eq!(fs.read(ino, 7 * 4096, &mut out), Ok(4096));
+        assert!(out.iter().all(|&b| b == 0));
+        assert_eq!(fs.read(ino, 8 * 4096, &mut out), Ok(4096));
+        assert!(out.iter().all(|&b| b == 0x3c));
+
+        // Punching the entire range frees all data blocks and the empty depth-1 leaf block.
+        fs.fallocate(ino, 0, 21 * 4096, true, true, TIME).unwrap();
+        let st = fs.stat(ino, 0).unwrap();
+        assert_eq!(st.st_size, 21 * 4096);
+        assert_eq!(st.st_blocks, 0);
+
+        fs.unmount(TIME.unix_seconds).unwrap();
+    }
+    fsck(&fixture, &bytes);
+}
+
+#[test]
+fn fallocate_enospc_after_inline_promotion_restores_root_and_free_blocks() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    {
+        let mut fs = writable(&mut bytes);
+        let ino = fs
+            .create(ROOT_INO, "four_inline", 0o644, (0, 0), TIME)
+            .unwrap();
+        let filler = fs.create(ROOT_INO, "filler", 0o644, (0, 0), TIME).unwrap();
+        let block = [0x22; 4096];
+        // Four disjoint inline extents at logical blocks 0, 2, 4, 6.
+        for logical in [0_u64, 2, 4, 6] {
+            assert_eq!(fs.write(ino, logical * 4096, &block, TIME), Ok(4096));
+        }
+        // Drain free space down to exactly 2 free blocks.
+        let free = fs.statfs().f_bfree;
+        assert!(free > 4);
+        let mut cursor = (free - 4) * 4096;
+        fs.fallocate(filler, 0, cursor, true, false, TIME).unwrap();
+        while fs.statfs().f_bfree > 2 {
+            fs.fallocate(filler, cursor, 4096, true, false, TIME)
+                .unwrap();
+            cursor += 4096;
+        }
+        assert_eq!(fs.statfs().f_bfree, 2);
+
+        let before = fs.stat(ino, 0).unwrap();
+        // Request covers 2 holes (logical 1 and 3): step 1 promotes the inline root (+1 data
+        // block, +1 leaf block -> 0 free blocks), then step 2 hits ENOSPC and must roll back
+        // both the added data block and the promotion leaf.
+        assert_eq!(
+            fs.fallocate(ino, 4096, 3 * 4096, false, false, TIME),
+            Err(Error::Io(-errno::ENOSPC))
+        );
+        let after = fs.stat(ino, 0).unwrap();
+        assert_eq!(after.st_size, before.st_size);
+        assert_eq!(after.st_blocks, before.st_blocks);
+        assert_eq!(fs.statfs().f_bfree, 2);
+
+        fs.unmount(TIME.unix_seconds).unwrap();
+    }
+    fsck(&fixture, &bytes);
+}

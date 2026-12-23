@@ -160,7 +160,12 @@ impl<D: BlockDevice> Ext4Fs<D> {
         self.record_reclaim_failure(result)
     }
 
-    fn zero_tail(&mut self, inode: &Inode, size: u64, time: WriteTime) -> Result<(), Error> {
+    pub(super) fn zero_tail(
+        &mut self,
+        inode: &Inode,
+        size: u64,
+        time: WriteTime,
+    ) -> Result<(), Error> {
         let within = usize::try_from(size % BLOCK_BYTES).map_err(|_| Error::Io(-errno::EIO))?;
         if within == 0 {
             return Ok(());
@@ -307,7 +312,12 @@ impl<D: BlockDevice> Mutation<'_, D> {
         Ok(())
     }
 
-    fn resize_inode(&mut self, number: u32, size: u64, time: WriteTime) -> Result<(), Error> {
+    pub(super) fn resize_inode(
+        &mut self,
+        number: u32,
+        size: u64,
+        time: WriteTime,
+    ) -> Result<(), Error> {
         self.edit_inode(number, |raw| {
             set_size(raw, size);
             set_time(raw, 12, 132, time.unix_seconds);

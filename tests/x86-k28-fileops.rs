@@ -14,8 +14,11 @@
 //!   short buffer is filled and truncated, a zero buffer is EINVAL, and a regular file is EINVAL.
 //! - `utimensat` (also `futimens` through a NULL path): explicit times, UTIME_OMIT, UTIME_NOW,
 //!   a NULL array (both now), EINVAL for a bad nanosecond field, and AT_SYMLINK_NOFOLLOW.
-//! - `fallocate`: mode 0 extends the file, KEEP_SIZE does not; EINVAL, EBADF, ESPIPE and EFBIG
-//!   as on Linux. PUNCH_HOLE, ZERO_RANGE and unknown modes are EOPNOTSUPP (documented limit).
+//! - `fallocate`: mode 0 extends the file and reserves ext4 blocks (`st_blocks` grows), KEEP_SIZE
+//!   reserves blocks without changing size, oversize requests fail with ENOSPC leaving size and
+//!   blocks unchanged, `PUNCH_HOLE | KEEP_SIZE` zeroes partial edge blocks and frees full interior
+//!   blocks (`st_blocks` drops while `st_size` and surrounding bytes stay intact), and EINVAL,
+//!   EBADF, ESPIPE, EFBIG and EOPNOTSUPP match Linux.
 //! - `fchownat`: owner and group changes through a directory descriptor, AT_SYMLINK_NOFOLLOW,
 //!   AT_EMPTY_PATH, EINVAL for an unknown flag, ENOTDIR and ENOENT.
 
@@ -47,6 +50,7 @@ const SYS_STAT: c_long = 4;
 const SYS_FSTAT: c_long = 5;
 const SYS_LSTAT: c_long = 6;
 const SYS_PREAD64: c_long = 17;
+const SYS_PWRITE64: c_long = 18;
 const SYS_PIPE: c_long = 22;
 const SYS_MKDIR: c_long = 83;
 const SYS_UNLINK: c_long = 87;
@@ -55,12 +59,18 @@ const SYS_SYMLINK: c_long = 88;
 const SYS_READLINK: c_long = 89;
 const SYS_FCHOWNAT: c_long = 260;
 const SYS_OPENAT: c_long = 257;
+const SYS_FCNTL: c_long = 72;
 const SYS_LINKAT: c_long = 265;
 const SYS_SYMLINKAT: c_long = 266;
 const SYS_READLINKAT: c_long = 267;
 const SYS_UTIMENSAT: c_long = 280;
 const SYS_FALLOCATE: c_long = 285;
+const SYS_MEMFD_CREATE: c_long = 319;
 const SYS_CLOCK_GETTIME: c_long = 228;
+
+const F_ADD_SEALS: c_long = 1033;
+const F_SEAL_WRITE: c_long = 0x0008;
+const MFD_ALLOW_SEALING: c_long = 2;
 
 const AT_FDCWD: c_long = -100;
 const AT_SYMLINK_NOFOLLOW: c_long = 0x100;
@@ -82,8 +92,9 @@ const EEXIST: c_int = 17;
 const EXDEV: c_int = 18;
 const ENOTDIR: c_int = 20;
 const EINVAL: c_int = 22;
-const ESPIPE: c_int = 29;
 const EFBIG: c_int = 27;
+const ENOSPC: c_int = 28;
+const ESPIPE: c_int = 29;
 const EOPNOTSUPP: c_int = 95;
 
 /// `S_IFMT` and `S_IFLNK` of `st_mode`.
@@ -191,6 +202,10 @@ impl Stat {
 
     fn size(&self) -> i64 {
         self.u64_at(48) as i64
+    }
+
+    fn blocks(&self) -> i64 {
+        self.u64_at(64) as i64
     }
 
     fn atime(&self) -> i64 {
@@ -492,8 +507,9 @@ fn allocation(failures: &mut u32) {
     };
     check(
         failures,
-        b"fallocate mode 0 extends an empty file to the requested length",
-        fallocate(fd, 0, 0, 8192) == Ok(0) && matches!(fstat_of(fd), Some(s) if s.size() == 8192),
+        b"fallocate mode 0 extends an empty file and reserves blocks",
+        fallocate(fd, 0, 0, 8192) == Ok(0)
+            && matches!(fstat_of(fd), Some(s) if s.size() == 8192 && s.blocks() >= 16),
     );
     let mut zeros = [1_u8; 16];
     let read = call(SYS_PREAD64, [fd, out_ptr(&mut zeros), 16, 0, 0, 0]);
@@ -504,18 +520,57 @@ fn allocation(failures: &mut u32) {
     );
     check(
         failures,
-        b"fallocate with KEEP_SIZE inside the file keeps the size",
-        fallocate(fd, 1, 0, 16384) == Ok(0) && matches!(fstat_of(fd), Some(s) if s.size() == 8192),
+        b"fallocate with KEEP_SIZE reserves blocks without changing size",
+        fallocate(fd, 1, 0, 16384) == Ok(0)
+            && matches!(fstat_of(fd), Some(s) if s.size() == 8192 && s.blocks() >= 32),
     );
     check(
         failures,
         b"fallocate with KEEP_SIZE past the end keeps the size",
-        fallocate(fd, 1, 8192, 4096) == Ok(0) && matches!(fstat_of(fd), Some(s) if s.size() == 8192),
+        fallocate(fd, 1, 8192, 4096) == Ok(0)
+            && matches!(fstat_of(fd), Some(s) if s.size() == 8192 && s.blocks() >= 32),
     );
     check(
         failures,
         b"fallocate mode 0 past the end extends the file",
         fallocate(fd, 0, 8192, 4096) == Ok(0) && matches!(fstat_of(fd), Some(s) if s.size() == 12288),
+    );
+    let blocks_before_enospc = fstat_of(fd).map_or(0, |s| s.blocks());
+    check(
+        failures,
+        b"fallocate past available space fails with ENOSPC and leaves size and blocks unchanged",
+        fallocate(fd, 0, 0, 1_i64 << 40) == Err(ENOSPC)
+            && matches!(
+                fstat_of(fd),
+                Some(s) if s.size() == 12288 && s.blocks() == blocks_before_enospc
+            ),
+    );
+    let pattern = [0x5a_u8; 12288];
+    let wrote = call(SYS_PWRITE64, [fd, bytes_ptr(&pattern), 12288, 0, 0, 0]);
+    let blocks_before_punch = fstat_of(fd).map_or(0, |s| s.blocks());
+    check(
+        failures,
+        b"writing preallocated blocks initializes them without growing st_blocks",
+        wrote == Ok(12288) && blocks_before_punch == blocks_before_enospc,
+    );
+    check(
+        failures,
+        b"PUNCH_HOLE with KEEP_SIZE frees full interior blocks while keeping st_size",
+        fallocate(fd, 3, 2048, 8192) == Ok(0)
+            && matches!(
+                fstat_of(fd),
+                Some(s) if s.size() == 12288 && s.blocks() <= blocks_before_punch - 8
+            ),
+    );
+    let mut after = [0_u8; 12288];
+    let read_back = call(SYS_PREAD64, [fd, out_ptr(&mut after), 12288, 0, 0, 0]);
+    check(
+        failures,
+        b"PUNCH_HOLE zeroes partial edge blocks and full interior blocks while preserving neighbors",
+        read_back == Ok(12288)
+            && after[..2048].iter().all(|&b| b == 0x5a)
+            && after[2048..10240].iter().all(|&b| b == 0)
+            && after[10240..12288].iter().all(|&b| b == 0x5a),
     );
     check(
         failures,
@@ -550,11 +605,6 @@ fn allocation(failures: &mut u32) {
     );
     check(
         failures,
-        b"PUNCH_HOLE with KEEP_SIZE is EOPNOTSUPP (not implemented)",
-        fallocate(fd, 3, 0, 4096) == Err(EOPNOTSUPP),
-    );
-    check(
-        failures,
         b"ZERO_RANGE is EOPNOTSUPP (not implemented)",
         fallocate(fd, 0x10, 0, 4096) == Err(EOPNOTSUPP),
     );
@@ -581,6 +631,27 @@ fn allocation(failures: &mut u32) {
         matches!(fstat_of(fd), Some(s) if s.size() == 12288),
     );
     close(fd);
+    if let Ok(mfd) = call(SYS_MEMFD_CREATE, [bytes_ptr(b"k28\0"), MFD_ALLOW_SEALING, 0, 0, 0, 0]) {
+        let _ = call(SYS_PWRITE64, [mfd, bytes_ptr(b"abcdefgh"), 8, 0, 0, 0]);
+        let mut mbuf = [0_u8; 8];
+        check(
+            failures,
+            b"memfd PUNCH_HOLE with KEEP_SIZE zeroes the range and keeps size",
+            fallocate(mfd, 3, 2, 4) == Ok(0)
+                && matches!(fstat_of(mfd), Some(s) if s.size() == 8)
+                && call(SYS_PREAD64, [mfd, out_ptr(&mut mbuf), 8, 0, 0, 0]) == Ok(8)
+                && &mbuf == b"ab\0\0\0\0gh",
+        );
+        check(
+            failures,
+            b"memfd PUNCH_HOLE respects F_SEAL_WRITE with EPERM",
+            call(SYS_FCNTL, [mfd, F_ADD_SEALS, F_SEAL_WRITE, 0, 0, 0]) == Ok(0)
+                && fallocate(mfd, 3, 0, 4) == Err(EPERM),
+        );
+        close(mfd);
+    } else {
+        check(failures, b"create a memfd for fallocate", false);
+    }
 }
 
 fn owners(failures: &mut u32, dir: c_long) {
