@@ -153,6 +153,18 @@ impl Space {
         }
     }
 
+    /// Exclusive upper bound for advisory (`Placement::Any`) mappings so non-fixed hints near
+    /// the main-thread stack cannot block stack growth (#545).
+    fn stack_advisory_end(&self) -> u64 {
+        let Some(committed) = self.regions.region_at((USER_END - PAGE) as u64) else {
+            return USER_END as u64;
+        };
+        if !committed.prot.is_committed() || committed.end != USER_END as u64 {
+            return USER_END as u64;
+        }
+        stack::advisory_ceiling(committed.start, committed.end, user::stack_soft_limit())
+    }
+
     /// Maps `length` bytes with `prot` and returns the start address. Frames that the new
     /// region replaces are returned to the pool, so a `MAP_FIXED` range starts empty.
     pub(super) fn map(
@@ -161,9 +173,10 @@ impl Space {
         length: u64,
         prot: Prot,
     ) -> Result<u64, i64> {
+        let advisory_end = self.stack_advisory_end();
         let start = self
             .regions
-            .map(placement, length, prot)
+            .map_below(placement, length, prot, advisory_end)
             .map_err(vm_error)?;
         let end = start + round_up(length)?;
         if self.files.overlaps(start, end) {
@@ -265,15 +278,16 @@ impl Space {
         }
         let tail = old + old_length;
         // A file mapping moves rather than grows in place, so the new tail is never file pages.
+        // Also keep in-place growth below the stack's advisory ceiling (#545).
+        let growth = new_length - old_length;
         if fixed.is_none()
             && !self.files.overlaps(old, tail)
+            && tail
+                .checked_add(growth)
+                .is_some_and(|end| end <= self.stack_advisory_end())
             && self
                 .regions
-                .map(
-                    Placement::FixedNoReplace(tail),
-                    new_length - old_length,
-                    prot,
-                )
+                .map(Placement::FixedNoReplace(tail), growth, prot)
                 .is_ok()
         {
             return Ok(old);
@@ -407,7 +421,12 @@ impl Space {
             self.retained.insert(file);
             true
         };
-        let start = match self.regions.map(placement, length, prot).map_err(vm_error) {
+        let advisory_end = self.stack_advisory_end();
+        let start = match self
+            .regions
+            .map_below(placement, length, prot, advisory_end)
+            .map_err(vm_error)
+        {
             Ok(start) => start,
             Err(error) => {
                 if newly_retained {

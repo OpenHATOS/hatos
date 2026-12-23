@@ -17,6 +17,9 @@ pub const INITIAL_COMMIT: u64 = 64 * 1024;
 pub const DEFAULT_SOFT: u64 = 8 * 1024 * 1024;
 /// Unmapped bytes kept between the stack and the next mapping below it (Linux `stack_guard_gap`).
 pub const GUARD_GAP: u64 = 256 * PAGE_SIZE;
+/// Maximum stack headroom reserved against advisory (`Placement::Any`) mappings (1 GiB).
+/// Explicit fixed placements remain unrestricted, and stack growth itself follows `RLIMIT_STACK`.
+pub const MAX_ADVISORY_RESERVE: u64 = 1 << 30;
 
 /// Bytes the stack may span under a soft limit of `soft`: the limit rounded down to a page.
 /// `RLIM_INFINITY` leaves growth bounded only by the guard gap above lower mappings and the
@@ -24,6 +27,31 @@ pub const GUARD_GAP: u64 = 256 * PAGE_SIZE;
 #[must_use]
 pub const fn span_limit(soft: u64) -> u64 {
     soft & !(PAGE_SIZE - 1)
+}
+
+/// Highest exclusive end address an advisory (`Placement::Any`) mapping may reach below a
+/// main-thread stack `[lowest, top)` with soft limit `soft`.
+///
+/// Keeps at least [`GUARD_GAP`] below `lowest` and reserves at least
+/// `clamp(span_limit(soft), DEFAULT_SOFT, MAX_ADVISORY_RESERVE) + GUARD_GAP` below `top`, so a
+/// near-stack advisory hint is placed elsewhere and cannot block normal stack growth (#545).
+#[must_use]
+pub const fn advisory_ceiling(lowest: u64, top: u64, soft: u64) -> u64 {
+    let span = span_limit(soft);
+    let reserve = if span < DEFAULT_SOFT {
+        DEFAULT_SOFT
+    } else if span > MAX_ADVISORY_RESERVE {
+        MAX_ADVISORY_RESERVE
+    } else {
+        span
+    };
+    let by_soft = top.saturating_sub(reserve.saturating_add(GUARD_GAP));
+    let by_current = lowest.saturating_sub(GUARD_GAP);
+    if by_soft < by_current {
+        by_soft
+    } else {
+        by_current
+    }
 }
 
 /// The page to commit when a fault at `fault` grows a stack that ends at `top` and whose committed
@@ -159,5 +187,35 @@ mod tests {
                 "fault {fault:#x}"
             );
         }
+    }
+
+    #[test]
+    fn advisory_ceiling_protects_default_raised_and_grown_stack_headroom() {
+        let lowest = TOP - INITIAL_COMMIT;
+        // Default 8 MiB soft limit reserves 8 MiB + 1 MiB guard gap below top.
+        assert_eq!(
+            advisory_ceiling(lowest, TOP, DEFAULT_SOFT),
+            TOP - (DEFAULT_SOFT + GUARD_GAP)
+        );
+        // Lowered soft limit still protects the default 8 MiB + guard gap.
+        assert_eq!(
+            advisory_ceiling(lowest, TOP, MIB),
+            TOP - (DEFAULT_SOFT + GUARD_GAP)
+        );
+        // Raised finite soft limit protects up to MAX_ADVISORY_RESERVE + guard gap.
+        assert_eq!(
+            advisory_ceiling(lowest, TOP, 64 * MIB),
+            TOP - (64 * MIB + GUARD_GAP)
+        );
+        assert_eq!(
+            advisory_ceiling(lowest, TOP, RLIM_INFINITY),
+            TOP - (MAX_ADVISORY_RESERVE + GUARD_GAP)
+        );
+        // Once the stack has grown past MAX_ADVISORY_RESERVE, keep GUARD_GAP below current lowest.
+        let deep_lowest = TOP - (GIB + 64 * MIB);
+        assert_eq!(
+            advisory_ceiling(deep_lowest, TOP, RLIM_INFINITY),
+            deep_lowest - GUARD_GAP
+        );
     }
 }

@@ -567,7 +567,10 @@ Limits of this implementation:
   while keeping a 256-page guard gap (`GUARD_GAP`, the Linux `stack_guard_gap`) above the highest
   mapping below the stack (#545). The decision is `growth_start` in `kernel-core/src/stack.rs`.
   The kernel applies it in `vm.rs` (`grow_stack_if_needed`) on both page faults and kernel accesses
-  to user memory, so a `read` or `write` into the stack also grows it. A fault past the soft limit
+  to user memory, so a `read` or `write` into the stack also grows it. Advisory (`Placement::Any`)
+  `mmap` hints and in-place `mremap` growth stay below `stack::advisory_ceiling` so non-fixed
+  mappings do not block normal stack growth, while explicit `MAP_FIXED` / `MAP_FIXED_NOREPLACE`
+  mappings remain free to choose any unmapped address. A fault past the soft limit
   or inside the guard gap ends the process with SIGSEGV, unless it has a SIGSEGV handler on an
   alternate stack.
 - `getrlimit(RLIMIT_STACK)` reports a soft limit of 8 MiB and an unlimited hard limit, as Linux

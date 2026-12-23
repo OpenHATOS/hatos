@@ -173,23 +173,46 @@ impl VmSpace {
     /// the length overflows, or when the commit would exceed the limit.
     /// [`VmError::Exists`] for `FixedNoReplace` over an existing region.
     pub fn map(&mut self, placement: Placement, length: u64, prot: Prot) -> Result<u64, VmError> {
+        self.map_below(placement, length, prot, self.end)
+    }
+
+    /// Maps `length` bytes with `prot`, keeping advisory (`Placement::Any`) placements at or below
+    /// `advisory_end` while allowing explicit fixed placements anywhere in the window (#545).
+    ///
+    /// # Errors
+    /// [`VmError::Invalid`] for a zero length, a misaligned fixed address, or a fixed
+    /// range outside the window. [`VmError::NoMemory`] when no free range fits, when
+    /// the length overflows, or when the commit would exceed the limit.
+    /// [`VmError::Exists`] for `FixedNoReplace` over an existing region.
+    pub fn map_below(
+        &mut self,
+        placement: Placement,
+        length: u64,
+        prot: Prot,
+        advisory_end: u64,
+    ) -> Result<u64, VmError> {
         if length == 0 {
             return Err(VmError::Invalid);
         }
         let length = length
             .checked_next_multiple_of(PAGE_SIZE)
             .ok_or(VmError::NoMemory)?;
+        let limit_end = advisory_end.min(self.end);
         let start = match placement {
             Placement::Any { hint } => match hint {
-                // The hint is advisory: it is used only when the whole range is free.
+                // The hint is advisory: it is used only when the whole range is free and stays
+                // within `[self.base, limit_end]`.
                 Some(hint)
                     if hint.is_multiple_of(PAGE_SIZE)
-                        && self.fits(hint, length)
+                        && hint >= self.base
+                        && hint.checked_add(length).is_some_and(|end| end <= limit_end)
                         && !self.overlaps(hint, hint + length) =>
                 {
                     hint
                 }
-                _ => self.first_gap(length).ok_or(VmError::NoMemory)?,
+                _ => self
+                    .first_gap_below(length, limit_end)
+                    .ok_or(VmError::NoMemory)?,
             },
             Placement::Fixed(address) | Placement::FixedNoReplace(address) => {
                 if !address.is_multiple_of(PAGE_SIZE) || !self.fits(address, length) {
@@ -269,11 +292,13 @@ impl VmSpace {
     /// directly below the stack for the 256-page guard gap, #545).
     #[must_use]
     pub fn region_below(&self, address: u64) -> Option<Region> {
+        let below = self
+            .region_at(address)
+            .map_or(address, |containing| containing.start);
         self.regions
-            .range(..address)
+            .range(..below)
             .next_back()
             .map(|(_, region)| *region)
-            .filter(|region| region.end <= address)
     }
 
     /// Whether every byte of `[address, address + length)` lies in some region.
@@ -411,16 +436,26 @@ impl VmSpace {
         cursor >= end
     }
 
-    /// The lowest start address where `length` bytes lie in no region.
-    fn first_gap(&self, length: u64) -> Option<u64> {
+    /// The lowest start address where `length` bytes lie in no region and end at or below
+    /// `limit_end`.
+    fn first_gap_below(&self, length: u64, limit_end: u64) -> Option<u64> {
         let mut cursor = self.base;
         for region in self.regions.values() {
             if region.start >= cursor && region.start - cursor >= length {
-                return Some(cursor);
+                return cursor
+                    .checked_add(length)
+                    .is_some_and(|end| end <= limit_end)
+                    .then_some(cursor);
             }
             cursor = cursor.max(region.end);
+            if cursor >= limit_end {
+                return None;
+            }
         }
-        self.fits(cursor, length).then_some(cursor)
+        cursor
+            .checked_add(length)
+            .is_some_and(|end| end <= limit_end)
+            .then_some(cursor)
     }
 
     /// Removes `[start, end)` from the regions. A region that straddles either edge
@@ -1123,6 +1158,65 @@ mod range_tests {
                 prot: Prot::READ_WRITE
             })
         );
+        // Interior addresses inside a region still return the highest earlier region.
+        assert_eq!(
+            space.region_below(second + 2 * KIB),
+            Some(Region {
+                start: first,
+                end: first + 8 * KIB,
+                prot: Prot::READ_WRITE
+            })
+        );
+        assert_eq!(space.region_below(first + 4 * KIB), None);
         assert_eq!(space.region_below(first), None);
+    }
+
+    #[test]
+    fn map_below_relocates_advisory_hints_above_ceiling_but_keeps_fixed() {
+        let mut space = VmSpace::new(BASE, BASE + 64 * KIB, 64 * KIB).unwrap();
+        let ceiling = BASE + 32 * KIB;
+        // Advisory hint above ceiling is deflected below ceiling.
+        let placed = space
+            .map_below(
+                Placement::Any {
+                    hint: Some(BASE + 40 * KIB),
+                },
+                4 * KIB,
+                Prot::NONE,
+                ceiling,
+            )
+            .unwrap();
+        assert_eq!(placed, BASE);
+        // Advisory hint straddling ceiling is also deflected.
+        let straddling = space
+            .map_below(
+                Placement::Any {
+                    hint: Some(ceiling - 4 * KIB),
+                },
+                8 * KIB,
+                Prot::NONE,
+                ceiling,
+            )
+            .unwrap();
+        assert_eq!(straddling, BASE + 4 * KIB);
+        // Explicit fixed mapping above ceiling is still allowed.
+        let fixed = space
+            .map_below(
+                Placement::FixedNoReplace(BASE + 40 * KIB),
+                4 * KIB,
+                Prot::READ_WRITE,
+                ceiling,
+            )
+            .unwrap();
+        assert_eq!(fixed, BASE + 40 * KIB);
+        // Exhausting space below ceiling causes advisory placement to fail with NoMemory.
+        let rest = space
+            .map_below(Placement::Any { hint: None }, 20 * KIB, Prot::NONE, ceiling)
+            .unwrap();
+        assert_eq!(rest, BASE + 12 * KIB);
+        assert_eq!(
+            space.map_below(Placement::Any { hint: None }, 4 * KIB, Prot::NONE, ceiling),
+            Err(VmError::NoMemory)
+        );
     }
 }
