@@ -316,14 +316,14 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
             return -errno::EINVAL;
         }
         for attempt in 0..2 {
-            if let Some(mapped) =
-                vm.lock()
-                    .mmap_device(addr, len, fb.phys_addr + offset, prot, fixed, true)
-            {
-                return mapped.cast_signed();
-            }
-            if attempt > 0 || !crate::mm::try_reclaim_frames(64) {
-                break;
+            let result = vm
+                .lock()
+                .mmap_device(addr, len, fb.phys_addr + offset, prot, fixed, true);
+            match result {
+                Ok(mapped) => return mapped.cast_signed(),
+                Err(crate::mm::vm::VmError::FrameExhausted)
+                    if attempt == 0 && crate::mm::try_reclaim_frames(64) => {}
+                Err(err) => return err.into_errno(),
             }
         }
         return -errno::ENOMEM;
@@ -354,9 +354,9 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
         };
         match result {
             Ok(addr) => return addr.cast_signed(),
-            Err(err)
-                if err == -errno::ENOMEM && attempt == 0 && crate::mm::try_reclaim_frames(256) => {}
-            Err(err) => return err,
+            Err(crate::mm::vm::VmError::FrameExhausted)
+                if attempt == 0 && crate::mm::try_reclaim_frames(256) => {}
+            Err(err) => return err.into_errno(),
         }
     }
     -errno::ENOMEM

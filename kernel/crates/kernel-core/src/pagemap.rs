@@ -40,9 +40,36 @@ impl<'a, V> IntoIterator for &'a PageMap<V> {
     }
 }
 
+/// Mutable iterator over a [`PageMap`] yielding immutable keys and mutable values.
+pub struct IterMut<'a, V>(core::slice::IterMut<'a, (u64, V)>);
+
+impl<'a, V> Iterator for IterMut<'a, V> {
+    type Item = (&'a u64, &'a mut V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(k, v)| (&*k, v))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<V> ExactSizeIterator for IterMut<'_, V> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl<V> DoubleEndedIterator for IterMut<'_, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(|(k, v)| (&*k, v))
+    }
+}
+
 impl<'a, V> IntoIterator for &'a mut PageMap<V> {
-    type Item = &'a mut (u64, V);
-    type IntoIter = core::slice::IterMut<'a, (u64, V)>;
+    type Item = (&'a u64, &'a mut V);
+    type IntoIter = IterMut<'a, V>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter_mut()
@@ -297,9 +324,9 @@ impl<V> PageMap<V> {
         self.entries.iter()
     }
 
-    /// Mutably iterate over all `(key, value)` pairs in ascending key order.
-    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, (u64, V)> {
-        self.entries.iter_mut()
+    /// Mutably iterate over all `(key, value)` pairs in ascending key order with immutable keys.
+    pub fn iter_mut(&mut self) -> IterMut<'_, V> {
+        IterMut(self.entries.iter_mut())
     }
 
     /// Iterate over all stored values in ascending key order.
@@ -318,13 +345,11 @@ impl<V> PageMap<V> {
         self.range_slice(bounds).iter()
     }
 
-    /// Mutably iterate over `(key, value)` pairs whose keys fall within `bounds` in ascending order.
-    pub fn range_mut<R: RangeBounds<u64>>(
-        &mut self,
-        bounds: R,
-    ) -> core::slice::IterMut<'_, (u64, V)> {
+    /// Mutably iterate over `(key, value)` pairs whose keys fall within `bounds` in ascending
+    /// order with immutable keys.
+    pub fn range_mut<R: RangeBounds<u64>>(&mut self, bounds: R) -> IterMut<'_, V> {
         let (lo, hi) = self.range_indices(bounds);
-        self.entries[lo..hi].iter_mut()
+        IterMut(self.entries[lo..hi].iter_mut())
     }
 
     fn range_slice<R: RangeBounds<u64>>(&self, bounds: R) -> &[(u64, V)] {
@@ -482,15 +507,21 @@ mod tests {
             0
         );
 
-        for (_, v) in map.range_mut(0x1000..0x3000) {
+        for (&key, v) in map.range_mut(0x1000..0x3000) {
+            assert!(key == 0x1000 || key == 0x2000);
             *v += 10;
+        }
+        for (&key, v) in &mut map {
+            if key == 0x3000 {
+                *v += 100;
+            }
         }
         assert_eq!(map.get(0x1000), Some(&11));
         assert_eq!(map.get(0x2000), Some(&12));
-        assert_eq!(map.get(0x3000), Some(&3));
+        assert_eq!(map.get(0x3000), Some(&103));
 
         let drained: Vec<(u64, i32)> = map.drain_range(0x2000, 0x4000).collect();
-        assert_eq!(drained, vec![(0x2000, 12), (0x3000, 3)]);
+        assert_eq!(drained, vec![(0x2000, 12), (0x3000, 103)]);
         assert_eq!(map.remove(0x1000), Some(11));
         assert_eq!(map.remove(0x1000), None);
         assert_eq!(map.values().copied().collect::<Vec<_>>(), vec![9]);

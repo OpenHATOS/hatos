@@ -14,7 +14,7 @@ use crate::{
 use alloc::{string::String, vec::Vec};
 use kernel_core::{
     abi::{auxv, errno, map_flags, mremap, prot},
-    elf::{self, ElfError, ElfImage},
+    elf::{self, ElfImage},
     frame::PAGE_SIZE,
     pagemap::PageMap,
     pmap::{
@@ -23,6 +23,28 @@ use kernel_core::{
     },
     swap::Slot,
 };
+
+/// Error returned by fallible [`VmSpace`] operations, distinguishing physical-frame
+/// exhaustion (where caller-side reclaim outside the VM lock may help) from validation,
+/// placement, argument-size, and kernel-heap errors (#50).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmError {
+    /// Non-reclaimable error carrying a negative Linux errno.
+    Errno(i64),
+    /// A physical frame could not be allocated without reclaim while the VM lock was held.
+    FrameExhausted,
+}
+
+impl VmError {
+    /// Convert to a negative Linux errno for syscall returns.
+    #[must_use]
+    pub const fn into_errno(self) -> i64 {
+        match self {
+            Self::Errno(err) => err,
+            Self::FrameExhausted => -errno::ENOMEM,
+        }
+    }
+}
 
 /// Top of initial EL0 user stack (256 KiB below this address).
 pub const USER_STACK_TOP: u64 = 0x0000_007f_fff0_0000;
@@ -135,9 +157,12 @@ impl VmSpace {
     ///
     /// Read-only pages (`.text`, `.rodata`) are shared directly with zero copying; writable
     /// pages are downgraded to read-only in both parent and child and copied lazily on write.
-    #[must_use]
-    pub fn clone_cow(&mut self) -> Option<Self> {
-        let mut child = Self::new()?;
+    ///
+    /// # Errors
+    /// Returns [`VmError::FrameExhausted`] if a physical page-table frame could not be
+    /// allocated without reclaim, or [`VmError::Errno`] (`-ENOMEM`) on heap/swap exhaustion.
+    pub fn clone_cow(&mut self) -> Result<Self, VmError> {
+        let mut child = Self::new().ok_or(VmError::FrameExhausted)?;
         child.brk_start = self.brk_start;
         child.brk_current = self.brk_current;
         child.mmap_cursor = self.mmap_cursor;
@@ -145,19 +170,19 @@ impl VmSpace {
 
         let mut downgraded: Vec<(u64, bool, bool)> = Vec::new();
         if downgraded.try_reserve(self.pages.len()).is_err() {
-            return None;
+            return Err(VmError::Errno(-errno::ENOMEM));
         }
         if child.pages.try_reserve(self.pages.len()).is_err() {
-            return None;
+            return Err(VmError::Errno(-errno::ENOMEM));
         }
 
-        let mut ok = true;
-        for &mut (page_va, ref mut page) in &mut self.pages {
+        let mut failure: Option<VmError> = None;
+        for (&page_va, page) in &mut self.pages {
             match page.backing {
                 Backing::Lazy => (),
                 Backing::Swapped(slot) => {
                     if !mm::swap::retain(slot) {
-                        ok = false;
+                        failure = Some(VmError::Errno(-errno::ENOMEM));
                         break;
                     }
                 }
@@ -169,7 +194,7 @@ impl VmSpace {
                         if need_downgrade
                             && self.page_table.update_flags(page_va, cow_flags).is_none()
                         {
-                            ok = false;
+                            failure = Some(VmError::Errno(-errno::ENOMEM));
                             break;
                         }
                         page.cow = true;
@@ -180,7 +205,7 @@ impl VmSpace {
                         .map_page(page_va, pa, page.hardware_flags())
                         .is_none()
                     {
-                        ok = false;
+                        failure = Some(VmError::FrameExhausted);
                         break;
                     }
                     if page.owned {
@@ -193,12 +218,12 @@ impl VmSpace {
                 .try_insert_within_capacity(page_va, *page)
                 .is_err()
             {
-                ok = false;
+                failure = Some(VmError::Errno(-errno::ENOMEM));
                 break;
             }
         }
 
-        if !ok {
+        if let Some(err) = failure {
             drop(child);
             for (page_va, prev_cow, pte_downgraded) in downgraded {
                 if let Some(page) = self.pages.get_mut(page_va) {
@@ -208,33 +233,39 @@ impl VmSpace {
                     }
                 }
             }
-            return None;
+            return Err(err);
         }
-        Some(child)
+        Ok(child)
     }
 
     /// Attempt to grow the main-thread stack downward to cover `fault_va` under `rlim_stack`.
-    pub fn try_grow_stack(&mut self, fault_va: u64, sp_el0: u64, rlim_stack: u64) -> bool {
+    ///
+    /// Returns `Ok(true)` if the stack grew, `Ok(false)` if the fault address is not an
+    /// eligible stack growth, or `Err(-ENOMEM)` if page-map metadata allocation failed (#50).
+    ///
+    /// # Errors
+    /// Returns `-ENOMEM` when kernel heap exhaustion prevents reserving stack page metadata.
+    pub fn try_grow_stack(
+        &mut self,
+        fault_va: u64,
+        sp_el0: u64,
+        rlim_stack: u64,
+    ) -> Result<bool, i64> {
         let Some(new_bottom) = self.stack.can_grow_to(fault_va, sp_el0, rlim_stack) else {
-            return false;
+            return Ok(false);
         };
         let guard_start = new_bottom.saturating_sub(STACK_GUARD_GAP);
         if self.pages.has_any_in(guard_start, self.stack.bottom) {
-            return false;
+            return Ok(false);
         }
-        if self
-            .reserve_zeroed_range(
-                new_bottom,
-                self.stack.bottom,
-                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-            )
-            .is_err()
-        {
-            return false;
-        }
+        self.reserve_zeroed_range(
+            new_bottom,
+            self.stack.bottom,
+            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+        )?;
         self.stack.bottom = new_bottom;
         self.stack.limit = StackRegion::effective_limit(rlim_stack);
-        true
+        Ok(true)
     }
 
     /// Whether an allowed access must allocate and populate a user frame.
@@ -446,20 +477,23 @@ impl VmSpace {
     }
 
     /// Map one zeroed 4 KiB user page at `va_page` with `flags` (upgrading flags if already mapped).
-    pub fn ensure_page(&mut self, va_page: u64, flags: MapFlags) -> Option<u64> {
+    fn ensure_page(&mut self, va_page: u64, flags: MapFlags) -> Result<u64, VmError> {
         let aligned = align_down(va_page);
         let flags = normalize_flags(flags);
         if let Some(&existing) = self.pages.get(aligned) {
             let merged = normalize_flags(existing.flags | flags);
-            self.set_page_flags(aligned, merged)?;
-            return existing.frame();
+            self.set_page_flags(aligned, merged)
+                .ok_or(VmError::Errno(-errno::ENOMEM))?;
+            return existing.frame().ok_or(VmError::Errno(-errno::ENOMEM));
         }
         // Reserve metadata slot before allocating a physical frame or installing a PTE (#50).
-        self.pages.try_reserve(1).ok()?;
-        let pa = mm::try_alloc_zeroed_frame()?;
+        self.pages
+            .try_reserve(1)
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
+        let pa = mm::try_alloc_zeroed_frame().ok_or(VmError::FrameExhausted)?;
         if self.page_table.map_page(aligned, pa, flags).is_none() {
             mm::free_frame(pa);
-            return None;
+            return Err(VmError::FrameExhausted);
         }
         self.pages
             .try_insert_within_capacity(
@@ -472,7 +506,7 @@ impl VmSpace {
                 },
             )
             .expect("pre-reserved ensure_page slot");
-        Some(pa)
+        Ok(pa)
     }
 
     fn set_page_flags(&mut self, va: u64, flags: MapFlags) -> Option<()> {
@@ -507,19 +541,33 @@ impl VmSpace {
     }
 
     /// Map a zeroed anonymous range `[start_va, start_va + len)`.
-    pub fn map_zeroed_range(&mut self, start_va: u64, len: u64, flags: MapFlags) -> Option<()> {
+    fn map_zeroed_range(
+        &mut self,
+        start_va: u64,
+        len: u64,
+        flags: MapFlags,
+    ) -> Result<(), VmError> {
         if len == 0 {
-            return Some(());
+            return Ok(());
         }
         let mut page = align_down(start_va);
-        let end = align_up(start_va.checked_add(len)?);
+        let end = align_up(
+            start_va
+                .checked_add(len)
+                .ok_or(VmError::Errno(-errno::EINVAL))?,
+        );
         let mut changed: Vec<(u64, Option<VmPage>)> = Vec::new();
-        let count = usize::try_from((end - page) / PAGE_SIZE as u64).ok()?;
-        changed.try_reserve(count).ok()?;
-        self.pages.try_reserve(count).ok()?;
+        let count = usize::try_from((end - page) / PAGE_SIZE as u64)
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
+        changed
+            .try_reserve(count)
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
+        self.pages
+            .try_reserve(count)
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
         while page < end {
             let previous = self.pages.get(page).copied();
-            if self.ensure_page(page, flags).is_none() {
+            if let Err(err) = self.ensure_page(page, flags) {
                 for (va, old) in changed.into_iter().rev() {
                     if let Some(old) = old {
                         let hw = if old.cow {
@@ -533,12 +581,12 @@ impl VmSpace {
                         self.unmap_single(va);
                     }
                 }
-                return None;
+                return Err(err);
             }
             changed.push((page, previous));
             page += PAGE_SIZE as u64;
         }
-        Some(())
+        Ok(())
     }
 
     /// Write kernel bytes into already-mapped user virtual addresses via the direct `PhysMap`.
@@ -592,20 +640,21 @@ impl VmSpace {
     /// Load a static `AArch64` ELF64 executable into this address space and sync I-cache.
     ///
     /// # Errors
-    /// Returns [`ElfError`] if ELF parsing fails or memory allocation is exhausted.
-    pub fn load_elf(&mut self, elf_bytes: &[u8]) -> Result<LoadedElf, ElfError> {
+    /// Returns [`VmError::Errno`] (`-EINVAL`) for malformed ELF images, [`VmError::FrameExhausted`]
+    /// when physical frames are exhausted, or [`VmError::Errno`] (`-ENOMEM`) on heap exhaustion.
+    pub fn load_elf(&mut self, elf_bytes: &[u8]) -> Result<LoadedElf, VmError> {
         // Build in a separate address space so every failure drops all partial mappings.
         if !self.pages.is_empty() {
-            return Err(ElfError::InvalidSegment);
+            return Err(VmError::Errno(-errno::EINVAL));
         }
-        let mut staged = Self::new().ok_or(ElfError::InvalidSegment)?;
-        let loaded = staged.load_elf_inner(elf_bytes)?;
+        let image: ElfImage = elf::parse(elf_bytes).map_err(|_| VmError::Errno(-errno::EINVAL))?;
+        let mut staged = Self::new().ok_or(VmError::FrameExhausted)?;
+        let loaded = staged.load_elf_inner(elf_bytes, &image)?;
         *self = staged;
         Ok(loaded)
     }
 
-    fn load_elf_inner(&mut self, elf_bytes: &[u8]) -> Result<LoadedElf, ElfError> {
-        let image: ElfImage = elf::parse(elf_bytes)?;
+    fn load_elf_inner(&mut self, elf_bytes: &[u8], image: &ElfImage) -> Result<LoadedElf, VmError> {
         for seg in image.segments() {
             let mut flags = MapFlags::USER | MapFlags::READ;
             if seg.write {
@@ -614,11 +663,10 @@ impl VmSpace {
             if seg.exec {
                 flags |= MapFlags::EXEC;
             }
-            self.map_zeroed_range(seg.vaddr, seg.memsz as u64, flags)
-                .ok_or(ElfError::InvalidSegment)?;
+            self.map_zeroed_range(seg.vaddr, seg.memsz as u64, flags)?;
             let src = &elf_bytes[seg.offset..seg.offset + seg.filesz];
             self.write_image_bytes(seg.vaddr, src)
-                .ok_or(ElfError::InvalidSegment)?;
+                .ok_or(VmError::Errno(-errno::EINVAL))?;
 
             // Bare-metal Cortex-A53 requirement: clean PIPT D-cache to PoU for executable pages,
             // then broadcast `ic ialluis` once below to clear all VIPT L1 I-cache color aliases.
@@ -647,14 +695,60 @@ impl VmSpace {
         })
     }
 
+    /// Compute the serialized `(frame_bytes, required_stack)` for `argv`/`envp`/`auxv`, returning
+    /// `-E2BIG` if the initial stack commit cannot hold them (#50).
+    fn check_initial_stack_bounds(
+        argv: &[&str],
+        envp: &[&str],
+        aux_entries_len: usize,
+    ) -> Result<u64, VmError> {
+        let string_bytes = argv
+            .iter()
+            .chain(envp.iter())
+            .try_fold(0_u64, |acc, s| {
+                acc.checked_add(u64::try_from(s.len()).ok()?.checked_add(1)?)
+            })
+            .ok_or(VmError::Errno(-errno::E2BIG))?;
+        let total_words = 1_usize
+            .checked_add(argv.len())
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(envp.len()))
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(aux_entries_len * 2))
+            .ok_or(VmError::Errno(-errno::E2BIG))?;
+        let frame_bytes = u64::try_from(total_words)
+            .ok()
+            .and_then(|w| w.checked_mul(8))
+            .ok_or(VmError::Errno(-errno::E2BIG))?;
+        // 16 bytes for AT_RANDOM + strings + up to 15 bytes alignment + table + up to 8 bytes 16-byte alignment.
+        let required_stack = 16_u64
+            .checked_add(string_bytes)
+            .and_then(|n| n.checked_add(15))
+            .and_then(|n| n.checked_add(frame_bytes))
+            .and_then(|n| n.checked_add(8))
+            .ok_or(VmError::Errno(-errno::E2BIG))?;
+        if required_stack > INITIAL_STACK_COMMIT {
+            return Err(VmError::Errno(-errno::E2BIG));
+        }
+        Ok(frame_bytes)
+    }
+
     /// Map the EL0 stack and populate `argc`, `argv`, `envp`, and `auxv` for `musl` `_start`.
+    ///
+    /// # Errors
+    /// Returns [`VmError::Errno`] (`-E2BIG`) if the serialized argument/environment block exceeds
+    /// the initial stack commit, [`VmError::FrameExhausted`] on physical frame exhaustion, or
+    /// [`VmError::Errno`] (`-ENOMEM`) on kernel heap exhaustion.
     pub fn setup_user_stack(
         &mut self,
         argv: &[&str],
         envp: &[&str],
         loaded: LoadedElf,
         random16: [u8; 16],
-    ) -> Option<u64> {
+    ) -> Result<u64, VmError> {
+        const AUX_ENTRIES_LEN: usize = 12;
+        let frame_bytes = Self::check_initial_stack_bounds(argv, envp, AUX_ENTRIES_LEN)?;
+
         let stack_bottom = USER_STACK_TOP - INITIAL_STACK_COMMIT;
         self.map_zeroed_range(
             stack_bottom,
@@ -686,33 +780,42 @@ impl VmSpace {
         // 1. Push 16 random bytes for AT_RANDOM.
         sp -= 16;
         let random_va = sp;
-        self.write_user_bytes(random_va, &random16)?;
+        self.write_user_bytes(random_va, &random16)
+            .ok_or(VmError::Errno(-errno::E2BIG))?;
 
         // 2. Push NUL-terminated envp and argv strings.
         let mut env_ptrs = Vec::new();
-        env_ptrs.try_reserve_exact(envp.len()).ok()?;
+        env_ptrs
+            .try_reserve_exact(envp.len())
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
         for &env in envp.iter().rev() {
             let bytes = env.as_bytes();
             sp -= (bytes.len() + 1) as u64;
-            self.write_user_bytes(sp, bytes)?;
-            self.write_user_bytes(sp + bytes.len() as u64, &[0])?;
+            self.write_user_bytes(sp, bytes)
+                .ok_or(VmError::Errno(-errno::E2BIG))?;
+            self.write_user_bytes(sp + bytes.len() as u64, &[0])
+                .ok_or(VmError::Errno(-errno::E2BIG))?;
             env_ptrs.push(sp);
         }
         env_ptrs.reverse();
 
         let mut arg_ptrs = Vec::new();
-        arg_ptrs.try_reserve_exact(argv.len()).ok()?;
+        arg_ptrs
+            .try_reserve_exact(argv.len())
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
         for &arg in argv.iter().rev() {
             let bytes = arg.as_bytes();
             sp -= (bytes.len() + 1) as u64;
-            self.write_user_bytes(sp, bytes)?;
-            self.write_user_bytes(sp + bytes.len() as u64, &[0])?;
+            self.write_user_bytes(sp, bytes)
+                .ok_or(VmError::Errno(-errno::E2BIG))?;
+            self.write_user_bytes(sp + bytes.len() as u64, &[0])
+                .ok_or(VmError::Errno(-errno::E2BIG))?;
             arg_ptrs.push(sp);
         }
         arg_ptrs.reverse();
 
         // 3. Build auxiliary vector, envp pointers, argv pointers, and argc (16-byte aligned SP).
-        let aux_entries: [(u64, u64); 12] = [
+        let aux_entries: [(u64, u64); AUX_ENTRIES_LEN] = [
             (auxv::AT_PHDR, loaded.phdr_vaddr),
             (auxv::AT_PHENT, u64::from(loaded.phentsize)),
             (auxv::AT_PHNUM, u64::from(loaded.phnum)),
@@ -728,19 +831,18 @@ impl VmSpace {
         ];
 
         // Compute total u64 words so final `sp` is strictly 16-byte aligned.
-        let total_words = 1 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + aux_entries.len() * 2;
         sp &= !0xf;
-        let frame_bytes = (total_words * 8) as u64;
         sp -= frame_bytes;
         if !sp.is_multiple_of(16) {
             sp -= 8;
         }
 
         let mut cursor = sp;
-        let mut push_u64 = |val: u64| -> Option<()> {
-            self.write_user_bytes(cursor, &val.to_le_bytes())?;
+        let mut push_u64 = |val: u64| -> Result<(), VmError> {
+            self.write_user_bytes(cursor, &val.to_le_bytes())
+                .ok_or(VmError::Errno(-errno::E2BIG))?;
             cursor += 8;
-            Some(())
+            Ok(())
         };
 
         push_u64(argv.len() as u64)?;
@@ -757,7 +859,7 @@ impl VmSpace {
             push_u64(val)?;
         }
 
-        Some(sp)
+        Ok(sp)
     }
 
     /// Adjust the process heap break (`brk`), returning the current break address.
@@ -870,6 +972,10 @@ impl VmSpace {
     }
 
     /// Map a contiguous physical device/framebuffer range (`owned = false`) into user space.
+    ///
+    /// # Errors
+    /// Returns [`VmError::FrameExhausted`] only when page-table frame allocation fails; invalid
+    /// ranges, unavailable address space, and heap exhaustion return [`VmError::Errno`].
     pub fn mmap_device(
         &mut self,
         addr_hint: u64,
@@ -878,8 +984,11 @@ impl VmSpace {
         prot_bits: u64,
         fixed: bool,
         nocache: bool,
-    ) -> Option<u64> {
-        let aligned_len = len.max(1).checked_next_multiple_of(PAGE_SIZE as u64)?;
+    ) -> Result<u64, VmError> {
+        let aligned_len = len
+            .max(1)
+            .checked_next_multiple_of(PAGE_SIZE as u64)
+            .ok_or(VmError::Errno(-errno::ENOMEM))?;
         let mut flags = prot_to_flags(prot_bits);
         if nocache {
             flags |= MapFlags::NOCACHE;
@@ -887,18 +996,28 @@ impl VmSpace {
         let base = if fixed && addr_hint != 0 {
             align_down(addr_hint)
         } else {
-            self.find_vacant(self.mmap_cursor, aligned_len)?
+            self.find_vacant(self.mmap_cursor, aligned_len)
+                .ok_or(VmError::Errno(-errno::ENOMEM))?
         };
-        let end = base.checked_add(aligned_len)?;
+        let end = base
+            .checked_add(aligned_len)
+            .ok_or(VmError::Errno(-errno::ENOMEM))?;
         if end > crate::arch::uaccess::USER_VA_LIMIT {
-            return None;
+            return Err(VmError::Errno(-errno::ENOMEM));
         }
-        let _ = phys_base.checked_add(aligned_len)?;
-        let page_count = usize::try_from(aligned_len / PAGE_SIZE as u64).ok()?;
+        let _ = phys_base
+            .checked_add(aligned_len)
+            .ok_or(VmError::Errno(-errno::ENOMEM))?;
+        let page_count = usize::try_from(aligned_len / PAGE_SIZE as u64)
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
         // Reserve page metadata, staging vector, and page tables before replacing any existing leaves (#50).
         let mut next_entries = Vec::new();
-        next_entries.try_reserve_exact(page_count).ok()?;
-        self.pages.try_reserve(page_count).ok()?;
+        next_entries
+            .try_reserve_exact(page_count)
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
+        self.pages
+            .try_reserve(page_count)
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
         let mut reserved = 0u64;
         while reserved < aligned_len {
             if self.page_table.reserve_tables(base + reserved).is_none() {
@@ -907,7 +1026,7 @@ impl VmSpace {
                     self.page_table.release_empty_tables(base + undo);
                     undo += PAGE_SIZE as u64;
                 }
-                return None;
+                return Err(VmError::FrameExhausted);
             }
             reserved += PAGE_SIZE as u64;
         }
@@ -938,7 +1057,7 @@ impl VmSpace {
         self.pages
             .replace_range_within_capacity(base, end, &next_entries)
             .expect("pre-reserved device page slots");
-        Some(base)
+        Ok(base)
     }
 
     fn find_vacant(&self, start: u64, len: u64) -> Option<u64> {
@@ -1000,7 +1119,7 @@ impl VmSpace {
         let (start, end) = Self::checked_user_range(addr, len)?;
         let flags = prot_to_flags(prot_bits);
         let mut synced_exec = false;
-        for &mut (va, ref mut page) in self.pages.range_mut(start..end) {
+        for (&va, page) in self.pages.range_mut(start..end) {
             let next_flags = if page.flags.contains(MapFlags::NOCACHE) {
                 flags | MapFlags::NOCACHE
             } else {
@@ -1024,7 +1143,9 @@ impl VmSpace {
     /// Resize or relocate an existing virtual memory mapping (`mremap`).
     ///
     /// # Errors
-    /// Returns `-EINVAL`, `-EFAULT`, or `-ENOMEM`.
+    /// Returns [`VmError::FrameExhausted`] only when reserving destination page-table frames
+    /// fails; validation, placement (e.g. blocked in-place growth without `MREMAP_MAYMOVE`),
+    /// and kernel-heap failures return [`VmError::Errno`].
     pub fn mremap(
         &mut self,
         old_addr: u64,
@@ -1032,30 +1153,32 @@ impl VmSpace {
         new_size: u64,
         flags: u64,
         new_addr: u64,
-    ) -> Result<u64, i64> {
+    ) -> Result<u64, VmError> {
         let page_sz = PAGE_SIZE as u64;
         if !old_addr.is_multiple_of(page_sz) || new_size == 0 {
-            return Err(-errno::EINVAL);
+            return Err(VmError::Errno(-errno::EINVAL));
         }
         if (flags & !(mremap::MAYMOVE | mremap::FIXED | mremap::DONTUNMAP)) != 0 {
-            return Err(-errno::EINVAL);
+            return Err(VmError::Errno(-errno::EINVAL));
         }
         let fixed = (flags & mremap::FIXED) != 0;
         let maymove = (flags & mremap::MAYMOVE) != 0;
         if (fixed && !maymove) || (flags & mremap::DONTUNMAP) != 0 {
-            return Err(-errno::EINVAL);
+            return Err(VmError::Errno(-errno::EINVAL));
         }
 
         let old_len = if old_size == 0 { 0 } else { align_up(old_size) };
         let new_len = align_up(new_size);
-        let old_end = old_addr.checked_add(old_len).ok_or(-errno::EFAULT)?;
+        let old_end = old_addr
+            .checked_add(old_len)
+            .ok_or(VmError::Errno(-errno::EFAULT))?;
         if new_len == 0 {
-            return Err(-errno::ENOMEM);
+            return Err(VmError::Errno(-errno::ENOMEM));
         }
 
         let first_page = self.pages.get(old_addr).copied();
         if old_len > 0 && first_page.is_none() {
-            return Err(-errno::EFAULT);
+            return Err(VmError::Errno(-errno::EFAULT));
         }
         let grow_flags = first_page
             .map_or(MapFlags::USER | MapFlags::READ | MapFlags::WRITE, |p| {
@@ -1074,14 +1197,15 @@ impl VmSpace {
                 crate::arch::uaccess::USER_VA_LIMIT,
             ) && !self.pages.has_any_in(old_end, new_end)
             {
-                self.reserve_zeroed_range(old_end, new_end, grow_flags)?;
+                self.reserve_zeroed_range(old_end, new_end, grow_flags)
+                    .map_err(VmError::Errno)?;
                 if old_end == self.mmap_cursor {
                     self.mmap_cursor = new_end;
                 }
                 return Ok(old_addr);
             }
             if !maymove {
-                return Err(-errno::ENOMEM);
+                return Err(VmError::Errno(-errno::ENOMEM));
             }
         }
 
@@ -1096,35 +1220,38 @@ impl VmSpace {
         fixed: bool,
         new_addr: u64,
         grow_flags: MapFlags,
-    ) -> Result<u64, i64> {
+    ) -> Result<u64, VmError> {
         let page_sz = PAGE_SIZE as u64;
         let old_end = old_addr + old_len;
         let dst_base = if fixed {
             if !new_addr.is_multiple_of(page_sz) {
-                return Err(-errno::EINVAL);
+                return Err(VmError::Errno(-errno::EINVAL));
             }
             new_addr
         } else {
             self.find_vacant(self.mmap_cursor, new_len)
-                .ok_or(-errno::ENOMEM)?
+                .ok_or(VmError::Errno(-errno::ENOMEM))?
         };
-        let dst_end = dst_base.checked_add(new_len).ok_or(-errno::ENOMEM)?;
+        let dst_end = dst_base
+            .checked_add(new_len)
+            .ok_or(VmError::Errno(-errno::ENOMEM))?;
         if dst_end > crate::arch::uaccess::USER_VA_LIMIT
             || (dst_end > old_addr && dst_base < old_end)
         {
-            return Err(-errno::EINVAL);
+            return Err(VmError::Errno(-errno::EINVAL));
         }
 
-        let staged_capacity = usize::try_from(new_len / page_sz).map_err(|_| -errno::ENOMEM)?;
+        let staged_capacity =
+            usize::try_from(new_len / page_sz).map_err(|_| VmError::Errno(-errno::ENOMEM))?;
         let mut next_entries = Vec::new();
         next_entries
             .try_reserve(staged_capacity)
-            .map_err(|_| -errno::ENOMEM)?;
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
         // Reserve metadata capacity for every destination page before reserving page tables
         // or exposing any new leaf so publication cannot fail or panic on heap OOM (#50).
         self.pages
             .try_reserve(staged_capacity)
-            .map_err(|_| -errno::ENOMEM)?;
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
         let copied_len = old_len.min(new_len);
         self.reserve_remap(dst_base, old_addr, copied_len)?;
         let mut off = 0;
@@ -1199,7 +1326,12 @@ impl VmSpace {
 
     /// Allocate every page table needed for resident source pages before any
     /// destination leaf is visible to another thread.
-    fn reserve_remap(&mut self, dst_base: u64, old_addr: u64, copied_len: u64) -> Result<(), i64> {
+    fn reserve_remap(
+        &mut self,
+        dst_base: u64,
+        old_addr: u64,
+        copied_len: u64,
+    ) -> Result<(), VmError> {
         for &(va, _) in self
             .pages
             .range(old_addr..old_addr + copied_len)
@@ -1215,7 +1347,7 @@ impl VmSpace {
                     self.page_table
                         .release_empty_tables(dst_base + (previous - old_addr));
                 }
-                return Err(-errno::ENOMEM);
+                return Err(VmError::FrameExhausted);
             }
         }
         Ok(())

@@ -352,7 +352,7 @@ pub fn handle_user_fault(
         {
             let mut space = vm.lock();
             let needs_alloc = space.needs_frame(fault_va, write, execute)
-                || (!execute && space.try_grow_stack(fault_va, sp_el0, rlim_stack))
+                || (!execute && space.try_grow_stack(fault_va, sp_el0, rlim_stack)?)
                 || (write && space.needs_cow_frame(fault_va));
             if !needs_alloc {
                 return Ok(space.retry_user_fault(fault_va, write, execute));
@@ -577,12 +577,18 @@ pub fn clone_current(
     let child_vm = if share_vm {
         parent_vm.clone()
     } else {
-        let cloned = match parent_vm.lock().clone_cow() {
-            Some(vm) => vm,
-            None if crate::mm::try_reclaim_frames(128) => {
-                parent_vm.lock().clone_cow().ok_or(-errno::ENOMEM)?
+        // Bind the first attempt before matching so `parent_vm.lock()` is released before
+        // reclaim or retry runs (#50).
+        let first_clone = parent_vm.lock().clone_cow();
+        let cloned = match first_clone {
+            Ok(vm) => vm,
+            Err(crate::mm::vm::VmError::FrameExhausted) if crate::mm::try_reclaim_frames(128) => {
+                parent_vm
+                    .lock()
+                    .clone_cow()
+                    .map_err(crate::mm::vm::VmError::into_errno)?
             }
-            None => return Err(-errno::ENOMEM),
+            Err(err) => return Err(err.into_errno()),
         };
         Arc::new(IrqSpinLock::new(cloned))
     };
@@ -728,22 +734,17 @@ fn build_exec_vm(
     arg_refs: &[&str],
     env_refs: &[&str],
     random16: [u8; 16],
-) -> Result<(VmSpace, crate::mm::vm::LoadedElf, u64), i64> {
-    // Distinguish malformed ELF (-EINVAL) from allocation failure (-ENOMEM) so
-    // exec_current only invokes reclaim on memory exhaustion (#50).
-    let _ = kernel_core::elf::parse(elf_bytes).map_err(|_| -errno::EINVAL)?;
-    let mut new_vm = VmSpace::new().ok_or(-errno::ENOMEM)?;
-    let loaded = new_vm.load_elf(elf_bytes).map_err(|_| -errno::ENOMEM)?;
-    let sp = new_vm
-        .setup_user_stack(arg_refs, env_refs, loaded, random16)
-        .ok_or(-errno::ENOMEM)?;
+) -> Result<(VmSpace, crate::mm::vm::LoadedElf, u64), crate::mm::vm::VmError> {
+    let mut new_vm = VmSpace::new().ok_or(crate::mm::vm::VmError::FrameExhausted)?;
+    let loaded = new_vm.load_elf(elf_bytes)?;
+    let sp = new_vm.setup_user_stack(arg_refs, env_refs, loaded, random16)?;
     Ok((new_vm, loaded, sp))
 }
 
 /// Replace the current process image (`execve`), resetting its `TrapFrame` in place.
 ///
 /// # Errors
-/// Returns `-ENOENT`, `-ENOEXEC` (`-EINVAL`), or `-ENOMEM`.
+/// Returns `-ENOENT`, `-ENOEXEC` (`-EINVAL`), `-E2BIG`, or `-ENOMEM`.
 pub fn exec_current(
     frame: &mut TrapFrame,
     path: &vfs::PathRequest,
@@ -765,14 +766,12 @@ pub fn exec_current(
                     built = Some(res);
                     break;
                 }
-                Err(err)
-                    if err == -errno::ENOMEM
-                        && attempt == 0
-                        && crate::mm::try_reclaim_frames(256) =>
+                Err(crate::mm::vm::VmError::FrameExhausted)
+                    if attempt == 0 && crate::mm::try_reclaim_frames(256) =>
                 {
-                    last_err = err;
+                    last_err = -errno::ENOMEM;
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(err.into_errno()),
             }
         }
         built.ok_or(last_err)?
