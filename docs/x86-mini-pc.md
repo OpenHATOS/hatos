@@ -327,8 +327,13 @@ Known limits, all recorded on [#390](https://github.com/OpenHATOS/hatos/issues/3
 - The 48 kHz SET_CUR is sent once and ignored if refused. A device that stalls it
   is still used at its own rate, and the rate is not checked against 48 kHz.
 - One playback device at a time. A second one is ignored with a serial line.
-- Missed service and overrun are counted (`lost=` on the `drained` line), not
-  recovered beyond restarting the frame schedule. The smoke requires `lost=0`.
+- Missed service (23) and ring overrun (15) recover the endpoint with xHCI
+  `Reset Endpoint` (falling back to `Stop Endpoint` on Context State Error) and
+  `Set TR Dequeue Pointer`, resetting the software ring and frame schedule
+  ([#550](https://github.com/OpenHATOS/hatos/issues/550), covered by host
+  injected-error tests in `kernel-core/src/xhci_iso.rs`). Lost packets are still
+  counted on the `drained` line (`lost=`), and `just smoke-x86-rust-usb-audio`
+  requires `lost=0` on a healthy QEMU run.
 - The DWC2 (Pi) path still uses bulk transfers and is not changed by this work
   (T069, [#538](https://github.com/OpenHATOS/hatos/issues/538)).
 

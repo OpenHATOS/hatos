@@ -1908,9 +1908,14 @@ include:
     (EP type 1, CErr 0), the isochronous TRB (type 5, Frame ID in bits 20 to 30,
     IOC, cycle), frame scheduling from MFINDEX with a restart when the controller
     runs past the schedule, the in-flight ring model with Link TRB handling, and
-    the completion codes. Missed service (23), transaction error (4), underrun
-    (14), overrun (15) and isoch buffer overrun (31) count as lost packets and the
-    stream continues. Other codes end the stream. The driver configures an
+    the completion codes and xHCI recovery commands (#550). Missed service (23) and
+    ring overrun (15) trigger endpoint recovery (`Reset Endpoint`, falling back to
+    `Stop Endpoint` on Context State Error when an isochronous endpoint stayed Running,
+    then `Set TR Dequeue Pointer` to the producer's next slot and cycle state, followed
+    by resetting the frame schedule), verified by host injected-error unit tests in
+    `kernel-core/src/xhci_iso.rs`. Transaction error (4), underrun (14) and isoch
+    buffer overrun (31) count as lost packets and the stream continues. Other codes
+    (or a failed recovery command) end the stream. The driver configures an
     isochronous OUT endpoint on full-speed devices only, choosing the 48 kHz stereo
     S16LE alternate with `select_uac1_alt` after SET_CONFIGURATION, and sends 48 kHz
     SET_CUR as a best effort (ignored if the device refuses it). Packets come from

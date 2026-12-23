@@ -1659,6 +1659,25 @@ impl Controller {
             }
         }
     }
+
+    /// Submits one command TRB on this controller's command ring and returns
+    /// its xHCI completion code (`None` on command timeout) (#550).
+    ///
+    /// # Safety
+    /// The controller must be running.
+    unsafe fn submit_command(&mut self, trb: kernel_core::xhci_iso::CommandTrb) -> Option<u8> {
+        // SAFETY: Per the function contract.
+        let (status, _) = unsafe { self.ring.submit(trb.parameter, trb.control)? };
+        Some((status >> 24) as u8)
+    }
+
+    /// Drops deferred Transfer Events for `(slot, dci)` that arrived while an
+    /// endpoint reset was in flight so stale errors cannot re-trigger recovery (#550).
+    fn drop_deferred_for_endpoint(&mut self, slot: u32, dci: u32) {
+        self.ring
+            .deferred
+            .retain(|&(_, _, control)| !(control >> 24 == slot && (control >> 16 & 0x1f) == dci));
+    }
 }
 
 struct Controllers(core::cell::UnsafeCell<[Option<Controller>; 4]>);
@@ -1708,6 +1727,18 @@ pub(super) fn pump_events() {
                     report,
                 ));
             });
+            if let Some(route) = controller
+                .audio
+                .iter()
+                .flatten()
+                .copied()
+                .find(|route| usb_audio::needs_recovery(route.slot, route.dci))
+                && usb_audio::recover_with(route.slot, route.dci, |trb| {
+                    controller.submit_command(trb)
+                })
+            {
+                controller.drop_deferred_for_endpoint(route.slot, route.dci);
+            }
             controller.scan_ports(now, controller_index);
         }
     }
