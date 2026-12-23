@@ -493,6 +493,8 @@ Delivery follows Linux `arch/arm64/kernel/signal.c`:
 - `v0` to `v31`, `FPSR` and `FPCR` are saved in the `fpsimd_context`.
 - `uc_stack` reports `SS_DISABLE`, and `sigcontext.fault_address` is set for the `SIGBUS` that
   a file-mapping fault raises.
+- When the frame cannot be written below `sp`, the kernel prints one `bad signal stack` line
+  with the pid, `sp` and errno, and ends the process with `SIGSEGV`.
 
 `rt_sigreturn` checks the whole frame before it changes a register, and ends the thread with
 SIGSEGV when a check fails: `sp` must be a 16-byte-aligned user address that holds the whole
@@ -503,7 +505,8 @@ kernel cannot restore them. The kernel keeps no table of frames (#46).
 
 `just check-kernel` runs the layout and parse tests. `just smoke-rust-sigframe` runs
 `tests/rust-sigframe.rs` in QEMU: a handler overwrites every FP/NEON register, a handler reads
-and edits the frame through musl's `ucontext_t` layout, and forged frames are refused.
+and edits the frame through musl's `ucontext_t` layout, forged frames are refused, and an
+unusable signal stack ends only its process.
 
 Limits:
 

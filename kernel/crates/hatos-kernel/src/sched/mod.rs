@@ -1622,6 +1622,18 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
     }
 }
 
+/// End the process with `SIGSEGV` because no signal frame fits below `sp`. Prints one line,
+/// as the process cannot report this itself.
+fn kill_bad_signal_stack(sp: u64, errno: i64) -> ! {
+    kprintln!(
+        "HATOS-kernel: bad signal stack (pid {}, sp_el0 {:#x}, errno {})",
+        current_pid(),
+        sp,
+        errno
+    );
+    exit_group(11)
+}
+
 /// Push a Linux `rt_sigframe` onto the EL0 stack and redirect `frame` to `act.handler`.
 ///
 /// `fault_address` is `sigcontext.fault_address`: the faulting address, or 0.
@@ -1640,7 +1652,7 @@ fn deliver_signal_frame(
         pstate: frame.spsr_el1,
     };
     let Some(layout) = sigframe::frame_layout(cpu.sp) else {
-        exit_group(11); // SIGSEGV on bad user signal stack
+        kill_bad_signal_stack(cpu.sp, errno::EFAULT);
     };
     let uframe = sigframe::build_frame(
         info.to_bytes(),
@@ -1651,10 +1663,10 @@ fn deliver_signal_frame(
     );
     // The `{ x29, x30 }` record lets unwinders step from the handler into the interrupted code.
     let record = [cpu.regs[29], cpu.regs[30]];
-    if uaccess::write_pod(layout.frame, &uframe).is_err()
-        || uaccess::write_pod(layout.record, &record).is_err()
+    if let Err(error) = uaccess::write_pod(layout.frame, &uframe)
+        .and_then(|()| uaccess::write_pod(layout.record, &record))
     {
-        exit_group(11); // SIGSEGV on bad user signal stack
+        kill_bad_signal_stack(cpu.sp, -error);
     }
     sigframe::enter_handler(
         &mut cpu,

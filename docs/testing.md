@@ -1188,7 +1188,8 @@ the same way and runs
 `build/rust-kernel/Image-slim`, verifying the
 [AArch64 signal frame](kernel-build.md#aarch64-signal-frame-140): FP/NEON restore after a
 handler overwrites every register, the musl `siginfo_t`/`ucontext_t` layout and edits to it,
-return through the kernel trampoline, and `SIGSEGV` for forged frames; its log is saved to
+return through the kernel trampoline, and `SIGSEGV` for forged frames and for an unusable
+signal stack; its log is saved to
 `build/rust-sigframe-smoke.log`.
 
 `just smoke-posix-utilities` compiles the static guest PID 1 fixture

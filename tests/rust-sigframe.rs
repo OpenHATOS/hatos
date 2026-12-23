@@ -7,6 +7,7 @@
 //! 3. A handler installed without `SA_RESTORER` returns through the kernel trampoline.
 //! 4. `rt_sigreturn` accepts a well-formed hand-built frame and ends the process with
 //!    `SIGSEGV` for each frame that differs from it in one forged field.
+//! 5. A signal whose frame cannot be written below `sp` ends the process with `SIGSEGV`.
 
 use core::arch::asm;
 use std::{
@@ -99,7 +100,10 @@ unsafe extern "C" {
 }
 
 static HANDLED: AtomicU64 = AtomicU64::new(0);
-static EXPECT_PC: AtomicU64 = AtomicU64::new(0);
+/// `pc`, `sp`, `x29` and `x30` of the interrupted `svc`, recorded by `check_context_edits`.
+static EXPECT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Size of the kernel's `rt_sigframe`; the frame record sits just above it.
+const FRAME_SIZE: u64 = 4688;
 
 fn fail(message: &str) -> ! {
     println!("sigframe failure: {message}");
@@ -115,9 +119,11 @@ fn check(ok: bool, what: &str) {
 }
 
 fn pattern(register: usize) -> u128 {
-    u128::from_le_bytes(core::array::from_fn(|byte| {
+    let bytes = u128::from_le_bytes(core::array::from_fn(|byte| {
         (register * 16 + byte) as u8 ^ 0x5a
-    }))
+    }));
+    // The bytes repeat every 16 registers; the register number in the top half keeps all 32 apart.
+    bytes ^ ((register as u128) << 64)
 }
 
 extern "C" fn clobber_fp_handler(_sig: c_int) {
@@ -187,8 +193,6 @@ fn raise_with_fp_pattern(pid: c_int) -> ([u128; 32], u64, u64) {
 extern "C" fn context_handler(sig: c_int, info: *const SigInfo, context: *mut UContext) {
     // SAFETY: The kernel passes pointers into the signal frame of this delivery.
     let (info, context) = unsafe { (&*info, &mut *context) };
-    let marker = 0_u8;
-    let local = core::hint::black_box(&marker) as *const u8 as u64;
     check(sig == SIGUSR1 && info.si_signo == SIGUSR1, "si_signo");
     check(info.si_errno == 0 && info.si_code == 0, "si_code is SI_USER");
     // SAFETY: `getpid` has no preconditions.
@@ -210,8 +214,13 @@ extern "C" fn context_handler(sig: c_int, info: *const SigInfo, context: *mut UC
     check(machine.regs[1] == SIGUSR1 as u64, "x1");
     check(machine.regs[8] == SYS_KILL, "x8");
     check(machine.regs[20] == 0x2020 && machine.regs[21] == 0x2121, "x20/x21");
-    check(machine.pc == EXPECT_PC.load(Ordering::SeqCst), "pc");
-    check(machine.sp > local && local < info_va + 0x1_0000, "sp");
+    let [pc, sp, x29, x30] = core::array::from_fn(|i| EXPECT[i].load(Ordering::SeqCst));
+    check(machine.pc == pc, "pc");
+    check(machine.sp == sp, "sp");
+    check(info_va == ((sp - 16) & !15) - FRAME_SIZE, "frame below sp");
+    // SAFETY: The kernel writes the `{ x29, x30 }` record just above the frame.
+    let record = unsafe { *((info_va + FRAME_SIZE) as *const [u64; 2]) };
+    check(record == [x29, x30], "frame record");
     check(machine.pstate & !0xf000_0000 == 0, "pstate is EL0t");
     check(
         machine.fpsimd.magic == FPSIMD_MAGIC && machine.fpsimd.size == 0x210,
@@ -248,7 +257,10 @@ fn check_context_edits(pid: c_int) {
             "ldr q7, [{input}, #112]",
             "msr fpcr, {set_fpcr}",
             "adr {scratch}, 2f",
-            "str {scratch}, [{expect_pc}]",
+            "str {scratch}, [{expect}]",
+            "mov {scratch}, sp",
+            "str {scratch}, [{expect}, #8]",
+            "stp x29, x30, [{expect}, #16]",
             "mov x22, #1",
             "svc #0",
             "2:",
@@ -257,7 +269,7 @@ fn check_context_edits(pid: c_int) {
             "msr fpcr, xzr",
             input = in(reg) input.as_ptr(),
             v5 = in(reg) &raw mut v5,
-            expect_pc = in(reg) EXPECT_PC.as_ptr(),
+            expect = in(reg) EXPECT.as_ptr(),
             set_fpcr = in(reg) FPCR_PATTERN,
             scratch = out(reg) _,
             in("x8") SYS_KILL,
@@ -418,6 +430,38 @@ fn check_forged_frames() {
     check(status & 0x7f == SIGSEGV, "misaligned frame sp");
 }
 
+/// Signal a child whose `sp` leaves no writable room for the frame; the kernel ends it.
+fn check_bad_signal_stack(sp: u64) {
+    // SAFETY: Forks a single-threaded child that only makes system calls.
+    let child = unsafe { fork() };
+    check(child >= 0, "fork");
+    if child == 0 {
+        install(SIGUSR1, count_handler as *const () as usize, 0);
+        // SAFETY: `getpid` has no preconditions.
+        let pid = unsafe { getpid() };
+        // SAFETY: The child never returns: delivery ends it, and `brk` does if it does not.
+        unsafe {
+            asm!(
+                "mov sp, {sp}",
+                "svc #0",
+                "brk #0",
+                sp = in(reg) sp,
+                in("x8") SYS_KILL,
+                in("x0") u64::from(pid.cast_unsigned()),
+                in("x1") u64::from(SIGUSR1.cast_unsigned()),
+                options(noreturn)
+            );
+        }
+    }
+    let mut status = 0;
+    // SAFETY: Reaps the child we just forked.
+    check(unsafe { waitpid(child, &raw mut status, 0) } == child, "waitpid");
+    check(
+        status & 0x7f == SIGSEGV,
+        &format!("bad signal stack {sp:#x}: status {status:#x}"),
+    );
+}
+
 fn main() {
     println!("SIGFRAME TEST BEGIN");
     // `kill` does not deliver to PID 1.
@@ -435,5 +479,8 @@ fn main() {
         &format!("delivery child status {status:#x}"),
     );
     check_forged_frames();
+    // Too low to hold a frame, then an address that is not mapped.
+    check_bad_signal_stack(64);
+    check_bad_signal_stack(0x10_0000);
     println!("SIGFRAME TEST PASS");
 }

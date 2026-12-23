@@ -7,6 +7,11 @@
 use core::arch::{asm, global_asm};
 use kernel_core::sigframe::aarch64::FpState;
 
+fn low_word(value: u64) -> u32 {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
 /// Read the calling thread's EL0 FP/NEON registers. The kernel is built without FP/NEON, so
 /// they stay live until the next context switch, which saves and reloads them per thread.
 #[must_use]
@@ -43,8 +48,8 @@ pub fn read_fp_state() -> FpState {
         );
     }
     // Both registers hold 32 significant bits; the upper half reads as zero.
-    state.fpsr = u32::try_from(status).unwrap_or(0);
-    state.fpcr = u32::try_from(control).unwrap_or(0);
+    state.fpsr = low_word(status);
+    state.fpcr = low_word(control);
     state
 }
 
