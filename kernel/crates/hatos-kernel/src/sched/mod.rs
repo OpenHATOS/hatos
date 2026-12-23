@@ -76,8 +76,6 @@ pub struct Task {
     pub pending_signals: u64,
     pub sig_queue: kernel_core::sigqueue::SignalQueue,
     pub shared_signals: Arc<IrqSpinLock<kernel_core::sigqueue::SharedSignalQueue>>,
-    /// Kernel-created signal frames awaiting `rt_sigreturn` (see `kernel_core::sigframe`).
-    pub sig_frames: kernel_core::sigframe::SigFrameStack,
     pub sig_mask: u64,
     /// Original signal mask saved during an atomic-sigmask wait (e.g. `pselect6`).
     pub saved_sigmask: Option<u64>,
@@ -468,7 +466,6 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         shared_signals: Arc::new(IrqSpinLock::new(
             kernel_core::sigqueue::SharedSignalQueue::new(),
         )),
-        sig_frames: kernel_core::sigframe::SigFrameStack::new(),
         group_exit: false,
         sig_mask: 0,
         saved_sigmask: None,
@@ -665,7 +662,6 @@ pub fn clone_current(
         pending_signals: 0,
         sig_queue: kernel_core::sigqueue::SignalQueue::new(),
         shared_signals: child_shared_signals,
-        sig_frames: kernel_core::sigframe::SigFrameStack::new(),
         group_exit: false,
         sig_mask: parent_mask,
         saved_sigmask: None,
@@ -729,7 +725,6 @@ pub fn exec_current(
     let old_vm = with_current_mut(|task| {
         task.exe_path = resolved_path;
         task.clear_child_tid = 0;
-        task.sig_frames.clear();
         task.saved_sigmask = None;
         task.posix_timers.lock().clear_all();
         let mut actions = task.sig_actions.lock();
@@ -1577,10 +1572,6 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
         if uaccess::write_pod(sp, &uframe).is_err() {
             exit_group(11); // SIGSEGV on bad user signal stack
         }
-        // Record the frame so `sigreturn` only accepts kernel-created, outstanding frames.
-        if !with_current_mut(|task| task.sig_frames.push(sp)).unwrap_or(false) {
-            exit_group(11);
-        }
         let siginfo_va = sp + core::mem::offset_of!(UserSignalFrame, siginfo) as u64;
         frame.sp_el0 = sp;
         frame.regs[0] = u64::from(sig);
@@ -1599,9 +1590,13 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
 /// Restore the interrupted `TrapFrame` and signal mask on `rt_sigreturn`.
 pub fn sigreturn(frame: &mut TrapFrame) {
     let sp = frame.sp_el0;
-    // The handler returned through the trampoline, so SP is exactly the frame we pushed.
-    let outstanding = with_current_mut(|task| task.sig_frames.consume(sp).is_ok()).unwrap_or(false);
-    if !outstanding {
+    let frame_size = core::mem::size_of::<UserSignalFrame>() as u64;
+    // Stateless validation matching Linux `arch/arm64/kernel/signal.c` (#46): `sp` must be a
+    // 16-byte-aligned user address covering `UserSignalFrame`, and every restored field is
+    // validated as untrusted EL0 data.
+    if kernel_core::sigframe::validate_frame_pointer(sp, frame_size, uaccess::USER_VA_LIMIT)
+        .is_err()
+    {
         exit_current(11);
     }
     let Ok(uframe) = uaccess::read_pod::<UserSignalFrame>(sp) else {

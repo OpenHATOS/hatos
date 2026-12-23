@@ -577,8 +577,13 @@ smoke-rust-epoll-et: build-rust-kernel-slim
     dtc -I dts -O dtb -o build/rust-kernel/qemu-raspi3b.dtb kernel/dts/qemu-raspi3b.dts
     python3 scripts/smoke-rust-epoll-et.py
 
+# Verify AArch64 stateless rt_sigreturn across >64 distinct siglongjmp frames and forged frames in QEMU.
+smoke-rust-siglongjmp: build-rust-kernel-slim
+    dtc -I dts -O dtb -o build/rust-kernel/qemu-raspi3b.dtb kernel/dts/qemu-raspi3b.dts
+    python3 scripts/smoke-rust-siglongjmp.py
+
 # Build and verify the Rust kernel in headless QEMU.
-smoke-rust-kernel: smoke-rust-enosys smoke-rust-pselect6 smoke-rust-epoll-et
+smoke-rust-kernel: smoke-rust-enosys smoke-rust-pselect6 smoke-rust-epoll-et smoke-rust-siglongjmp
     python3 scripts/smoke-rust-kernel.py
 
 # Exercise mount syscalls and pivot_root in a disposable, drive-less QEMU guest.

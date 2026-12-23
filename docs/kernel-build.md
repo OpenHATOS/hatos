@@ -1717,20 +1717,23 @@ include:
   writes, socket accepts, and `eventfd` writes even when readiness remains
   asserted, so repeated `eventfd` wakeups and a `SIGCHLD` handler waking an
   async child waiter deliver each notification; `just smoke-rust-epoll-et`
-  verifies this with two child exits. A new signal frame replaces an
-  existing authorization at the same address; distinct addresses remain recorded
-  regardless of stack order. At the 64-record limit, delivery of a distinct
-  frame fails with SIGSEGV. Abandoned frames at distinct addresses can exhaust
-  this limit. Verified on physical Pi 3 B with
+  verifies this with two child exits. Signal delivery and `rt_sigreturn` are
+  stateless on both AArch64 and x86-64 (matching Linux,
+  [#46](https://github.com/OpenHATOS/hatos/issues/46)): handlers that leave
+  through `siglongjmp` at any number of distinct stack addresses do not exhaust
+  a bounded per-task frame table (`just smoke-rust-siglongjmp` and contract K2
+  verify 80 distinct `siglongjmp` frames followed by normal `rt_sigreturn`).
+  Verified on physical Pi 3 B with
   DHCP lease, ICMP ping, UDP/TCP probes, mutual-TLS RFC 5424/5425 syslog
   forwarding to Kudzu's `hatos-logd`, green `multi-user.target` &
   `console.target`, and full OpenSSH (`hatos-sshd` + `brush` + `coreutils`,
   PTYs, pipelines, 3 concurrent sessions, auth rejection, outbound TCP/UDP).
 
-  Signal returns accept only outstanding kernel-created frame addresses; a new
-  frame at an already-outstanding address replaces that one-shot authorization,
-  and exec invalidates old frames. Restored
-  state is limited to EL0t and user addresses. MemFs rename validates directory
+  AArch64 `rt_sigreturn` validates that the frame pointer is non-null, 16-byte
+  aligned, and bounded inside user space (`validate_frame_pointer`), and
+  restricts restored state to EL0t and user addresses (`validate_user_context`);
+  misaligned or forged frames end the task with `SIGSEGV` (`just
+  smoke-rust-siglongjmp`). MemFs rename validates directory
   types, empty replacement directories, and descendant moves before mutation.
   These checks have host unit coverage; guest-level regression testing is pending.
   `renameat2` supports `RENAME_NOREPLACE` and rejects other flags. FAT32 and
