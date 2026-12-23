@@ -7,9 +7,11 @@
 //! - `gettimeofday` (96) fills `struct timeval` from the realtime clock, with the microseconds
 //!   below one million. A NULL `tv` is accepted, a bad pointer is EFAULT, and the timezone is
 //!   zero, as on Linux when no timezone has been set.
-//! - `ioprio_get` (252) with `IOPRIO_WHO_PROCESS` returns 0 (class none, level 0) for a live
-//!   process whose priority was never set; a missing process is ESRCH, and an unknown `which` is
-//!   EINVAL.
+//! - `ioprio_set` (251) and `ioprio_get` (252) store a per-task I/O priority (copied on fork,
+//!   cleared on exec), validate classes/levels and `CAP_SYS_NICE`/`CAP_SYS_ADMIN` for
+//!   `IOPRIO_CLASS_RT` and cross-user targets, return raw values for `IOPRIO_WHO_PROCESS` (`0`
+//!   when unset), and return the best effective priority for `IOPRIO_WHO_PGRP` and
+//!   `IOPRIO_WHO_USER` (#541).
 //! - `prctl(PR_SET_PTRACER)` returns 0 for 0, for `PR_SET_PTRACER_ANY` (-1) and for a live pid,
 //!   and EINVAL for a pid that does not exist. HATOS has no ptrace, so nothing else changes.
 //! - `prctl(PR_CAPBSET_READ)` (option 23) returns 1 for valid capability numbers (`0..=40`,
@@ -34,10 +36,13 @@ unsafe extern "C" {
 
 const SYS_GETPID: c_long = 39;
 const SYS_CLONE: c_long = 56;
+const SYS_EXECVE: c_long = 59;
 const SYS_WAIT4: c_long = 61;
+const SYS_SETUID: c_long = 105;
 const SYS_PRCTL: c_long = 157;
 const SYS_CLOCK_GETTIME: c_long = 228;
 const SYS_GETTIMEOFDAY: c_long = 96;
+const SYS_IOPRIO_SET: c_long = 251;
 const SYS_IOPRIO_GET: c_long = 252;
 
 const SIGCHLD: c_long = 17;
@@ -48,13 +53,24 @@ const CAP_LAST_CAP: c_long = 40;
 const PR_SET_PTRACER: c_long = 0x5961_6d61;
 const PR_SET_PTRACER_ANY: c_long = -1;
 const IOPRIO_WHO_PROCESS: c_long = 1;
+const IOPRIO_WHO_PGRP: c_long = 2;
+const IOPRIO_WHO_USER: c_long = 3;
 const IOPRIO_WHO_INVALID: c_long = 9;
+const IOPRIO_CLASS_NONE: c_long = 0;
+const IOPRIO_CLASS_RT: c_long = 1;
+const IOPRIO_CLASS_BE: c_long = 2;
+const IOPRIO_CLASS_IDLE: c_long = 3;
 const MISSING_PID: c_long = 999_999;
 const CHILD_STATUS: c_int = 7;
 
+const EPERM: c_int = 1;
 const EFAULT: c_int = 14;
 const ESRCH: c_int = 3;
 const EINVAL: c_int = 22;
+
+const fn ioprio_value(class: c_long, level: c_long) -> c_long {
+    (class << 13) | level
+}
 
 fn say(message: &[u8]) {
     // SAFETY: The buffer is readable for its whole length, and fd 1 is the console.
@@ -135,8 +151,27 @@ fn gettimeofday_checks(failures: &mut u32) {
     );
 }
 
+fn wait_child_status(child: c_long) -> Option<c_int> {
+    let mut status = [0 as c_int; 1];
+    let waited = call(SYS_WAIT4, [child, address(&mut status), 0, 0, 0, 0]);
+    if waited == Ok(child) && (status[0] & 0x7f) == 0 {
+        Some((status[0] >> 8) & 0xff)
+    } else {
+        None
+    }
+}
+
 fn ioprio_checks(failures: &mut u32) {
     let me = call(SYS_GETPID, [0, 0, 0, 0, 0, 0]).unwrap_or(-1);
+    let be_norm = ioprio_value(IOPRIO_CLASS_BE, 4);
+    let be2 = ioprio_value(IOPRIO_CLASS_BE, 2);
+    let be3 = ioprio_value(IOPRIO_CLASS_BE, 3);
+    let be5 = ioprio_value(IOPRIO_CLASS_BE, 5);
+    let be6 = ioprio_value(IOPRIO_CLASS_BE, 6);
+    let be7 = ioprio_value(IOPRIO_CLASS_BE, 7);
+    let rt3 = ioprio_value(IOPRIO_CLASS_RT, 3);
+    let idle0 = ioprio_value(IOPRIO_CLASS_IDLE, 0);
+
     check(
         failures,
         b"ioprio_get of the calling process is 0 when no priority was set",
@@ -149,14 +184,149 @@ fn ioprio_checks(failures: &mut u32) {
     );
     check(
         failures,
-        b"ioprio_get of a missing process is ESRCH",
-        call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, MISSING_PID, 0, 0, 0, 0]) == Err(ESRCH),
+        b"ioprio_get of the calling pgrp and user defaults to BE/4",
+        call(SYS_IOPRIO_GET, [IOPRIO_WHO_PGRP, 0, 0, 0, 0, 0]) == Ok(be_norm)
+            && call(SYS_IOPRIO_GET, [IOPRIO_WHO_USER, 0, 0, 0, 0, 0]) == Ok(be_norm),
+    );
+    check(
+        failures,
+        b"ioprio_get of a missing process or pgrp is ESRCH",
+        call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, MISSING_PID, 0, 0, 0, 0]) == Err(ESRCH)
+            && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PGRP, MISSING_PID, 0, 0, 0, 0]) == Err(ESRCH),
     );
     check(
         failures,
         b"ioprio_get with an unknown which is EINVAL",
         call(SYS_IOPRIO_GET, [IOPRIO_WHO_INVALID, 0, 0, 0, 0, 0]) == Err(EINVAL),
     );
+
+    // Basic ioprio_set / ioprio_get round-trips for BE, RT (privileged), IDLE, and NONE reset.
+    check(
+        failures,
+        b"ioprio_set stores BE/2 and reflects in process, pgrp, and user queries",
+        call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, be2, 0, 0, 0]) == Ok(0)
+            && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(be2)
+            && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PGRP, 0, 0, 0, 0, 0]) == Ok(be2)
+            && call(SYS_IOPRIO_GET, [IOPRIO_WHO_USER, 0, 0, 0, 0, 0]) == Ok(be2),
+    );
+    check(
+        failures,
+        b"ioprio_set allows RT class for root and IDLE class",
+        call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, rt3, 0, 0, 0]) == Ok(0)
+            && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(rt3)
+            && call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, idle0, 0, 0, 0]) == Ok(0)
+            && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(idle0),
+    );
+    check(
+        failures,
+        b"ioprio_set NONE/0 resets stored priority to 0 and pgrp query back to BE/4",
+        call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(0)
+            && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(0)
+            && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PGRP, 0, 0, 0, 0, 0]) == Ok(be_norm),
+    );
+    check(
+        failures,
+        b"ioprio_set rejects invalid priority, invalid which, and missing pid",
+        call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, ioprio_value(IOPRIO_CLASS_NONE, 1), 0, 0, 0])
+            == Err(EINVAL)
+            && call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, ioprio_value(4, 0), 0, 0, 0])
+                == Err(EINVAL)
+            && call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, -1, 0, 0, 0]) == Err(EINVAL)
+            && call(SYS_IOPRIO_SET, [IOPRIO_WHO_INVALID, 0, be_norm, 0, 0, 0]) == Err(EINVAL)
+            && call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, MISSING_PID, be_norm, 0, 0, 0])
+                == Err(ESRCH),
+    );
+
+    // Fork inheritance, group/user aggregation, and unprivileged EPERM checks.
+    check(
+        failures,
+        b"ioprio_set sets parent to BE/6 before fork",
+        call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, be6, 0, 0, 0]) == Ok(0),
+    );
+    match call(SYS_CLONE, [SIGCHLD, 0, 0, 0, 0, 0]) {
+        Ok(0) => {
+            let mut child_failures = 0_u32;
+            check(
+                &mut child_failures,
+                b"forked child inherits parent ioprio BE/6",
+                call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(be6),
+            );
+            check(
+                &mut child_failures,
+                b"pgrp and user queries pick child's higher priority BE/2 over parent's BE/6",
+                call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, be2, 0, 0, 0]) == Ok(0)
+                    && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PGRP, 0, 0, 0, 0, 0]) == Ok(be2)
+                    && call(SYS_IOPRIO_GET, [IOPRIO_WHO_USER, 0, 0, 0, 0, 0]) == Ok(be2),
+            );
+            check(
+                &mut child_failures,
+                b"pgrp query picks parent's BE/6 over child's lower priority BE/7",
+                call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, be7, 0, 0, 0]) == Ok(0)
+                    && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PGRP, 0, 0, 0, 0, 0]) == Ok(be6),
+            );
+            // Drop privileges to UID 1000 and verify RT and cross-user EPERM.
+            check(
+                &mut child_failures,
+                b"unprivileged child cannot set RT or parent ioprio, but can set own BE/IDLE",
+                call(SYS_SETUID, [1000, 0, 0, 0, 0, 0]) == Ok(0)
+                    && call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, rt3, 0, 0, 0]) == Err(EPERM)
+                    && call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, me, be3, 0, 0, 0]) == Err(EPERM)
+                    && call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, be5, 0, 0, 0]) == Ok(0)
+                    && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(be5)
+                    && call(SYS_IOPRIO_GET, [IOPRIO_WHO_USER, 0, 0, 0, 0, 0]) == Ok(be5)
+                    && call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, idle0, 0, 0, 0]) == Ok(0)
+                    && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(idle0),
+            );
+            // SAFETY: Ends the child cleanly with 0 iff every check passed.
+            unsafe { _exit(if child_failures == 0 { 0 } else { 1 }) }
+        }
+        Ok(child) => {
+            check(
+                failures,
+                b"ioprio fork/aggregation/privilege child passed",
+                wait_child_status(child) == Some(0),
+            );
+        }
+        Err(_) => check(failures, b"clone for ioprio checks", false),
+    }
+
+    // Group set + execve clears stored ioprio back to 0.
+    check(
+        failures,
+        b"ioprio_set on PGRP sets caller to BE/3",
+        call(SYS_IOPRIO_SET, [IOPRIO_WHO_PGRP, 0, be3, 0, 0, 0]) == Ok(0)
+            && call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(be3),
+    );
+    match call(SYS_CLONE, [SIGCHLD, 0, 0, 0, 0, 0]) {
+        Ok(0) => {
+            let path = b"/exec-child\0";
+            let flag = b"--check-ioprio-exec\0";
+            let argv: [*const u8; 3] = [path.as_ptr(), flag.as_ptr(), core::ptr::null()];
+            let envp: [*const u8; 1] = [core::ptr::null()];
+            let _ = call(
+                SYS_EXECVE,
+                [
+                    path.as_ptr() as usize as c_long,
+                    argv.as_ptr() as usize as c_long,
+                    envp.as_ptr() as usize as c_long,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            // SAFETY: Reached only if execve failed.
+            unsafe { _exit(9) }
+        }
+        Ok(child) => {
+            check(
+                failures,
+                b"execve clears stored ioprio back to 0",
+                wait_child_status(child) == Some(0),
+            );
+        }
+        Err(_) => check(failures, b"clone for ioprio exec check", false),
+    }
+    let _ = call(SYS_IOPRIO_SET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]);
 }
 
 fn ptracer_checks(failures: &mut u32) {
@@ -249,7 +419,14 @@ fn fork_checks(failures: &mut u32) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *const c_char) -> c_int {
+extern "C" fn main(argc: c_int, _argv: *const *const c_char, _env: *const *const c_char) -> c_int {
+    if argc >= 2 {
+        return if call(SYS_IOPRIO_GET, [IOPRIO_WHO_PROCESS, 0, 0, 0, 0, 0]) == Ok(0) {
+            0
+        } else {
+            1
+        };
+    }
     let mut failures = 0_u32;
     gettimeofday_checks(&mut failures);
     ioprio_checks(&mut failures);

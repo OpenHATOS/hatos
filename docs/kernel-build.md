@@ -1319,18 +1319,21 @@ Clause: [K28](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k28-file-ope
   `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` flags).
 - Kernel side, in `x86_64/fs.rs` and `x86_64/user.rs`: `fs::fallocate` extends a regular file or a
   memfd through the volume's `truncate` (the new bytes read as zeros) and never reserves blocks; `fs::chown`
-  takes the directory descriptor of `fchownat`; `gettimeofday`, `ioprio_get` and `fchownat` are
-  dispatch functions in `user.rs`; `clone(SIGCHLD, stack)` calls `fork_child` with the child's stack.
+  takes the directory descriptor of `fchownat`; `gettimeofday`, `ioprio_set` (251, `#541`), `ioprio_get`
+  (252, `#541`) and `fchownat` are dispatch functions in `user.rs`; `clone(SIGCHLD, stack)` calls `fork_child`
+  with the child's stack. Each task stores its raw 16-bit I/O priority (copied on fork/clone, cleared
+  on exec), `ioprio_set` enforces class/level validation and `CAP_SYS_ADMIN`/`CAP_SYS_NICE` checks, and
+  `ioprio_get` returns the raw value for `IOPRIO_WHO_PROCESS` or the best effective priority among
+  matching live tasks for `IOPRIO_WHO_PGRP` and `IOPRIO_WHO_USER`.
 - Fixtures: `tests/x86-k28-fileops.rs` (contract `k28`) runs on the NVMe data volume, so the
   harness attaches it (`DATA_CONTRACTS` in `scripts/smoke-x86-rust-uefi.py`). It mounts devtmpfs on
   `/dev` for the cross-mount `EXDEV` check. `tests/x86-k28-process.rs` (contract `k28-process`) checks
-  the clock, `ioprio_get`, `PR_SET_PTRACER`, `PR_CAPBSET_READ` (#542) and the fork through `clone`.
+  the clock, `ioprio_set`/`ioprio_get` (#541), `PR_SET_PTRACER`, `PR_CAPBSET_READ` (#542) and the fork through `clone`.
 - Checks: `HATOS_X86_SMOKE_CONTRACT=k28 python3 scripts/smoke-x86-rust-uefi.py` and the same with
   `k28-process`. The plain `just smoke-x86-rust-uefi` runs every fixture.
 - Limits: no blocks are reserved, so `fallocate` never reports `ENOSPC` and `st_blocks` does not
-  change; `PUNCH_HOLE` and `ZERO_RANGE` are `EOPNOTSUPP`; `ioprio_set` is `ENOSYS`; `PGRP` and
-  `USER` in `ioprio_get` report the default of every process, not an aggregate; `PR_SET_PTRACER`
-  checks the pid only. `futex` (202) is open.
+  change; `PUNCH_HOLE` and `ZERO_RANGE` are `EOPNOTSUPP`; stored I/O priorities are not yet used by
+  a block I/O scheduler; `PR_SET_PTRACER` checks the pid only. `futex` (202) is open.
 
 ### Capabilities (`capget` and `capset`, 2026-12-20, [#600](https://github.com/OpenHATOS/hatos/issues/600))
 
