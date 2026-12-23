@@ -115,6 +115,15 @@ pub struct Region {
     pub prot: Prot,
 }
 
+/// Internal region entry carrying commit-limit accounting status (#465).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Entry {
+    region: Region,
+    /// Whether committed bytes in this region count against `VmSpace::limit`.
+    /// Anonymous mappings are charged; file-backed mappings are uncharged.
+    charged: bool,
+}
+
 /// A page-aligned window of regions with a limit on committed bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmSpace {
@@ -122,7 +131,7 @@ pub struct VmSpace {
     end: u64,
     limit: u64,
     committed: u64,
-    regions: BTreeMap<u64, Region>,
+    regions: BTreeMap<u64, Entry>,
 }
 
 impl VmSpace {
@@ -191,6 +200,34 @@ impl VmSpace {
         prot: Prot,
         advisory_end: u64,
     ) -> Result<u64, VmError> {
+        self.map_inner(placement, length, prot, advisory_end, true)
+    }
+
+    /// Maps `length` bytes of a file-backed region with `prot` without charging the commit limit,
+    /// keeping advisory placements at or below `advisory_end` (#465).
+    ///
+    /// # Errors
+    /// [`VmError::Invalid`] for a zero length, a misaligned fixed address, or a fixed
+    /// range outside the window. [`VmError::NoMemory`] when no free range fits or the length
+    /// overflows. [`VmError::Exists`] for `FixedNoReplace` over an existing region.
+    pub fn map_uncharged_below(
+        &mut self,
+        placement: Placement,
+        length: u64,
+        prot: Prot,
+        advisory_end: u64,
+    ) -> Result<u64, VmError> {
+        self.map_inner(placement, length, prot, advisory_end, false)
+    }
+
+    fn map_inner(
+        &mut self,
+        placement: Placement,
+        length: u64,
+        prot: Prot,
+        advisory_end: u64,
+        charged: bool,
+    ) -> Result<u64, VmError> {
         if length == 0 {
             return Err(VmError::Invalid);
         }
@@ -227,13 +264,23 @@ impl VmSpace {
         }
         // Bytes that the new region replaces give back their charge before it is taken.
         let replaced = self.committed_in(start, end);
-        let added = if prot.is_committed() { length } else { 0 };
+        let added = if charged && prot.is_committed() {
+            length
+        } else {
+            0
+        };
         let committed = self.committed - replaced + added;
         if committed > self.limit {
             return Err(VmError::NoMemory);
         }
         self.carve(start, end);
-        self.regions.insert(start, Region { start, end, prot });
+        self.regions.insert(
+            start,
+            Entry {
+                region: Region { start, end, prot },
+                charged,
+            },
+        );
         self.committed = committed;
         self.coalesce(start);
         Ok(start)
@@ -266,15 +313,46 @@ impl VmSpace {
         if !self.is_mapped(start, end) {
             return Err(VmError::NoMemory);
         }
-        let added = if prot.is_committed() { end - start } else { 0 };
+        let pieces: Vec<(u64, u64, bool)> = self
+            .overlapping_entries(start, end)
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.region.start.max(start),
+                    entry.region.end.min(end),
+                    entry.charged,
+                )
+            })
+            .collect();
+        let added: u64 = if prot.is_committed() {
+            pieces
+                .iter()
+                .filter(|&&(_, _, charged)| charged)
+                .map(|&(p_start, p_end, _)| p_end - p_start)
+                .sum()
+        } else {
+            0
+        };
         let committed = self.committed - self.committed_in(start, end) + added;
         if committed > self.limit {
             return Err(VmError::NoMemory);
         }
         self.carve(start, end);
-        self.regions.insert(start, Region { start, end, prot });
+        for (p_start, p_end, charged) in pieces {
+            self.regions.insert(
+                p_start,
+                Entry {
+                    region: Region {
+                        start: p_start,
+                        end: p_end,
+                        prot,
+                    },
+                    charged,
+                },
+            );
+            self.coalesce(p_start);
+        }
         self.committed = committed;
-        self.coalesce(start);
         Ok(())
     }
 
@@ -284,7 +362,7 @@ impl VmSpace {
         self.regions
             .range(..=address)
             .next_back()
-            .map(|(_, region)| *region)
+            .map(|(_, entry)| entry.region)
             .filter(|region| address < region.end)
     }
 
@@ -298,7 +376,7 @@ impl VmSpace {
         self.regions
             .range(..below)
             .next_back()
-            .map(|(_, region)| *region)
+            .map(|(_, entry)| entry.region)
     }
 
     /// Whether every byte of `[address, address + length)` lies in some region.
@@ -306,6 +384,24 @@ impl VmSpace {
     pub fn is_covered(&self, address: u64, length: u64) -> bool {
         self.window_range(address, length)
             .is_ok_and(|(start, end)| self.is_mapped(start, end))
+    }
+
+    /// Whether any page in `[address, address + length)` is charged against the commit limit.
+    #[must_use]
+    pub fn any_charged(&self, address: u64, length: u64) -> bool {
+        self.window_range(address, length)
+            .is_ok_and(|(start, end)| {
+                self.overlapping_entries(start, end)
+                    .into_iter()
+                    .any(|entry| entry.charged)
+            })
+    }
+
+    /// Committed charged bytes inside `[address, address + length)` (0 if invalid or uncharged).
+    #[must_use]
+    pub fn committed_in_range(&self, address: u64, length: u64) -> u64 {
+        self.window_range(address, length)
+            .map_or(0, |(start, end)| self.committed_in(start, end))
     }
 
     /// The protection that every byte of `[address, address + length)` has, when the range is
@@ -316,16 +412,16 @@ impl VmSpace {
         if !self.is_mapped(start, end) {
             return None;
         }
-        let mut overlapping = self.overlapping(start, end).into_iter();
-        let first = overlapping.next()?.prot;
+        let mut overlapping = self.overlapping_entries(start, end).into_iter();
+        let first = overlapping.next()?.region.prot;
         overlapping
-            .all(|region| region.prot == first)
+            .all(|entry| entry.region.prot == first)
             .then_some(first)
     }
 
     /// Every region, in address order.
     pub fn regions(&self) -> impl Iterator<Item = Region> + '_ {
-        self.regions.values().copied()
+        self.regions.values().map(|entry| entry.region)
     }
 
     /// Bytes charged against the limit: the total length of committed regions.
@@ -346,8 +442,9 @@ impl VmSpace {
     #[must_use]
     pub fn is_consistent(&self) -> bool {
         let mut committed = 0;
-        let mut previous: Option<(u64, Prot)> = None;
-        for (&key, region) in &self.regions {
+        let mut previous: Option<(u64, Prot, bool)> = None;
+        for (&key, entry) in &self.regions {
+            let region = entry.region;
             if key != region.start
                 || !region.start.is_multiple_of(PAGE_SIZE)
                 || !region.end.is_multiple_of(PAGE_SIZE)
@@ -357,18 +454,21 @@ impl VmSpace {
             {
                 return false;
             }
-            if let Some((previous_end, previous_prot)) = previous {
-                // Disjoint, and touching regions with one protection must have merged.
+            if let Some((previous_end, previous_prot, previous_charged)) = previous {
+                // Disjoint, and touching regions with identical protection and accounting must
+                // have merged.
                 if region.start < previous_end
-                    || (region.start == previous_end && previous_prot == region.prot)
+                    || (region.start == previous_end
+                        && previous_prot == region.prot
+                        && previous_charged == entry.charged)
                 {
                     return false;
                 }
             }
-            if region.prot.is_committed() {
+            if entry.charged && region.prot.is_committed() {
                 committed += region.end - region.start;
             }
-            previous = Some((region.end, region.prot));
+            previous = Some((region.end, region.prot, entry.charged));
         }
         committed == self.committed && self.committed <= self.limit
     }
@@ -399,39 +499,39 @@ impl VmSpace {
         self.regions
             .range(..end)
             .next_back()
-            .is_some_and(|(_, region)| region.end > start)
+            .is_some_and(|(_, entry)| entry.region.end > start)
     }
 
-    /// The regions overlapping `[start, end)`, in address order.
-    fn overlapping(&self, start: u64, end: u64) -> Vec<Region> {
-        let mut found: Vec<Region> = self
+    /// The entries overlapping `[start, end)`, in address order.
+    fn overlapping_entries(&self, start: u64, end: u64) -> Vec<Entry> {
+        let mut found: Vec<Entry> = self
             .regions
             .range(..end)
             .rev()
-            .map(|(_, region)| *region)
-            .take_while(|region| region.end > start)
+            .map(|(_, entry)| *entry)
+            .take_while(|entry| entry.region.end > start)
             .collect();
         found.reverse();
         found
     }
 
-    /// Committed bytes inside `[start, end)`.
+    /// Committed charged bytes inside `[start, end)`.
     fn committed_in(&self, start: u64, end: u64) -> u64 {
-        self.overlapping(start, end)
+        self.overlapping_entries(start, end)
             .iter()
-            .filter(|region| region.prot.is_committed())
-            .map(|region| region.end.min(end) - region.start.max(start))
+            .filter(|entry| entry.charged && entry.region.prot.is_committed())
+            .map(|entry| entry.region.end.min(end) - entry.region.start.max(start))
             .sum()
     }
 
     /// Whether every page of `[start, end)` belongs to some region.
     fn is_mapped(&self, start: u64, end: u64) -> bool {
         let mut cursor = start;
-        for region in self.overlapping(start, end) {
-            if region.start > cursor {
+        for entry in self.overlapping_entries(start, end) {
+            if entry.region.start > cursor {
                 return false;
             }
-            cursor = region.end;
+            cursor = entry.region.end;
         }
         cursor >= end
     }
@@ -440,7 +540,8 @@ impl VmSpace {
     /// `limit_end`.
     fn first_gap_below(&self, length: u64, limit_end: u64) -> Option<u64> {
         let mut cursor = self.base;
-        for region in self.regions.values() {
+        for entry in self.regions.values() {
+            let region = entry.region;
             if region.start >= cursor && region.start - cursor >= length {
                 return cursor
                     .checked_add(length)
@@ -461,23 +562,30 @@ impl VmSpace {
     /// Removes `[start, end)` from the regions. A region that straddles either edge
     /// keeps the part outside the range. Charges are left to the caller.
     fn carve(&mut self, start: u64, end: u64) {
-        for region in self.overlapping(start, end) {
+        for entry in self.overlapping_entries(start, end) {
+            let region = entry.region;
             self.regions.remove(&region.start);
             if region.start < start {
                 self.regions.insert(
                     region.start,
-                    Region {
-                        end: start,
-                        ..region
+                    Entry {
+                        region: Region {
+                            end: start,
+                            ..region
+                        },
+                        charged: entry.charged,
                     },
                 );
             }
             if region.end > end {
                 self.regions.insert(
                     end,
-                    Region {
-                        start: end,
-                        ..region
+                    Entry {
+                        region: Region {
+                            start: end,
+                            ..region
+                        },
+                        charged: entry.charged,
                     },
                 );
             }
@@ -485,9 +593,9 @@ impl VmSpace {
     }
 
     /// Merges the region that starts at `start` with its neighbours when they touch
-    /// and share a protection.
+    /// and share a protection and accounting mode.
     fn coalesce(&mut self, start: u64) {
-        let Some(mut region) = self.regions.remove(&start) else {
+        let Some(mut entry) = self.regions.remove(&start) else {
             return;
         };
         let previous = self
@@ -496,20 +604,22 @@ impl VmSpace {
             .next_back()
             .map(|(&key, &previous)| (key, previous));
         if let Some((key, previous)) = previous
-            && previous.end == region.start
-            && previous.prot == region.prot
+            && previous.region.end == entry.region.start
+            && previous.region.prot == entry.region.prot
+            && previous.charged == entry.charged
         {
             self.regions.remove(&key);
-            region.start = previous.start;
+            entry.region.start = previous.region.start;
         }
-        let next = self.regions.get(&region.end).copied();
+        let next = self.regions.get(&entry.region.end).copied();
         if let Some(next) = next
-            && next.prot == region.prot
+            && next.region.prot == entry.region.prot
+            && next.charged == entry.charged
         {
-            self.regions.remove(&next.start);
-            region.end = next.end;
+            self.regions.remove(&next.region.start);
+            entry.region.end = next.region.end;
         }
-        self.regions.insert(region.start, region);
+        self.regions.insert(entry.region.start, entry);
     }
 }
 
@@ -1054,13 +1164,16 @@ mod tests {
         // Two touching reservations with one protection should have merged.
         space.regions.insert(
             start + 4 * KIB,
-            Region {
-                start: start + 4 * KIB,
-                end: start + 8 * KIB,
-                prot: Prot::NONE,
+            Entry {
+                region: Region {
+                    start: start + 4 * KIB,
+                    end: start + 8 * KIB,
+                    prot: Prot::NONE,
+                },
+                charged: true,
             },
         );
-        space.regions.get_mut(&start).unwrap().end = start + 4 * KIB;
+        space.regions.get_mut(&start).unwrap().region.end = start + 4 * KIB;
         assert!(!space.is_consistent());
         // A charge that disagrees with the committed regions is also refused.
         let mut space = self::space(MIB);
@@ -1218,5 +1331,46 @@ mod range_tests {
             space.map_below(Placement::Any { hint: None }, 4 * KIB, Prot::NONE, ceiling),
             Err(VmError::NoMemory)
         );
+    }
+
+    #[test]
+    fn uncharged_file_mappings_do_not_consume_commit_limit() {
+        let mut space = VmSpace::new(BASE, BASE + 64 * KIB, 16 * KIB).unwrap();
+        // A 32 KiB file mapping exceeds the 16 KiB anonymous commit limit and succeeds.
+        let file_addr = space
+            .map_uncharged_below(
+                Placement::Any { hint: None },
+                32 * KIB,
+                Prot::READ,
+                BASE + 64 * KIB,
+            )
+            .unwrap();
+        assert_eq!(space.committed(), 0);
+        assert!(!space.any_charged(file_addr, 32 * KIB));
+        assert!(space.is_consistent());
+        // Changing protection preserves uncharged accounting.
+        space
+            .protect(file_addr, 16 * KIB, Prot::from_bits(5).unwrap())
+            .unwrap();
+        assert_eq!(space.committed(), 0);
+        assert!(space.is_consistent());
+        // Anonymous mappings still use the full 16 KiB limit alongside the file mapping.
+        let anon = space
+            .map(Placement::Any { hint: None }, 16 * KIB, Prot::READ_WRITE)
+            .unwrap();
+        assert_eq!(space.committed(), 16 * KIB);
+        assert!(space.any_charged(anon, 16 * KIB));
+        // Overwriting part of the anonymous mapping with an uncharged fixed file mapping refunds
+        // the replaced anonymous bytes.
+        space
+            .map_uncharged_below(Placement::Fixed(anon), 8 * KIB, Prot::READ, BASE + 64 * KIB)
+            .unwrap();
+        assert_eq!(space.committed(), 8 * KIB);
+        assert_eq!(space.committed_in_range(anon, 16 * KIB), 8 * KIB);
+        assert_eq!(space.committed_in_range(file_addr, 32 * KIB), 0);
+        assert!(space.is_consistent());
+        space.unmap(file_addr, 32 * KIB).unwrap();
+        assert_eq!(space.committed(), 8 * KIB);
+        assert!(space.is_consistent());
     }
 }

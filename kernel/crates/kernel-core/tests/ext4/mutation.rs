@@ -533,3 +533,30 @@ fn fallocate_enospc_after_inline_promotion_restores_root_and_free_blocks() {
     }
     fsck(&fixture, &bytes);
 }
+
+#[test]
+fn reused_inode_gets_new_generation_and_passes_e2fsck() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    {
+        let mut fs = writable(&mut bytes);
+        let first = fs.create(ROOT_INO, "first", 0o644, (0, 0), TIME).unwrap();
+        let gen1 = fs.generation(first).unwrap();
+        assert_ne!(gen1, 0);
+        fs.unlink(ROOT_INO, "first", TIME).unwrap();
+
+        let second = fs.create(ROOT_INO, "second", 0o644, (0, 0), TIME).unwrap();
+        assert_eq!(second, first, "freed inode slot should be reused");
+        let gen2 = fs.generation(second).unwrap();
+        assert_ne!(
+            gen2, gen1,
+            "reused inode must carry a distinct generation (#465)"
+        );
+
+        let dir = fs.mkdir(ROOT_INO, "dir", 0o755, (0, 0), TIME).unwrap();
+        assert_ne!(fs.generation(dir).unwrap(), 0);
+        fs.unmount(TIME.unix_seconds).unwrap();
+    }
+    fsck(&fixture, &bytes);
+}

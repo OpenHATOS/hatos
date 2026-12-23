@@ -1910,7 +1910,15 @@ impl Namespace {
                     volume.truncate(inode, 0)?;
                     volume.write_at(inode, 0, routes.as_bytes())?;
                 } else if truncate {
+                    let generation = volume.generation(inode).unwrap_or(0);
                     volume.truncate(inode, 0)?;
+                    let file = kernel_core::filemap::FileId {
+                        filesystem,
+                        inode,
+                        generation,
+                    };
+                    // Invalidate any cached pages across live mappings (does not touch `fs`).
+                    super::user::invalidate_file_pages_from(file, 0);
                 }
                 File::Regular {
                     filesystem,
@@ -2514,6 +2522,18 @@ impl Namespace {
             };
             let count = volume.write_at(*inode, start, input)?;
             *offset = start + count;
+            if count != 0 {
+                let generation = volume.generation(*inode).unwrap_or(0);
+                super::lazy::sync_file_write(
+                    kernel_core::filemap::FileId {
+                        filesystem: *filesystem,
+                        inode: *inode,
+                        generation,
+                    },
+                    start as u64,
+                    &input[..count],
+                );
+            }
             let node = (*filesystem, *inode);
             let path = volume.node_path(*inode).ok();
             if count != 0 {
@@ -3757,6 +3777,7 @@ pub(super) fn mapped_file(fd: u64) -> Result<Option<(kernel_core::filemap::FileI
         let file = kernel_core::filemap::FileId {
             filesystem: *filesystem,
             inode: *inode,
+            generation: volume.generation(*inode)?,
         };
         Ok(Some((file, *noexec)))
     })
@@ -3862,7 +3883,20 @@ pub(super) fn pwrite(fd: u64, input: &[u8], offset: usize) -> i64 {
         } else {
             offset
         };
-        volume.write_at(inode, start, input)
+        let count = volume.write_at(inode, start, input)?;
+        if count != 0 {
+            let generation = volume.generation(inode).unwrap_or(0);
+            super::lazy::sync_file_write(
+                kernel_core::filemap::FileId {
+                    filesystem,
+                    inode,
+                    generation,
+                },
+                start as u64,
+                &input[..count],
+            );
+        }
+        Ok(count)
     })
     .map_or_else(
         |error| error,
@@ -3873,7 +3907,7 @@ pub(super) fn pwrite(fd: u64, input: &[u8], offset: usize) -> i64 {
 pub(super) fn ftruncate(fd: u64, length: usize) -> i64 {
     with_root(|ns| {
         if let File::Memfd(file) = ns.file_mut(fd)? {
-            return file.resize(length, true);
+            return file.resize(length, true).map(|refresh| (refresh, None));
         }
         let File::Regular {
             filesystem,
@@ -3887,15 +3921,27 @@ pub(super) fn ftruncate(fd: u64, length: usize) -> i64 {
         if flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
             return Err(-errno::EINVAL);
         }
-        ns.volumes
-            .get_mut(filesystem)
-            .ok_or(-errno::ENOENT)?
-            .truncate(inode, length)
-            .map(|()| false)
+        let volume = ns.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
+        let generation = volume.generation(inode).unwrap_or(0);
+        volume.truncate(inode, length)?;
+        let file = kernel_core::filemap::FileId {
+            filesystem,
+            inode,
+            generation,
+        };
+        let tail = length % 4096;
+        if tail != 0 {
+            super::lazy::sync_file_zero(file, length as u64, (4096 - tail) as u64);
+        }
+        let first_past_eof = (length as u64).div_ceil(4096) * 4096;
+        Ok((false, Some((file, first_past_eof))))
     })
     .map_or_else(
         |error| error,
-        |refresh| {
+        |(refresh, invalidate)| {
+            if let Some((file, first_past_eof)) = invalidate {
+                super::user::invalidate_file_pages_from(file, first_past_eof);
+            }
             if refresh {
                 super::user::refresh_shared_pages();
             }
@@ -3948,10 +3994,14 @@ pub(super) fn fallocate(fd: u64, mode: u32, offset: i64, length: i64) -> i64 {
             }
             return file.resize(usize::try_from(allocation.end).unwrap_or(usize::MAX), false);
         }
-        if !matches!(ns.file(fd)?, File::Regular { .. }) {
+        let File::Regular {
+            filesystem, inode, ..
+        } = *ns.file(fd)?
+        else {
             return Err(-errno::ENODEV);
-        }
-        let (volume, inode) = ns.writable_volume(fd)?;
+        };
+        let (volume, _) = ns.writable_volume(fd)?;
+        let generation = volume.generation(inode).unwrap_or(0);
         volume.fallocate(
             inode,
             offset,
@@ -3959,6 +4009,17 @@ pub(super) fn fallocate(fd: u64, mode: u32, offset: i64, length: i64) -> i64 {
             allocation.keep_size,
             allocation.punch_hole,
         )?;
+        if allocation.punch_hole {
+            super::lazy::sync_file_zero(
+                kernel_core::filemap::FileId {
+                    filesystem,
+                    inode,
+                    generation,
+                },
+                offset,
+                length,
+            );
+        }
         Ok(false)
     })
     .map_or_else(

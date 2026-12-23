@@ -59,6 +59,8 @@ pub const FPE_INTDIV: i32 = 1;
 pub const BUS_ADRALN: i32 = 1;
 /// `BUS_ADRERR`: non-existent physical address (access beyond an object).
 pub const BUS_ADRERR: i32 = 2;
+/// `BUS_OBJERR`: object-specific hardware or backing-store I/O error (#465).
+pub const BUS_OBJERR: i32 = 3;
 
 /// Page-fault error-code bit P: the page was present (a protection violation).
 const PF_PRESENT: u64 = 1 << 0;
@@ -248,6 +250,18 @@ pub struct Fault {
 }
 
 impl Fault {
+    /// `SIGBUS` for a file-backed mapping fault: `BUS_ADRERR` for an access past EOF, or
+    /// `BUS_OBJERR` for a backing-file read error (#465).
+    #[must_use]
+    pub const fn bus(si_code: i32, fault_address: u64) -> Self {
+        Self {
+            signal: Signal::Bus,
+            si_code,
+            si_addr: Some(fault_address),
+            cause: Cause::BadAddress,
+        }
+    }
+
     /// The default action for this fault's signal.
     #[must_use]
     pub const fn default_action(&self) -> DefaultAction {
@@ -844,5 +858,17 @@ mod signal_death_tests {
             "{line}"
         );
         assert_eq!(Cause::Killed.as_str(), "killed");
+    }
+
+    #[test]
+    fn bus_fault_reports_sigbus_with_code_and_address() {
+        let eof = Fault::bus(BUS_ADRERR, 0x0000_0100_0000_2000);
+        assert_eq!(eof.signal, Signal::Bus);
+        assert_eq!(eof.si_code, BUS_ADRERR);
+        assert_eq!(eof.si_addr, Some(0x0000_0100_0000_2000));
+        assert_eq!(eof.cause, Cause::BadAddress);
+        let io = Fault::bus(BUS_OBJERR, 0x0000_0100_0000_3000);
+        assert_eq!(io.signal, Signal::Bus);
+        assert_eq!(io.si_code, BUS_OBJERR);
     }
 }

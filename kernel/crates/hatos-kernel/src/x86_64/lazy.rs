@@ -340,6 +340,17 @@ fn file_cache() -> &'static mut FileCache {
     unsafe { &mut *(&raw mut FILE_CACHE) }
 }
 
+/// Why filling a cached file page failed (#465).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileFrameError {
+    /// The requested page starts at or past EOF (`SIGBUS` with `BUS_ADRERR`).
+    Eof,
+    /// Reading the backing file returned an error (`SIGBUS` with `BUS_OBJERR`).
+    Io,
+    /// The physical frame pool is exhausted.
+    NoMemory,
+}
+
 /// The frame that holds page `index` of `file`. The first request reads the page with `read`,
 /// and later requests share the frame. The caller receives one reference, which it drops with
 /// [`unref`] when the entry that maps the frame goes away.
@@ -347,7 +358,7 @@ pub(super) fn file_frame(
     file: FileId,
     index: u64,
     read: impl FnOnce(&mut [u8]) -> Result<usize, i64>,
-) -> Result<u64, i64> {
+) -> Result<u64, FileFrameError> {
     let cache = file_cache();
     if let Some(&frame) = cache.by_page.get(&(file, index)) {
         if let Some(page) = cache.by_frame.get_mut(&frame) {
@@ -355,13 +366,20 @@ pub(super) fn file_frame(
         }
         return Ok(frame);
     }
-    let frame = allocate_frame().ok_or(-kernel_core::abi::errno::ENOMEM)?;
+    let frame = allocate_frame().ok_or(FileFrameError::NoMemory)?;
     // SAFETY: `frame` is a zeroed frame of the pool, in the identity map, and no entry refers to it
     // yet, so the kernel owns the page while it is read.
     let buffer = unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE) };
-    if let Err(error) = read(buffer) {
-        free_frame(frame);
-        return Err(error);
+    match read(buffer) {
+        Ok(0) => {
+            free_frame(frame);
+            return Err(FileFrameError::Eof);
+        }
+        Ok(_) => {}
+        Err(_) => {
+            free_frame(frame);
+            return Err(FileFrameError::Io);
+        }
     }
     cache.by_page.insert((file, index), frame);
     cache.by_frame.insert(
@@ -373,6 +391,57 @@ pub(super) fn file_frame(
         },
     );
     Ok(frame)
+}
+
+/// Updates any cached frames of `file` overlapping `[offset, offset + bytes.len())` in place so
+/// live mappings stay coherent with `write(2)` / `pwrite(2)` (#465).
+///
+/// Snapshots every overlapping source slice before mutating any cached frame, so a self-write
+/// whose `bytes` buffer is itself a mapping of `file` neither aliases `&mut [u8]` with `bytes`
+/// nor overwrites later source pages before they are read.
+pub(super) fn sync_file_write(file: FileId, offset: u64, bytes: &[u8]) {
+    let Some((first_page, last_page)) =
+        kernel_core::filemap::page_span(offset, bytes.len() as u64, PAGE as u64)
+    else {
+        return;
+    };
+    let cache = file_cache();
+    let mut updates: alloc::vec::Vec<(u64, usize, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
+    for (&(_, page_index), &frame) in cache.by_page.range((file, first_page)..=(file, last_page)) {
+        if let Some((src_off, dst_off, count)) =
+            kernel_core::filemap::page_overlap(page_index, offset, bytes.len() as u64, PAGE as u64)
+        {
+            updates.push((frame, dst_off, bytes[src_off..src_off + count].to_vec()));
+        }
+    }
+    for (frame, dst_off, data) in updates {
+        // SAFETY: `frame` is a live cached 4 KiB page in the identity map; `data` is an owned
+        // copy so no alias with user `bytes` exists, and `dst_off + data.len() <= PAGE`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE) };
+        dst[dst_off..dst_off + data.len()].copy_from_slice(&data);
+    }
+}
+
+/// Zeroes any cached frames of `file` overlapping `[offset, offset + length)` in place so live
+/// mappings stay coherent with `fallocate(PUNCH_HOLE)` and partial-page `truncate` (#465).
+pub(super) fn sync_file_zero(file: FileId, offset: u64, length: u64) {
+    let Some((first_page, last_page)) =
+        kernel_core::filemap::page_span(offset, length, PAGE as u64)
+    else {
+        return;
+    };
+    let cache = file_cache();
+    for (&(_, page_index), &frame) in cache.by_page.range((file, first_page)..=(file, last_page)) {
+        let Some((_, dst_off, count)) =
+            kernel_core::filemap::page_overlap(page_index, offset, length, PAGE as u64)
+        else {
+            continue;
+        };
+        // SAFETY: `frame` is a live cached 4 KiB page in the identity map, and `page_overlap`
+        // guarantees `dst_off + count <= PAGE`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE) };
+        dst[dst_off..dst_off + count].fill(0);
+    }
 }
 
 /// Adds a reference to a cached frame, for a fork that maps it in the child too.

@@ -67,6 +67,18 @@ impl Volume {
         }
     }
 
+    pub(super) fn generation(&self, id: u64) -> Result<u64, i64> {
+        match self {
+            // MemFs allocates inode numbers monotonically and never reuses them.
+            Self::Memory(_) => Ok(0),
+            Self::Ext4(fs) => fs
+                .borrow_mut()
+                .generation(inode(id)?)
+                .map(u64::from)
+                .map_err(Error::errno),
+        }
+    }
+
     pub(super) fn statfs(&self) -> StatFs {
         match self {
             Self::Memory(fs) => fs.statfs(),

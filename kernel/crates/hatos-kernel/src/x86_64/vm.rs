@@ -92,6 +92,17 @@ pub(super) fn in_window(address: usize) -> bool {
     (USER_BASE..USER_END).contains(&address)
 }
 
+/// Outcome of attempting to resolve a user-mode page fault (#465).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FaultOutcome {
+    /// The faulting page is now mapped with the required permissions.
+    Resolved,
+    /// Unmapped address or permission violation: deliver `SIGSEGV`.
+    Segv,
+    /// File-backed mapping fault (past EOF or I/O error): deliver `SIGBUS` with `si_code`.
+    Bus(i32),
+}
+
 /// One process's address space: its region map, the PDPT that the installed slot points at,
 /// and its program break.
 pub(super) struct Space {
@@ -177,6 +188,21 @@ impl Space {
         let start = self
             .regions
             .map_below(placement, length, prot, advisory_end)
+            .map_err(vm_error)?;
+        let end = start + round_up(length)?;
+        if self.files.overlaps(start, end) {
+            self.files.clear(start, end);
+            self.release_unmapped_inodes();
+        }
+        self.release(start as usize, end as usize);
+        Ok(start)
+    }
+
+    fn map_uncharged(&mut self, placement: Placement, length: u64, prot: Prot) -> Result<u64, i64> {
+        let advisory_end = self.stack_advisory_end();
+        let start = self
+            .regions
+            .map_uncharged_below(placement, length, prot, advisory_end)
             .map_err(vm_error)?;
         let end = start + round_up(length)?;
         if self.files.overlaps(start, end) {
@@ -302,10 +328,16 @@ impl Space {
             return Err(-kernel_core::abi::errno::EINVAL);
         }
         // The grown mapping is charged once the old one has given up its charge, so the limit
-        // check is made on the total that will remain.
-        if prot.is_committed()
-            && self.regions.committed().saturating_sub(old_length) + new_length
-                > self.regions.limit()
+        // check subtracts only the source's actual charged bytes and compares against the
+        // destination's charge before moving any frames (#465).
+        let old_charged = self.regions.committed_in_range(old, old_length);
+        let charged = self.regions.any_charged(old, old_length);
+        let new_charged = if charged && prot.is_committed() {
+            new_length
+        } else {
+            0
+        };
+        if self.regions.committed().saturating_sub(old_charged) + new_charged > self.regions.limit()
         {
             return Err(-kernel_core::abi::errno::ENOMEM);
         }
@@ -314,7 +346,11 @@ impl Space {
             None => Placement::Any { hint: None },
         };
         // The new range starts uncommitted, so it takes no charge yet.
-        let dest = self.map(placement, new_length, Prot::NONE)?;
+        let dest = if charged {
+            self.map(placement, new_length, Prot::NONE)?
+        } else {
+            self.map_uncharged(placement, new_length, Prot::NONE)?
+        };
         // Only the pages that survive a shrink move; the tail is released with the old range.
         let pages = (old_length.min(new_length) / PAGE as u64) as usize;
         for page in 0..pages {
@@ -369,14 +405,13 @@ impl Space {
         self.regions.regions()
     }
 
-    /// Resolves an access that faulted or that the kernel is about to make. Returns false when
-    /// the region does not allow the access (or the frame pool is empty).
+    /// Resolves an access that faulted or that the kernel is about to make.
     ///
     /// `present` is the hardware P bit. A present page that faults can only be a write to a
     /// read-only entry or a fetch from a non-executable one, and neither can be repaired here.
-    pub(super) fn fault(&mut self, address: usize, writing: bool, present: bool) -> bool {
+    pub(super) fn fault(&mut self, address: usize, writing: bool, present: bool) -> FaultOutcome {
         if present && !writing {
-            return false;
+            return FaultOutcome::Segv;
         }
         self.resolve(address, writing)
     }
@@ -388,12 +423,36 @@ impl Space {
         let end = address + length;
         let mut page = address & !(PAGE - 1);
         while page < end {
-            if !self.resolve(page.max(address), writing) {
+            if self.resolve(page.max(address), writing) != FaultOutcome::Resolved {
                 return false;
             }
             page += PAGE;
         }
         true
+    }
+
+    /// Unmaps every present PTE (both cached and private CoW) for `file` at whole-page file
+    /// offsets `>= first_byte_offset` so pages past EOF after a truncate release their frames and
+    /// fault with `SIGBUS` on access (#465).
+    pub(super) fn invalidate_file_pages_from(&mut self, file: FileId, first_byte_offset: u64) {
+        if !self.retained.contains(&file) {
+            return;
+        }
+        for (vstart, vend) in self.files.file_ranges_from(file, first_byte_offset) {
+            let _ = visit(
+                self.pdpt,
+                vstart as usize,
+                vend as usize,
+                |address, value, entry| {
+                    if value & X86_PTE_PRESENT != 0 {
+                        drop_frame(value);
+                        write(entry, 0);
+                        invalidate(address);
+                    }
+                    Some(())
+                },
+            );
+        }
     }
 
     /// Whether a page of this space is of a file on `filesystem`.
@@ -424,7 +483,7 @@ impl Space {
         let advisory_end = self.stack_advisory_end();
         let start = match self
             .regions
-            .map_below(placement, length, prot, advisory_end)
+            .map_uncharged_below(placement, length, prot, advisory_end)
             .map_err(vm_error)
         {
             Ok(start) => start,
@@ -456,18 +515,21 @@ impl Space {
 
     /// The entry, with its frame, for a page that has no translation yet. A page of a file run
     /// is the file cache's frame: read-only, shared and cached. Any other page is a zeroed frame.
-    /// `None` when the frame pool is empty or the file cannot be read.
-    fn fill(&mut self, address: usize, prot: Prot) -> Option<u64> {
+    fn fill(&mut self, address: usize, prot: Prot) -> Result<u64, FaultOutcome> {
         let page = (address & !(PAGE - 1)) as u64;
         if let Some((file, offset, _)) = self.files.at(page) {
             let frame = lazy::file_frame(file, offset / PAGE as u64, |buffer| {
                 fs::read_file(file, offset as usize, buffer)
             })
-            .ok()?;
-            return Some(frame | x86_leaf_flags(prot, true) | lazy::CACHED);
+            .map_err(|error| match error {
+                lazy::FileFrameError::Eof => FaultOutcome::Bus(kernel_core::fault::BUS_ADRERR),
+                lazy::FileFrameError::Io => FaultOutcome::Bus(kernel_core::fault::BUS_OBJERR),
+                lazy::FileFrameError::NoMemory => FaultOutcome::Segv,
+            })?;
+            return Ok(frame | x86_leaf_flags(prot, true) | lazy::CACHED);
         }
-        let frame = lazy::allocate_frame()?;
-        Some(frame | x86_leaf_flags(prot, false))
+        let frame = lazy::allocate_frame().ok_or(FaultOutcome::Segv)?;
+        Ok(frame | x86_leaf_flags(prot, false))
     }
 
     /// Maps the page at `address` to the kernel-image page at `physical`, read-only and shared.
@@ -579,35 +641,40 @@ impl Space {
     }
 
     /// Resolves one access to the page at `address` under the region's protection.
-    fn resolve(&mut self, address: usize, writing: bool) -> bool {
+    fn resolve(&mut self, address: usize, writing: bool) -> FaultOutcome {
         self.grow_stack_if_needed(address);
         let Some(Region { prot, .. }) = self.regions.region_at(address as u64) else {
-            return false;
+            return FaultOutcome::Segv;
         };
         if !prot.is_committed() || (writing && prot.bits() & 2 == 0) {
-            return false;
+            return FaultOutcome::Segv;
         }
         let Some(entry) = leaf(self.pdpt, address, true) else {
-            return false;
+            return FaultOutcome::Segv;
         };
         if read(entry) & X86_PTE_PRESENT == 0 {
             // A missing translation is not cached, so no flush is needed. A write then goes on
             // below, which copies a shared page.
-            let Some(bits) = self.fill(address, prot) else {
-                return false;
+            let bits = match self.fill(address, prot) {
+                Ok(bits) => bits,
+                Err(outcome) => return outcome,
             };
             write(entry, bits);
         }
         let value = read(entry);
         if !writing || value & X86_PTE_WRITE != 0 {
-            return true;
+            return FaultOutcome::Resolved;
         }
         if value & X86_PTE_SHARED != 0 {
-            return copy_on_write(entry, address, prot);
+            return if copy_on_write(entry, address, prot) {
+                FaultOutcome::Resolved
+            } else {
+                FaultOutcome::Segv
+            };
         }
         write(entry, (value & ADDRESS) | x86_leaf_flags(prot, false));
         invalidate(address);
-        true
+        FaultOutcome::Resolved
     }
 
     /// The physical address of the byte at `address`, giving its page a frame if it has none.
@@ -619,7 +686,7 @@ impl Space {
         }
         let entry = leaf(self.pdpt, address, true)?;
         if read(entry) & X86_PTE_PRESENT == 0 {
-            let bits = self.fill(address, prot)?;
+            let bits = self.fill(address, prot).ok()?;
             write(entry, bits);
         }
         if read(entry) & X86_PTE_SHARED != 0 {
