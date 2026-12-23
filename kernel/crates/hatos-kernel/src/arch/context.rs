@@ -4,7 +4,83 @@
     reason = "Context switching directly saves and restores CPU registers, stack pointers, and NEON state"
 )]
 
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
+use kernel_core::sigframe::aarch64::FpState;
+
+/// Read the calling thread's EL0 FP/NEON registers. The kernel is built without FP/NEON, so
+/// they stay live until the next context switch, which saves and reloads them per thread.
+#[must_use]
+pub fn read_fp_state() -> FpState {
+    let mut state = FpState::default();
+    let (status, control): (u64, u64);
+    // SAFETY: Stores `q0..q31` into the 512-byte `vregs` array and reads two FP registers.
+    unsafe {
+        asm!(
+            ".arch_extension fp",
+            "stp q0,  q1,  [{v}, #(0 * 16)]",
+            "stp q2,  q3,  [{v}, #(2 * 16)]",
+            "stp q4,  q5,  [{v}, #(4 * 16)]",
+            "stp q6,  q7,  [{v}, #(6 * 16)]",
+            "stp q8,  q9,  [{v}, #(8 * 16)]",
+            "stp q10, q11, [{v}, #(10 * 16)]",
+            "stp q12, q13, [{v}, #(12 * 16)]",
+            "stp q14, q15, [{v}, #(14 * 16)]",
+            "stp q16, q17, [{v}, #(16 * 16)]",
+            "stp q18, q19, [{v}, #(18 * 16)]",
+            "stp q20, q21, [{v}, #(20 * 16)]",
+            "stp q22, q23, [{v}, #(22 * 16)]",
+            "stp q24, q25, [{v}, #(24 * 16)]",
+            "stp q26, q27, [{v}, #(26 * 16)]",
+            "stp q28, q29, [{v}, #(28 * 16)]",
+            "stp q30, q31, [{v}, #(30 * 16)]",
+            "mrs {status}, fpsr",
+            "mrs {control}, fpcr",
+            ".arch_extension nofp",
+            v = in(reg) state.vregs.as_mut_ptr(),
+            status = out(reg) status,
+            control = out(reg) control,
+            options(nostack, preserves_flags),
+        );
+    }
+    // Both registers hold 32 significant bits; the upper half reads as zero.
+    state.fpsr = u32::try_from(status).unwrap_or(0);
+    state.fpcr = u32::try_from(control).unwrap_or(0);
+    state
+}
+
+/// Load the calling thread's EL0 FP/NEON registers (`rt_sigreturn`).
+pub fn write_fp_state(state: &FpState) {
+    // SAFETY: Loads `q0..q31` from the 512-byte `vregs` array and writes `FPSR`/`FPCR`, whose
+    // reserved bits ignore writes. The kernel itself uses no FP/NEON state.
+    unsafe {
+        asm!(
+            ".arch_extension fp",
+            "ldp q0,  q1,  [{v}, #(0 * 16)]",
+            "ldp q2,  q3,  [{v}, #(2 * 16)]",
+            "ldp q4,  q5,  [{v}, #(4 * 16)]",
+            "ldp q6,  q7,  [{v}, #(6 * 16)]",
+            "ldp q8,  q9,  [{v}, #(8 * 16)]",
+            "ldp q10, q11, [{v}, #(10 * 16)]",
+            "ldp q12, q13, [{v}, #(12 * 16)]",
+            "ldp q14, q15, [{v}, #(14 * 16)]",
+            "ldp q16, q17, [{v}, #(16 * 16)]",
+            "ldp q18, q19, [{v}, #(18 * 16)]",
+            "ldp q20, q21, [{v}, #(20 * 16)]",
+            "ldp q22, q23, [{v}, #(22 * 16)]",
+            "ldp q24, q25, [{v}, #(24 * 16)]",
+            "ldp q26, q27, [{v}, #(26 * 16)]",
+            "ldp q28, q29, [{v}, #(28 * 16)]",
+            "ldp q30, q31, [{v}, #(30 * 16)]",
+            "msr fpsr, {fpsr}",
+            "msr fpcr, {fpcr}",
+            ".arch_extension nofp",
+            v = in(reg) state.vregs.as_ptr(),
+            fpsr = in(reg) u64::from(state.fpsr),
+            fpcr = in(reg) u64::from(state.fpcr),
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+}
 
 /// Saved callee-saved GPRs, kernel stack pointer, user TLS (`TPIDR_EL0`), and full NEON state.
 ///

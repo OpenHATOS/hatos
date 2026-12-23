@@ -5,8 +5,8 @@
 //!    `rt_sigreturn`), proving abandoned signal frames do not exhaust any bounded record table.
 //! 2. Delivers a subsequent signal (`SIGUSR2`) that returns normally through the `rt_sigreturn`
 //!    trampoline, verifying normal `rt_sigreturn` and signal-mask restoration still succeed.
-//! 3. Verifies forged `rt_sigreturn` calls (misaligned `SP`, privileged `SPSR_EL1`, and kernel
-//!    `ELR_EL1`) are still rejected with `SIGSEGV`.
+//! 3. Verifies a misaligned `rt_sigreturn` is still rejected with `SIGSEGV`. Forged frame
+//!    contents are checked by `rust-sigframe.rs`.
 
 use core::arch::{asm, naked_asm};
 use std::{
@@ -32,9 +32,6 @@ struct Sigaction {
 
 #[repr(C, align(16))]
 struct JmpBuf([u64; 22]);
-
-#[repr(C, align(16))]
-struct ForgedFrame([u64; 64]);
 
 unsafe extern "C" {
     fn syscall(n: c_long, ...) -> c_long;
@@ -184,37 +181,6 @@ fn child_misaligned_sigreturn() -> ! {
     }
 }
 
-fn invoke_forged_sigreturn(frame: &ForgedFrame) -> ! {
-    let ptr = core::ptr::from_ref(frame) as u64;
-    // SAFETY: Points SP at a 16-byte-aligned forged `UserSignalFrame` and invokes `rt_sigreturn`.
-    unsafe {
-        asm!(
-            "mov sp, {ptr}",
-            "mov x8, #139",
-            "svc #0",
-            ptr = in(reg) ptr,
-            options(noreturn)
-        );
-    }
-}
-
-fn child_forged_el1_pstate() -> ! {
-    let mut frame = ForgedFrame([0; 64]);
-    // TrapFrame layout: regs[0..31], sp_el0 (31), elr_el1 (32), spsr_el1 (33).
-    frame.0[31] = (&raw const frame) as usize as u64;
-    frame.0[32] = (child_forged_el1_pstate as *const () as usize) as u64;
-    frame.0[33] = 0x5; // EL1h — must be rejected with SIGSEGV.
-    invoke_forged_sigreturn(&frame);
-}
-
-fn child_forged_kernel_elr() -> ! {
-    let mut frame = ForgedFrame([0; 64]);
-    frame.0[31] = (&raw const frame) as usize as u64;
-    frame.0[32] = 0xffff_0000_0000_1000; // Kernel VA — must be rejected with SIGSEGV.
-    frame.0[33] = 0; // Valid EL0t PSTATE.
-    invoke_forged_sigreturn(&frame);
-}
-
 fn child_siglongjmp_and_sigreturn() -> ! {
     let usr1 = Sigaction {
         sa_handler: usr1_longjmp_handler as *const () as usize,
@@ -289,10 +255,8 @@ fn main() {
         ));
     }
 
-    // Verify forged or misaligned `rt_sigreturn` frames are still rejected with SIGSEGV.
+    // Verify a misaligned `rt_sigreturn` is still rejected with SIGSEGV.
     expect_segv_child("misaligned_sp", child_misaligned_sigreturn);
-    expect_segv_child("forged_el1_pstate", child_forged_el1_pstate);
-    expect_segv_child("forged_kernel_elr", child_forged_kernel_elr);
 
     println!("SIGLONGJMP TEST PASS");
 }

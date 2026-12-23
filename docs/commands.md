@@ -56,7 +56,8 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
 | `just smoke-rust-pselect6` | Yes | Verifies `pselect6`/`select` validation, fd sets, timeout writeback, and atomic sigmask/`EINTR` in a disposable QEMU guest |
 | `just smoke-rust-epoll-et` | Yes | Verifies edge-triggered `epoll` eventfd wakeups and SIGCHLD-driven async child-exit wakeups in a disposable QEMU guest |
-| `just smoke-rust-siglongjmp` | Yes | Verifies stateless AArch64 `rt_sigreturn` across 80 distinct `siglongjmp` frames and `SIGSEGV` rejection of misaligned/forged frames in QEMU |
+| `just smoke-rust-siglongjmp` | Yes | Verifies stateless AArch64 `rt_sigreturn` across 80 distinct `siglongjmp` frames and `SIGSEGV` rejection of a misaligned frame in QEMU |
+| `just smoke-rust-sigframe` | Yes | Verifies the AArch64 Linux signal frame, FP/NEON restore and `SIGSEGV` rejection of forged `rt_sigreturn` frames in QEMU |
 | `just smoke-gui` | Yes | Verifies `graphical.target` + Iced rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
 | `just smoke-hid` | Yes | Verifies Rust kernel DWC2 USB HID keyboard -> evdev -> compositor in QEMU |
 | `just smoke-ssh` | Yes | Verifies SSH/brush/coreutils (`smoke-rust-ssh` default, or `smoke-ssh-linux` on Linux) |
