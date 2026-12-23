@@ -603,15 +603,20 @@ the measured gap list are appended as K9 onwards during implementation.
   `UTIME_OMIT` leaves that time as it is, and a NULL array sets both to now. A nanosecond field
   that is not below 1e9 (and is not a marker) is `EINVAL`. `AT_SYMLINK_NOFOLLOW` sets the time of a
   symbolic link itself. A NULL path with a descriptor is `futimens`.
-- `fallocate` (285) with mode 0 extends the file to `offset + length`; the new bytes read as zeros.
-  `FALLOC_FL_KEEP_SIZE` allocates without changing the size. The checks run in Linux's order:
+- `fallocate` (285, `#540`) with mode 0 reserves unwritten ext4 extents across `[offset, offset + length)`
+  and extends the file to `offset + length`; the new bytes read as zeros and `st_blocks` increases.
+  `FALLOC_FL_KEEP_SIZE` reserves unwritten ext4 extents without changing `st_size`. When free space
+  on ext4 is insufficient, both return `ENOSPC` without modifying `st_size` or `st_blocks`.
+  `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE` zeroes partial edge blocks, frees full interior
+  blocks on ext4 (`st_blocks` drops while `st_size` stays unchanged), and zeroes the existing range
+  in place on memory files and memfds (write-sealed memfds return `EPERM`). The checks run in
+  Linux's order:
   - an unknown mode bit, and `PUNCH_HOLE` without `KEEP_SIZE`, are `EOPNOTSUPP`;
   - a descriptor not open for writing is `EBADF`;
   - a pipe is `ESPIPE`, a directory is `EISDIR`, and another object is `ENODEV`;
   - a negative offset or a length of zero or less is `EINVAL`;
   - an offset and length past 16 TiB are `EFBIG`.
-  `PUNCH_HOLE` (with `KEEP_SIZE`), `ZERO_RANGE` and the other modes are `EOPNOTSUPP`. No blocks are
-  reserved, so `st_blocks` does not change and no `ENOSPC` is reported.
+  `ZERO_RANGE` and the other modes remain `EOPNOTSUPP`.
 - `fchownat` (260) changes the owner and group of a name relative to a directory descriptor.
   `AT_SYMLINK_NOFOLLOW` changes a final symbolic link itself. An empty name is allowed only with
   `AT_EMPTY_PATH`, which changes the object the descriptor names. Any other flag is `EINVAL`, a
@@ -637,8 +642,8 @@ the measured gap list are appended as K9 onwards during implementation.
   `stack` is not zero. The other flag combinations keep their refusals.
 - Limits, not part of this clause: stored I/O priorities are not yet used by a block I/O scheduler;
   `PR_SET_PTRACER` records nothing, because HATOS has no ptrace; `PR_CAPBSET_DROP` is not implemented;
-  `PUNCH_HOLE` and `ZERO_RANGE` are not implemented; `fallocate` reserves no blocks; `futex` (202)
-  is not in K28.
+  `ZERO_RANGE` and other `fallocate` modes beyond mode 0, `KEEP_SIZE` and `PUNCH_HOLE | KEEP_SIZE`
+  are not implemented; `futex` (202) is not in K28.
 - Status (x86-64 Rust kernel): implemented. Checked by `tests/x86-k28-fileops.rs` (contract `k28`,
   on an NVMe data volume that holds the ext4 `/data`) and `tests/x86-k28-process.rs` (contract
   `k28-process`). The fixtures were red on the kernel before this clause: `fallocate`, `fchownat`,

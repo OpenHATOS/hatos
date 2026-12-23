@@ -1,15 +1,17 @@
-//! Argument checks for `fallocate(2)` (contract K28).
+//! Argument checks for `fallocate(2)` (contract K28, #540).
 //!
-//! HATOS reserves no blocks. Mode 0 and `FALLOC_FL_KEEP_SIZE` are accepted: mode 0 extends the
-//! file to `offset + length`, and the new bytes read as zeros, as they do for a sparse file.
-//! `FALLOC_FL_PUNCH_HOLE` and every other mode bit are `EOPNOTSUPP`. The checks run in the order
+//! Mode 0, `FALLOC_FL_KEEP_SIZE`, and `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE` are accepted.
+//! On ext4, mode 0 and `KEEP_SIZE` reserve unwritten extents (growing `st_blocks` and failing with
+//! `ENOSPC` when free space is exhausted), and `PUNCH_HOLE | KEEP_SIZE` zeroes partial edge blocks
+//! and frees full interior blocks without changing file size. `FALLOC_FL_PUNCH_HOLE` without
+//! `KEEP_SIZE`, `ZERO_RANGE`, and other mode bits are `EOPNOTSUPP`. The checks run in the order
 //! Linux runs them (`vfs_fallocate`), so the errno for a bad call is the one Linux gives.
 
 use crate::abi::errno;
 
 /// `FALLOC_FL_KEEP_SIZE`: the file size does not change.
 pub const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
-/// `FALLOC_FL_PUNCH_HOLE`: deallocate a range. HATOS does not implement it (`EOPNOTSUPP`).
+/// `FALLOC_FL_PUNCH_HOLE`: deallocate a range (must be combined with `FALLOC_FL_KEEP_SIZE`).
 pub const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
 
 /// The largest file the HATOS ext4 volume holds: 2^32 blocks of 4096 bytes. The ext4 truncate
@@ -29,24 +31,30 @@ pub enum Target {
     Other,
 }
 
-/// A call that passed every check. The file is extended to `end` when `keep_size` is false and
-/// `end` is past its size.
+/// A call that passed every check.
+///
+/// When `punch_hole` is false, blocks covering `[offset, end)` are reserved and the file is
+/// extended to `end` when `keep_size` is false and `end` is past its size. When `punch_hole` is
+/// true (`keep_size` is always true), `[offset, end)` is zeroed and full interior blocks are
+/// deallocated without changing the file size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allocation {
+    pub offset: i64,
     pub end: i64,
     pub keep_size: bool,
+    pub punch_hole: bool,
 }
 
 /// Checks an `fallocate` call. `writable` says whether the descriptor was opened for writing.
 ///
-/// Returns the range to allocate.
+/// Returns the validated range and operation flags.
 ///
 /// # Errors
 ///
-/// `EOPNOTSUPP` for an unknown mode bit, for `PUNCH_HOLE` without `KEEP_SIZE`, or for
-/// `PUNCH_HOLE` (not implemented); `EBADF` for a descriptor not open for writing; `ESPIPE`,
-/// `EISDIR` or `ENODEV` for a pipe, a directory or another object; `EINVAL` for a negative offset
-/// or a length of zero or less; `EFBIG` when `offset + length` passes `MAX_FILE_BYTES`.
+/// `EOPNOTSUPP` for an unknown mode bit or for `PUNCH_HOLE` without `KEEP_SIZE`; `EBADF` for a
+/// descriptor not open for writing; `ESPIPE`, `EISDIR` or `ENODEV` for a pipe, a directory or
+/// another object; `EINVAL` for a negative offset or a length of zero or less; `EFBIG` when
+/// `offset + length` passes `MAX_FILE_BYTES`.
 pub fn check(
     mode: u32,
     offset: i64,
@@ -55,10 +63,10 @@ pub fn check(
     writable: bool,
 ) -> Result<Allocation, i64> {
     let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
-    let punch = mode & FALLOC_FL_PUNCH_HOLE != 0;
+    let punch_hole = mode & FALLOC_FL_PUNCH_HOLE != 0;
     // A mode bit HATOS does not know, and PUNCH_HOLE without KEEP_SIZE, are refused before the
     // descriptor is looked at.
-    if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE) != 0 || (punch && !keep_size) {
+    if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE) != 0 || (punch_hole && !keep_size) {
         return Err(-errno::EOPNOTSUPP);
     }
     if !writable {
@@ -70,9 +78,6 @@ pub fn check(
         Target::Directory => return Err(-errno::EISDIR),
         Target::Other => return Err(-errno::ENODEV),
     }
-    if punch {
-        return Err(-errno::EOPNOTSUPP);
-    }
     if offset < 0 || length <= 0 {
         return Err(-errno::EINVAL);
     }
@@ -80,7 +85,12 @@ pub fn check(
         .checked_add(length)
         .filter(|end| *end <= MAX_FILE_BYTES)
         .ok_or(-errno::EFBIG)?;
-    Ok(Allocation { end, keep_size })
+    Ok(Allocation {
+        offset,
+        end,
+        keep_size,
+        punch_hole,
+    })
 }
 
 #[cfg(test)]
@@ -92,8 +102,10 @@ mod tests {
         assert_eq!(
             check(0, 0, 8192, Target::Regular, true),
             Ok(Allocation {
+                offset: 0,
                 end: 8192,
-                keep_size: false
+                keep_size: false,
+                punch_hole: false,
             })
         );
     }
@@ -103,14 +115,16 @@ mod tests {
         assert_eq!(
             check(FALLOC_FL_KEEP_SIZE, 4096, 4096, Target::Regular, true),
             Ok(Allocation {
+                offset: 4096,
                 end: 8192,
-                keep_size: true
+                keep_size: true,
+                punch_hole: false,
             })
         );
     }
 
     #[test]
-    fn punch_hole_is_not_implemented_with_or_without_keep_size() {
+    fn punch_hole_requires_keep_size_and_succeeds_with_it() {
         assert_eq!(
             check(FALLOC_FL_PUNCH_HOLE, 0, 10, Target::Regular, true),
             Err(-errno::EOPNOTSUPP)
@@ -118,12 +132,17 @@ mod tests {
         assert_eq!(
             check(
                 FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                0,
-                10,
+                4096,
+                8192,
                 Target::Regular,
                 true
             ),
-            Err(-errno::EOPNOTSUPP)
+            Ok(Allocation {
+                offset: 4096,
+                end: 12288,
+                keep_size: true,
+                punch_hole: true,
+            })
         );
     }
 
@@ -189,8 +208,10 @@ mod tests {
         assert_eq!(
             check(0, MAX_FILE_BYTES - 2, 2, Target::Regular, true),
             Ok(Allocation {
+                offset: MAX_FILE_BYTES - 2,
                 end: MAX_FILE_BYTES,
-                keep_size: false
+                keep_size: false,
+                punch_hole: false,
             })
         );
     }

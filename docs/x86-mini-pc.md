@@ -1062,8 +1062,11 @@ provides a `cargo musl-dynamic` alias for a single executable.
   for file creation on MemFs and ext4
   ([#410](https://github.com/OpenHATOS/hatos/issues/410)).
   Hard links must stay on one mount. `linkat` supports `AT_SYMLINK_FOLLOW`
-  but does not accept `AT_EMPTY_PATH`. `sendfile`, `copy_file_range` and
-  `fallocate` return `ENOSYS`. Callers need a conventional I/O fallback.
+  but does not accept `AT_EMPTY_PATH`. `sendfile` and `copy_file_range`
+  return `ENOSYS`, so callers still need a conventional I/O fallback;
+  `fallocate` supports mode 0, `FALLOC_FL_KEEP_SIZE`, and
+  `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE` with ext4 block reservation
+  and hole punching ([#540](https://github.com/OpenHATOS/hatos/issues/540)).
   The stack and descriptor limits can be queried with `prlimit64`.
   Other resource classes return `EINVAL`.
   Hard-link aliases can miss parent-directory modification notifications

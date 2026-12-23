@@ -232,6 +232,35 @@ impl MemObject {
         Ok(input.len())
     }
 
+    fn punch_hole(&mut self, offset: usize, len: usize) -> Result<(), i64> {
+        if self.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0 {
+            return Err(-errno::EPERM);
+        }
+        let end = offset.saturating_add(len).min(self.length);
+        if offset >= end {
+            return Ok(());
+        }
+        let Some(backing) = &self.backing else {
+            return Ok(());
+        };
+        // Zero only pages that hold a frame; absent pages already read as zero.
+        // SAFETY: `[offset, end)` lies within `self.length`, which fits inside `backing`.
+        unsafe {
+            let source = backing.base().as_ptr();
+            let mut walker = super::lazy::Walker::new();
+            let mut page = offset & !(PAGE - 1);
+            while page < end {
+                if let Some((physical, _)) = walker.lookup(source.add(page)) {
+                    let from = offset.max(page);
+                    let to = end.min(page + PAGE);
+                    ptr::write_bytes((physical as *mut u8).add(from - page), 0, to - from);
+                }
+                page += PAGE;
+            }
+        }
+        Ok(())
+    }
+
     fn seals(&self) -> u32 {
         self.seals
     }
@@ -374,6 +403,14 @@ impl MemFile {
             return Err(-errno::EINVAL);
         }
         self.object.borrow_mut().resize(length, from_truncate)
+    }
+
+    /// Zeroes `[offset, offset + len)` within the existing size without changing length.
+    pub(super) fn punch_hole(&mut self, offset: usize, len: usize) -> Result<(), i64> {
+        if !self.writable() {
+            return Err(-errno::EBADF);
+        }
+        self.object.borrow_mut().punch_hole(offset, len)
     }
 
     pub(super) fn seek(&mut self, offset: i64, whence: u64) -> Result<i64, i64> {

@@ -4,9 +4,10 @@ use core::ops::Range;
 
 use super::{
     Error, Ext4Fs, Geometry, Group,
+    alloc::vec::Vec,
     allocation::{Bitmap, static_blocks},
     csum, dir,
-    edit_extent::{self, MAX_EXTENT_LEN, Mapping},
+    edit_extent::{self, MAX_EXTENT_LEN, MAX_UNWRITTEN_LEN, Mapping},
     inode::{EXTENTS, GOOD_OLD_SIZE},
     le16, le32, put16, put32,
 };
@@ -418,6 +419,245 @@ impl<D: BlockDevice> Ext4Fs<D> {
         }
         change.finish()?;
         Ok(count)
+    }
+
+    /// Reserve unwritten blocks or punch a hole in a regular file (`fallocate(2)`, #540).
+    ///
+    /// - When `punch_hole` is false: allocates unwritten extents for holes in
+    ///   `[offset, offset + len)`. If `!keep_size` and `offset + len > inode.size`,
+    ///   extends `i_size` to `offset + len`. If the filesystem lacks free blocks,
+    ///   returns `-ENOSPC` without changing file size or allocated blocks.
+    /// - When `punch_hole` is true: zeroes partial edge blocks and frees full blocks
+    ///   within `[offset, offset + len)` without changing `i_size`.
+    ///
+    /// # Errors
+    /// Returns `-ENOSPC`, `-EFBIG`, `-EISDIR`, `-EINVAL`, or an ext4/I/O error.
+    pub fn fallocate(
+        &mut self,
+        number: u32,
+        offset: u64,
+        len: u64,
+        keep_size: bool,
+        punch_hole: bool,
+        time: WriteTime,
+    ) -> Result<(), Error> {
+        self.require_writer()?;
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(len)
+            .filter(|&end| end <= (u64::from(u32::MAX) + 1) * BLOCK_BYTES)
+            .ok_or(Error::Io(-errno::EFBIG))?;
+        let inode = self.inode(number)?;
+        if inode.kind() != file_mode::S_IFREG {
+            return Err(Error::Io(if inode.kind() == file_mode::S_IFDIR {
+                -errno::EISDIR
+            } else {
+                -errno::EINVAL
+            }));
+        }
+        if punch_hole {
+            self.punch_hole_range(number, offset, end, time)
+        } else {
+            self.preallocate_range(number, offset, end, keep_size, time)
+        }
+    }
+
+    fn preallocate_range(
+        &mut self,
+        number: u32,
+        offset: u64,
+        end: u64,
+        keep_size: bool,
+        time: WriteTime,
+    ) -> Result<(), Error> {
+        let inode = self.inode(number)?;
+        let old_size = inode.size;
+        let first_block =
+            u32::try_from(offset / BLOCK_BYTES).map_err(|_| Error::Io(-errno::EFBIG))?;
+        let end_block = end.div_ceil(BLOCK_BYTES);
+
+        // Fast upfront check: fail with -ENOSPC before touching disk if holes exceed free space.
+        let free = self.geometry.free_blocks;
+        let needed = {
+            let mut change = self.begin_step(1, time)?;
+            change.count_holes_up_to(&inode, first_block, end_block, free)?
+        };
+        if needed > free {
+            return Err(Error::Io(-errno::ENOSPC));
+        }
+
+        let mut added: Vec<(u32, u64)> = Vec::new();
+        let mut cursor = u64::from(first_block);
+        while cursor < end_block {
+            let logical = u32::try_from(cursor).map_err(|_| Error::Io(-errno::EFBIG))?;
+            let current = self.inode(number)?;
+            let step = (|| -> Result<Option<(u32, u64)>, Error> {
+                let mut change = self.begin_step(CONTENT_CREDITS, time)?;
+                let plan = change.extent_plan(&current, logical)?;
+                match plan.mapping(logical) {
+                    Mapping::Data { count, .. } | Mapping::Unwritten { count, .. } => {
+                        Ok(Some((count, 0)))
+                    }
+                    Mapping::Hole { count, after } => {
+                        let want = u32::try_from(
+                            u64::from(count)
+                                .min(end_block - cursor)
+                                .min(u64::from(MAX_UNWRITTEN_LEN)),
+                        )
+                        .unwrap_or(MAX_UNWRITTEN_LEN);
+                        let group =
+                            (current.number - 1) / change.geometry.superblock.inodes_per_group;
+                        let allocation = change.allocate(Bitmap::Block, group, after, want)?;
+                        let (mapping, tree_blocks) = change.add_unwritten_extent(
+                            &current,
+                            plan,
+                            logical,
+                            allocation.start,
+                            allocation.count,
+                        )?;
+                        change.edit_inode(number, |raw| {
+                            raw[40..100].copy_from_slice(&mapping);
+                            add_sectors(raw, tree_blocks + allocation.count)?;
+                            set_time(raw, 12, 132, time.unix_seconds);
+                            set_time(raw, 16, 136, time.unix_seconds);
+                            Ok(())
+                        })?;
+                        change.finish()?;
+                        Ok(Some((allocation.count, u64::from(allocation.count))))
+                    }
+                }
+            })();
+            match step {
+                Ok(Some((advance, allocated))) => {
+                    if allocated != 0 {
+                        let _ = added.try_reserve(1);
+                        added.push((logical, cursor + allocated));
+                    }
+                    cursor += u64::from(advance);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    if error == Error::Io(-errno::ENOSPC) {
+                        // Roll back any unwritten extents allocated before running out of
+                        // space (e.g. an extent-tree leaf split needing one extra block).
+                        for (start, stop) in added.into_iter().rev() {
+                            let _ = self.punch_full_blocks(number, start, stop, time);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        if !keep_size && end > old_size {
+            let current = self.inode(number)?;
+            self.zero_tail(&current, old_size, time)?;
+            let mut change = self.begin_step(1, time)?;
+            change.resize_inode(number, end, time)?;
+            change.finish()?;
+        }
+        Ok(())
+    }
+
+    fn punch_hole_range(
+        &mut self,
+        number: u32,
+        offset: u64,
+        end: u64,
+        time: WriteTime,
+    ) -> Result<(), Error> {
+        let first_block = offset / BLOCK_BYTES;
+        let first_off = (offset % BLOCK_BYTES) as usize;
+        let last_block = (end - 1) / BLOCK_BYTES;
+        let last_end = ((end - 1) % BLOCK_BYTES) as usize + 1;
+
+        if first_block == last_block {
+            if first_off == 0 && last_end == BLOCK_SIZE {
+                let start = u32::try_from(first_block).map_err(|_| Error::Io(-errno::EFBIG))?;
+                return self.punch_full_blocks(number, start, first_block + 1, time);
+            }
+            return self.zero_block_slice(number, first_block, first_off, last_end, time);
+        }
+
+        let full_start = if first_off == 0 {
+            first_block
+        } else {
+            self.zero_block_slice(number, first_block, first_off, BLOCK_SIZE, time)?;
+            first_block + 1
+        };
+        let full_end = if last_end == BLOCK_SIZE {
+            last_block + 1
+        } else {
+            self.zero_block_slice(number, last_block, 0, last_end, time)?;
+            last_block
+        };
+        if full_start < full_end {
+            let start = u32::try_from(full_start).map_err(|_| Error::Io(-errno::EFBIG))?;
+            self.punch_full_blocks(number, start, full_end, time)?;
+        }
+        Ok(())
+    }
+
+    fn punch_full_blocks(
+        &mut self,
+        number: u32,
+        start_block: u32,
+        end_block: u64,
+        time: WriteTime,
+    ) -> Result<(), Error> {
+        loop {
+            let current = self.inode(number)?;
+            let mut change = self.begin_step(CONTENT_CREDITS, time)?;
+            let Some((root, block_delta)) = change.punch_step(&current, start_block, end_block)?
+            else {
+                return Ok(());
+            };
+            change.edit_inode(number, |raw| {
+                raw[40..100].copy_from_slice(&root);
+                adjust_sectors(raw, block_delta)?;
+                set_time(raw, 12, 132, time.unix_seconds);
+                set_time(raw, 16, 136, time.unix_seconds);
+                Ok(())
+            })?;
+            change.finish()?;
+            // Freed blocks must be durable before any later step may reuse them.
+            self.sync(time.unix_seconds)?;
+        }
+    }
+
+    fn zero_block_slice(
+        &mut self,
+        number: u32,
+        logical: u64,
+        from: usize,
+        to: usize,
+        time: WriteTime,
+    ) -> Result<(), Error> {
+        let inode = self.inode(number)?;
+        let Some(home) = self.map_block(&inode, logical)? else {
+            return Ok(());
+        };
+        let mut data = [0; BLOCK_SIZE];
+        if read_bytes(&mut self.device, home * BLOCK_BYTES, &mut data).map_err(Error::Io)?
+            != BLOCK_SIZE
+        {
+            return Err(Error::Io(-errno::EIO));
+        }
+        if data[from..to].iter().all(|&byte| byte == 0) {
+            return Ok(());
+        }
+        data[from..to].fill(0);
+        let home = u32::try_from(home).map_err(|_| Error::Corrupt("punch block", home))?;
+        let mut change = self.begin_step(1, time)?;
+        change.ordered(home, &data)?;
+        change.edit_inode(number, |raw| {
+            set_time(raw, 12, 132, time.unix_seconds);
+            set_time(raw, 16, 136, time.unix_seconds);
+            Ok(())
+        })?;
+        change.finish()
     }
 
     /// Change access and modification times. `None` preserves the corresponding time.

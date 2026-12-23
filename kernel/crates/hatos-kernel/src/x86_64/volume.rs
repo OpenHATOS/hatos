@@ -197,6 +197,44 @@ impl Volume {
         }
     }
 
+    pub(super) fn fallocate(
+        &mut self,
+        id: u64,
+        offset: u64,
+        length: u64,
+        keep_size: bool,
+        punch_hole: bool,
+    ) -> Result<(), i64> {
+        match self {
+            Self::Memory(fs) => {
+                if punch_hole {
+                    let offset = usize::try_from(offset).map_err(|_| -errno::EFBIG)?;
+                    let length = usize::try_from(length).map_err(|_| -errno::EFBIG)?;
+                    fs.punch_hole(id, offset, length)
+                } else {
+                    let end = offset.checked_add(length).ok_or(-errno::EFBIG)?;
+                    let size = fs.stat(id)?.st_size;
+                    if !keep_size && i64::try_from(end).unwrap_or(i64::MAX) > size {
+                        let end = usize::try_from(end).map_err(|_| -errno::EFBIG)?;
+                        fs.truncate(id, end)?;
+                    }
+                    Ok(())
+                }
+            }
+            Self::Ext4(fs) => fs
+                .get_mut()
+                .fallocate(
+                    inode(id)?,
+                    offset,
+                    length,
+                    keep_size,
+                    punch_hole,
+                    write_time(),
+                )
+                .map_err(Error::errno),
+        }
+    }
+
     pub(super) fn retain(&mut self, id: u64) -> Result<(), i64> {
         match self {
             Self::Memory(fs) => {

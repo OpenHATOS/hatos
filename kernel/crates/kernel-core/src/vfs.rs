@@ -1031,6 +1031,25 @@ impl MemFs {
         Ok(())
     }
 
+    /// Zeroes `[offset, offset + len)` inside a regular file without changing its size
+    /// (`fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`, #540).
+    ///
+    /// # Errors
+    /// Returns `-EBADF` for a missing inode or `-EISDIR` for a non-file inode.
+    pub fn punch_hole(&mut self, id: InodeId, offset: usize, len: usize) -> Result<(), i64> {
+        let Some(inode) = self.inodes.get_mut(&id) else {
+            return Err(-errno::EBADF);
+        };
+        let InodeKind::File(data) = &mut inode.kind else {
+            return Err(-errno::EISDIR);
+        };
+        let end = offset.saturating_add(len).min(data.len());
+        if offset < end {
+            data.to_mut()[offset..end].fill(0);
+        }
+        Ok(())
+    }
+
     /// Assign ownership to a newly created inode before it becomes visible to other callers.
     pub fn set_created_owner(&mut self, id: InodeId, uid: u32, gid: u32) {
         if let Some(inode) = self.inodes.get_mut(&id) {
@@ -1560,5 +1579,24 @@ mod status_flag_tests {
         );
         assert_eq!(fs.mkdir(&too_long, 0o755), Err(-errno::ENAMETOOLONG));
         assert_eq!(try_clone_str("ok").as_deref(), Ok("ok"));
+    }
+
+    #[test]
+    fn memfs_punch_hole_zeroes_range_and_preserves_size() {
+        let mut fs = MemFs::new(1, 0x0102_1994, None);
+        let id = fs.create_file("/data", 0o644, true).unwrap();
+        fs.write_at(id, 0, b"abcdefghij").unwrap();
+        assert_eq!(fs.punch_hole(id, 2, 5), Ok(()));
+        assert_eq!(fs.stat(id).unwrap().st_size, 10);
+        let mut buf = [0_u8; 10];
+        assert_eq!(fs.read_at(id, 0, &mut buf), Ok(10));
+        assert_eq!(&buf, b"ab\0\0\0\0\0hij");
+        // Punching past EOF is a no-op and does not extend the file.
+        assert_eq!(fs.punch_hole(id, 8, 100), Ok(()));
+        assert_eq!(fs.stat(id).unwrap().st_size, 10);
+        assert_eq!(fs.read_at(id, 0, &mut buf), Ok(10));
+        assert_eq!(&buf, b"ab\0\0\0\0\0h\0\0");
+        assert_eq!(fs.punch_hole(id, 100, 10), Ok(()));
+        assert_eq!(fs.stat(id).unwrap().st_size, 10);
     }
 }
