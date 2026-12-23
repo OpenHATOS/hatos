@@ -342,17 +342,17 @@ the measured gap list are appended as K9 onwards during implementation.
   (contract `k18`). The gap before K18 (issue #474): Firefox called `rt_sigsuspend` 467,280 times
   in one run, each refused with `ENOSYS` (`syscall unimplemented=0x82`), and `kill` with SIGUSR1
   returned `EOPNOTSUPP`.
+- Follow-up improvements (`#478`, `#587`):
+  - Nested signal delivery works, including `rt_sigsuspend` called from inside a signal handler.
+  - Ignored unblocked signals are discarded at send time and never interrupt `nanosleep`,
+    `futex`, `poll`/`epoll`, blocking `read`, `pause`, or `rt_sigsuspend` with `EINTR`.
+  - `kill` reports `SI_USER` (0) and `tkill`/`tgkill` report `SI_TKILL` (-6) with sender `si_pid`
+    and `si_uid`.
+  - `rt_sigpending` (127), `rt_sigtimedwait` (128), and `pause` (34, `#587`) are implemented and
+    tested in `k18` and `k29`.
 - Limits, not part of this clause:
-  - A call to `rt_sigsuspend` from inside a signal handler waits for a signal that the kernel does
-    not deliver while a handler runs, so it does not return. Nested delivery is not implemented.
-  - Outside `rt_sigsuspend`, an ignored SIGUSR1 or SIGUSR2 that is not blocked still ends a sleep
-    (`nanosleep`, a futex wait) with `EINTR`, and the kernel then discards it. Linux discards an
-    ignored signal when it is sent. The same holds for the signals that were control signals
-    before K18 (SIGHUP, SIGINT, SIGABRT, SIGTERM, SIGRTMIN).
-  - The siginfo of a signal sent by `kill` has `si_code` `SI_KERNEL` and no `si_pid`. Linux
-    reports `SI_USER` and the sender's pid.
-  - `rt_sigtimedwait` and `rt_sigpending` are not implemented.
-  - `pause` (34) is implemented (`#587`, tested in `k29`).
+  - Signals outside `CONTROL_SIGNALS`, `SIGSEGV`, `SIGKILL`, and `SIGSTOP` still return
+    `EOPNOTSUPP` from `kill`.
 
 ## K19. `pwritev2` (328) writes a vector at an offset, or at the file position when the offset is -1
 

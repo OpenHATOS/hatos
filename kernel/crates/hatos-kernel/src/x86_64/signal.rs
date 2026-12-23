@@ -512,7 +512,6 @@ pub(super) fn return_from_handler(frame: &mut SyscallFrame) -> i64 {
         record.uc.uc_stack.ss_flags,
         record.uc.uc_stack.ss_size,
     );
-    user::leave_handler_state();
     gregs[13].cast_signed()
 }
 

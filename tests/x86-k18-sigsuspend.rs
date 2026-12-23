@@ -21,6 +21,10 @@
 //! - PID 1 (this fixture) receives handled self-signals (`tgkill`/`kill`) and root-child signals,
 //!   ignores `SIG_DFL` and `SIGKILL` without dying, keeps a blocked `SIG_DFL` signal pending until
 //!   a handler is installed and unblocked, and refuses unprivileged senders with EPERM (#573).
+//! - `kill` reports `SI_USER` with `si_pid`/`si_uid` and `tgkill` reports `SI_TKILL`; ignored
+//!   unblocked signals do not interrupt `nanosleep` or `futex` waits with EINTR; `rt_sigpending`
+//!   and `rt_sigtimedwait` inspect/consume pending signals; and `rt_sigsuspend` called from inside
+//!   a signal handler delivers a nested signal and returns EINTR (#478).
 #![no_std]
 #![no_main]
 
@@ -55,13 +59,22 @@ const WAIT4: c_long = 61;
 const KILL: c_long = 62;
 const RT_SIGACTION: c_long = 13;
 const RT_SIGPROCMASK: c_long = 14;
+const NANOSLEEP: c_long = 35;
+const RT_SIGPENDING: c_long = 127;
+const RT_SIGTIMEDWAIT: c_long = 128;
 const RT_SIGSUSPEND: c_long = 130;
 const SCHED_YIELD: c_long = 24;
 const GETPID: c_long = 39;
 const SETUID: c_long = 105;
 const GETTID: c_long = 186;
 const TKILL: c_long = 200;
+const FUTEX: c_long = 202;
 const TGKILL: c_long = 234;
+
+const FUTEX_WAIT: c_long = 0;
+const FUTEX_WAKE: c_long = 1;
+const SI_USER: c_int = 0;
+const SI_TKILL: c_int = -6;
 
 const SIG_BLOCK: c_long = 0;
 const SIG_UNBLOCK: c_long = 1;
@@ -77,6 +90,7 @@ const SA_SIGINFO: u64 = 0x4;
 const SA_RESTORER: u64 = 0x0400_0000;
 const EPERM: c_int = 1;
 const EINTR: c_int = 4;
+const EAGAIN: c_int = 11;
 const ESRCH: c_int = 3;
 const EFAULT: c_int = 14;
 const EINVAL: c_int = 22;
@@ -97,7 +111,25 @@ static SEEN_MASK: AtomicU64 = AtomicU64::new(0);
 /// The blocked set read inside the handler.
 static SEEN_INSIDE: AtomicU64 = AtomicU64::new(0);
 static SEEN_TID: AtomicI32 = AtomicI32::new(0);
+static SEEN_CODE: AtomicI32 = AtomicI32::new(-999);
+static SEEN_PID: AtomicI32 = AtomicI32::new(-1);
+static SEEN_UID: AtomicI32 = AtomicI32::new(-1);
+static FUTEX_WORD: AtomicI32 = AtomicI32::new(0);
+static FUTEX_RES: AtomicI32 = AtomicI32::new(-999);
+static NESTED_SUSPEND_OK: AtomicUsize = AtomicUsize::new(0);
+static NESTED_INNER_RUNS: AtomicUsize = AtomicUsize::new(0);
 static ENTERED: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+struct SigInfo {
+    si_signo: c_int,
+    si_errno: c_int,
+    si_code: c_int,
+    _pad: c_int,
+    si_pid: c_int,
+    si_uid: u32,
+    _rest: [u8; 104],
+}
 static RETURNED: AtomicUsize = AtomicUsize::new(0);
 static WORKER_TID: AtomicI32 = AtomicI32::new(0);
 static WORKER_OK: AtomicUsize = AtomicUsize::new(0);
@@ -171,11 +203,18 @@ unsafe extern "C" fn restorer() {
     naked_asm!("mov eax, 15", "syscall")
 }
 
-/// Records one handler run: the signal, the saved mask, the mask blocked inside the handler, and
-/// the thread that ran it.
-unsafe extern "C" fn record(signal: c_int, _info: *mut c_void, context: *mut UContext) {
-    // SAFETY: The kernel passes the ucontext_t of this frame, valid until the handler returns.
+/// Records one handler run: the signal, siginfo sender fields, the saved mask, the mask blocked
+/// inside the handler, and the thread that ran it.
+unsafe extern "C" fn record(signal: c_int, info: *mut c_void, context: *mut UContext) {
+    // SAFETY: The kernel passes the siginfo_t and ucontext_t of this frame, valid until return.
     let saved = unsafe { (*context).sigmask };
+    if !info.is_null() {
+        // SAFETY: `info` points to the 128-byte Linux x86-64 `siginfo_t` in the signal frame.
+        let siginfo = unsafe { &*(info.cast::<SigInfo>()) };
+        SEEN_CODE.store(siginfo.si_code, Ordering::Relaxed);
+        SEEN_PID.store(siginfo.si_pid, Ordering::Relaxed);
+        SEEN_UID.store(siginfo.si_uid as c_int, Ordering::Relaxed);
+    }
     let mut inside: u64 = 0;
     // SAFETY: `inside` is a writable 8-byte set, and a null set only reads the mask.
     unsafe { syscall(RT_SIGPROCMASK, SIG_BLOCK, ptr::null::<u64>(), &raw mut inside, 8 as c_long) };
@@ -372,6 +411,9 @@ fn reset_records() {
     SEEN_SIGNAL.store(0, Ordering::Relaxed);
     SEEN_MASK.store(0, Ordering::Relaxed);
     SEEN_INSIDE.store(0, Ordering::Relaxed);
+    SEEN_CODE.store(-999, Ordering::Relaxed);
+    SEEN_PID.store(-1, Ordering::Relaxed);
+    SEEN_UID.store(-1, Ordering::Relaxed);
 }
 
 /// Child: waits with SIGTERM blocked, and the original mask holds SIGUSR2.
@@ -789,6 +831,384 @@ fn check_pid1_signals() -> bool {
         && blocked_pending
 }
 
+/// Check `kill` reports `SI_USER` + sender pid/uid and `tgkill` reports `SI_TKILL` (#478).
+fn check_kill_siginfo() -> bool {
+    let parent = getpid() as c_int;
+    let Some(ready) = pipe_pair() else {
+        return false;
+    };
+    READY.store(ready[1], Ordering::Relaxed);
+    let child = fork_child(|| {
+        reset_records();
+        if install(SIGUSR1, record) != 0 || set_mask(SIG_SETMASK, USR1) != 0 {
+            // SAFETY: Ends child with distinct failure code.
+            unsafe { _exit(61) }
+        }
+        signal_peer(READY.load(Ordering::Relaxed));
+        let empty = 0_u64;
+        // SAFETY: `empty` is a readable 8-byte set.
+        let r = unsafe { suspend(&raw const empty) };
+        if r != -1
+            || errno() != EINTR
+            || SEEN_CODE.load(Ordering::Relaxed) != SI_USER
+            || SEEN_PID.load(Ordering::Relaxed) != 1
+            || SEEN_UID.load(Ordering::Relaxed) != 0
+        {
+            // SAFETY: Ends child with distinct failure code.
+            unsafe { _exit(62) }
+        }
+        // Now send a self-tgkill and verify SI_TKILL + own pid/uid.
+        reset_records();
+        let me = getpid() as c_int;
+        let tid = gettid();
+        // SAFETY: tgkill takes three integers.
+        let sent = unsafe { syscall(TGKILL, c_long::from(me), c_long::from(tid), c_long::from(SIGUSR1)) };
+        let unblocked = set_mask(SIG_UNBLOCK, USR1);
+        if sent != 0
+            || unblocked != 0
+            || RUNS.load(Ordering::Relaxed) != 1
+            || SEEN_CODE.load(Ordering::Relaxed) != SI_TKILL
+            || SEEN_PID.load(Ordering::Relaxed) != me
+            || SEEN_UID.load(Ordering::Relaxed) != 0
+        {
+            // SAFETY: Ends child with distinct failure code.
+            unsafe { _exit(63) }
+        }
+        // SAFETY: Ends child cleanly.
+        unsafe { _exit(0) }
+    });
+    close_end(ready[1]);
+    let Some(child) = child else {
+        close_end(ready[0]);
+        return false;
+    };
+    let ok = parent == 1 && wait_peer(ready[0]) && kill(c_long::from(child), c_long::from(SIGUSR1)) == 0;
+    close_end(ready[0]);
+    finish(child, ok, 0)
+}
+
+/// Check that an ignored, unblocked SIGUSR1 does not interrupt `nanosleep` with EINTR (#478).
+fn check_ignored_no_eintr_nanosleep() -> bool {
+    let Some(ready) = pipe_pair() else {
+        return false;
+    };
+    READY.store(ready[1], Ordering::Relaxed);
+    let child = fork_child(|| {
+        if ignore(SIGUSR1) != 0 || set_mask(SIG_SETMASK, 0) != 0 {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(71) }
+        }
+        signal_peer(READY.load(Ordering::Relaxed));
+        let req: [i64; 2] = [0, 80_000_000];
+        let mut rem: [i64; 2] = [0, 0];
+        // SAFETY: Both timespecs are valid 16-byte stack buffers.
+        let res = unsafe { syscall(NANOSLEEP, req.as_ptr(), rem.as_mut_ptr()) };
+        if res != 0 {
+            // SAFETY: Ends child with failure status (nanosleep was spuriously interrupted).
+            unsafe { _exit(72) }
+        }
+        // SAFETY: Ends child cleanly.
+        unsafe { _exit(0) }
+    });
+    close_end(ready[1]);
+    let Some(child) = child else {
+        close_end(ready[0]);
+        return false;
+    };
+    let ok = wait_peer(ready[0])
+        && {
+            for _ in 0..8 {
+                yield_now();
+            }
+            kill(c_long::from(child), c_long::from(SIGUSR1)) == 0
+        };
+    close_end(ready[0]);
+    finish(child, ok, 0)
+}
+
+extern "C" fn futex_worker(_: *mut c_void) -> *mut c_void {
+    WORKER_TID.store(gettid(), Ordering::Release);
+    ENTERED.store(1, Ordering::Release);
+    // SAFETY: FUTEX_WORD is a valid 4-byte atomic; NULL timeout waits until woken.
+    let res = unsafe {
+        syscall(
+            FUTEX,
+            &raw const FUTEX_WORD,
+            FUTEX_WAIT,
+            0 as c_long,
+            0 as c_long,
+            0 as c_long,
+            0 as c_long,
+        )
+    };
+    FUTEX_RES.store(if res == 0 { 0 } else { -errno() }, Ordering::Release);
+    ptr::null_mut()
+}
+
+/// Check that an ignored, unblocked SIGUSR2 does not interrupt a `futex` wait with EINTR (#478).
+fn check_ignored_no_eintr_futex() -> bool {
+    let child = fork_child(|| {
+        if ignore(SIGUSR2) != 0 || set_mask(SIG_SETMASK, 0) != 0 {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(75) }
+        }
+        FUTEX_WORD.store(0, Ordering::Release);
+        FUTEX_RES.store(-999, Ordering::Release);
+        WORKER_TID.store(0, Ordering::Release);
+        ENTERED.store(0, Ordering::Release);
+        let mut thread: c_ulong = 0;
+        // SAFETY: Valid pthread_create arguments.
+        if unsafe { pthread_create(&raw mut thread, ptr::null(), futex_worker, ptr::null_mut()) }
+            != 0
+        {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(76) }
+        }
+        while ENTERED.load(Ordering::Acquire) == 0 {
+            yield_now();
+        }
+        for _ in 0..8 {
+            yield_now();
+        }
+        let tid = WORKER_TID.load(Ordering::Acquire);
+        let me = getpid();
+        // Send ignored SIGUSR2 directly to the sleeping worker thread.
+        // SAFETY: tgkill takes three integers.
+        let sent = unsafe { syscall(TGKILL, me, c_long::from(tid), c_long::from(SIGUSR2)) };
+        for _ in 0..8 {
+            yield_now();
+        }
+        // Worker must still be blocked in futex (not woken by EINTR).
+        let still_blocked = FUTEX_RES.load(Ordering::Acquire) == -999;
+        FUTEX_WORD.store(1, Ordering::Release);
+        // SAFETY: FUTEX_WAKE wakes the worker waiting on FUTEX_WORD.
+        let _ = unsafe {
+            syscall(
+                FUTEX,
+                &raw const FUTEX_WORD,
+                FUTEX_WAKE,
+                1 as c_long,
+                0 as c_long,
+                0 as c_long,
+                0 as c_long,
+            )
+        };
+        // SAFETY: Joins the created thread.
+        let joined = unsafe { pthread_join(thread, ptr::null_mut()) } == 0;
+        let ok = sent == 0 && still_blocked && joined && FUTEX_RES.load(Ordering::Acquire) == 0;
+        // SAFETY: Ends child cleanly iff all assertions passed.
+        unsafe { _exit(if ok { 0 } else { 77 }) }
+    });
+    let Some(child) = child else {
+        return false;
+    };
+    finish(child, true, 0)
+}
+
+/// Check `rt_sigpending` (127) and `rt_sigtimedwait` (128) (#478).
+fn check_sigpending_and_sigtimedwait() -> bool {
+    let Some(ready) = pipe_pair() else {
+        return false;
+    };
+    READY.store(ready[1], Ordering::Relaxed);
+    let child = fork_child(|| {
+        let mut pending: u64 = 0;
+        // Refusals for rt_sigpending.
+        // SAFETY: Bad size / null pointer tests.
+        let bad_size = unsafe { syscall(RT_SIGPENDING, &raw mut pending, 4 as c_long) } == -1
+            && errno() == EINVAL;
+        // SAFETY: Null output pointer must fail with EFAULT.
+        let bad_ptr = unsafe { syscall(RT_SIGPENDING, 0 as c_long, 8 as c_long) } == -1
+            && errno() == EFAULT;
+        if !bad_size || !bad_ptr {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(81) }
+        }
+        // Block SIGUSR1 and SIGUSR2, ignore SIGTERM (unblocked).
+        if set_mask(SIG_SETMASK, USR1 | USR2) != 0 || ignore(SIGTERM) != 0 {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(82) }
+        }
+        let me = getpid();
+        // Unblocked ignored SIGTERM must not appear in rt_sigpending.
+        if kill(me, c_long::from(SIGTERM)) != 0 || kill(me, c_long::from(SIGUSR1)) != 0 {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(83) }
+        }
+        // SAFETY: `pending` is a valid 8-byte output buffer.
+        if unsafe { syscall(RT_SIGPENDING, &raw mut pending, 8 as c_long) } != 0
+            || pending != USR1
+        {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(84) }
+        }
+        // Invalid timeout / size refusals on rt_sigtimedwait.
+        let watched = USR1 | USR2;
+        let bad_ts: [i64; 2] = [-1, 0];
+        let mut info = SigInfo {
+            si_signo: 0,
+            si_errno: 0,
+            si_code: -999,
+            _pad: 0,
+            si_pid: -1,
+            si_uid: 99,
+            _rest: [0; 104],
+        };
+        // SAFETY: Valid pointers; negative timeout must return EINVAL before consuming SIGUSR1.
+        let bad_timeout = unsafe {
+            syscall(
+                RT_SIGTIMEDWAIT,
+                &raw const watched,
+                &raw mut info,
+                bad_ts.as_ptr(),
+                8 as c_long,
+            )
+        } == -1
+            && errno() == EINVAL;
+        // SAFETY: Zero timeout for unwatched-only signal USR2 returns EAGAIN.
+        let zero_ts: [i64; 2] = [0, 0];
+        let only_usr2 = USR2;
+        let poll_eagain = unsafe {
+            syscall(
+                RT_SIGTIMEDWAIT,
+                &raw const only_usr2,
+                &raw mut info,
+                zero_ts.as_ptr(),
+                8 as c_long,
+            )
+        } == -1
+            && errno() == EAGAIN;
+        // Consume the pending SIGUSR1 immediately with rt_sigtimedwait.
+        // SAFETY: Valid pointers for rt_sigtimedwait.
+        let got1 = unsafe {
+            syscall(
+                RT_SIGTIMEDWAIT,
+                &raw const watched,
+                &raw mut info,
+                zero_ts.as_ptr(),
+                8 as c_long,
+            )
+        };
+        if !bad_timeout
+            || !poll_eagain
+            || got1 != c_long::from(SIGUSR1)
+            || info.si_signo != SIGUSR1
+            || info.si_code != SI_USER
+            || info.si_pid != me as c_int
+            || info.si_uid != 0
+        {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(85) }
+        }
+        // Verify pending set is now empty, and short timeout expires with EAGAIN.
+        let short_ts: [i64; 2] = [0, 5_000_000];
+        // SAFETY: Valid pointers.
+        let expired = unsafe {
+            syscall(
+                RT_SIGTIMEDWAIT,
+                &raw const watched,
+                ptr::null::<SigInfo>(),
+                short_ts.as_ptr(),
+                8 as c_long,
+            )
+        } == -1
+            && errno() == EAGAIN;
+        if !expired {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(86) }
+        }
+        // Block in rt_sigtimedwait until parent sends SIGUSR2.
+        signal_peer(READY.load(Ordering::Relaxed));
+        let wait_ts: [i64; 2] = [2, 0];
+        // SAFETY: Valid pointers.
+        let got2 = unsafe {
+            syscall(
+                RT_SIGTIMEDWAIT,
+                &raw const only_usr2,
+                &raw mut info,
+                wait_ts.as_ptr(),
+                8 as c_long,
+            )
+        };
+        if got2 != c_long::from(SIGUSR2)
+            || info.si_signo != SIGUSR2
+            || info.si_code != SI_USER
+            || info.si_pid != 1
+            || info.si_uid != 0
+        {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(87) }
+        }
+        // SAFETY: Ends child cleanly.
+        unsafe { _exit(0) }
+    });
+    close_end(ready[1]);
+    let Some(child) = child else {
+        close_end(ready[0]);
+        return false;
+    };
+    let ok = wait_peer(ready[0]) && kill(c_long::from(child), c_long::from(SIGUSR2)) == 0;
+    close_end(ready[0]);
+    finish(child, ok, 0)
+}
+
+unsafe extern "C" fn inner_usr2_handler(signal: c_int, _info: *mut c_void, _ctx: *mut UContext) {
+    if signal == SIGUSR2 {
+        NESTED_INNER_RUNS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+unsafe extern "C" fn outer_usr1_handler(signal: c_int, _info: *mut c_void, _ctx: *mut UContext) {
+    if signal != SIGUSR1 {
+        return;
+    }
+    signal_peer(READY.load(Ordering::Relaxed));
+    // Wait for SIGUSR2 from inside the SIGUSR1 handler via rt_sigsuspend (#478).
+    let mask_during_inner = USR1;
+    // SAFETY: `mask_during_inner` is a valid 8-byte set.
+    let res = unsafe { suspend(&raw const mask_during_inner) };
+    if res == -1 && errno() == EINTR && NESTED_INNER_RUNS.load(Ordering::Relaxed) == 1 {
+        NESTED_SUSPEND_OK.store(1, Ordering::Relaxed);
+    }
+}
+
+/// Check `rt_sigsuspend` called from inside a signal handler delivers a nested signal and returns
+/// EINTR (#478).
+fn check_nested_sigsuspend_in_handler() -> bool {
+    let Some(ready) = pipe_pair() else {
+        return false;
+    };
+    READY.store(ready[1], Ordering::Relaxed);
+    let child = fork_child(|| {
+        NESTED_SUSPEND_OK.store(0, Ordering::Relaxed);
+        NESTED_INNER_RUNS.store(0, Ordering::Relaxed);
+        if install(SIGUSR1, outer_usr1_handler) != 0
+            || install(SIGUSR2, inner_usr2_handler) != 0
+            || set_mask(SIG_SETMASK, USR2) != 0
+        {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(91) }
+        }
+        if kill(getpid(), c_long::from(SIGUSR1)) != 0 {
+            // SAFETY: Ends child with failure status.
+            unsafe { _exit(92) }
+        }
+        let ok = NESTED_SUSPEND_OK.load(Ordering::Relaxed) == 1
+            && NESTED_INNER_RUNS.load(Ordering::Relaxed) == 1
+            && current_mask() == USR2;
+        // SAFETY: Ends child cleanly iff nested suspend succeeded and restored the mask.
+        unsafe { _exit(if ok { 0 } else { 93 }) }
+    });
+    close_end(ready[1]);
+    let Some(child) = child else {
+        close_end(ready[0]);
+        return false;
+    };
+    let ok = wait_peer(ready[0]) && kill(c_long::from(child), c_long::from(SIGUSR2)) == 0;
+    close_end(ready[0]);
+    finish(child, ok, 0)
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *const c_char) -> c_int {
     let mut passed = true;
@@ -802,6 +1222,11 @@ extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *cons
     passed &= check(b"kill, tkill and tgkill to a missing process or thread are ESRCH", check_missing());
     passed &= check(b"tgkill delivers to a thread waiting in rt_sigsuspend, which returns EINTR", check_tgkill_thread());
     passed &= check(b"PID 1 delivers handled signals, ignores SIG_DFL/SIGKILL, and rejects unprivileged EPERM", check_pid1_signals());
+    passed &= check(b"kill reports SI_USER and tgkill reports SI_TKILL with sender pid and uid", check_kill_siginfo());
+    passed &= check(b"ignored unblocked SIGUSR1 does not interrupt nanosleep with EINTR", check_ignored_no_eintr_nanosleep());
+    passed &= check(b"ignored unblocked SIGUSR2 does not interrupt futex wait with EINTR", check_ignored_no_eintr_futex());
+    passed &= check(b"rt_sigpending and rt_sigtimedwait inspect and consume pending signals", check_sigpending_and_sigtimedwait());
+    passed &= check(b"rt_sigsuspend inside a handler delivers a nested signal and returns EINTR", check_nested_sigsuspend_in_handler());
     if passed {
         say(b"HATOS K18 sigsuspend: PASS\n");
         // SAFETY: Ends the fixture.
