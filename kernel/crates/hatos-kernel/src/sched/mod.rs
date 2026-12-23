@@ -351,6 +351,9 @@ pub fn handle_user_fault(
     for attempt in 0..2 {
         {
             let mut space = vm.lock();
+            if space.is_sigbus_access(fault_va, write, execute) {
+                return Err(-errno::EIO);
+            }
             let needs_alloc = space.needs_frame(fault_va, write, execute)
                 || (!execute && space.try_grow_stack(fault_va, sp_el0, rlim_stack)?)
                 || (write && space.needs_cow_frame(fault_va));
@@ -361,6 +364,10 @@ pub fn handle_user_fault(
         let pa = crate::mm::alloc_user_frame().ok_or(-errno::ENOMEM)?;
         let retry_after_reclaim = {
             let mut space = vm.lock();
+            if space.is_sigbus_access(fault_va, write, execute) {
+                crate::mm::free_frame(pa);
+                return Err(-errno::EIO);
+            }
             if space.needs_frame(fault_va, write, execute) {
                 match space.install_page(fault_va, pa) {
                     Ok(true) => return Ok(space.retry_user_fault(fault_va, write, execute)),
@@ -1619,31 +1626,88 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
             exit_group(status);
         }
 
-        // Push UserSignalFrame onto the EL0 stack (below a 128-byte margin, 16-byte aligned).
-        let frame_size = core::mem::size_of::<UserSignalFrame>() as u64;
-        let sp = (frame.sp_el0.saturating_sub(128).saturating_sub(frame_size)) & !0xf;
-        let uframe = UserSignalFrame {
-            saved_frame: *frame,
-            saved_mask: old_mask,
-            _pad: 0,
-            siginfo: info.to_bytes(),
-        };
-        if uaccess::write_pod(sp, &uframe).is_err() {
-            exit_group(11); // SIGSEGV on bad user signal stack
-        }
-        let siginfo_va = sp + core::mem::offset_of!(UserSignalFrame, siginfo) as u64;
-        frame.sp_el0 = sp;
-        frame.regs[0] = u64::from(sig);
-        frame.regs[1] = siginfo_va;
-        frame.regs[2] = sp;
-        frame.regs[30] = if act.restorer != 0 {
-            act.restorer
-        } else {
-            crate::mm::vm::SIGRETURN_TRAMPOLINE_VA
-        };
-        frame.elr_el1 = act.handler;
+        deliver_signal_frame(frame, sig, info, act, old_mask);
         return;
     }
+}
+
+/// Push a `UserSignalFrame` onto the EL0 stack and redirect `frame` to `act.handler`.
+fn deliver_signal_frame(
+    frame: &mut TrapFrame,
+    sig: u32,
+    info: SigInfo,
+    act: KernelSigAction,
+    old_mask: u64,
+) {
+    // Push UserSignalFrame onto the EL0 stack (below a 128-byte margin, 16-byte aligned).
+    let frame_size = core::mem::size_of::<UserSignalFrame>() as u64;
+    let sp = (frame.sp_el0.saturating_sub(128).saturating_sub(frame_size)) & !0xf;
+    let uframe = UserSignalFrame {
+        saved_frame: *frame,
+        saved_mask: old_mask,
+        _pad: 0,
+        siginfo: info.to_bytes(),
+    };
+    if uaccess::write_pod(sp, &uframe).is_err() {
+        exit_group(11); // SIGSEGV on bad user signal stack
+    }
+    let siginfo_va = sp + core::mem::offset_of!(UserSignalFrame, siginfo) as u64;
+    frame.sp_el0 = sp;
+    frame.regs[0] = u64::from(sig);
+    frame.regs[1] = siginfo_va;
+    frame.regs[2] = sp;
+    frame.regs[30] = if act.restorer != 0 {
+        act.restorer
+    } else {
+        crate::mm::vm::SIGRETURN_TRAMPOLINE_VA
+    };
+    frame.elr_el1 = act.handler;
+}
+
+/// Synchronously deliver `SIGBUS` (`7`) to the current process, consulting any installed
+/// `rt_sigaction` handler when `SIGBUS` is unblocked and falling back to default termination (#47).
+pub fn deliver_sync_sigbus(frame: &mut TrapFrame, fault_addr: u64) {
+    const SIGBUS: u32 = 7;
+    const BUS_ADRERR: i32 = 2;
+    let sig_bit = 1u64 << (SIGBUS - 1);
+    let delivery = with_current_mut(|task| {
+        if (task.sig_mask & sig_bit) != 0 {
+            return None;
+        }
+        let mut actions = task.sig_actions.lock();
+        let act = actions[(SIGBUS - 1) as usize];
+        if act.handler < 2 {
+            return None;
+        }
+        if (act.flags & signal::SA_RESETHAND) != 0 {
+            actions[(SIGBUS - 1) as usize] = KernelSigAction::default();
+        }
+        drop(actions);
+        let old_mask = kernel_core::select::deliver_handler_sigmask(
+            &mut task.sig_mask,
+            &mut task.saved_sigmask,
+            SIGBUS,
+            act.mask,
+            (act.flags & signal::SA_NODEFER) != 0,
+        );
+        Some((act, old_mask))
+    })
+    .flatten();
+
+    let Some((act, old_mask)) = delivery else {
+        exit_group(SIGBUS.cast_signed());
+    };
+    let addr_bytes = fault_addr.to_le_bytes();
+    let info = SigInfo {
+        si_signo: SIGBUS.cast_signed(),
+        si_errno: 0,
+        si_code: BUS_ADRERR,
+        // Linux 64-bit siginfo_t places `_sigfault._addr` at byte offset 16 (overlapping `si_pid`/`si_uid`).
+        si_pid: i32::from_le_bytes([addr_bytes[0], addr_bytes[1], addr_bytes[2], addr_bytes[3]]),
+        si_uid: u32::from_le_bytes([addr_bytes[4], addr_bytes[5], addr_bytes[6], addr_bytes[7]]),
+        ..SigInfo::default()
+    };
+    deliver_signal_frame(frame, SIGBUS, info, act, old_mask);
 }
 
 /// Restore the interrupted `TrapFrame` and signal mask on `rt_sigreturn`.

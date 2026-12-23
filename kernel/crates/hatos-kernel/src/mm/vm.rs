@@ -67,6 +67,8 @@ enum Backing {
     Resident(u64),
     Lazy,
     Swapped(Slot),
+    /// Whole page strictly past a file mapping's EOF: unmapped in hardware, raises `SIGBUS` (#47).
+    Sigbus,
 }
 
 /// One 4 KiB page of a user address space.
@@ -76,6 +78,7 @@ struct VmPage {
     flags: MapFlags,
     owned: bool,
     cow: bool,
+    file_backed: bool,
 }
 
 impl VmPage {
@@ -144,13 +147,26 @@ impl VmSpace {
         self.page_table.root_pa()
     }
 
-    /// Number of resident 4 KiB user pages currently mapped in this address space.
+    /// Number of resident 4 KiB user pages currently mapped in this address space (RSS).
     #[must_use]
     pub fn mapped_page_count(&self) -> usize {
         self.pages
             .values()
             .filter(|page| page.frame().is_some())
             .count()
+    }
+
+    /// Total number of reserved 4 KiB virtual pages (including lazy, swapped, and past-EOF
+    /// `Sigbus` pages) tracked in this address space for `RLIMIT_AS` accounting.
+    #[must_use]
+    pub fn reserved_page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Number of currently reserved virtual pages within `[start, end)`.
+    #[must_use]
+    pub fn count_pages_in(&self, start: u64, end: u64) -> usize {
+        self.pages.range(start..end).len()
     }
 
     /// Copy-on-Write clone all mapped user pages into an independent child [`VmSpace`] for `fork()`.
@@ -179,7 +195,7 @@ impl VmSpace {
         let mut failure: Option<VmError> = None;
         for (&page_va, page) in &mut self.pages {
             match page.backing {
-                Backing::Lazy => (),
+                Backing::Lazy | Backing::Sigbus => (),
                 Backing::Swapped(slot) => {
                     if !mm::swap::retain(slot) {
                         failure = Some(VmError::Errno(-errno::ENOMEM));
@@ -278,7 +294,25 @@ impl VmSpace {
             } else {
                 MapFlags::READ
             };
-            page.frame().is_none() && page.flags.contains(MapFlags::USER | access)
+            !matches!(page.backing, Backing::Sigbus)
+                && page.frame().is_none()
+                && page.flags.contains(MapFlags::USER | access)
+        })
+    }
+
+    /// Whether an otherwise permitted user access hits a file-backed page strictly past EOF
+    /// and must deliver `SIGBUS` (#47).
+    #[must_use]
+    pub fn is_sigbus_access(&self, address: u64, write: bool, execute: bool) -> bool {
+        self.pages.get(align_down(address)).is_some_and(|page| {
+            let access = if execute {
+                MapFlags::EXEC
+            } else if write {
+                MapFlags::WRITE
+            } else {
+                MapFlags::READ
+            };
+            matches!(page.backing, Backing::Sigbus) && page.flags.contains(MapFlags::USER | access)
         })
     }
 
@@ -503,6 +537,7 @@ impl VmSpace {
                     flags,
                     owned: true,
                     cow: false,
+                    file_backed: false,
                 },
             )
             .expect("pre-reserved ensure_page slot");
@@ -611,6 +646,9 @@ impl VmSpace {
                 return None;
             }
             if entry.frame().is_none() {
+                if matches!(entry.backing, Backing::Sigbus) {
+                    return None;
+                }
                 let pa = mm::try_alloc_zeroed_frame()?;
                 if self.install_page(page, pa) != Ok(true) {
                     mm::free_frame(pa);
@@ -954,6 +992,152 @@ impl VmSpace {
         Ok(base)
     }
 
+    /// Dry-run placement validation for a file-backed `mmap` before staging frames (#47).
+    ///
+    /// # Errors
+    /// Returns `-EINVAL`, `-EEXIST`, or `-ENOMEM`.
+    pub fn validate_file_mmap_placement(
+        &self,
+        addr_hint: u64,
+        aligned_len: u64,
+        placement: MmapPlacement,
+    ) -> Result<(u64, u64), i64> {
+        place_mmap_range(
+            addr_hint,
+            aligned_len,
+            PAGE_SIZE as u64,
+            crate::arch::uaccess::USER_VA_LIMIT,
+            placement,
+            |s, e| self.pages.has_any_in(s, e),
+            |aligned| {
+                self.find_vacant(self.mmap_cursor, aligned)
+                    .or_else(|| self.find_vacant(MMAP_BASE, aligned))
+            },
+        )
+        .map_err(|err| match err {
+            MmapError::Invalid => -errno::EINVAL,
+            MmapError::Exists => -errno::EEXIST,
+            MmapError::NoMem => -errno::ENOMEM,
+        })
+    }
+
+    /// Atomically publish pre-populated `MAP_PRIVATE` file-backed frames under the VM lock (#47).
+    ///
+    /// Each `Some(pa)` entry is mapped as an owned resident page with `prot_bits`; each `None`
+    /// entry records a whole past-EOF `Backing::Sigbus` page. On `Ok(base)` ownership of every
+    /// `Some(pa)` frame transfers to `self`. On `Err(_)` the caller retains ownership of all
+    /// frames in `frames` and must free them (or retry on [`VmError::FrameExhausted`]).
+    ///
+    /// # Errors
+    /// Returns [`VmError::FrameExhausted`] on page-table frame exhaustion, or [`VmError::Errno`]
+    /// on placement, validation, or kernel-heap failure.
+    pub fn publish_private_file_pages(
+        &mut self,
+        addr_hint: u64,
+        aligned_len: u64,
+        prot_bits: u64,
+        placement: MmapPlacement,
+        frames: &[Option<u64>],
+    ) -> Result<u64, VmError> {
+        let page_sz = PAGE_SIZE as u64;
+        if usize::try_from(aligned_len / page_sz).ok() != Some(frames.len()) {
+            return Err(VmError::Errno(-errno::EINVAL));
+        }
+        let mut used_cursor = false;
+        let (base, end) = place_mmap_range(
+            addr_hint,
+            aligned_len,
+            page_sz,
+            crate::arch::uaccess::USER_VA_LIMIT,
+            placement,
+            |s, e| self.pages.has_any_in(s, e),
+            |aligned| {
+                used_cursor = true;
+                self.find_vacant(self.mmap_cursor, aligned)
+                    .or_else(|| self.find_vacant(MMAP_BASE, aligned))
+            },
+        )
+        .map_err(|err| {
+            VmError::Errno(match err {
+                MmapError::Invalid => -errno::EINVAL,
+                MmapError::Exists => -errno::EEXIST,
+                MmapError::NoMem => -errno::ENOMEM,
+            })
+        })?;
+
+        let mut next_entries = Vec::new();
+        next_entries
+            .try_reserve_exact(frames.len())
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
+        self.pages
+            .try_reserve(frames.len())
+            .map_err(|_| VmError::Errno(-errno::ENOMEM))?;
+
+        // Reserve L2/L3 page tables for every resident frame before touching any leaf or
+        // releasing any overwritten MAP_FIXED mapping.
+        for (idx, frame) in frames.iter().enumerate() {
+            if frame.is_none() {
+                continue;
+            }
+            let va = base + (idx as u64) * page_sz;
+            if self.page_table.reserve_tables(va).is_none() {
+                for (prev_idx, prev_frame) in frames[..idx].iter().enumerate() {
+                    if prev_frame.is_some() {
+                        self.page_table
+                            .release_empty_tables(base + (prev_idx as u64) * page_sz);
+                    }
+                }
+                return Err(VmError::FrameExhausted);
+            }
+        }
+
+        let hw_flags = prot_to_flags(prot_bits);
+        for (idx, &frame) in frames.iter().enumerate() {
+            let va = base + (idx as u64) * page_sz;
+            let page = if let Some(pa) = frame {
+                self.page_table
+                    .map_page(va, pa, hw_flags)
+                    .expect("pre-reserved file mmap page table");
+                VmPage {
+                    backing: Backing::Resident(pa),
+                    flags: hw_flags,
+                    owned: true,
+                    cow: false,
+                    file_backed: true,
+                }
+            } else {
+                VmPage {
+                    backing: Backing::Sigbus,
+                    flags: hw_flags,
+                    owned: false,
+                    cow: false,
+                    file_backed: true,
+                }
+            };
+            next_entries.push((va, page));
+        }
+
+        // Release overwritten MAP_FIXED mappings atomically after installing resident leaves.
+        for &(va, old) in self.pages.range(base..end) {
+            let idx = usize::try_from((va - base) / page_sz).unwrap_or(frames.len());
+            if frames.get(idx).copied().flatten().is_none() {
+                let _ = self.page_table.unmap_page(va);
+            }
+            old.release();
+        }
+        self.pages
+            .replace_range_within_capacity(base, end, &next_entries)
+            .expect("pre-reserved file mmap page slots");
+        if used_cursor {
+            self.mmap_cursor = if end >= crate::arch::uaccess::USER_VA_LIMIT {
+                MMAP_BASE
+            } else {
+                end
+            };
+        }
+        Ok(base)
+    }
+
     /// Format this address space's mapped pages in Linux `/proc/<pid>/maps` format.
     #[must_use]
     pub fn format_maps(&self) -> String {
@@ -964,7 +1148,8 @@ impl VmSpace {
                 let read = page.flags.contains(MapFlags::READ);
                 let write = page.flags.contains(MapFlags::WRITE);
                 let execute = page.flags.contains(MapFlags::EXEC);
-                (va, read, write, execute, !page.owned)
+                let shared = !page.owned && !matches!(page.backing, Backing::Sigbus);
+                (va, read, write, execute, shared)
             }),
             PAGE_SIZE as u64,
         );
@@ -1047,6 +1232,7 @@ impl VmSpace {
                     flags,
                     owned: false,
                     cow: false,
+                    file_backed: false,
                 },
             ));
             offset += PAGE_SIZE as u64;
@@ -1180,6 +1366,16 @@ impl VmSpace {
         if old_len > 0 && first_page.is_none() {
             return Err(VmError::Errno(-errno::EFAULT));
         }
+        if new_len > old_len
+            && self
+                .pages
+                .range(old_addr..old_end)
+                .any(|(_, page)| page.file_backed)
+        {
+            // File-backed snapshot mappings cannot synthesize new file pages on mremap growth;
+            // shrinking and moving existing pages remain supported.
+            return Err(VmError::Errno(-errno::ENOMEM));
+        }
         let grow_flags = first_page
             .map_or(MapFlags::USER | MapFlags::READ | MapFlags::WRITE, |p| {
                 p.flags
@@ -1266,6 +1462,7 @@ impl VmSpace {
                     flags: normalize_flags(grow_flags),
                     owned: true,
                     cow: false,
+                    file_backed: false,
                 })
             };
             if let Some(page) = next {
@@ -1364,6 +1561,7 @@ impl VmSpace {
             flags: normalize_flags(flags),
             owned: true,
             cow: false,
+            file_backed: false,
         };
         self.pages
             .try_insert_range(start, count, PAGE_SIZE as u64, page)
@@ -1399,6 +1597,94 @@ impl Drop for VmSpace {
             page.release();
         }
         self.pages.clear();
+    }
+}
+
+/// Stage owned zeroed physical frames outside any `VmSpace` lock and fill them from `read_into`,
+/// returning one `Option<u64>` per page (`None` marks a whole page past EOF that raises `SIGBUS`).
+///
+/// Cleans D-cache to `PoU` and broadcasts I-cache invalidation when `PROT_EXEC` is requested.
+/// On any error, frees every frame already allocated (#47).
+///
+/// # Errors
+/// Returns `-ENOMEM`, `-EOVERFLOW`, or any I/O error from `read_into`.
+pub fn stage_file_frames<F>(
+    total_pages: usize,
+    populated_pages: usize,
+    populated_bytes: usize,
+    prot_bits: u64,
+    read_into: F,
+) -> Result<Vec<Option<u64>>, i64>
+where
+    F: FnOnce(&mut dyn FnMut(usize, &[u8]) -> Result<(), i64>) -> Result<usize, i64>,
+{
+    let mut frames: Vec<Option<u64>> = Vec::new();
+    frames
+        .try_reserve_exact(total_pages)
+        .map_err(|_| -errno::ENOMEM)?;
+    for _ in 0..populated_pages {
+        let Some(pa) = mm::alloc_user_frame() else {
+            free_staged_frames(&frames);
+            return Err(-errno::ENOMEM);
+        };
+        frames.push(Some(pa));
+    }
+    frames.resize(total_pages, None);
+
+    let mut actual_bytes = 0usize;
+    if populated_bytes > 0 {
+        let mut sink = |pos: usize, chunk: &[u8]| -> Result<(), i64> {
+            let mut written = 0usize;
+            while written < chunk.len() {
+                let cur = pos.checked_add(written).ok_or(-errno::EOVERFLOW)?;
+                if cur >= populated_bytes {
+                    break;
+                }
+                let page_idx = cur / PAGE_SIZE;
+                let page_off = cur % PAGE_SIZE;
+                let Some(Some(pa)) = frames.get(page_idx).copied() else {
+                    break;
+                };
+                let take = (PAGE_SIZE - page_off)
+                    .min(chunk.len() - written)
+                    .min(populated_bytes - cur);
+                let dst = (mm::phys_to_virt(pa) + page_off) as *mut u8;
+                // SAFETY: `pa` is a freshly allocated, uniquely owned 4 KiB frame in `PhysMap`,
+                // and `page_off + take <= PAGE_SIZE`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(chunk.as_ptr().add(written), dst, take);
+                }
+                written += take;
+                actual_bytes = actual_bytes.max(cur + take);
+            }
+            Ok(())
+        };
+        if let Err(err) = read_into(&mut sink) {
+            free_staged_frames(&frames);
+            return Err(err);
+        }
+    }
+
+    let actual_pages = actual_bytes.div_ceil(PAGE_SIZE).min(populated_pages);
+    for slot in &mut frames[actual_pages..populated_pages] {
+        if let Some(pa) = slot.take() {
+            mm::free_frame(pa);
+        }
+    }
+
+    if (prot_bits & prot::EXEC) != 0 && actual_pages > 0 {
+        for pa in frames[..actual_pages].iter().flatten() {
+            arch::cache::clean_dcache_pou(mm::phys_to_virt(*pa), PAGE_SIZE);
+        }
+        arch::cache::invalidate_icache_all_is();
+    }
+    Ok(frames)
+}
+
+/// Release every owned physical frame in a staged file-mmap vector that was not published (#47).
+pub fn free_staged_frames(frames: &[Option<u64>]) {
+    for &pa in frames.iter().flatten() {
+        mm::free_frame(pa);
     }
 }
 

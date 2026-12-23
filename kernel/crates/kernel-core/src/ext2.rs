@@ -1827,17 +1827,42 @@ impl<D: BlockDevice> Ext2Fs<D> {
         self.create_file_with_cred(rel_path, 0o644, 0, 0, exclusive)
     }
 
-    /// Read bytes starting at `offset` from `rel_path`.
+    /// Resolve `rel_path` to a regular file's stable inode number (#47).
     ///
     /// # Errors
     /// Returns `-ENOENT`, `-EISDIR`, or `-EIO`.
-    pub fn read_file(
+    pub fn open_inode(&mut self, rel_path: &str) -> Result<u32, i64> {
+        let ino = self.resolve_path(rel_path)?;
+        let node = self.read_inode(ino)?;
+        if node.is_dir() {
+            return Err(-errno::EISDIR);
+        }
+        Ok(ino)
+    }
+
+    /// Return the current byte size of regular inode `ino` (#47).
+    ///
+    /// # Errors
+    /// Returns `-EISDIR` or `-EIO`.
+    pub fn inode_size(&mut self, ino: u32) -> Result<u64, i64> {
+        let node = self.read_inode(ino)?;
+        if node.is_dir() {
+            return Err(-errno::EISDIR);
+        }
+        Ok(node.file_size())
+    }
+
+    /// Read bytes starting at `offset` directly from regular inode `ino` without re-resolving
+    /// a pathname (#47).
+    ///
+    /// # Errors
+    /// Returns `-EISDIR`, `-ENOMEM`, or `-EIO`.
+    pub fn read_inode_data(
         &mut self,
-        rel_path: &str,
+        ino: u32,
         offset: usize,
         dst: &mut [u8],
     ) -> Result<usize, i64> {
-        let ino = self.resolve_path(rel_path)?;
         let node = self.read_inode(ino)?;
         if node.is_dir() {
             return Err(-errno::EISDIR);
@@ -1848,7 +1873,9 @@ impl<D: BlockDevice> Ext2Fs<D> {
         }
         let want = dst.len().min(fsize - offset);
         let bsz = self.sb.block_size;
-        let mut buf = vec![0u8; bsz];
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(bsz).map_err(|_| -errno::ENOMEM)?;
+        buf.resize(bsz, 0);
         let mut done = 0usize;
         while done < want {
             let cur = offset + done;
@@ -1865,6 +1892,20 @@ impl<D: BlockDevice> Ext2Fs<D> {
             done += take;
         }
         Ok(done)
+    }
+
+    /// Read bytes starting at `offset` from `rel_path`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EISDIR`, or `-EIO`.
+    pub fn read_file(
+        &mut self,
+        rel_path: &str,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, i64> {
+        let ino = self.open_inode(rel_path)?;
+        self.read_inode_data(ino, offset, dst)
     }
 
     /// Write bytes starting at `offset` into `rel_path`.
@@ -3922,5 +3963,37 @@ mod tests {
         fs4k.unlink("huge.bin", false).unwrap();
         assert_eq!(fs4k.statfs().f_bfree, free4k);
         fixture4k.write_and_fsck(&fs4k);
+    }
+
+    #[test]
+    fn open_inode_and_read_inode_data_follow_file_across_rename() {
+        let fixture = RealExt2Fixture::create("inode_handle", "1024", "256", &[]);
+        let mut fs = fixture.mount();
+        fs.mkdir("dir").unwrap();
+        fs.create_file("orig.bin", true).unwrap();
+        assert_eq!(fs.write_file("orig.bin", 0, b"original-payload"), Ok(16));
+
+        let ino = fs.open_inode("orig.bin").unwrap();
+        assert_eq!(fs.inode_size(ino), Ok(16));
+        assert_eq!(fs.open_inode("dir"), Err(-errno::EISDIR));
+        let dir_ino = fs.resolve_path("dir").unwrap();
+        assert_eq!(fs.inode_size(dir_ino), Err(-errno::EISDIR));
+        let mut dir_buf = [0u8; 4];
+        assert_eq!(
+            fs.read_inode_data(dir_ino, 0, &mut dir_buf),
+            Err(-errno::EISDIR)
+        );
+
+        // Rename the original file and place different data at the old path.
+        fs.rename("orig.bin", "moved.bin").unwrap();
+        fs.create_file("orig.bin", true).unwrap();
+        assert_eq!(fs.write_file("orig.bin", 0, b"new-data"), Ok(8));
+
+        let mut got = [0u8; 16];
+        assert_eq!(fs.read_inode_data(ino, 0, &mut got), Ok(16));
+        assert_eq!(&got, b"original-payload");
+        assert_eq!(fs.read_inode_data(ino, 9, &mut got[..7]), Ok(7));
+        assert_eq!(&got[..7], b"payload");
+        assert_eq!(fs.read_inode_data(ino, 32, &mut got), Ok(0));
     }
 }
