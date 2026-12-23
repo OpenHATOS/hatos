@@ -30,3 +30,4 @@ ERR HATOS gap: kind=syscall name=1 result=ENOSYS pid=-1 comm=x
 ERR HATOS gap: kind=syscall name=1 result=ENOSYS pid=1 comm=
 NONE kernel: something else
 NONE HATOS fault: pid=1 tid=1 comm=x signal=SIGSEGV cause=bad address address=0x0 pc=0x0
+NONE HATOS gap overflow: pid=1 comm=init dropped=2

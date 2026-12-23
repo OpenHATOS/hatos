@@ -718,10 +718,15 @@ not a gap line.
 PID 1's count lines appear before `HATOS x86 kernel: /init exit=`. Without the option
 the kernel writes no gap lines, and the existing `syscall unimplemented=` line is unchanged.
 
-Limits: `ioctl` option refusals and `kind=fault` are not logged yet; a process
-tracks at most 1024 distinct keys (raised from 128 by #455, after the Firefox run reached
-128 and hid the rest) and does not count the keys beyond that; paths that are not valid UTF-8
-are not logged.
+Coverage (#455): `ioctl` (16) requests refused with `ENOTTY`, `EOPNOTSUPP`, or `ENOSYS` are
+logged as `kind=option` named `16:0:<request>` (low 32 bits); `fcntl` (72) refusals are logged
+as `72:<command>:<argument>`; fatal user-mode faults log `kind=fault name=<signal> result=EFAULT`;
+non-UTF-8 paths fail UTF-8 decoding in `read_path` with `EINVAL` and are percent-encoded as
+`kind=path` (`ENOENT` applies to valid-UTF-8 missing paths that reach filesystem lookup); and a
+process tracks at most 1024 distinct keys (raised from 128), writing
+`HATOS gap overflow: pid=<n> comm=<name> dropped=<n>` on exit when any new keys were dropped beyond
+that cap or when reserving storage for a new key failed. The smoke remains env-gated
+(`just smoke-x86-rust-syscall-log`) and has no Linux-fallback control.
 
 A user fault also writes a diagnostic line after its `HATOS failure:` record:
 `HATOS fault map: pid=<n> pc=<16 hex> region=<start>-<end> prot=<rwx>`, or `region=none`. It

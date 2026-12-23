@@ -2400,7 +2400,7 @@ fn getcwd(address: u64, size: u64) -> i64 {
     i64::try_from(count).unwrap_or(-errno::EOVERFLOW)
 }
 
-fn read_path(address: u64) -> Result<alloc::string::String, i64> {
+fn read_path_bytes(address: u64) -> Result<alloc::vec::Vec<u8>, i64> {
     let mut bytes = alloc::vec::Vec::new();
     for offset in 0..4096 {
         let Some(byte) = address
@@ -2412,11 +2412,19 @@ fn read_path(address: u64) -> Result<alloc::string::String, i64> {
         // SAFETY: The preceding check covers this byte in the user backing.
         let byte = unsafe { byte.read() };
         if byte == 0 {
-            return alloc::string::String::from_utf8(bytes).map_err(|_| -22);
+            return Ok(bytes);
         }
         bytes.push(byte);
     }
     Err(-36)
+}
+
+fn read_path(address: u64) -> Result<alloc::string::String, i64> {
+    let bytes = read_path_bytes(address)?;
+    alloc::string::String::from_utf8(bytes).map_err(|error| {
+        super::gap_log::invalid_utf8_path(error.as_bytes());
+        -22
+    })
 }
 
 /// `gettimeofday` (96): the realtime clock as a `timeval`, and the zero timezone (contract K28).
@@ -6242,7 +6250,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     let logged = super::gap_log::enabled().then_some((frame.args, current_tid()));
     let result = dispatch(frame, number);
     if let Some((args, tid)) = logged {
-        super::gap_log::observe(number, args, result, tid, read_path);
+        super::gap_log::observe(number, args, result, tid, read_path_bytes);
     }
     let result = deliver_pending(frame, result);
     end_temporary_mask();
