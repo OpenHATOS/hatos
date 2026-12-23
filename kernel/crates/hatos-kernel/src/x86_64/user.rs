@@ -515,7 +515,8 @@ struct Identity {
     /// fork copies it, and an exec clears it.
     membarrier: advisory::Registration,
     pending_control: u64,
-    control_senders: [(i32, u32); CONTROL_SIGNALS.len()],
+    control_senders: [(i32, u32, i32); CONTROL_SIGNALS.len()],
+    segv_sender: (i32, u32, i32),
     nofile: [u64; 2],
     /// The soft and hard `RLIMIT_STACK` (contract K5). The soft limit bounds the growth of the
     /// main-thread stack. A fork copies it, and an exec keeps it, as on Linux.
@@ -593,7 +594,6 @@ struct UserSignals {
     child_action: [u64; 4],
     control_actions: [[u64; 4]; CONTROL_SIGNALS.len()],
     child_exit: Option<ChildNotification>,
-    handler_depth: u32,
     stack: SignalStack,
     /// The mask a thread had when it entered `rt_sigsuspend`, while that call waits (contract
     /// K18). A signal frame records it, and `rt_sigreturn` restores it.
@@ -612,7 +612,6 @@ static mut SIGNALS: UserSignals = UserSignals {
     child_action: [0; 4],
     control_actions: [[0; 4]; CONTROL_SIGNALS.len()],
     child_exit: None,
-    handler_depth: 0,
     stack: SignalStack::DISABLED,
     suspended_mask: None,
 };
@@ -659,7 +658,8 @@ static mut ACTIVE: Identity = Identity {
     no_new_privileges: false,
     membarrier: advisory::Registration::NONE,
     pending_control: 0,
-    control_senders: [(0, 0); CONTROL_SIGNALS.len()],
+    control_senders: [(0, 0, 0); CONTROL_SIGNALS.len()],
+    segv_sender: (0, 0, 0),
     nofile: [super::fs::FD_LIMIT; 2],
     stack: [
         kernel_core::stack::DEFAULT_SOFT,
@@ -791,7 +791,6 @@ fn reset_exec_address_space() {
                 *action = [0; 4];
             }
         }
-        SIGNALS.handler_depth = 0;
         // K29: an interval timer is preserved across exec, as on Linux.
         SIGNALS.stack = SignalStack::DISABLED;
         // A caught signal returns to its default disposition at exec; ignored ones stay ignored.
@@ -1326,7 +1325,8 @@ fn fork_child(
         context.signals.child_exit = None;
         context.signals.suspended_mask = None;
         context.id.pending_control = 0;
-        context.id.control_senders = [(0, 0); CONTROL_SIGNALS.len()];
+        context.id.control_senders = [(0, 0, 0); CONTROL_SIGNALS.len()];
+        context.id.segv_sender = (0, 0, 0);
         context.id.tgid = pid;
         if let Some(namespace) = namespaces.user {
             context.id.userns = namespace;
@@ -1398,7 +1398,8 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
         context.signals.stack = SignalStack::DISABLED;
         context.signals.suspended_mask = None;
         context.id.pending_control = 0;
-        context.id.control_senders = [(0, 0); CONTROL_SIGNALS.len()];
+        context.id.control_senders = [(0, 0, 0); CONTROL_SIGNALS.len()];
+        context.id.segv_sender = (0, 0, 0);
         context.frame.stack = stack;
         context.fs_base = tls;
         context.clear_child_tid = child_tid;
@@ -1474,7 +1475,8 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             parent: previous.tgid,
             parent_death_signal: 0,
             pending_control: 0,
-            control_senders: [(0, 0); CONTROL_SIGNALS.len()],
+            control_senders: [(0, 0, 0); CONTROL_SIGNALS.len()],
+            segv_sender: (0, 0, 0),
             ..previous
         };
         super::gap_log::forked(previous.tgid, ACTIVE.tgid);
@@ -2812,7 +2814,12 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
         return Err(-errno::EOPNOTSUPP);
     }
     let caller = current_credentials();
-    let sender = (current_pid(), caller.uid);
+    let si_code = if thread.is_some() {
+        sigmask::SI_TKILL
+    } else {
+        sigmask::SI_USER
+    };
+    let sender = (current_pid(), caller.uid, si_code);
     let matches = |id: &Identity| {
         if let Some(thread) = thread {
             id.pid == thread && id.tgid == pid
@@ -2850,23 +2857,21 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
         if signal == 0 {
             return Ok(0);
         }
-        if target_tgid == 1 {
-            let handler = if signal == SIGKILL || signal == SIGSTOP {
-                0
-            } else if let Some(index) = control_index(signal) {
-                target_control_actions[index][0]
-            } else if target_tgid == active_tgid {
-                HANDLERS[usize::from(signal)][0]
-            } else {
-                (*addr_of_mut!(RUNNABLE))
-                    .iter()
-                    .find(|task| task.context.id.tgid == target_tgid && task.image.is_some())
-                    .and_then(|task| task.image.as_ref())
-                    .map_or(0, |img| img.handlers[usize::from(signal)][0])
-            };
-            if sigmask::init_ignores_send(signal, handler, target_mask) {
-                return Ok(0);
-            }
+        let target_handler = if signal == SIGKILL || signal == SIGSTOP {
+            0
+        } else if let Some(index) = control_index(signal) {
+            target_control_actions[index][0]
+        } else if target_tgid == active_tgid {
+            HANDLERS[usize::from(signal)][0]
+        } else {
+            (*addr_of_mut!(RUNNABLE))
+                .iter()
+                .find(|task| task.context.id.tgid == target_tgid && task.image.is_some())
+                .and_then(|task| task.image.as_ref())
+                .map_or(0, |img| img.handlers[usize::from(signal)][0])
+        };
+        if sigmask::send_ignored(target_tgid == 1, signal, target_handler, target_mask) {
+            return Ok(0);
         }
         if signal == SIGSTOP {
             return Err(-errno::EOPNOTSUPP);
@@ -2880,10 +2885,12 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
                 .map(|task| &mut task.context.id)
                 .ok_or(-errno::ESRCH)?
         };
-        if let Some(index) = control_index(signal)
-            && target.pending_control & control_mask(signal) == 0
-        {
-            target.control_senders[index] = sender;
+        if target.pending_control & control_mask(signal) == 0 {
+            if let Some(index) = control_index(signal) {
+                target.control_senders[index] = sender;
+            } else if signal == super::signal::SIGSEGV {
+                target.segv_sender = sender;
+            }
         }
         target.pending_control |= control_mask(signal);
     }
@@ -2918,14 +2925,12 @@ pub(super) fn interrupt_pty_group(session: i32, group: u32) -> bool {
 
 fn pending_control_signal() -> Option<u8> {
     // SAFETY: The dispatcher owns the current signal state.
-    let (pending, mask, depth) =
-        unsafe { (ACTIVE.pending_control, SIGNAL_MASK, SIGNALS.handler_depth) };
+    let (pending, mask) = unsafe { (ACTIVE.pending_control, SIGNAL_MASK) };
     if pending & control_mask(SIGKILL) != 0 {
         return Some(SIGKILL);
     }
-    kill_signals().find(|&signal| {
-        depth == 0 && pending & control_mask(signal) != 0 && mask & control_mask(signal) == 0
-    })
+    kill_signals()
+        .find(|&signal| pending & control_mask(signal) != 0 && mask & control_mask(signal) == 0)
 }
 
 pub(super) fn pending_signals(watched: u64) -> u64 {
@@ -2954,29 +2959,8 @@ pub(super) fn read_signals(watched: u64, output: &mut [u8]) -> Result<usize, i64
             break;
         }
         let signal = u8::try_from(pending.trailing_zeros() + 1).unwrap();
-        // SAFETY: Reads consume only signals belonging to the current task.
-        let (code, pid, uid, status) = unsafe {
-            if signal == SIGCHLD {
-                let notice = SIGNALS.child_exit.unwrap();
-                SIGNALS.child_exit = None;
-                let info = signal_info(signal, Some(notice));
-                (info[2], info[4], info[5], info[6])
-            } else if signal == SIGALRM {
-                take_alarm();
-                (128, 0, 0, 0)
-            } else {
-                ACTIVE.pending_control &= !control_mask(signal);
-                match control_index(signal) {
-                    Some(index) => {
-                        let (pid, uid) = ACTIVE.control_senders[index];
-                        ACTIVE.control_senders[index] = (0, 0);
-                        (if pid == 0 { 128 } else { 0 }, pid.cast_unsigned(), uid, 0)
-                    }
-                    // HATOS: K26. A SIGSEGV from `kill` keeps no sender, so it reads as a kernel signal.
-                    None => (128, 0, 0, 0),
-                }
-            }
-        };
+        let info = take_pending_signal_info(signal);
+        let (code, pid, uid, status) = (info[2], info[4], info[5], info[6]);
         record.fill(0);
         for (offset, value) in [
             (0, u32::from(signal)),
@@ -3294,20 +3278,43 @@ fn alarm_ignored() -> bool {
     handler == 1 || (is_init && handler == 0)
 }
 
-/// Whether SIGALRM is pending for a thread that can take it: its disposition is not blocked, no
-/// handler is running, and the process timer is due. When the active process ignores SIGALRM
-/// (`SIG_IGN`, or `SIG_DFL` in PID 1), an expired timer is consumed (advancing a periodic grid)
-/// and returns `false` so waits are not spuriously interrupted with `EINTR`.
+/// Consumes one pending `signal` from the active thread and returns its `siginfo_t` words.
+fn take_pending_signal_info(signal: u8) -> [u32; 7] {
+    // SAFETY: Only the synchronous dispatcher consumes pending signals for the active thread.
+    unsafe {
+        if signal == SIGCHLD {
+            let notice = SIGNALS.child_exit;
+            SIGNALS.child_exit = None;
+            signal_info(signal, notice, None)
+        } else if signal == SIGALRM {
+            take_alarm();
+            signal_info(signal, None, None)
+        } else {
+            ACTIVE.pending_control &= !control_mask(signal);
+            let sender = if let Some(index) = control_index(signal) {
+                let recorded = ACTIVE.control_senders[index];
+                ACTIVE.control_senders[index] = (0, 0, 0);
+                (recorded.0 != 0).then_some(recorded)
+            } else if signal == super::signal::SIGSEGV {
+                let recorded = ACTIVE.segv_sender;
+                ACTIVE.segv_sender = (0, 0, 0);
+                (recorded.0 != 0).then_some(recorded)
+            } else {
+                None
+            };
+            signal_info(signal, None, sender)
+        }
+    }
+}
+
+/// Whether SIGALRM is pending for a thread that can take it: its disposition is not blocked and
+/// the process timer is due. When the active process ignores SIGALRM (`SIG_IGN`, or `SIG_DFL` in
+/// PID 1), an expired timer is consumed (advancing a periodic grid) and returns `false` so waits
+/// are not spuriously interrupted with `EINTR`.
 fn alarm_due() -> bool {
     // SAFETY: The active process timer, identity and mask are owned by the syscall dispatcher.
-    let (timer, mask, depth) = unsafe {
-        (
-            process_itimer(ACTIVE.tgid),
-            SIGNAL_MASK,
-            SIGNALS.handler_depth,
-        )
-    };
-    if mask & ALARM_MASK != 0 || depth != 0 || !itimer_now().is_ok_and(|now| timer.is_due(now)) {
+    let (timer, mask) = unsafe { (process_itimer(ACTIVE.tgid), SIGNAL_MASK) };
+    if mask & ALARM_MASK != 0 || !itimer_now().is_ok_and(|now| timer.is_due(now)) {
         return false;
     }
     if alarm_ignored() {
@@ -3319,18 +3326,16 @@ fn alarm_due() -> bool {
 
 fn child_signal_due() -> bool {
     // SAFETY: The dispatcher exclusively owns the notification state.
-    let (pending, action, mask, depth) = unsafe {
-        (
-            SIGNALS.child_exit,
-            SIGNALS.child_action,
-            SIGNAL_MASK,
-            SIGNALS.handler_depth,
-        )
-    };
-    pending.is_some() && action[0] > 1 && mask & CHILD_MASK == 0 && depth == 0
+    let (pending, action, mask) =
+        unsafe { (SIGNALS.child_exit, SIGNALS.child_action, SIGNAL_MASK) };
+    pending.is_some() && action[0] > 1 && mask & CHILD_MASK == 0
 }
 
-fn signal_info(signal: u8, notice: Option<ChildNotification>) -> [u32; 7] {
+fn signal_info(
+    signal: u8,
+    notice: Option<ChildNotification>,
+    sender: Option<(i32, u32, i32)>,
+) -> [u32; 7] {
     let mut info = [0_u32; 7];
     info[0] = u32::from(signal);
     if let Some(child) = notice {
@@ -3344,8 +3349,12 @@ fn signal_info(signal: u8, notice: Option<ChildNotification>) -> [u32; 7] {
         info[4] = child.pid.cast_unsigned();
         info[5] = child.uid;
         info[6] = status.cast_unsigned();
+    } else if let Some((pid, uid, si_code)) = sender {
+        info[2] = si_code.cast_unsigned();
+        info[4] = pid.cast_unsigned();
+        info[5] = uid;
     } else {
-        info[2] = 128;
+        info[2] = sigmask::SI_KERNEL.cast_unsigned();
     }
     info
 }
@@ -3432,17 +3441,10 @@ pub(super) fn restore_signal_stack(base: u64, flags: i32, size: u64) {
 pub(super) fn enter_handler_state(disarm_stack: bool) {
     // SAFETY: The signal state belongs to the active thread.
     unsafe {
-        SIGNALS.handler_depth += 1;
         if disarm_stack {
             SIGNALS.stack = SignalStack::DISABLED;
         }
     }
-}
-
-/// Records that a handler has returned.
-pub(super) fn leave_handler_state() {
-    // SAFETY: The signal state belongs to the active thread.
-    unsafe { SIGNALS.handler_depth = SIGNALS.handler_depth.saturating_sub(1) };
 }
 
 /// Ends the whole process by `signal` (the default action of a fault). The return value is the
@@ -3453,21 +3455,15 @@ pub(super) fn end_faulted(frame: &mut SyscallFrame, signal: u8) -> i64 {
 
 fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(), i32> {
     // SAFETY: Signal state belongs to the active task, and the caller found a pending signal.
-    let (action, notice) = unsafe {
-        if signal == SIGCHLD {
-            let notice = SIGNALS.child_exit;
-            SIGNALS.child_exit = None;
-            (SIGNALS.child_action, notice)
+    let (action, info_words) = unsafe {
+        let action = if signal == SIGCHLD {
+            SIGNALS.child_action
         } else if signal == SIGALRM {
-            take_alarm();
-            (SIGNALS.alarm_action, None)
+            SIGNALS.alarm_action
         } else {
-            ACTIVE.pending_control &= !control_mask(signal);
-            if let Some(index) = control_index(signal) {
-                ACTIVE.control_senders[index] = (0, 0);
-            }
-            (delivered_action(signal), None)
-        }
+            delivered_action(signal)
+        };
+        (action, take_pending_signal_info(signal))
     };
     let [handler, flags, _, _] = action;
     if handler <= 1 {
@@ -3477,7 +3473,7 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
             Ok(())
         };
     }
-    let info = super::signal::siginfo_from_words(signal_info(signal, notice));
+    let info = super::signal::siginfo_from_words(info_words);
     super::signal::enter_handler(
         frame,
         signal,
@@ -3501,6 +3497,11 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
                 }
             } else if let Some(index) = control_index(signal) {
                 SIGNALS.control_actions[index] = [0; 4];
+                for task in &mut *addr_of_mut!(RUNNABLE) {
+                    if task.context.id.tgid == ACTIVE.tgid {
+                        task.context.signals.control_actions[index] = [0; 4];
+                    }
+                }
             } else {
                 reset_handler(signal);
             }
@@ -3553,11 +3554,151 @@ const PAUSE: i64 = 34;
 /// `rt_sigsuspend` on x86-64 (contract K18).
 const RT_SIGSUSPEND: i64 = 130;
 
-/// Suspends the active thread until `suspend_wake` finds a deliverable signal, yielding to
-/// runnable tasks by restarting `syscall_number`.
+/// Drops any pending control/SIGSEGV signals that are currently unblocked and ignored so they
+/// never interrupt a blocking wait or appear in `rt_sigpending` (#478).
+fn discard_ignored_unblocked() {
+    // SAFETY: The dispatcher owns the active thread's pending signals, mask and dispositions.
+    unsafe {
+        let is_init = ACTIVE.tgid == 1;
+        let mut ignored = 0;
+        for signal in kill_signals() {
+            let handler = delivered_action(signal)[0];
+            if handler == 1 || (is_init && handler == 0) {
+                ignored |= control_mask(signal);
+            }
+        }
+        let dropped = sigmask::discardable(ACTIVE.pending_control, SIGNAL_MASK, ignored);
+        ACTIVE.pending_control &= !dropped;
+        for (index, &signal) in CONTROL_SIGNALS.iter().enumerate() {
+            if dropped & control_mask(signal) != 0 {
+                ACTIVE.control_senders[index] = (0, 0, 0);
+            }
+        }
+        if dropped & control_mask(super::signal::SIGSEGV) != 0 {
+            ACTIVE.segv_sender = (0, 0, 0);
+        }
+    }
+}
+
+/// Whether the active thread has a deliverable signal that should wake a blocking syscall.
+/// Pending signals that are ignored and unblocked are discarded first so they never cause `EINTR`.
+fn has_deliverable_signal() -> bool {
+    discard_ignored_unblocked();
+    pending_control_signal().is_some() || alarm_due() || child_signal_due()
+}
+
+/// `rt_sigpending` (127, issue #478): writes the thread's pending-and-blocked signal mask.
+fn rt_sigpending(set_address: u64, size: u64) -> Result<i64, i64> {
+    if size != 8 {
+        return Err(-errno::EINVAL);
+    }
+    let output = user_buffer(set_address, 8, true).ok_or(-errno::EFAULT)?;
+    discard_ignored_unblocked();
+    // SAFETY: `SIGNAL_MASK` belongs to the active thread; `output` was validated for 8 bytes.
+    let pending = pending_signals(unsafe { SIGNAL_MASK });
+    unsafe { output.cast::<u64>().write_unaligned(pending) };
+    Ok(0)
+}
+
+/// `rt_sigtimedwait` (128, issue #478): waits for one of the signals in `uthese` (typically
+/// blocked), consumes it, optionally writes its `siginfo_t` to `uinfo`, and returns the signal
+/// number. Returns `EAGAIN` on timeout expiration and `EINTR` if an unblocked non-watched signal
+/// interrupts the wait.
+fn rt_sigtimedwait(frame: &mut SyscallFrame) -> Result<i64, i64> {
+    let result = rt_sigtimedwait_inner(frame);
+    // Preserve `WAIT_DEADLINE` only when yielding for a syscall restart; clear it on every
+    // terminal return or error so a subsequent wait cannot inherit a stale deadline.
+    // SAFETY: The dispatcher owns `READINESS_RESTART` and `WAIT_DEADLINE`.
+    unsafe {
+        if !READINESS_RESTART {
+            WAIT_DEADLINE = None;
+        }
+    }
+    result
+}
+
+fn rt_sigtimedwait_inner(frame: &mut SyscallFrame) -> Result<i64, i64> {
+    let [uthese, uinfo, uts, sigsetsize, ..] = frame.args;
+    if sigsetsize != 8 {
+        return Err(-errno::EINVAL);
+    }
+    let set_in = user_buffer(uthese, 8, false).ok_or(-errno::EFAULT)?;
+    // SAFETY: `set_in` was validated for 8 readable bytes.
+    let watched = sigmask::sanitize(unsafe { set_in.cast::<u64>().read_unaligned() });
+    let info_out = if uinfo == 0 {
+        None
+    } else {
+        Some(
+            user_buffer(
+                uinfo,
+                size_of::<kernel_core::sigframe::x86_64::SigInfo>(),
+                true,
+            )
+            .ok_or(-errno::EFAULT)?,
+        )
+    };
+    // Validate the timeout upfront (matching Linux) and reuse any deadline saved across restarts.
+    // SAFETY: The dispatcher owns `WAIT_DEADLINE` for the active thread.
+    let saved_deadline = unsafe { WAIT_DEADLINE };
+    let (has_timeout, immediate_poll, deadline) = if uts == 0 {
+        (false, false, None)
+    } else if let Some(deadline) = saved_deadline {
+        (true, false, Some(deadline))
+    } else {
+        let ts_in = user_buffer(uts, size_of::<[i64; 2]>(), false).ok_or(-errno::EFAULT)?;
+        // SAFETY: `ts_in` was validated for two `i64` fields.
+        let [seconds, nanos] = unsafe { ts_in.cast::<[i64; 2]>().read_unaligned() };
+        let duration = sigmask::validate_sigtimedwait_timeout(seconds, nanos)?;
+        if duration == 0 {
+            (true, true, None)
+        } else {
+            let now = monotonic_ns()?;
+            let dl = now.saturating_add(duration);
+            // SAFETY: The dispatcher owns `WAIT_DEADLINE`.
+            unsafe { WAIT_DEADLINE = Some(dl) };
+            (true, false, Some(dl))
+        }
+    };
+    loop {
+        discard_ignored_unblocked();
+        if let Some(signal) = sigmask::next_matching_signal(pending_signals(u64::MAX), watched) {
+            let info = super::signal::siginfo_from_words(take_pending_signal_info(signal));
+            // SAFETY: `info_out` was validated above.
+            if let Some(output) = info_out {
+                unsafe {
+                    output
+                        .cast::<kernel_core::sigframe::x86_64::SigInfo>()
+                        .write_unaligned(info);
+                }
+            }
+            return Ok(i64::from(signal));
+        }
+        if has_timeout
+            && (immediate_poll
+                || deadline.is_some_and(|dl| monotonic_ns().is_ok_and(|now| now >= dl)))
+        {
+            return Err(-errno::EAGAIN);
+        }
+        if has_deliverable_signal() {
+            return Err(-errno::EINTR);
+        }
+        // SAFETY: Only the dispatcher reads and schedules tasks.
+        unsafe {
+            if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
+                READINESS_RESTART = true;
+                frame.instruction -= 2;
+                return Ok(schedule(frame, 128));
+            }
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Suspends the active thread until `has_deliverable_signal` finds a deliverable signal, yielding
+/// to runnable tasks by restarting `syscall_number`.
 fn suspend_wait(frame: &mut SyscallFrame, syscall_number: i64) -> Result<i64, i64> {
     loop {
-        if suspend_wake() {
+        if has_deliverable_signal() {
             return Err(-errno::EINTR);
         }
         // SAFETY: Only the dispatcher reads and changes the run queue and the vfork state.
@@ -3604,32 +3745,6 @@ fn sigsuspend(frame: &mut SyscallFrame) -> Result<i64, i64> {
         }
     }
     suspend_wait(frame, RT_SIGSUSPEND)
-}
-
-/// Whether a thread that waits in `rt_sigsuspend` has a signal to take. A pending signal that
-/// is ignored and not blocked is dropped first, and so is an alarm that is due and ignored. An
-/// ignored signal never ends the wait, as on Linux, which drops such a signal when it is sent.
-/// The rest are the signals `deliver_pending` takes at the return from the call.
-fn suspend_wake() -> bool {
-    // SAFETY: The dispatcher owns the active thread's pending signals, mask and dispositions.
-    unsafe {
-        let is_init = ACTIVE.tgid == 1;
-        let mut ignored = 0;
-        for signal in kill_signals() {
-            let handler = delivered_action(signal)[0];
-            if handler == 1 || (is_init && handler == 0) {
-                ignored |= control_mask(signal);
-            }
-        }
-        let dropped = sigmask::discardable(ACTIVE.pending_control, SIGNAL_MASK, ignored);
-        ACTIVE.pending_control &= !dropped;
-        for (index, &signal) in CONTROL_SIGNALS.iter().enumerate() {
-            if dropped & control_mask(signal) != 0 {
-                ACTIVE.control_senders[index] = (0, 0);
-            }
-        }
-    }
-    pending_control_signal().is_some() || alarm_due() || child_signal_due()
 }
 
 #[repr(C)]
@@ -3707,7 +3822,7 @@ fn readiness_wait(
             WAIT_DEADLINE = None;
             return Ok(Some(ready));
         }
-        if alarm_due() || child_signal_due() || pending_control_signal().is_some() {
+        if has_deliverable_signal() {
             WAIT_DEADLINE = None;
             return Err(-errno::EINTR);
         }
@@ -3935,7 +4050,7 @@ fn read_task(number: i64, frame: &mut SyscallFrame) -> i64 {
         if result != -errno::EAGAIN || !super::fs::blocking_reader(frame.args[0]) {
             return result;
         }
-        if alarm_due() || child_signal_due() || pending_control_signal().is_some() {
+        if has_deliverable_signal() {
             return -errno::EINTR;
         }
         // SAFETY: Only this CPU can schedule x86 tasks.
@@ -5822,7 +5937,7 @@ fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
             });
         }
         loop {
-            if pending_control_signal().is_some() || alarm_due() || child_signal_due() {
+            if has_deliverable_signal() {
                 FUTEX_WAIT = None;
                 return Err(-errno::EINTR);
             }
@@ -5941,7 +6056,7 @@ fn sleep_task(
         if remaining <= 0 {
             break;
         }
-        if pending_control_signal().is_some() || alarm_due() || child_signal_due() {
+        if has_deliverable_signal() {
             // SAFETY: The deadline belongs to the active task.
             unsafe { WAIT_DEADLINE = None };
             let output = if number == 35 {
@@ -6136,6 +6251,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
 
 fn deliver_pending(frame: &mut SyscallFrame, mut result: i64) -> i64 {
     loop {
+        discard_ignored_unblocked();
         let control = pending_control_signal();
         // SAFETY: A scheduled readiness syscall must see EINTR on reentry.
         if unsafe { READINESS_RESTART } && control != Some(SIGKILL) {
@@ -6294,6 +6410,8 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         13 => sigaction(&args),
         14 => sigprocmask(&args),
         15 => super::signal::return_from_handler(frame),
+        127 => rt_sigpending(args[0], args[1]).unwrap_or_else(|error| error),
+        128 => rt_sigtimedwait(frame).unwrap_or_else(|error| error),
         130 => sigsuspend(frame).unwrap_or_else(|error| error),
         34 => pause_task(frame).unwrap_or_else(|error| error),
         131 => sigaltstack(args[0], args[1], frame.stack).unwrap_or_else(|error| error),

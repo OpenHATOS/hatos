@@ -1138,19 +1138,20 @@ See [the combined VM test in #357](https://github.com/OpenHATOS/hatos/issues/357
   check); recording the temporary mask in the frame fails 3 (the wait and mask check, the pending-
   when-the-wait-starts check and the tgkill check); a `rt_sigsuspend` that returns `EINTR` without
   waiting fails 4 (the wait check, the ignored-signal check, the SIGTERM check and the tgkill check).
+- Follow-up improvements (`#478`, `#587`):
+  - Nested signal delivery is supported (signal masking via `delivery_mask` governs handler
+    re-entrancy), so calling `rt_sigsuspend` from inside a handler delivers an unblocked nested
+    signal and returns `EINTR`.
+  - Ignored unblocked signals are discarded at send time (`sigmask::send_ignored`) and before
+    waking any blocking wait (`nanosleep`, `clock_nanosleep`, `futex`, `poll`/`epoll`, blocking
+    `read`, `pause`, `rt_sigsuspend`), so they never cause spurious `EINTR`.
+  - Signals delivered from `kill` report `SI_USER` (0) and signals from `tkill`/`tgkill` report
+    `SI_TKILL` (-6) with the sender's `si_pid` and `si_uid`.
+  - `rt_sigpending` (127), `rt_sigtimedwait` (128), and `pause` (34, `#587`) are implemented and
+    covered by `tests/x86-k18-sigsuspend.rs` and `tests/x86-k29-itimer.rs`.
 - Known limits:
-  - A call to `rt_sigsuspend` from inside a handler cannot return: the kernel does not deliver a
-    signal while a handler runs, and nested delivery is not implemented.
-  - Outside `rt_sigsuspend`, an ignored SIGUSR1 or SIGUSR2 that is not blocked still ends a sleep
-    (`nanosleep`, a futex wait) with `EINTR`, and the signal is discarded then. Linux discards an
-    ignored signal when it is sent. The control signals that were there before K18 behave the same
-    way.
-  - A signal sent by `kill` has `si_code` `SI_KERNEL` and no `si_pid`. Linux reports `SI_USER` and
-    the sender's pid.
-  - `rt_sigtimedwait` and `rt_sigpending` are not implemented (`pause` (34) is implemented,
-    `#587`), and the rest of the signals outside `CONTROL_SIGNALS` still return `EOPNOTSUPP` from
-    `kill`, except SIGSEGV, which K26 adds. Issue
-    [#474](https://github.com/OpenHATOS/hatos/issues/474) tracks `rt_sigtimedwait`.
+  - Signals outside `CONTROL_SIGNALS` (and SIGSEGV/SIGKILL/SIGSTOP) still return `EOPNOTSUPP`
+    from `kill`.
   - Only the x86-64 Rust kernel has this. The Linux fallback kernel does not run the fixture.
 
 ### Positional vectored write (contract K19)

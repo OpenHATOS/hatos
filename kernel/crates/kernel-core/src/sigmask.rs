@@ -18,6 +18,13 @@ pub const SIG_UNBLOCK: i32 = 1;
 /// `SIG_SETMASK`: replace the mask with the set.
 pub const SIG_SETMASK: i32 = 2;
 
+/// `si_code` for a signal sent by `kill(2)`.
+pub const SI_USER: i32 = 0;
+/// `si_code` for a signal sent by `tkill(2)` or `tgkill(2)`.
+pub const SI_TKILL: i32 = -6;
+/// `si_code` for a kernel-generated signal (such as terminal interrupt or timer).
+pub const SI_KERNEL: i32 = 128;
+
 /// SIGKILL (9) and SIGSTOP (19). A mask never blocks them.
 pub const UNBLOCKABLE: u64 = (1 << 8) | (1 << 18);
 
@@ -105,6 +112,57 @@ pub const fn init_ignores_send(signal: u8, handler: u64, blocked: u64) -> bool {
 #[must_use]
 pub const fn default_terminates(is_init: bool, signal: u8, handler: u64) -> bool {
     !is_init && handler == 0 && signal != 17
+}
+
+/// Whether a signal sent to a task should be discarded at send time, matching Linux `sig_ignored`.
+///
+/// - For PID 1 (`is_init`), follows [`init_ignores_send`].
+/// - For non-init tasks, `SIGKILL` (9) and `SIGSTOP` (19) are never ignored; a blocked signal
+///   stays pending (even if `SIG_IGN`) so `rt_sigpending`, `rt_sigtimedwait`, and `signalfd`
+///   can observe it; an unblocked signal with `SIG_IGN` (`handler == 1`) or `SIGCHLD` (17) with
+///   `SIG_DFL` (`handler == 0`) is dropped immediately instead of waking a waiting syscall.
+#[must_use]
+pub const fn send_ignored(is_init: bool, signal: u8, handler: u64, blocked: u64) -> bool {
+    if is_init {
+        return init_ignores_send(signal, handler, blocked);
+    }
+    if matches!(signal, 9 | 19) {
+        return false;
+    }
+    let Some(mask) = bit(signal as u32) else {
+        return false;
+    };
+    if blocked & mask != 0 {
+        return false;
+    }
+    handler == 1 || (handler == 0 && signal == 17)
+}
+
+/// Lowest-numbered pending signal present in `watched` for `rt_sigtimedwait(2)`.
+///
+/// `SIGKILL` and `SIGSTOP` are stripped from `watched` via [`sanitize`], matching Linux.
+#[must_use]
+pub const fn next_matching_signal(pending: u64, watched: u64) -> Option<u8> {
+    let matched = pending & sanitize(watched);
+    if matched == 0 {
+        None
+    } else {
+        // `trailing_zeros()` is in `0..=63`, so `+ 1` is in `1..=64` and fits in `u8`.
+        #[allow(clippy::cast_possible_truncation)]
+        Some(matched.trailing_zeros() as u8 + 1)
+    }
+}
+
+/// Validates a relative `timespec` passed to `rt_sigtimedwait(2)` and converts it to nanoseconds.
+///
+/// # Errors
+///
+/// Returns `-EINVAL` when `seconds < 0` or `nanos` is outside `0..1_000_000_000`.
+pub const fn validate_sigtimedwait_timeout(seconds: i64, nanos: i64) -> Result<i128, i64> {
+    if seconds < 0 || nanos < 0 || nanos >= 1_000_000_000 {
+        return Err(-errno::EINVAL);
+    }
+    Ok((seconds as i128) * 1_000_000_000 + (nanos as i128))
 }
 
 #[cfg(test)]
@@ -249,5 +307,55 @@ mod tests {
         assert!(!default_terminates(false, 17, 0));
         assert!(!default_terminates(false, 10, 1));
         assert!(!default_terminates(false, 10, 0x0040_1000));
+    }
+
+    #[test]
+    fn send_ignored_drops_unblocked_ignored_signals_and_keeps_blocked_ones() {
+        let handler = 0x0040_1000;
+        let usr1_mask = bit(SIGUSR1).unwrap();
+
+        // Non-init: unblocked SIG_IGN and default SIGCHLD are dropped at send time.
+        assert!(send_ignored(false, 10, 1, 0));
+        assert!(send_ignored(false, 17, 0, 0));
+        // Non-init: blocked SIG_IGN stays pending; SIG_DFL non-SIGCHLD and handlers are kept.
+        assert!(!send_ignored(false, 10, 1, usr1_mask));
+        assert!(!send_ignored(false, 10, 0, 0));
+        assert!(!send_ignored(false, 10, handler, 0));
+        // SIGKILL, SIGSTOP, and out-of-range numbers are never ignored for non-init.
+        assert!(!send_ignored(false, 9, 1, 0));
+        assert!(!send_ignored(false, 19, 1, 0));
+        assert!(!send_ignored(false, 0, 1, 0));
+        assert!(!send_ignored(false, 65, 1, 0));
+        // PID 1 delegates to init_ignores_send.
+        assert!(send_ignored(true, 10, 0, 0));
+        assert!(!send_ignored(true, 10, handler, 0));
+    }
+
+    #[test]
+    fn next_matching_signal_picks_lowest_watched_and_strips_unblockable() {
+        let usr1 = bit(SIGUSR1).unwrap();
+        let usr2 = bit(SIGUSR2).unwrap();
+        let kill = bit(9).unwrap();
+        assert_eq!(next_matching_signal(0, usr1 | usr2), None);
+        assert_eq!(next_matching_signal(usr2, usr1), None);
+        assert_eq!(next_matching_signal(usr1 | usr2, usr1 | usr2), Some(10));
+        assert_eq!(next_matching_signal(usr2, usr1 | usr2), Some(12));
+        // SIGKILL and SIGSTOP cannot be waited on with rt_sigtimedwait.
+        assert_eq!(next_matching_signal(kill, u64::MAX), None);
+    }
+
+    #[test]
+    fn validate_sigtimedwait_timeout_checks_bounds_and_converts_to_nanos() {
+        assert_eq!(validate_sigtimedwait_timeout(0, 0), Ok(0));
+        assert_eq!(
+            validate_sigtimedwait_timeout(2, 500_000_000),
+            Ok(2_500_000_000)
+        );
+        assert_eq!(validate_sigtimedwait_timeout(-1, 0), Err(-errno::EINVAL));
+        assert_eq!(validate_sigtimedwait_timeout(0, -1), Err(-errno::EINVAL));
+        assert_eq!(
+            validate_sigtimedwait_timeout(0, 1_000_000_000),
+            Err(-errno::EINVAL)
+        );
     }
 }
