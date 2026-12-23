@@ -253,10 +253,11 @@ impl Sink {
     }
 }
 
-/// Lets the controller finish work while a writer waits. Input devices share the
-/// same controller, so their reports are drained here too.
+/// Pumps the xHCI controller's event ring while a writer waits for ring room (#552).
+/// Any HID reports completed on the shared controller are buffered inside `xhci` until
+/// polled by the input path, keeping playback independent of PS/2 input code.
 fn pump_wait(stall: &mut Option<(u64, i128)>) -> Result<(), i64> {
-    super::ps2::ready(super::ps2::Input::Keyboard);
+    super::xhci::pump_events();
     let now = clock::time_ns(1).map_err(|_| -errno::EIO)?;
     let completed = SINK.lock().as_ref().map_or(0, |sink| sink.completed);
     match *stall {

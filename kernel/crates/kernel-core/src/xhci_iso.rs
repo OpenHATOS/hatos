@@ -310,6 +310,164 @@ impl IsoOutRing {
     }
 }
 
+/// USB HID boot-protocol keyboard identifier.
+pub const HID_PROTOCOL_KEYBOARD: u8 = 1;
+/// Capacity of the xHCI-owned pending HID report queue used when non-input drivers
+/// (such as USB audio) pump the shared xHCI event ring (#552).
+pub const HID_QUEUE_CAPACITY: usize = 64;
+
+/// A completed USB HID boot report buffered by the xHCI event-ring pump until the
+/// input subsystem polls it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidReport {
+    pub source: u8,
+    pub protocol: u8,
+    pub len: u8,
+    pub data: [u8; 8],
+}
+
+const EMPTY_HID_REPORT: HidReport = HidReport {
+    source: 0,
+    protocol: 0,
+    len: 0,
+    data: [0; 8],
+};
+
+impl HidReport {
+    /// Builds a fixed-size report copy from up to 8 bytes.
+    #[must_use]
+    pub fn new(source: u8, protocol: u8, bytes: &[u8]) -> Self {
+        let count = bytes.len().min(8);
+        let mut data = [0u8; 8];
+        data[..count].copy_from_slice(&bytes[..count]);
+        // `count <= 8`, so the conversion to `u8` is lossless.
+        #[allow(clippy::cast_possible_truncation)]
+        Self {
+            source,
+            protocol,
+            len: count as u8,
+            data,
+        }
+    }
+
+    /// The valid payload bytes of the report.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data[..usize::from(self.len).min(8)]
+    }
+}
+
+/// Bounded FIFO buffer for completed USB HID reports drained by the xHCI event pump (#552).
+///
+/// When full, non-keyboard reports never displace buffered keyboard reports: the oldest
+/// non-keyboard entry is evicted instead (or the incoming non-keyboard report is dropped if
+/// every slot holds a keyboard report). Incoming keyboard reports evict the oldest
+/// non-keyboard entry first, falling back to the oldest entry.
+#[derive(Debug, Clone)]
+pub struct HidReportQueue<const N: usize = HID_QUEUE_CAPACITY> {
+    slots: [HidReport; N],
+    head: usize,
+    len: usize,
+}
+
+impl<const N: usize> Default for HidReportQueue<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> HidReportQueue<N> {
+    /// An empty report queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            slots: [EMPTY_HID_REPORT; N],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// Number of buffered reports waiting to be delivered.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the queue has no buffered reports.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn slot_index(&self, offset: usize) -> usize {
+        (self.head + offset) % N
+    }
+
+    fn remove_at(&mut self, offset: usize) {
+        if offset == 0 {
+            self.head = (self.head + 1) % N;
+            self.len -= 1;
+            return;
+        }
+        for i in offset..(self.len - 1) {
+            let dst = self.slot_index(i);
+            let src = self.slot_index(i + 1);
+            self.slots[dst] = self.slots[src];
+        }
+        self.len -= 1;
+    }
+
+    /// Buffers `report`. Returns `false` only when the queue is full of keyboard reports
+    /// and a non-keyboard report is dropped to preserve them.
+    pub fn push(&mut self, report: HidReport) -> bool {
+        if N == 0 {
+            return false;
+        }
+        if self.len == N {
+            let oldest_non_kbd = (0..self.len).find(|&offset| {
+                self.slots[self.slot_index(offset)].protocol != HID_PROTOCOL_KEYBOARD
+            });
+            if let Some(offset) = oldest_non_kbd {
+                self.remove_at(offset);
+            } else if report.protocol == HID_PROTOCOL_KEYBOARD {
+                self.remove_at(0);
+            } else {
+                return false;
+            }
+        }
+        let tail = self.slot_index(self.len);
+        self.slots[tail] = report;
+        self.len += 1;
+        true
+    }
+
+    /// Removes and returns the oldest buffered report, if any.
+    pub fn pop(&mut self) -> Option<HidReport> {
+        if self.len == 0 {
+            return None;
+        }
+        let report = self.slots[self.head];
+        self.head = (self.head + 1) % N;
+        self.len -= 1;
+        Some(report)
+    }
+
+    /// Discards every buffered report belonging to `source`, preserving the FIFO order of
+    /// reports from other sources (used when a USB HID device disconnects).
+    pub fn purge_source(&mut self, source: u8) {
+        let mut kept = 0;
+        for offset in 0..self.len {
+            let report = self.slots[self.slot_index(offset)];
+            if report.source != source {
+                let dst = self.slot_index(kept);
+                self.slots[dst] = report;
+                kept += 1;
+            }
+        }
+        self.len = kept;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,5 +683,76 @@ mod tests {
         assert_eq!(ring.complete_through(2), Some(1));
         assert_eq!(ring.complete_through(0), Some(1));
         assert_eq!(ring.in_flight(), 1);
+    }
+
+    #[test]
+    fn hid_report_queue_preserves_fifo_order_and_clamps_length() {
+        let mut empty_cap: HidReportQueue<0> = HidReportQueue::default();
+        assert!(!empty_cap.push(HidReport::new(0, HID_PROTOCOL_KEYBOARD, &[1])));
+        let mut queue: HidReportQueue<4> = HidReportQueue::default();
+        assert!(queue.is_empty());
+        assert_eq!(queue.pop(), None);
+
+        let long = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let r1 = HidReport::new(3, HID_PROTOCOL_KEYBOARD, &long);
+        let r2 = HidReport::new(4, 2, &[0xaa, 0xbb]);
+        assert_eq!(r1.as_bytes(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(queue.push(r1));
+        assert!(queue.push(r2));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.pop(), Some(r1));
+        assert_eq!(queue.pop(), Some(r2));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn hid_report_queue_protects_keyboard_reports_from_mouse_flood() {
+        let mut queue: HidReportQueue<3> = HidReportQueue::new();
+        let k1 = HidReport::new(1, HID_PROTOCOL_KEYBOARD, &[0, 0, 4]);
+        let k2 = HidReport::new(1, HID_PROTOCOL_KEYBOARD, &[0, 0, 5]);
+        let m1 = HidReport::new(2, 2, &[1, 1, 0]);
+        let m2 = HidReport::new(2, 2, &[2, 2, 0]);
+        assert!(queue.push(k1));
+        assert!(queue.push(m1));
+        assert!(queue.push(k2));
+        // Queue is full with one mouse entry; incoming mouse evicts oldest mouse, keeping k1 and k2.
+        assert!(queue.push(m2));
+        assert_eq!(queue.pop(), Some(k1));
+        assert_eq!(queue.pop(), Some(k2));
+        assert_eq!(queue.pop(), Some(m2));
+
+        // When every slot holds a keyboard report, mouse traffic is dropped rather than displacing keys.
+        let k3 = HidReport::new(1, HID_PROTOCOL_KEYBOARD, &[0, 0, 6]);
+        let k4 = HidReport::new(1, HID_PROTOCOL_KEYBOARD, &[0, 0, 7]);
+        assert!(queue.push(k1));
+        assert!(queue.push(k2));
+        assert!(queue.push(k3));
+        assert!(!queue.push(m1));
+        // An incoming keyboard report evicts the oldest keyboard report when all slots are keyboard.
+        assert!(queue.push(k4));
+        assert_eq!(queue.pop(), Some(k2));
+        assert_eq!(queue.pop(), Some(k3));
+        assert_eq!(queue.pop(), Some(k4));
+    }
+
+    #[test]
+    fn hid_report_queue_purge_source_removes_only_disconnected_device() {
+        let mut queue: HidReportQueue<4> = HidReportQueue::new();
+        let a1 = HidReport::new(1, HID_PROTOCOL_KEYBOARD, &[1]);
+        let b1 = HidReport::new(2, 2, &[2]);
+        let a2 = HidReport::new(1, HID_PROTOCOL_KEYBOARD, &[3]);
+        let c1 = HidReport::new(3, HID_PROTOCOL_KEYBOARD, &[4]);
+        queue.push(a1);
+        queue.push(b1);
+        queue.push(a2);
+        queue.push(c1);
+        // Advance head to exercise wrapped indices.
+        assert_eq!(queue.pop(), Some(a1));
+        queue.push(a1);
+        queue.purge_source(1);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.pop(), Some(b1));
+        assert_eq!(queue.pop(), Some(c1));
+        assert_eq!(queue.pop(), None);
     }
 }

@@ -1472,7 +1472,9 @@ impl Controller {
                     write_volatile(portsc, value & PORT_PRESERVE | PORT_POWER | PORT_CHANGES);
                     if let Some(device) = self.devices[port].take() {
                         serial("xhci: HID device removed\r\n");
-                        super::ps2::remove_usb((controller_index * 16 + port) as u8);
+                        let source = (controller_index * 16 + port) as u8;
+                        (*PENDING_HID.0.get()).purge_source(source);
+                        super::ps2::remove_usb(source);
                         self.release(device.slot, port);
                     }
                     if let Some(route) = self.audio[port].take() {
@@ -1667,6 +1669,15 @@ unsafe impl Sync for Controllers {}
 static CONTROLLERS: Controllers =
     Controllers(core::cell::UnsafeCell::new([None, None, None, None]));
 
+struct PendingHid(core::cell::UnsafeCell<kernel_core::xhci_iso::HidReportQueue>);
+
+// SAFETY: Boot and the synchronous syscall dispatcher use one vCPU.
+unsafe impl Sync for PendingHid {}
+
+static PENDING_HID: PendingHid = PendingHid(core::cell::UnsafeCell::new(
+    kernel_core::xhci_iso::HidReportQueue::new(),
+));
+
 /// Whether any controller is running, so a USB keyboard or mouse can supply
 /// input now or after it connects.
 pub(super) fn live() -> bool {
@@ -1674,14 +1685,16 @@ pub(super) fn live() -> bool {
     unsafe { (*CONTROLLERS.0.get()).iter().any(Option::is_some) }
 }
 
-/// Passes each completed HID report's boot protocol (1 keyboard, 2 mouse) and
-/// bytes to `sink`, and enumerates devices that connected since the last call.
-pub(super) fn poll_hid(sink: &mut dyn FnMut(u8, u8, &[u8])) {
+/// Drains the event rings and root-port hotplug state of every running xHCI
+/// controller (#552). Audio transfer completions dispatch directly to
+/// `usb_audio::complete`; completed HID reports are buffered in `PENDING_HID`
+/// until the input path polls them via [`poll_hid`].
+pub(super) fn pump_events() {
     let now = super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC)
         .map_or(0, |[seconds, nanoseconds]| {
             seconds * 1000 + nanoseconds / 1_000_000
         });
-    // SAFETY: One vCPU owns the controllers and their rings.
+    // SAFETY: One vCPU owns the controllers, their rings, and the pending HID queue.
     for (controller_index, controller) in
         unsafe { (*CONTROLLERS.0.get()).iter_mut().flatten() }.enumerate()
     {
@@ -1689,9 +1702,23 @@ pub(super) fn poll_hid(sink: &mut dyn FnMut(u8, u8, &[u8])) {
         // SAFETY: Stored controllers are running.
         unsafe {
             controller.drain(&mut |port, protocol, report| {
-                sink(base.saturating_add(port), protocol, report);
+                (*PENDING_HID.0.get()).push(kernel_core::xhci_iso::HidReport::new(
+                    base.saturating_add(port),
+                    protocol,
+                    report,
+                ));
             });
             controller.scan_ports(now, controller_index);
         }
+    }
+}
+
+/// Pumps xHCI events and delivers each completed HID report's boot protocol
+/// (1 keyboard, 2 mouse) and bytes to `sink`.
+pub(super) fn poll_hid(sink: &mut dyn FnMut(u8, u8, &[u8])) {
+    pump_events();
+    // SAFETY: One vCPU owns the pending HID queue.
+    while let Some(report) = unsafe { (*PENDING_HID.0.get()).pop() } {
+        sink(report.source, report.protocol, report.as_bytes());
     }
 }
