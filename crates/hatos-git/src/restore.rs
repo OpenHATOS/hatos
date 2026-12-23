@@ -31,7 +31,7 @@ pub fn restore(
     let confined = worktree::Worktree::open(&root)?;
     let cwd = std::fs::canonicalize(cwd)?;
     let specs = pathspec::resolve_specs(&root, &cwd, specs)?;
-    let lock = worktree::IndexLock::acquire(repo)?;
+    let mut lock = worktree::IndexLock::acquire(repo)?;
     let mut index = commit::load_index(repo)?;
     let before = index.clone();
     let mut original = BTreeMap::new();
@@ -127,7 +127,7 @@ pub fn restore(
                 if let Some(rel) = part.to_str()
                     && selected.contains(rel)
                     && !source.contains_key(rel)
-                    && matches!(confined.classify(rel), Ok(worktree::Entry::File { .. }))
+                    && matches!(confined.classify(rel), Ok(worktree::Entry::File))
                 {
                     return Err(Error::msg(format!(
                         "restore: path {rel} changes between file and directory; not supported"
@@ -198,39 +198,46 @@ pub fn restore(
         }
         index.sort_entries();
     }
-    if work {
-        for path in &selected {
-            if tree_backed
-                && !source.contains_key(path)
-                && matches!(
-                    confined.classify(path)?,
-                    worktree::Entry::File { .. } | worktree::Entry::Symlink(_)
-                )
-            {
-                confined.remove_and_prune(path)?;
-            }
-        }
-        for path in &selected {
-            let value = if tree_backed {
-                source.get(path).copied()
-            } else {
-                original.get(path).map(|(id, mode, _)| (*id, *mode))
-            };
-            if let Some((id, mode)) = value {
-                if matches!(confined.classify(path)?, worktree::Entry::Dir) {
-                    confined.remove_dir(path)?;
-                }
-                let stat = confined.write_blob(repo, path, id, mode)?;
-                if (options.staged || options.source.is_none())
-                    && let Ok(position) = index.entry_index_by_path(path.as_str().into())
+    let mut txn = worktree::WorktreeTxn::new(&confined);
+    let work_result = (|| -> Result<()> {
+        if work {
+            for path in &selected {
+                if tree_backed
+                    && !source.contains_key(path)
+                    && matches!(
+                        confined.classify(path)?,
+                        worktree::Entry::File | worktree::Entry::Symlink
+                    )
                 {
-                    let entry = &mut index.entries_mut()[position];
-                    if entry.id == id && entry.mode == mode {
-                        entry.stat = stat;
+                    txn.remove_and_prune(path)?;
+                }
+            }
+            for path in &selected {
+                let value = if tree_backed {
+                    source.get(path).copied()
+                } else {
+                    original.get(path).map(|(id, mode, _)| (*id, *mode))
+                };
+                if let Some((id, mode)) = value {
+                    if matches!(confined.classify(path)?, worktree::Entry::Dir) {
+                        txn.remove_dir(path)?;
+                    }
+                    let stat = txn.write_blob(repo, path, id, mode)?;
+                    if (options.staged || options.source.is_none())
+                        && let Ok(position) = index.entry_index_by_path(path.as_str().into())
+                    {
+                        let entry = &mut index.entries_mut()[position];
+                        if entry.id == id && entry.mode == mode {
+                            entry.stat = stat;
+                        }
                     }
                 }
             }
         }
+        Ok(())
+    })();
+    if let Err(error) = work_result {
+        return Err(worktree::combine_rollback_error(error, &txn.rollback()));
     }
     let changed = before.entries().len() != index.entries().len()
         || before
@@ -245,7 +252,133 @@ pub fn restore(
                     || old.stat != new.stat
             });
     if changed {
-        lock.publish(&index)?;
+        if let Err(error) = lock.stage(&index).and_then(|()| lock.commit()) {
+            return Err(worktree::combine_rollback_error(error, &txn.rollback()));
+        }
     }
+    txn.commit();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let mut command = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let output = command
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn restore_rolls_back_worktree_and_index_on_mid_write_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "base-a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "base-b\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", "base"]);
+
+        std::fs::write(dir.join("a.txt"), "dirty-a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "dirty-b\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "staged-new\n").unwrap();
+        git(dir, &["add", "c.txt"]);
+
+        let repo = gix::open(dir).unwrap();
+        let index_before = std::fs::read(repo.index_path()).unwrap();
+
+        // Fail on the second worktree write (after c.txt removal and a.txt write).
+        worktree::set_fail_write_after(Some(1));
+        let err = restore(
+            &repo,
+            dir,
+            &[
+                PathBuf::from("a.txt"),
+                PathBuf::from("b.txt"),
+                PathBuf::from("c.txt"),
+            ],
+            &RestoreOptions {
+                staged: true,
+                worktree: true,
+                source: Some("HEAD".to_owned()),
+            },
+        )
+        .unwrap_err();
+        worktree::set_fail_write_after(None);
+        assert!(err.to_string().contains("injected worktree write"), "{err}");
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "dirty-a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "dirty-b\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("c.txt")).unwrap(),
+            "staged-new\n"
+        );
+        assert_eq!(std::fs::read(repo.index_path()).unwrap(), index_before);
+    }
+
+    #[test]
+    fn restore_rolls_back_worktree_on_index_publish_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "base-a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "base-b\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", "base"]);
+
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        std::fs::create_dir(dir.join("a.txt")).unwrap();
+        std::fs::write(dir.join("b.txt"), "dirty-b\n").unwrap();
+
+        let repo = gix::open(dir).unwrap();
+        let index_before = std::fs::read(repo.index_path()).unwrap();
+
+        worktree::set_fail_index_publish(true);
+        let err = restore(
+            &repo,
+            dir,
+            &[PathBuf::from("a.txt"), PathBuf::from("b.txt")],
+            &RestoreOptions {
+                staged: true,
+                worktree: true,
+                source: Some("HEAD".to_owned()),
+            },
+        )
+        .unwrap_err();
+        worktree::set_fail_index_publish(false);
+        assert!(err.to_string().contains("injected index publish"), "{err}");
+
+        // Empty dir a.txt and dirty file b.txt must both be restored to pre-restore state.
+        assert!(dir.join("a.txt").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "dirty-b\n"
+        );
+        assert_eq!(std::fs::read(repo.index_path()).unwrap(), index_before);
+    }
 }

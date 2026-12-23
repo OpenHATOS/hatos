@@ -102,9 +102,14 @@ on the host. `just smoke-hgit` boots the QEMU guest and runs restore, rm, mv, ta
   attribute filters (LFS) and no submodule checkout.
 - **`checkout` is conservative.** It refuses when any tracked file has staged or
   unstaged changes, or when an untracked file would be overwritten.
-- **Worktree changes:** An I/O
-  failure partway through can leave the worktree partly changed; the index is
-  published only after the worktree operations succeed. `mv` records no rename.
+- **Worktree changes:** `checkout` and `restore` snapshot touched paths before
+  mutating the worktree and perform best-effort rollback of worktree, index,
+  and `HEAD` changes while `.git/index.lock` stays held on mid-operation I/O,
+  `HEAD`-update, or index-commit failures. If recovery itself fails, the error
+  reports which paths did not restore and writes backup copies of unsaved bytes
+  to a private temporary file, so a failed command can still leave changes when
+  recovery fails. Concurrent hostile writers inside the worktree remain outside
+  the trust boundary. `mv` records no rename.
 - **Tag and commit messages** gain a final newline without Git whitespace cleanup.
   Annotated tags require `-m`; signing and tag listing options are unavailable.
   A concurrent creation of the same tag at the same target may go unreported.
@@ -115,8 +120,9 @@ on the host. `just smoke-hgit` boots the QEMU guest and runs restore, rm, mv, ta
 - **Restore file/directory transitions** between the original index and source
   are not supported and are refused before changing the index or files.
 - **Diff output** escapes control characters in repository paths and content as `\u{....}`; line breaks in hunks remain line breaks.
-- **Diff worktree paths** reject symbolic-link parent directories; leaf links are
-  read as link targets without following them.
+- **Diff worktree paths** reject symbolic-link parent directories and read
+  regular files and leaf links descriptor-relatively without a separate
+  pathname reopen; leaf links are read as link targets without following them.
 - **Diffs differ from `git diff`** in the function name after the `@@` line,
   which `hgit` does not print, missing no-final-newline markers, and in the exact choice among equally good diffs
   for some inputs; symlinks are labelled `100644` and blob operands are unsupported.

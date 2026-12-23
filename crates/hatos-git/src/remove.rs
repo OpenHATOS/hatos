@@ -126,7 +126,7 @@ pub fn remove(
             if !worktree::missing_beneath_file(&root, path)?
                 && matches!(
                     worktree::classify(&root, path)?,
-                    worktree::Entry::File { .. } | worktree::Entry::Symlink(_)
+                    worktree::Entry::File | worktree::Entry::Symlink
                 )
             {
                 worktree::remove_and_prune(&root, path)?;

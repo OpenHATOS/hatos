@@ -156,24 +156,11 @@ pub(crate) fn blob_side(
 
 pub(crate) fn worktree_side(
     repo: &gix::Repository,
-    root: &Path,
+    worktree: &crate::worktree::Worktree,
     path: &str,
 ) -> Result<Option<Side>> {
-    let (bytes, executable) = match crate::worktree::classify(root, path)? {
-        crate::worktree::Entry::Missing | crate::worktree::Entry::Dir => return Ok(None),
-        crate::worktree::Entry::File { executable } => {
-            use std::io::Read;
-            use std::os::unix::fs::OpenOptionsExt;
-            // Linux O_NOFOLLOW protects the leaf if it changes after classification.
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(0x20000)
-                .open(root.join(path))?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            (bytes, executable)
-        }
-        crate::worktree::Entry::Symlink(bytes) => (bytes, false),
+    let Some((bytes, executable)) = worktree.read_entry(path)? else {
+        return Ok(None);
     };
     let id = gix::objs::compute_hash(repo.object_hash(), gix::object::Kind::Blob, &bytes)?;
     Ok(Some(Side {
@@ -243,6 +230,7 @@ pub fn diff(repo: &gix::Repository, cached: bool, specs: &[PathBuf], cwd: &Path)
         blob_side(repo, entry.object_id(), executable).map(Some)
     };
 
+    let worktree = crate::worktree::Worktree::open(&root)?;
     let mut output = String::new();
     for entry in status(repo)? {
         if !limits.iter().any(|limit| matches(limit, &entry.path)) {
@@ -260,7 +248,7 @@ pub fn diff(repo: &gix::Repository, cached: bool, specs: &[PathBuf], cwd: &Path)
             ) {
                 continue;
             }
-            let new = worktree_side(repo, &root, &entry.path)?;
+            let new = worktree_side(repo, &worktree, &entry.path)?;
             (from_index(&entry.path)?, new)
         };
         if old.is_none() && new.is_none() {
@@ -301,5 +289,41 @@ mod terminal_tests {
         };
         let rendered = render("x\x7f", None, Some(&side)).unwrap();
         assert!(rendered.contains("Binary files /dev/null and b/x\\u{007f} differ"));
+    }
+
+    #[test]
+    fn worktree_side_uses_descriptor_relative_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let repo = gix::init(tmp.path()).unwrap();
+        std::fs::write(tmp.path().join("script.sh"), b"echo hi\n").unwrap();
+        std::fs::set_permissions(
+            tmp.path().join("script.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("target-path", tmp.path().join("link")).unwrap();
+        std::fs::write(outside.path().join("secret"), b"nope").unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("escape")).unwrap();
+
+        let worktree = crate::worktree::Worktree::open(tmp.path()).unwrap();
+        let script = worktree_side(&repo, &worktree, "script.sh")
+            .unwrap()
+            .unwrap();
+        assert_eq!(script.bytes, b"echo hi\n");
+        assert!(script.executable);
+
+        let link = worktree_side(&repo, &worktree, "link").unwrap().unwrap();
+        assert_eq!(link.bytes, b"target-path");
+        assert!(!link.executable);
+
+        assert!(
+            worktree_side(&repo, &worktree, "missing")
+                .unwrap()
+                .is_none()
+        );
+        assert!(worktree_side(&repo, &worktree, "escape/secret").is_err());
     }
 }

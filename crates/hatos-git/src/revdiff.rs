@@ -206,6 +206,7 @@ pub fn revision_diff(
         .into_iter()
         .map(|e| (e.path, e.unstaged))
         .collect();
+    let worktree = worktree::Worktree::open(&root)?;
     let mut output = String::new();
     for path in &all {
         if limits.as_ref().is_some_and(|l| !l.contains(path)) {
@@ -222,7 +223,7 @@ pub fn revision_diff(
                 changes.get(path).copied().flatten(),
                 Some(Change::Modified | Change::Deleted | Change::TypeChange)
             ) {
-            diff::worktree_side(repo, &root, path)?
+            diff::worktree_side(repo, &worktree, path)?
         } else {
             index_files
                 .get(path)
