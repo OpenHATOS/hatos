@@ -720,13 +720,16 @@ class IsolatedNetworkTests(unittest.TestCase):
         self.assertEqual(smoke.GUEST_HTTP_PORT, 8080)
         self.assertEqual(smoke.GUEST_TLS_PORT, 8443)
         self.assertEqual(smoke.GUEST_TLS_BAD_PORT, 8444)
+        self.assertEqual(smoke.GUEST_DNS_PORT, 53)
         self.assertNotEqual(smoke.GUEST_TLS_PORT, smoke.GUEST_TLS_BAD_PORT)
 
 
-    def test_the_probe_maps_both_test_names_to_the_gateway_and_uses_no_guestfwd_address(self):
+    def test_the_probe_resolves_both_test_names_over_dns_without_hosts_entries_or_guestfwd(self):
         probe = (REPO / "config/firefox/smoke/hatos-firefox-smoke.sh").read_text()
-        self.assertIn('echo "10.0.2.2 hatos-smoke.test" >> /etc/hosts', probe)
-        self.assertIn('echo "10.0.2.2 hatos-untrusted.test" >> /etc/hosts', probe)
+        self.assertIn('echo "nameserver 10.0.2.2" > /etc/resolv.conf', probe)
+        self.assertIn("via=package-libc-dns", probe)
+        self.assertNotIn("hatos-smoke.test\" >> /etc/hosts", probe)
+        self.assertNotIn("hatos-untrusted.test\" >> /etc/hosts", probe)
         self.assertNotIn("10.0.2.100", probe)
         self.assertNotIn("10.0.2.101", probe)
 
@@ -787,11 +790,64 @@ class TlsAndFontCheckTests(unittest.TestCase):
         self.assertFalse(checks["tls-untrusted-refused"])
 
     def test_the_name_must_be_resolved_and_fetched_through_the_package_libc(self):
-        serial = ("FIREFOX SMOKE NAME host=hatos-smoke.test status=0 via=package-libc-hosts out=\n")
+        serial = ("FIREFOX SMOKE NAME host=hatos-smoke.test status=0 via=package-libc-dns out=\n")
         self.assertTrue(smoke.name_check(serial).passed)
         self.assertFalse(smoke.name_check(serial.replace("status=0", "status=1")).passed)
-        self.assertFalse(smoke.name_check(serial.replace("via=package-libc-hosts", "via=base")).passed)
+        self.assertFalse(smoke.name_check(serial.replace("via=package-libc-dns", "via=package-libc-hosts")).passed)
+        self.assertFalse(smoke.name_check(serial.replace("via=package-libc-dns", "via=base")).passed)
         self.assertFalse(smoke.name_check("nothing measured\n").passed)
+
+
+class DnsServerTests(unittest.TestCase):
+    @staticmethod
+    def _query(name: str, qtype: int = 1, txid: int = 0x1234) -> bytes:
+        import struct
+        header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+        qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.split(".")) + b"\x00"
+        return header + qname + struct.pack("!HH", qtype, 1)
+
+    def test_answers_a_nodata_aaaa_and_nxdomain_over_udp(self):
+        import socket
+        import struct
+        with smoke.DnsServer() as dns:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(2.0)
+            try:
+                # A query for trusted name (case-insensitive) -> 10.0.2.2, RCODE=0, ANCOUNT=1.
+                sock.sendto(self._query("HATOS-SMOKE.TEST", 1, 0x1111), ("127.0.0.1", dns.port))
+                reply, _ = sock.recvfrom(512)
+                txid, flags, qd, an, _ns, _ar = struct.unpack("!HHHHHH", reply[:12])
+                self.assertEqual((txid, flags & 0xF, qd, an), (0x1111, 0, 1, 1))
+                self.assertEqual(socket.inet_ntoa(reply[-4:]), "10.0.2.2")
+
+                # A query for untrusted name -> 10.0.2.2.
+                sock.sendto(self._query("hatos-untrusted.test", 1, 0x2222), ("127.0.0.1", dns.port))
+                reply, _ = sock.recvfrom(512)
+                self.assertEqual(socket.inet_ntoa(reply[-4:]), "10.0.2.2")
+
+                # AAAA query for known name -> NOERROR with 0 answers (NODATA for musl getaddrinfo).
+                sock.sendto(self._query("hatos-smoke.test", 28, 0x3333), ("127.0.0.1", dns.port))
+                reply, _ = sock.recvfrom(512)
+                txid, flags, qd, an, _ns, _ar = struct.unpack("!HHHHHH", reply[:12])
+                self.assertEqual((txid, flags & 0xF, qd, an), (0x3333, 0, 1, 0))
+
+                # Unknown name -> NXDOMAIN (RCODE=3).
+                sock.sendto(self._query("outside.example", 1, 0x4444), ("127.0.0.1", dns.port))
+                reply, _ = sock.recvfrom(512)
+                txid, flags, qd, an, _ns, _ar = struct.unpack("!HHHHHH", reply[:12])
+                self.assertEqual((txid, flags & 0xF, qd, an), (0x4444, 3, 1, 0))
+            finally:
+                sock.close()
+            self.assertEqual(len(dns.queries()), 4)
+            self.assertEqual(dns.queries()[0]["answer"], "10.0.2.2")
+            self.assertEqual(dns.queries()[3]["rcode"], 3)
+
+    def test_malformed_queries_return_none(self):
+        self.assertIsNone(smoke.build_dns_response(b"short", smoke.DNS_RECORDS))
+        # Compression pointer in question section is rejected.
+        self.assertIsNone(smoke.build_dns_response(b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\xc0\x0c\x00\x01\x00\x01", smoke.DNS_RECORDS))
+        # Response packet (QR=1) is ignored.
+        self.assertIsNone(smoke.build_dns_response(b"\x00\x01\x81\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x01", smoke.DNS_RECORDS))
 
     def test_the_package_fontconfig_must_map_each_generic_family_into_the_package(self):
         lines = "".join(

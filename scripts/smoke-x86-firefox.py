@@ -63,7 +63,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -108,10 +110,14 @@ GUEST_HTTP_PORT = 8080
 GUEST_TLS_PORT = 8443
 # The untrusted HTTPS server listens on its own host port, so the two servers can run together.
 GUEST_TLS_BAD_PORT = 8444
-# The test names (T082). The probe maps both names in /etc/hosts to GUEST_HOST, and the certificates carry
-# the names, so a name check is exercised. The port in the URL tells the two servers apart.
+# The isolated namespace runs a local UDP DNS server on 127.0.0.1:53 (reachable from the guest at
+# 10.0.2.2:53) so the package's musl resolver resolves the test names over real DNS (#556).
+GUEST_DNS_PORT = 53
+# The test names (T082). DnsServer answers A queries for both names with GUEST_HOST (10.0.2.2), and
+# the certificates carry the names, so a real DNS lookup is exercised. The port tells the servers apart.
 TLS_NAME = "hatos-smoke.test"
 BAD_TLS_NAME = "hatos-untrusted.test"
+DNS_RECORDS = {TLS_NAME: GUEST_HOST, BAD_TLS_NAME: GUEST_HOST}
 # QEMU restrict=on (the guest cannot contact the host). It was the first design of T082, and it is off now:
 # with it the first fetch of the page to 10.0.2.2:8080 got "Connection refused" and so did every later try
 # (run firefox-esr-153.8.0-r0-cosmic-smoke-20261219T101006Z). With restrict=off the guest reaches the host,
@@ -430,6 +436,100 @@ class TlsServer:
         self._thread.join(timeout=5)
 
 
+def build_dns_response(packet: bytes, records: dict[str, str]) -> Optional[tuple[bytes, dict]]:
+    """Build a minimal RFC 1035 UDP DNS reply for `packet` using `records` (name -> IPv4, #556).
+
+    Answers A/ANY queries for configured names with `NOERROR` and one A record, AAAA/other qtypes
+    for configured names with `NOERROR` and zero answers (RFC 4074 NODATA so musl's parallel A+AAAA
+    getaddrinfo succeeds), and unknown names with `NXDOMAIN`. Returns None on malformed queries.
+    """
+    if len(packet) < 12:
+        return None
+    txid, flags, qdcount, _ancount, _nscount, _arcount = struct.unpack("!HHHHHH", packet[:12])
+    if qdcount < 1 or (flags & 0x8000) != 0:
+        return None
+    pos = 12
+    labels: list[str] = []
+    while True:
+        if pos >= len(packet):
+            return None
+        length = packet[pos]
+        if length == 0:
+            pos += 1
+            break
+        if (length & 0xC0) != 0 or pos + 1 + length > len(packet):
+            return None
+        labels.append(packet[pos + 1 : pos + 1 + length].decode("ascii", errors="replace"))
+        pos += 1 + length
+    if pos + 4 > len(packet):
+        return None
+    qtype, qclass = struct.unpack("!HH", packet[pos : pos + 4])
+    question = packet[12 : pos + 4]
+    qname = ".".join(labels).lower()
+    ip = records.get(qname)
+    rd = flags & 0x0100
+    base_flags = 0x8400 | rd | 0x0080  # QR=1, AA=1, RA=1
+    if ip is None:
+        rcode, ancount, answer, answered_ip = 3, 0, b"", None  # NXDOMAIN
+    elif qclass == 1 and qtype in (1, 255):
+        rcode, ancount, answered_ip = 0, 1, ip
+        answer = struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4) + socket.inet_aton(ip)
+    else:
+        rcode, ancount, answer, answered_ip = 0, 0, b"", None  # NOERROR / NODATA
+    header = struct.pack("!HHHHHH", txid, base_flags | rcode, 1, ancount, 0, 0)
+    event = {"t": round(time.time(), 3), "name": qname, "qtype": qtype, "rcode": rcode, "answer": answered_ip}
+    return header + question + answer, event
+
+
+class DnsServer:
+    """Loopback UDP DNS responder for the isolated smoke namespace (guest reaches it at 10.0.2.2:53, #556)."""
+
+    def __init__(self, records: Optional[dict[str, str]] = None, port: int = 0):
+        source = DNS_RECORDS if records is None else records
+        self._records = {name.lower(): ip for name, ip in source.items()}
+        self._lock = threading.Lock()
+        self._queries: list[dict] = []
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", port))
+        self._sock.settimeout(0.1)
+        self.port = self._sock.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                packet, peer = self._sock.recvfrom(4096)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            built = build_dns_response(packet, self._records)
+            if built is None:
+                continue
+            reply, event = built
+            with self._lock:
+                self._queries.append(event)
+            try:
+                self._sock.sendto(reply, peer)
+            except OSError:
+                break
+
+    def queries(self) -> list[dict]:
+        with self._lock:
+            return list(self._queries)
+
+    def __enter__(self) -> "DnsServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        self._sock.close()
+        self._thread.join(timeout=5)
+
+
 TlsPki = namedtuple("TlsPki", "good_cert good_key bad_cert bad_key profile_cert9 profile_key4")
 
 
@@ -600,12 +700,13 @@ def page_font_checks(reports: list[dict]) -> list[Check]:
 
 
 def name_check(serial: str) -> Check:
-    """T082: the package's own libc (musl) resolves the test name, and the test page is fetched by that name."""
+    """T082 (#556): the package's own libc (musl) resolves the test name over DNS, and the test page
+    is fetched by that name."""
     found = last_match(NAME_LINE, serial)
     if found is None:
         return Check("name-resolution", False, "the probe measured no name lookup")
     host, status, via = found
-    return Check("name-resolution", status == "0" and via == "package-libc-hosts",
+    return Check("name-resolution", status == "0" and via == "package-libc-dns",
                  f"{host} through the package's libc ({via}): status {status}")
 
 
@@ -1026,8 +1127,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     disk = directory / "data.ext4"
     outcome = "not-run"
     tls_good = tls_bad = None
+    dns_server = None
     with PageServer(port=GUEST_HTTP_PORT, guest_address=GUEST_HOST) as server, \
             tempfile.TemporaryDirectory(dir=scratch) as inputs, ExitStack() as stack:
+        dns_server = stack.enter_context(DnsServer(DNS_RECORDS, port=GUEST_DNS_PORT))
         inputs_dir = Path(inputs)
         bad_url, tls_files = None, ()
         if scenario == "tabs":
@@ -1065,6 +1168,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         "".join(json.dumps(entry) + "\n" for entry in server.entries()), encoding="utf-8")
     good_events = tls_good.events() if tls_good else []
     bad_events = tls_bad.events() if tls_bad else []
+    dns_queries = dns_server.queries() if dns_server else []
+    (run_dir / "dns.log").write_text(
+        "".join(json.dumps(event) + "\n" for event in dns_queries), encoding="utf-8")
     if scenario == "tls":
         (run_dir / "tls.log").write_text(
             "".join(json.dumps({"server": name, **event}) + "\n"
@@ -1098,6 +1204,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "bad_url": bad_url,
         "requests": requests,
         "reports": reports,
+        "dns_queries": dns_queries,
         "tls": {"trusted": good_events, "untrusted": bad_events} if scenario == "tls" else None,
         "checks": [check._asdict() for check in checks],
         "passed": passed,

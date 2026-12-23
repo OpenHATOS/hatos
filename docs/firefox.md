@@ -1342,5 +1342,8 @@ Nothing was committed. The changes are in the working tree of the branch.
 - The TLS server does its handshake on the accept thread (`TlsServer.get_request`), so a client that stalls the handshake holds the accept loop for up to 10 s. No run showed this.
 - `smoke-x86-firefox-lifecycle` still uses `PageServer()`'s default address `10.0.2.100`, which is not forwarded by any harness. Its page URL is unchanged by this session and not measured here.
 - No CA bundle is added. The package's NSS has the built-in roots module `libnssckbi`, with about 167 roots, measured with `certutil`. Whether a CA bundle is needed is decided by the TLS run.
-- DNS through the resolver is unverified (#556).
+- The isolated smoke namespace now runs a local UDP `DnsServer` on `127.0.0.1:53` (guest `10.0.2.2:53`),
+  answering `A` queries for `hatos-smoke.test` and `hatos-untrusted.test` with `10.0.2.2` (`NOERROR` empty
+  for `AAAA`, `NXDOMAIN` for other names). The probe points `/etc/resolv.conf` at `10.0.2.2` without adding
+  `/etc/hosts` entries for the test names and checks resolution via `via=package-libc-dns` (#556).
 - `/proc/net/route` is now exposed by the Rust kernel from its DHCP IPv4 stack, so `busybox route -n` displays the DHCP default route and connected subnet route and the probe reports `FIREFOX SMOKE NET route=default via=10.0.2.2 status=0` (#554; verified on both `igb` and `virtio` via `just smoke-x86-rust-net`).
