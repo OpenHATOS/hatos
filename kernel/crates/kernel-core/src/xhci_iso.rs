@@ -97,10 +97,64 @@ pub fn endpoint_dw4(max_esit_payload: u16, average_trb_length: u16) -> u32 {
 pub const TRB_TYPE_ISOCH: u32 = 5;
 /// Link TRB type.
 pub const TRB_TYPE_LINK: u32 = 6;
+/// Reset Endpoint Command TRB type (xHCI §6.4.3.7).
+pub const TRB_TYPE_RESET_ENDPOINT: u32 = 14;
+/// Stop Endpoint Command TRB type (xHCI §6.4.3.8).
+pub const TRB_TYPE_STOP_ENDPOINT: u32 = 15;
+/// Set TR Dequeue Pointer Command TRB type (xHCI §6.4.3.9).
+pub const TRB_TYPE_SET_TR_DEQUEUE: u32 = 16;
 /// Interrupt-on-completion flag of a Transfer TRB.
 pub const TRB_IOC: u32 = 1 << 5;
 /// Frame-ID field modulus: frame numbers are 11 bits.
 pub const FRAME_MODULUS: u16 = 2048;
+
+/// xHCI Completion Code: Success.
+pub const CC_SUCCESS: u8 = 1;
+/// xHCI Completion Code: Short Packet.
+pub const CC_SHORT_PACKET: u8 = 13;
+/// xHCI Completion Code: Ring Underrun.
+pub const CC_RING_UNDERRUN: u8 = 14;
+/// xHCI Completion Code: Ring Overrun.
+pub const CC_RING_OVERRUN: u8 = 15;
+/// xHCI Completion Code: Context State Error.
+pub const CC_CONTEXT_STATE_ERROR: u8 = 19;
+/// xHCI Completion Code: Missed Service Error.
+pub const CC_MISSED_SERVICE_ERROR: u8 = 23;
+
+/// Parameter and control words of one xHCI Command Ring TRB (cycle bit added by the ring).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandTrb {
+    pub parameter: u64,
+    pub control: u32,
+}
+
+/// Encodes a Reset Endpoint Command TRB with `TSP = 0` so transfer state is cleared (#550).
+#[must_use]
+pub fn reset_endpoint_trb(slot: u32, dci: u32) -> CommandTrb {
+    CommandTrb {
+        parameter: 0,
+        control: (slot & 0xff) << 24 | (dci & 0x1f) << 16 | TRB_TYPE_RESET_ENDPOINT << 10,
+    }
+}
+
+/// Encodes a Stop Endpoint Command TRB with `SP = 0` (#550).
+#[must_use]
+pub fn stop_endpoint_trb(slot: u32, dci: u32) -> CommandTrb {
+    CommandTrb {
+        parameter: 0,
+        control: (slot & 0xff) << 24 | (dci & 0x1f) << 16 | TRB_TYPE_STOP_ENDPOINT << 10,
+    }
+}
+
+/// Encodes a Set TR Dequeue Pointer Command TRB pointing at 16-byte-aligned `dequeue_ptr`
+/// with Dequeue Cycle State `dcs & 1` and `SCT = 0` (#550).
+#[must_use]
+pub fn set_tr_dequeue_trb(slot: u32, dci: u32, dequeue_ptr: u64, dcs: u32) -> CommandTrb {
+    CommandTrb {
+        parameter: (dequeue_ptr & !0xf) | u64::from(dcs & 1),
+        control: (slot & 0xff) << 24 | (dci & 0x1f) << 16 | TRB_TYPE_SET_TR_DEQUEUE << 10,
+    }
+}
 
 /// The three words of an isochronous TRB as the controller reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +249,15 @@ impl FrameSchedule {
     pub fn restarts(&self) -> u32 {
         self.restarts
     }
+
+    /// Resets the schedule after an endpoint recovery so the next packet starts
+    /// `START_LEAD_FRAMES` ahead of the current frame (#550).
+    pub fn reset(&mut self) {
+        if self.next.is_some() {
+            self.restarts += 1;
+        }
+        self.next = None;
+    }
 }
 
 /// What a completion code means for an isochronous OUT transfer.
@@ -202,21 +265,26 @@ impl FrameSchedule {
 pub enum IsoCompletion {
     /// The packet was sent (success, or a short packet on OUT).
     Done,
-    /// The packet was lost (missed service, overrun, underrun or transaction error).
-    /// The stream continues and the lost packet is counted.
+    /// Missed Service Error (23) or Ring Overrun (15): recover the endpoint with
+    /// Reset Endpoint (falling back to Stop Endpoint when not Halted) and Set TR
+    /// Dequeue Pointer before queueing new packets (#550).
+    Recover,
+    /// The packet was lost without requiring an endpoint reset (transaction error 4,
+    /// ring underrun 14, or isoch buffer overrun 31).
     Lost,
     /// Any other code ends the stream.
     Fatal,
 }
 
-/// Completion code 1 is success, 13 a short packet. 4 is a USB transaction error,
-/// 14 and 15 ring underrun and overrun, 23 missed service error, and 31 isoch
-/// buffer overrun.
+/// Completion code 1 is success, 13 a short packet. 15 (ring overrun) and 23
+/// (missed service error) trigger endpoint recovery. 4 (USB transaction error),
+/// 14 (ring underrun) and 31 (isoch buffer overrun) count a lost packet.
 #[must_use]
 pub fn classify_iso_completion(code: u8) -> IsoCompletion {
     match code {
-        1 | 13 => IsoCompletion::Done,
-        4 | 14 | 15 | 23 | 31 => IsoCompletion::Lost,
+        CC_SUCCESS | CC_SHORT_PACKET => IsoCompletion::Done,
+        CC_RING_OVERRUN | CC_MISSED_SERVICE_ERROR => IsoCompletion::Recover,
+        4 | CC_RING_UNDERRUN | 31 => IsoCompletion::Lost,
         _ => IsoCompletion::Fatal,
     }
 }
@@ -307,6 +375,84 @@ impl IsoOutRing {
         self.tail = (index + 1) % self.usable;
         self.in_flight -= count;
         Some(count)
+    }
+
+    /// Returns the `(index, cycle)` where the next TRB will be enqueued.
+    #[must_use]
+    pub fn next_enqueue(&self) -> (usize, u32) {
+        (self.head, self.cycle)
+    }
+
+    /// Abandons all remaining in-flight TRBs after the hardware TR Dequeue Pointer
+    /// has been moved to the producer's `head`, returning `(head, cycle)` (#550).
+    pub fn reset_to_head(&mut self) -> (usize, u32) {
+        self.tail = self.head;
+        self.in_flight = 0;
+        (self.head, self.cycle)
+    }
+}
+
+/// Outcome of [`recover_iso_endpoint`] (#550).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryResult {
+    /// The endpoint was reset/stopped and its hardware TR Dequeue Pointer now matches
+    /// `(next_index, dcs)` on the software ring.
+    Recovered { next_index: usize, dcs: u32 },
+    /// One of the recovery commands timed out (`code == 0`) or failed with `code`.
+    Failed { command: u32, code: u8 },
+}
+
+/// Runs the xHCI isochronous endpoint recovery sequence for Missed Service (23) or
+/// Ring Overrun (15):
+///
+/// 1. Submits Reset Endpoint (`TSP = 0`) to move a Halted endpoint to Stopped.
+/// 2. If Reset Endpoint returns Context State Error (19) because an isochronous
+///    endpoint stayed Running (or was already Stopped), submits Stop Endpoint.
+/// 3. Submits Set TR Dequeue Pointer targeting the producer's next enqueue slot
+///    and cycle state.
+/// 4. On success, advances `ring` to `head` (`in_flight = 0`) and resets `schedule`.
+///
+/// `submit` sends one [`CommandTrb`] on the controller command ring and returns its
+/// completion code (`None` on timeout).
+pub fn recover_iso_endpoint(
+    slot: u32,
+    dci: u32,
+    ring_base: u64,
+    ring: &mut IsoOutRing,
+    schedule: &mut FrameSchedule,
+    mut submit: impl FnMut(CommandTrb) -> Option<u8>,
+) -> RecoveryResult {
+    match submit(reset_endpoint_trb(slot, dci)) {
+        Some(CC_SUCCESS) => {}
+        Some(CC_CONTEXT_STATE_ERROR) => match submit(stop_endpoint_trb(slot, dci)) {
+            Some(CC_SUCCESS | CC_CONTEXT_STATE_ERROR) => {}
+            code => {
+                return RecoveryResult::Failed {
+                    command: TRB_TYPE_STOP_ENDPOINT,
+                    code: code.unwrap_or(0),
+                };
+            }
+        },
+        code => {
+            return RecoveryResult::Failed {
+                command: TRB_TYPE_RESET_ENDPOINT,
+                code: code.unwrap_or(0),
+            };
+        }
+    }
+
+    let (next_index, dcs) = ring.next_enqueue();
+    let dequeue_ptr = ring_base + (next_index as u64) * 16;
+    match submit(set_tr_dequeue_trb(slot, dci, dequeue_ptr, dcs)) {
+        Some(CC_SUCCESS) => {
+            ring.reset_to_head();
+            schedule.reset();
+            RecoveryResult::Recovered { next_index, dcs }
+        }
+        code => RecoveryResult::Failed {
+            command: TRB_TYPE_SET_TR_DEQUEUE,
+            code: code.unwrap_or(0),
+        },
     }
 }
 
@@ -614,10 +760,20 @@ mod tests {
     }
 
     #[test]
-    fn completion_codes_split_into_done_lost_and_fatal() {
-        assert_eq!(classify_iso_completion(1), IsoCompletion::Done);
-        assert_eq!(classify_iso_completion(13), IsoCompletion::Done);
-        for code in [4, 14, 15, 23, 31] {
+    fn completion_codes_split_into_done_recover_lost_and_fatal() {
+        assert_eq!(classify_iso_completion(CC_SUCCESS), IsoCompletion::Done);
+        assert_eq!(
+            classify_iso_completion(CC_SHORT_PACKET),
+            IsoCompletion::Done
+        );
+        for code in [CC_RING_OVERRUN, CC_MISSED_SERVICE_ERROR] {
+            assert_eq!(
+                classify_iso_completion(code),
+                IsoCompletion::Recover,
+                "code {code}"
+            );
+        }
+        for code in [4, CC_RING_UNDERRUN, 31] {
             assert_eq!(
                 classify_iso_completion(code),
                 IsoCompletion::Lost,
@@ -626,6 +782,196 @@ mod tests {
         }
         assert_eq!(classify_iso_completion(6), IsoCompletion::Fatal);
         assert_eq!(classify_iso_completion(11), IsoCompletion::Fatal);
+    }
+
+    #[test]
+    fn recovery_command_trbs_encode_slot_dci_type_and_dequeue_pointer() {
+        let reset = reset_endpoint_trb(3, 4);
+        assert_eq!(reset.parameter, 0);
+        assert_eq!(reset.control, 3 << 24 | 4 << 16 | 14 << 10);
+
+        let stop = stop_endpoint_trb(3, 4);
+        assert_eq!(stop.parameter, 0);
+        assert_eq!(stop.control, 3 << 24 | 4 << 16 | 15 << 10);
+
+        // Low 4 bits of dequeue_ptr are masked; bit 0 carries DCS.
+        let set_deq = set_tr_dequeue_trb(3, 4, 0x1000_004f, 1);
+        assert_eq!(set_deq.parameter, 0x1000_0041);
+        assert_eq!(set_deq.control, 3 << 24 | 4 << 16 | 16 << 10);
+
+        let set_deq_zero = set_tr_dequeue_trb(3, 4, 0x1000_0040, 0);
+        assert_eq!(set_deq_zero.parameter, 0x1000_0040);
+    }
+
+    #[test]
+    fn injected_missed_service_recovers_halted_endpoint_and_resumes_queueing() {
+        let ring_base = 0x2000_0000_u64;
+        let mut ring = IsoOutRing::new(15, 8);
+        let mut schedule = FrameSchedule::new(1);
+        // Queue 5 packets (slots 0..5), complete slot 0, then inject Missed Service on slot 1.
+        for _ in 0..5 {
+            let _ = ring.queue().unwrap();
+            let _ = schedule.next_frame_id(100);
+        }
+        assert_eq!(ring.complete_through(0), Some(1));
+        assert_eq!(
+            classify_iso_completion(CC_MISSED_SERVICE_ERROR),
+            IsoCompletion::Recover
+        );
+        assert_eq!(ring.complete_through(1), Some(1));
+        assert_eq!(ring.in_flight(), 3);
+
+        let mut issued = [CommandTrb {
+            parameter: 0,
+            control: 0,
+        }; 4];
+        let mut count = 0;
+        let result = recover_iso_endpoint(2, 4, ring_base, &mut ring, &mut schedule, |trb| {
+            issued[count] = trb;
+            count += 1;
+            Some(CC_SUCCESS)
+        });
+        assert_eq!(
+            result,
+            RecoveryResult::Recovered {
+                next_index: 5,
+                dcs: 1
+            }
+        );
+        assert_eq!(count, 2);
+        assert_eq!(issued[0], reset_endpoint_trb(2, 4));
+        assert_eq!(issued[1], set_tr_dequeue_trb(2, 4, ring_base + 5 * 16, 1));
+        assert_eq!(ring.in_flight(), 0);
+        assert_eq!(schedule.restarts(), 1);
+        // Next queued packet lands at slot 5 with cycle 1 and restarts frame schedule cleanly.
+        let next = ring.queue().unwrap();
+        assert_eq!((next.index, next.cycle), (5, 1));
+        assert_eq!(schedule.next_frame_id(500), 508);
+        assert_eq!(ring.complete_through(5), Some(1));
+        assert_eq!(ring.in_flight(), 0);
+    }
+
+    #[test]
+    fn injected_ring_overrun_falls_back_to_stop_endpoint_and_preserves_wrapped_cycle() {
+        let ring_base = 0x3000_0000_u64;
+        let mut ring = IsoOutRing::new(3, 3);
+        let mut schedule = FrameSchedule::new(1);
+        // Fill and wrap the 3-slot ring so head returns to 0 with cycle 0.
+        for _ in 0..3 {
+            let _ = ring.queue().unwrap();
+            let _ = schedule.next_frame_id(10);
+        }
+        assert_eq!(ring.next_enqueue(), (0, 0));
+        assert_eq!(
+            classify_iso_completion(CC_RING_OVERRUN),
+            IsoCompletion::Recover
+        );
+
+        // Controller was Running (not Halted), so Reset Endpoint returns Context State Error (19),
+        // triggering Stop Endpoint followed by Set TR Dequeue Pointer with DCS = 0.
+        let mut commands = [0_u32; 4];
+        let mut params = [0_u64; 4];
+        let mut count = 0;
+        let result = recover_iso_endpoint(5, 2, ring_base, &mut ring, &mut schedule, |trb| {
+            let kind = (trb.control >> 10) & 0x3f;
+            commands[count] = kind;
+            params[count] = trb.parameter;
+            count += 1;
+            if kind == TRB_TYPE_RESET_ENDPOINT {
+                Some(CC_CONTEXT_STATE_ERROR)
+            } else {
+                Some(CC_SUCCESS)
+            }
+        });
+        assert_eq!(
+            result,
+            RecoveryResult::Recovered {
+                next_index: 0,
+                dcs: 0
+            }
+        );
+        assert_eq!(
+            &commands[..count],
+            &[
+                TRB_TYPE_RESET_ENDPOINT,
+                TRB_TYPE_STOP_ENDPOINT,
+                TRB_TYPE_SET_TR_DEQUEUE
+            ]
+        );
+        assert_eq!(params[2], ring_base); // DCS = 0
+        assert_eq!(ring.in_flight(), 0);
+
+        // Already-Stopped endpoint: both Reset and Stop return Context State Error (19),
+        // and Set TR Dequeue Pointer still succeeds.
+        let mut step = 0;
+        let stopped_result =
+            recover_iso_endpoint(5, 2, ring_base, &mut ring, &mut schedule, |_trb| {
+                step += 1;
+                if step <= 2 {
+                    Some(CC_CONTEXT_STATE_ERROR)
+                } else {
+                    Some(CC_SUCCESS)
+                }
+            });
+        assert_eq!(
+            stopped_result,
+            RecoveryResult::Recovered {
+                next_index: 0,
+                dcs: 0
+            }
+        );
+    }
+
+    #[test]
+    fn recovery_command_failures_report_command_and_preserve_ring_state() {
+        let ring_base = 0x4000_0000_u64;
+        let mut ring = IsoOutRing::new(15, 8);
+        let mut schedule = FrameSchedule::new(1);
+        let _ = ring.queue().unwrap();
+        let _ = schedule.next_frame_id(50);
+
+        // Reset Endpoint timeout.
+        assert_eq!(
+            recover_iso_endpoint(1, 2, ring_base, &mut ring, &mut schedule, |_| None),
+            RecoveryResult::Failed {
+                command: TRB_TYPE_RESET_ENDPOINT,
+                code: 0
+            }
+        );
+        assert_eq!(ring.in_flight(), 1);
+
+        // Stop Endpoint error after Reset returned Context State Error.
+        assert_eq!(
+            recover_iso_endpoint(1, 2, ring_base, &mut ring, &mut schedule, |trb| {
+                if (trb.control >> 10) & 0x3f == TRB_TYPE_RESET_ENDPOINT {
+                    Some(CC_CONTEXT_STATE_ERROR)
+                } else {
+                    Some(11)
+                }
+            }),
+            RecoveryResult::Failed {
+                command: TRB_TYPE_STOP_ENDPOINT,
+                code: 11
+            }
+        );
+        assert_eq!(ring.in_flight(), 1);
+
+        // Set TR Dequeue Pointer error leaves ring and schedule unchanged.
+        assert_eq!(
+            recover_iso_endpoint(1, 2, ring_base, &mut ring, &mut schedule, |trb| {
+                if (trb.control >> 10) & 0x3f == TRB_TYPE_SET_TR_DEQUEUE {
+                    Some(19)
+                } else {
+                    Some(CC_SUCCESS)
+                }
+            }),
+            RecoveryResult::Failed {
+                command: TRB_TYPE_SET_TR_DEQUEUE,
+                code: 19
+            }
+        );
+        assert_eq!(ring.in_flight(), 1);
+        assert_eq!(schedule.restarts(), 0);
     }
 
     #[test]

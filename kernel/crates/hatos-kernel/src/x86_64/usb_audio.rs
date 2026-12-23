@@ -20,8 +20,8 @@ use core::{
 use kernel_core::abi::errno;
 use kernel_core::usb_class::{IsoCadence, IsoSpeed, PcmFrameLayout, packet_bytes};
 use kernel_core::xhci_iso::{
-    FrameSchedule, IsoCompletion, IsoOutRing, classify_iso_completion, frame_of_mfindex, isoch_trb,
-    link_control,
+    CommandTrb, FrameSchedule, IsoCompletion, IsoOutRing, RecoveryResult, classify_iso_completion,
+    frame_of_mfindex, isoch_trb, link_control, recover_iso_endpoint,
 };
 
 /// Usable TRB slots in the isochronous ring; index 15 holds the Link TRB.
@@ -64,8 +64,12 @@ struct Sink {
     /// PCM bytes accepted but not yet sent.
     staged: VecDeque<u8>,
     failed: bool,
+    /// Pending xHCI Reset Endpoint + Set TR Dequeue Pointer recovery (#550).
+    needs_recovery: bool,
     /// Completions whose packet was lost (missed service, overrun, transaction error).
     lost: u32,
+    /// Successful xHCI endpoint recoveries performed on this stream (#550).
+    recoveries: u32,
     /// Packets the controller completed.
     completed: u64,
     /// Bytes sent in packets.
@@ -103,7 +107,9 @@ pub(super) fn attach(endpoint: Endpoint) -> bool {
         schedule: FrameSchedule::new(interval_frames),
         staged: VecDeque::new(),
         failed: false,
+        needs_recovery: false,
         lost: 0,
+        recoveries: 0,
         completed: 0,
         sent: 0,
     });
@@ -135,7 +141,8 @@ pub(super) fn available() -> bool {
 }
 
 /// Called from the xHCI event path with a transfer event for this endpoint.
-/// `trb` is the completed TRB's address and `code` its completion code.
+/// `trb` is the completed TRB's address (or 0 for Ring Overrun/Underrun) and
+/// `code` its completion code.
 pub(super) fn complete(slot: u32, dci: u32, trb: u64, code: u8) {
     let mut guard = SINK.lock();
     let Some(sink) = guard.as_mut() else {
@@ -145,26 +152,93 @@ pub(super) fn complete(slot: u32, dci: u32, trb: u64, code: u8) {
         return;
     }
     let ring = sink.endpoint.ring as u64;
-    let Some(offset) = trb.checked_sub(ring) else {
-        return;
-    };
-    if offset % 16 != 0 || offset / 16 >= RING_USABLE as u64 {
-        return;
-    }
-    let Some(count) = sink.ring.complete_through((offset / 16) as usize) else {
-        return;
-    };
+    let completed = trb
+        .checked_sub(ring)
+        .filter(|offset| offset % 16 == 0 && offset / 16 < RING_USABLE as u64)
+        .and_then(|offset| sink.ring.complete_through((offset / 16) as usize));
     match classify_iso_completion(code) {
-        IsoCompletion::Done => sink.completed += count as u64,
-        IsoCompletion::Lost => {
-            sink.completed += count as u64;
+        IsoCompletion::Done => {
+            if let Some(count) = completed {
+                sink.completed += count as u64;
+            }
+        }
+        IsoCompletion::Recover => {
+            if let Some(count) = completed {
+                sink.completed += count as u64;
+            }
             sink.lost += 1;
+            sink.needs_recovery = true;
+        }
+        IsoCompletion::Lost => {
+            if let Some(count) = completed {
+                sink.completed += count as u64;
+            }
+            if completed.is_some() || trb == 0 {
+                sink.lost += 1;
+            }
         }
         IsoCompletion::Fatal => {
             sink.failed = true;
+            sink.needs_recovery = false;
             serial("HATOS USB audio: endpoint failed code=");
             serial_hex(u64::from(code));
             serial("\r\n");
+        }
+    }
+}
+
+/// Whether the attached playback endpoint `(slot, dci)` has a pending xHCI recovery (#550).
+pub(super) fn needs_recovery(slot: u32, dci: u32) -> bool {
+    SINK.lock().as_ref().is_some_and(|sink| {
+        sink.endpoint.slot == slot
+            && sink.endpoint.dci == dci
+            && sink.needs_recovery
+            && !sink.failed
+    })
+}
+
+/// Executes Reset Endpoint (with Stop Endpoint fallback) and Set TR Dequeue Pointer
+/// for `(slot, dci)` via `submit`, returning `true` if recovery succeeded (#550).
+pub(super) fn recover_with(
+    slot: u32,
+    dci: u32,
+    submit: impl FnMut(CommandTrb) -> Option<u8>,
+) -> bool {
+    let mut guard = SINK.lock();
+    let Some(sink) = guard.as_mut() else {
+        return false;
+    };
+    if sink.endpoint.slot != slot || sink.endpoint.dci != dci || !sink.needs_recovery || sink.failed
+    {
+        return false;
+    }
+    match recover_iso_endpoint(
+        slot,
+        dci,
+        sink.endpoint.ring as u64,
+        &mut sink.ring,
+        &mut sink.schedule,
+        submit,
+    ) {
+        RecoveryResult::Recovered { .. } => {
+            sink.needs_recovery = false;
+            sink.recoveries += 1;
+            serial("HATOS USB audio: recovered slot=");
+            serial_hex(u64::from(slot));
+            serial(" dci=");
+            serial_hex(u64::from(dci));
+            serial("\r\n");
+            true
+        }
+        RecoveryResult::Failed { command, code } => {
+            sink.needs_recovery = false;
+            sink.failed = true;
+            serial("HATOS USB audio: recovery failed cmd=");
+            serial_hex(u64::from(command));
+            serial(" code=");
+            serial_hex(u64::from(code));
+            serial("\r\n");
+            false
         }
     }
 }
@@ -185,7 +259,7 @@ impl Sink {
 
     /// Queues one isochronous TRB per full packet that the ring has room for.
     fn send_ready(&mut self) {
-        if self.failed {
+        if self.failed || self.needs_recovery {
             return;
         }
         let now = self.now_frame();
@@ -259,14 +333,16 @@ impl Sink {
 fn pump_wait(stall: &mut Option<(u64, i128)>) -> Result<(), i64> {
     super::xhci::pump_events();
     let now = clock::time_ns(1).map_err(|_| -errno::EIO)?;
-    let completed = SINK.lock().as_ref().map_or(0, |sink| sink.completed);
+    let progress = SINK.lock().as_ref().map_or(0, |sink| {
+        sink.completed.saturating_add(u64::from(sink.recoveries))
+    });
     match *stall {
-        Some((count, since)) if count == completed => {
+        Some((count, since)) if count == progress => {
             if now - since > STALL_NS {
                 return Err(-errno::EIO);
             }
         }
-        _ => *stall = Some((completed, now)),
+        _ => *stall = Some((progress, now)),
     }
     spin_loop();
     Ok(())
@@ -336,7 +412,7 @@ impl Drop for Playback {
                 break;
             }
             if sink.staged.is_empty() {
-                if sink.ring.in_flight() == 0 {
+                if sink.ring.in_flight() == 0 && !sink.needs_recovery {
                     serial("HATOS USB audio: drained bytes=");
                     serial_hex(sink.sent);
                     serial(" lost=");
