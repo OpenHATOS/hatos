@@ -4815,6 +4815,9 @@ fn process_prctl([option, value, third, fourth, fifth, _]: [u64; 6]) -> Result<i
         }
         // PR_SET_SECCOMP: no filter mode exists, so the call is refused (contract K7).
         22 => return Err(-errno::EINVAL),
+        // PR_CAPBSET_READ: HATOS has no bounding-set drop, so every defined capability is raised
+        // and any capability beyond CAP_LAST_CAP (including negative values) is EINVAL (#542).
+        kernel_core::cred::PR_CAPBSET_READ => return kernel_core::cred::capbset_read(value),
         _ => return Err(-errno::ENOSYS),
     }
     Ok(0)

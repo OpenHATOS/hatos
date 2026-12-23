@@ -623,18 +623,21 @@ the measured gap list are appended as K9 onwards during implementation.
   An unknown `which` is `EINVAL`.
 - `prctl(PR_SET_PTRACER)` (`0x59616d61`) returns `0` for `0`, for `PR_SET_PTRACER_ANY` (-1) and for a
   live pid. A pid that is not live, or another negative pid, is `EINVAL`, as Linux with Yama.
+- `prctl(PR_CAPBSET_READ, cap)` (option `23`, `#542`) returns `1` for valid capability numbers
+  `0..=40` (`CAP_LAST_CAP`) and `EINVAL` for out-of-range or negative capability numbers, matching
+  Linux with a full bounding set.
 - `clone(SIGCHLD, stack)` is `fork`: the child is a copy of the caller, and it runs on `stack` when
   `stack` is not zero. The other flag combinations keep their refusals.
 - Limits, not part of this clause: `ioprio_set` is `ENOSYS`; `PR_SET_PTRACER` records nothing,
-  because HATOS has no ptrace; `PUNCH_HOLE` and `ZERO_RANGE` are not implemented; `fallocate`
+  because HATOS has no ptrace; `PR_CAPBSET_DROP` is not implemented; `PUNCH_HOLE` and `ZERO_RANGE` are not implemented; `fallocate`
   reserves no blocks; the `ioprio` default for a group or user is the default of every process, not
-  an aggregate of stored priorities; `PR_CAPBSET_READ` (23) and `futex` (202) are not in K28.
+  an aggregate of stored priorities; `futex` (202) is not in K28.
 - Status (x86-64 Rust kernel): implemented. Checked by `tests/x86-k28-fileops.rs` (contract `k28`,
   on an NVMe data volume that holds the ext4 `/data`) and `tests/x86-k28-process.rs` (contract
   `k28-process`). The fixtures were red on the kernel before this clause: `fallocate`, `fchownat`,
-  `gettimeofday`, `ioprio_get`, `PR_SET_PTRACER` and `clone(SIGCHLD)` failed, and the hard-link,
+  `gettimeofday`, `ioprio_get`, `PR_SET_PTRACER`, `PR_CAPBSET_READ` and `clone(SIGCHLD)` failed, and the hard-link,
   symbolic-link and `utimensat` checks already passed. The pure logic is in `kernel-core`
-  (`fallocate`, `ioprio`, `ptracer`, `timeofday`, `cred::fchownat_flags`) with unit tests.
+  (`fallocate`, `ioprio`, `ptracer`, `timeofday`, `cred::fchownat_flags`, `cred::capbset_read`) with unit tests.
 
 ## K29. Interval timers: `setitimer`, `getitimer` and `alarm` for `ITIMER_REAL`
 
