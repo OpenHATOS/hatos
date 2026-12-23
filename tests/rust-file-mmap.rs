@@ -28,7 +28,7 @@ const ENOMEM: i32 = 12;
 const EOVERFLOW: i32 = 75;
 const EOPNOTSUPP: i32 = 95;
 const SIGBUS: i32 = 7;
-const SA_SIGINFO: usize = 4;
+const SA_SIGINFO: i32 = 4;
 const MREMAP_MAYMOVE: i32 = 1;
 
 const SYS_EVENTFD2: i64 = 19;
@@ -37,9 +37,9 @@ const SYS_EPOLL_CREATE1: i64 = 20;
 #[repr(C)]
 struct SigAction {
     sa_handler: usize,
-    sa_flags: usize,
-    sa_restorer: usize,
     sa_mask: [u64; 16],
+    sa_flags: i32,
+    sa_restorer: usize,
 }
 
 #[repr(C)]
