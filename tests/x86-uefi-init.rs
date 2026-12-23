@@ -641,6 +641,40 @@ fn test_metadata() -> bool {
     }
 }
 
+fn pty_fail(stage: &[u8], detail: i64) -> bool {
+    let mut line = [0_u8; 96];
+    let mut len = 0_usize;
+    let mut push = |bytes: &[u8]| {
+        let count = bytes.len().min(line.len().saturating_sub(len));
+        line[len..len + count].copy_from_slice(&bytes[..count]);
+        len += count;
+    };
+    push(b"HATOS x86 pty fail: ");
+    push(stage);
+    push(b" detail=");
+    let mut digits = [0_u8; 20];
+    let mut value = detail.unsigned_abs();
+    if detail < 0 {
+        push(b"-");
+    }
+    let mut pos = digits.len();
+    loop {
+        pos -= 1;
+        digits[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    push(&digits[pos..]);
+    push(b"\n");
+    // SAFETY: `line[..len]` is initialized and fd 1 is the serial console.
+    unsafe {
+        let _ = write(1, line.as_ptr(), len);
+    }
+    false
+}
+
 fn test_pty() -> bool {
     const TIOCGPTN: i32 = i32::from_ne_bytes(0x8004_5430_u32.to_ne_bytes());
     const TIOCSPTLCK: i32 = 0x4004_5431;
@@ -655,38 +689,48 @@ fn test_pty() -> bool {
             c"mode=0620,ptmxmode=0666".as_ptr().cast(),
         ) != 0
         {
-            return false;
+            return pty_fail(b"mount-devpts", i64::from(*__errno_location()));
         }
         let master = open(c"/dev/ptmx".as_ptr(), 2);
         let mut index = u32::MAX;
         if master < 0 || ioctl(master, TIOCGPTN, &raw mut index) != 0 || index != 0 {
-            return false;
+            return pty_fail(b"ptmx-open-or-gptn", i64::from(*__errno_location()));
         }
         let unlocked = 0_u32;
         if open(c"/dev/pts/0".as_ptr(), 2) >= 0
             || ioctl(master, TIOCSPTLCK, &raw const unlocked) != 0
         {
-            return false;
+            return pty_fail(b"pts0-unlock", i64::from(*__errno_location()));
         }
         let slave = open(c"/dev/pts/0".as_ptr(), 2);
         let mut buffer = [0_u8; 8];
-        slave >= 0
-            && syscall(8, master, 0_i64, 2_i32) == -1
-            && *__errno_location() == 29
-            && syscall(8, slave, 0_i64, 2_i32) == -1
-            && *__errno_location() == 29
-            && write(master, b"in\n".as_ptr(), 3) == 3
-            && read(slave, buffer.as_mut_ptr(), buffer.len()) == 3
-            && &buffer[..3] == b"in\n"
-            && read(master, buffer.as_mut_ptr(), buffer.len()) == 4
-            && &buffer[..4] == b"in\r\n"
-            && write(slave, b"out\n".as_ptr(), 4) == 4
-            && read(master, buffer.as_mut_ptr(), buffer.len()) == 5
-            && &buffer[..5] == b"out\r\n"
-            && close(master) == 0
-            && read(slave, buffer.as_mut_ptr(), buffer.len()) == 0
-            && open(c"/dev/pts/0".as_ptr(), 2) < 0
-            && close(slave) == 0
+        if slave < 0
+            || syscall(8, master, 0_i64, 2_i32) != -1
+            || *__errno_location() != 29
+            || syscall(8, slave, 0_i64, 2_i32) != -1
+            || *__errno_location() != 29
+        {
+            return pty_fail(b"pts0-open-or-lseek", i64::from(*__errno_location()));
+        }
+        if write(master, b"in\n".as_ptr(), 3) != 3
+            || read(slave, buffer.as_mut_ptr(), buffer.len()) != 3
+            || &buffer[..3] != b"in\n"
+            || read(master, buffer.as_mut_ptr(), buffer.len()) != 4
+            || &buffer[..4] != b"in\r\n"
+            || write(slave, b"out\n".as_ptr(), 4) != 4
+            || read(master, buffer.as_mut_ptr(), buffer.len()) != 5
+            || &buffer[..5] != b"out\r\n"
+        {
+            return pty_fail(b"pts0-io", i64::from(*__errno_location()));
+        }
+        if close(master) != 0
+            || read(slave, buffer.as_mut_ptr(), buffer.len()) != 0
+            || open(c"/dev/pts/0".as_ptr(), 2) >= 0
+            || close(slave) != 0
+        {
+            return pty_fail(b"pts0-hangup", i64::from(*__errno_location()));
+        }
+        true
     }
 }
 
@@ -726,14 +770,26 @@ fn test_user_pty() -> bool {
     unsafe {
         let child = syscall(57);
         if child == 0 {
-            let passed = syscall(106, 1001_u32) == 0
-                && syscall(105, 1001_u32) == 0
-                && check_user_pty();
+            let passed = if syscall(106, 1001_u32) != 0 || syscall(105, 1001_u32) != 0 {
+                pty_fail(b"user-drop-creds", i64::from(*__errno_location()))
+            } else {
+                check_user_pty()
+            };
             syscall(231, i32::from(!passed));
             return false;
         }
+        if child < 0 {
+            return pty_fail(b"user-fork", i64::from(*__errno_location()));
+        }
         let mut status = -1_i32;
-        child > 0 && syscall(61, child, &raw mut status, 0_u64, 0_u64) == child && status == 0
+        let waited = syscall(61, child, &raw mut status, 0_u64, 0_u64);
+        if waited != child {
+            return pty_fail(b"user-wait", i64::from(*__errno_location()));
+        }
+        if status != 0 {
+            return pty_fail(b"user-status", i64::from(status));
+        }
+        true
     }
 }
 
@@ -754,34 +810,47 @@ fn check_user_pty() -> bool {
             || *__errno_location() != 5
             || ioctl(master, 0x4004_5431_i32, &raw const unlocked) != 0
         {
-            return false;
+            return pty_fail(b"user-ptmx-setup", i64::from(*__errno_location()));
         }
         let by_path = open(c"/dev/pts/1".as_ptr(), 2);
         if by_path < 0 || close(by_path) != 0 {
-            return false;
+            return pty_fail(b"user-pts1-open", i64::from(*__errno_location()));
         }
         let slave = ioctl(master, 0x5441_i32, 0x80102_u64);
-        slave >= 0
-            && open(c"/dev/tty".as_ptr(), 2) == -1
-            && *__errno_location() == 6
-            && syscall(72, slave, 1_u64) == 1
-            && syscall(72, master, 4_u64, 0x800_u64) == 0
-            && syscall(72, master, 3_u64) == 0x802
-            && ioctl(slave, 0x540e_i32, 0_u64) == -1
-            && *__errno_location() == 1
-            && syscall(112) == syscall(39)
-            && ioctl(slave, 0x540e_i32, 0_u64) == 0
-            && check_controlling_pty(master)
-            && ioctl(slave, 0x5414_i32, size.as_ptr()) == 0
-            && ioctl(master, 0x5413_i32, actual_size.as_mut_ptr()) == 0
-            && actual_size == size
-            && ioctl(slave, 0x5401_i32, termios.as_mut_ptr()) == 0
-            && ioctl(master, 0x5402_i32, termios.as_ptr()) == 0
-            && check_pty_blocking_read(master, slave)
-            && check_pty_interrupt(master, slave, false)
-            && check_pty_interrupt(master, slave, true)
-            && close(slave) == 0
-            && close(master) == 0
+        if slave < 0
+            || open(c"/dev/tty".as_ptr(), 2) != -1
+            || *__errno_location() != 6
+            || syscall(72, slave, 1_u64) != 1
+            || syscall(72, master, 4_u64, 0x800_u64) != 0
+            || syscall(72, master, 3_u64) != 0x802
+            || ioctl(slave, 0x540e_i32, 0_u64) != -1
+            || *__errno_location() != 1
+            || syscall(112) != syscall(39)
+            || ioctl(slave, 0x540e_i32, 0_u64) != 0
+        {
+            return pty_fail(b"user-ctty-setup", i64::from(*__errno_location()));
+        }
+        if !check_controlling_pty(master) {
+            return false;
+        }
+        if ioctl(slave, 0x5414_i32, size.as_ptr()) != 0
+            || ioctl(master, 0x5413_i32, actual_size.as_mut_ptr()) != 0
+            || actual_size != size
+            || ioctl(slave, 0x5401_i32, termios.as_mut_ptr()) != 0
+            || ioctl(master, 0x5402_i32, termios.as_ptr()) != 0
+        {
+            return pty_fail(b"user-termios-winsz", i64::from(*__errno_location()));
+        }
+        if !check_pty_blocking_read(master, slave)
+            || !check_pty_interrupt(master, slave, false)
+            || !check_pty_interrupt(master, slave, true)
+        {
+            return false;
+        }
+        if close(slave) != 0 || close(master) != 0 {
+            return pty_fail(b"user-close", i64::from(*__errno_location()));
+        }
+        true
     }
 }
 
@@ -790,24 +859,54 @@ fn check_controlling_pty(master: i32) -> bool {
     // SAFETY: The path is terminated and both ioctls use an aligned process group ID.
     unsafe {
         let tty = open(c"/dev/tty".as_ptr(), 2);
-        tty >= 0
-            && ioctl(tty, 0x540f_i32, &raw mut group) == 0
-            && i64::from(group) == syscall(39)
-            && ioctl(tty, 0x5410_i32, &raw const group) == 0
-            && ioctl(master, 0x540f_i32, &raw mut group) == 0
-            && i64::from(group) == syscall(39)
-            && close(tty) == 0
+        if tty < 0
+            || ioctl(tty, 0x540f_i32, &raw mut group) != 0
+            || i64::from(group) != syscall(39)
+            || ioctl(tty, 0x5410_i32, &raw const group) != 0
+            || ioctl(master, 0x540f_i32, &raw mut group) != 0
+            || i64::from(group) != syscall(39)
+            || close(tty) != 0
+        {
+            return pty_fail(b"user-controlling-pty", i64::from(*__errno_location()));
+        }
+        true
     }
 }
 
-fn check_pty_interrupt(master: i32, slave: i32, sleeping: bool) -> bool {
-    // SAFETY: Both descriptors refer to the controlling PTY. The ioctl and
-    // wait4 pointers refer to initialized, correctly sized integers.
+fn reap_pty_child(child: i64) -> i32 {
+    let mut status = -1_i32;
+    // SAFETY: `child` is a live child PID and `status` is writable.
     unsafe {
+        let _ = syscall(62, child, 9_i32);
+        let _ = syscall(61, child, &raw mut status, 0_u64, 0_u64);
+    }
+    status
+}
+
+fn check_pty_interrupt(master: i32, slave: i32, sleeping: bool) -> bool {
+    let mut ready_pipe = [-1_i32; 2];
+    // SAFETY: Both descriptors refer to the controlling PTY. The pipe, ioctl,
+    // and wait4 pointers refer to initialized, correctly sized integers.
+    unsafe {
+        if syscall(22, ready_pipe.as_mut_ptr()) != 0 {
+            return pty_fail(
+                if sleeping { b"interrupt-sleep-pipe" } else { b"interrupt-read-pipe" },
+                i64::from(*__errno_location()),
+            );
+        }
+        let [ready_read, ready_write] = ready_pipe;
         let child = syscall(57);
         if child == 0 {
+            let _ = close(ready_read);
             if syscall(109, 0_i32, 0_i32) != 0 {
+                let _ = close(ready_write);
                 syscall(231, 2_i32);
+                return false;
+            }
+            // Publish process-group creation to the parent before entering the
+            // blocking syscall so TIOCSPGRP cannot race ahead of setpgid under load.
+            if write(ready_write, b"r".as_ptr(), 1) != 1 || close(ready_write) != 0 {
+                syscall(231, 3_i32);
                 return false;
             }
             if sleeping {
@@ -820,44 +919,125 @@ fn check_pty_interrupt(master: i32, slave: i32, sleeping: bool) -> bool {
             syscall(231, 1_i32);
             return false;
         }
+        let _ = close(ready_write);
         if child < 0 {
-            return false;
+            let err = i64::from(*__errno_location());
+            let _ = close(ready_read);
+            return pty_fail(
+                if sleeping { b"interrupt-sleep-fork" } else { b"interrupt-read-fork" },
+                err,
+            );
+        }
+        let mut token = 0_u8;
+        let got = read(ready_read, &raw mut token, 1);
+        let eof = if got == 1 {
+            read(ready_read, &raw mut token, 1)
+        } else {
+            -1
+        };
+        let _ = close(ready_read);
+        if got != 1 || token != b'r' || eof != 0 {
+            let status = reap_pty_child(child);
+            return pty_fail(
+                if sleeping { b"interrupt-sleep-ready" } else { b"interrupt-read-ready" },
+                i64::from(status),
+            );
         }
         let group = i32::try_from(child).unwrap_or_default();
-        let mut status = -1_i32;
+        if ioctl(slave, 0x5410_i32, &raw const group) != 0 {
+            let err = i64::from(*__errno_location());
+            let _ = reap_pty_child(child);
+            return pty_fail(
+                if sleeping { b"interrupt-sleep-tiocspgrp" } else { b"interrupt-read-tiocspgrp" },
+                err,
+            );
+        }
+        // Give the child a turn to enter read(slave) or nanosleep before VINTR.
         syscall(24);
-        ioctl(slave, 0x5410_i32, &raw const group) == 0
-            && write(master, b"\x03".as_ptr(), 1) == 1
-            && syscall(61, child, &raw mut status, 0_u64, 0_u64) == child
-            && status == 2
+        if write(master, b"\x03".as_ptr(), 1) != 1 {
+            let err = i64::from(*__errno_location());
+            let _ = reap_pty_child(child);
+            return pty_fail(
+                if sleeping { b"interrupt-sleep-vintr" } else { b"interrupt-read-vintr" },
+                err,
+            );
+        }
+        let mut status = -1_i32;
+        if syscall(61, child, &raw mut status, 0_u64, 0_u64) != child {
+            return pty_fail(
+                if sleeping { b"interrupt-sleep-wait" } else { b"interrupt-read-wait" },
+                i64::from(*__errno_location()),
+            );
+        }
+        if status != 2 {
+            return pty_fail(
+                if sleeping { b"interrupt-sleep-status" } else { b"interrupt-read-status" },
+                i64::from(status),
+            );
+        }
+        true
     }
 }
 
 fn check_pty_blocking_read(master: i32, slave: i32) -> bool {
     let mut output = [0_u8; 8];
-    // SAFETY: The PTY and data buffers stay open and live through both reads.
+    let mut ready_pipe = [-1_i32; 2];
+    // SAFETY: The PTY, pipe, and data buffers stay open and live through both reads.
     unsafe {
         if syscall(72, slave, 4_u64, 0x800_u64) != 0
             || read(slave, output.as_mut_ptr(), output.len()) != -1
             || *__errno_location() != 11
             || syscall(72, slave, 4_u64, 0_u64) != 0
         {
-            return false;
+            return pty_fail(b"blocking-read-nonblock", i64::from(*__errno_location()));
         }
+        if syscall(22, ready_pipe.as_mut_ptr()) != 0 {
+            return pty_fail(b"blocking-read-pipe", i64::from(*__errno_location()));
+        }
+        let [ready_read, ready_write] = ready_pipe;
         let child = syscall(57);
         if child == 0 {
+            let _ = close(ready_read);
+            if write(ready_write, b"r".as_ptr(), 1) != 1 || close(ready_write) != 0 {
+                syscall(231, 2_i32);
+                return false;
+            }
             let passed = read(slave, output.as_mut_ptr(), output.len()) == 3 && &output[..3] == b"ok\n";
             syscall(231, i32::from(!passed));
             return false;
         }
+        let _ = close(ready_write);
         if child < 0 {
-            return false;
+            let err = i64::from(*__errno_location());
+            let _ = close(ready_read);
+            return pty_fail(b"blocking-read-fork", err);
+        }
+        let mut token = 0_u8;
+        let got = read(ready_read, &raw mut token, 1);
+        let eof = if got == 1 {
+            read(ready_read, &raw mut token, 1)
+        } else {
+            -1
+        };
+        let _ = close(ready_read);
+        if got != 1 || token != b'r' || eof != 0 {
+            let status = reap_pty_child(child);
+            return pty_fail(b"blocking-read-ready", i64::from(status));
         }
         syscall(24);
         let mut status = -1_i32;
-        write(master, b"ok\n".as_ptr(), 3) == 3
-            && syscall(61, child, &raw mut status, 0_u64, 0_u64) == child
-            && status == 0
+        if write(master, b"ok\n".as_ptr(), 3) != 3 {
+            let err = i64::from(*__errno_location());
+            let _ = reap_pty_child(child);
+            return pty_fail(b"blocking-read-write", err);
+        }
+        if syscall(61, child, &raw mut status, 0_u64, 0_u64) != child {
+            return pty_fail(b"blocking-read-wait", i64::from(*__errno_location()));
+        }
+        if status != 0 {
+            return pty_fail(b"blocking-read-status", i64::from(status));
+        }
+        true
     }
 }
 
