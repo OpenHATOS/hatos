@@ -249,7 +249,8 @@ timestamp updates on MemFs. `just smoke-x86-rust-nvme` repeats the file
 operations on a disposable ext4 data volume in QEMU. Exit codes 201–208
 identify the filesystem step that failed in `tests/x86-uefi-init.rs`, and
 PTY failures (exit code `10` / `0xa`) print a `HATOS x86 pty fail:` line with
-the failing stage and `errno` or child wait status to the serial log.
+the failing stage and its `errno`, return value, or child wait status to the
+serial log.
 
 `just smoke-x86-rust-uefi` uses a disposable EFI disk and an embedded
 static musl `/init`. After the page-table switch, the serial log must show
