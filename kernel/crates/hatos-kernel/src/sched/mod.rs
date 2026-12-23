@@ -334,7 +334,10 @@ pub fn current_vm() -> Option<Arc<IrqSpinLock<VmSpace>>> {
     with_current(|t| t.vm.clone()).flatten()
 }
 
-/// Resolve a user translation fault (including lazy main-stack growth) and recheck access.
+/// Resolve a user translation or `CoW` fault (including lazy main-stack growth) and recheck access.
+///
+/// Frame allocation and any page-cache/swap/OOM reclaim happen outside `vm.lock()` so the
+/// kernel never inverts `SCHEDULER -> VmSpace` or self-deadlocks on a shared VM (#50).
 pub fn handle_user_fault(
     fault_va: u64,
     write: bool,
@@ -345,29 +348,47 @@ pub fn handle_user_fault(
         return Ok(false);
     };
     let rlim_stack = current_rlimit(rlimit::RLIMIT_STACK).rlim_cur;
-    {
-        let mut space = vm.lock();
-        if !space.needs_frame(fault_va, write, execute) {
-            if !execute && space.try_grow_stack(fault_va, sp_el0, rlim_stack) {
-                // Fall through to allocate and map the newly grown stack page.
-            } else {
+    for attempt in 0..2 {
+        {
+            let mut space = vm.lock();
+            let needs_alloc = space.needs_frame(fault_va, write, execute)
+                || (!execute && space.try_grow_stack(fault_va, sp_el0, rlim_stack)?)
+                || (write && space.needs_cow_frame(fault_va));
+            if !needs_alloc {
                 return Ok(space.retry_user_fault(fault_va, write, execute));
             }
         }
-    }
-    let pa = crate::mm::alloc_user_frame().ok_or(-errno::ENOMEM)?;
-    let mut space = vm.lock();
-    if !space.needs_frame(fault_va, write, execute) {
-        crate::mm::free_frame(pa);
-        return Ok(space.retry_user_fault(fault_va, write, execute));
-    }
-    match space.install_page(fault_va, pa) {
-        Ok(true) => Ok(space.retry_user_fault(fault_va, write, execute)),
-        outcome => {
-            crate::mm::free_frame(pa);
-            outcome
+        let pa = crate::mm::alloc_user_frame().ok_or(-errno::ENOMEM)?;
+        let retry_after_reclaim = {
+            let mut space = vm.lock();
+            if space.needs_frame(fault_va, write, execute) {
+                match space.install_page(fault_va, pa) {
+                    Ok(true) => return Ok(space.retry_user_fault(fault_va, write, execute)),
+                    Err(err) if err == -errno::ENOMEM && attempt == 0 => {
+                        crate::mm::free_frame(pa);
+                        true
+                    }
+                    outcome => {
+                        crate::mm::free_frame(pa);
+                        return outcome;
+                    }
+                }
+            } else if write && space.needs_cow_frame(fault_va) {
+                let (resolved, consumed) = space.resolve_cow_fault_with_frame(fault_va, pa);
+                if !consumed {
+                    crate::mm::free_frame(pa);
+                }
+                return Ok(resolved);
+            } else {
+                crate::mm::free_frame(pa);
+                return Ok(space.retry_user_fault(fault_va, write, execute));
+            }
+        };
+        if !retry_after_reclaim || !crate::mm::try_reclaim_frames(4) {
+            return Err(-errno::ENOMEM);
         }
     }
+    Err(-errno::ENOMEM)
 }
 
 /// Replace task roots and working directories that pointed at the old namespace root.
@@ -556,7 +577,19 @@ pub fn clone_current(
     let child_vm = if share_vm {
         parent_vm.clone()
     } else {
-        let cloned = parent_vm.lock().clone_cow().ok_or(-errno::ENOMEM)?;
+        // Bind the first attempt before matching so `parent_vm.lock()` is released before
+        // reclaim or retry runs (#50).
+        let first_clone = parent_vm.lock().clone_cow();
+        let cloned = match first_clone {
+            Ok(vm) => vm,
+            Err(crate::mm::vm::VmError::FrameExhausted) if crate::mm::try_reclaim_frames(128) => {
+                parent_vm
+                    .lock()
+                    .clone_cow()
+                    .map_err(crate::mm::vm::VmError::into_errno)?
+            }
+            Err(err) => return Err(err.into_errno()),
+        };
         Arc::new(IrqSpinLock::new(cloned))
     };
 
@@ -696,10 +729,22 @@ pub fn clone_current(
     Ok(child_pid)
 }
 
+fn build_exec_vm(
+    elf_bytes: &[u8],
+    arg_refs: &[&str],
+    env_refs: &[&str],
+    random16: [u8; 16],
+) -> Result<(VmSpace, crate::mm::vm::LoadedElf, u64), crate::mm::vm::VmError> {
+    let mut new_vm = VmSpace::new().ok_or(crate::mm::vm::VmError::FrameExhausted)?;
+    let loaded = new_vm.load_elf(elf_bytes)?;
+    let sp = new_vm.setup_user_stack(arg_refs, env_refs, loaded, random16)?;
+    Ok((new_vm, loaded, sp))
+}
+
 /// Replace the current process image (`execve`), resetting its `TrapFrame` in place.
 ///
 /// # Errors
-/// Returns `-ENOENT`, `-ENOEXEC` (`-EINVAL`), or `-ENOMEM`.
+/// Returns `-ENOENT`, `-ENOEXEC` (`-EINVAL`), `-E2BIG`, or `-ENOMEM`.
 pub fn exec_current(
     frame: &mut TrapFrame,
     path: &vfs::PathRequest,
@@ -707,16 +752,30 @@ pub fn exec_current(
     envp: &[String],
 ) -> Result<(), i64> {
     let (elf_bytes, resolved_path) = vfs::read_exec(path)?;
-    let mut new_vm = VmSpace::new().ok_or(-errno::ENOMEM)?;
-    let loaded = new_vm.load_elf(&elf_bytes).map_err(|_| -errno::EINVAL)?;
     let mut random16 = [0u8; 16];
     drivers::rng::fill_bytes(&mut random16)?;
-
     let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let env_refs: Vec<&str> = envp.iter().map(String::as_str).collect();
-    let sp = new_vm
-        .setup_user_stack(&arg_refs, &env_refs, loaded, random16)
-        .ok_or(-errno::ENOMEM)?;
+
+    let (new_vm, loaded, sp) = {
+        let mut built = None;
+        let mut last_err = -errno::ENOMEM;
+        for attempt in 0..2 {
+            match build_exec_vm(&elf_bytes, &arg_refs, &env_refs, random16) {
+                Ok(res) => {
+                    built = Some(res);
+                    break;
+                }
+                Err(crate::mm::vm::VmError::FrameExhausted)
+                    if attempt == 0 && crate::mm::try_reclaim_frames(256) =>
+                {
+                    last_err = -errno::ENOMEM;
+                }
+                Err(err) => return Err(err.into_errno()),
+            }
+        }
+        built.ok_or(last_err)?
+    };
 
     new_vm.activate();
     if let Some(fds) = current_fds() {
