@@ -550,8 +550,9 @@ the measured gap list are appended as K9 onwards during implementation.
   `tests/x86-k26-signal-failure-record.rs` (contract `k26`), which expects the records of SIGSEGV,
   SIGKILL, SIGABRT and SIGTERM in that order and none for the other three children.
 - Limits, not part of this clause:
-  - A record does not name the sender of a `kill`. A SIGSEGV from `kill` reads through `signalfd`
-    as a kernel signal (`si_code` `SI_KERNEL`, no pid).
+  - A failure record does not name the sender of a `kill` (though `SA_SIGINFO`, `signalfd`, and
+    `rt_sigtimedwait` now report `SI_USER`/`SI_TKILL` with sender `si_pid`/`si_uid` for `SIGSEGV`
+    sent via `kill`/`tkill`/`tgkill`, `#478`).
   - The `pc` is the instruction at the return from the call that delivered the signal, not the
     instruction that sent it.
 

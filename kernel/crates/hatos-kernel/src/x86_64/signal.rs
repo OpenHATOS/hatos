@@ -386,7 +386,8 @@ pub(super) fn enter_handler(
     let (top, skip_red_zone) = if use_alternate {
         (alternate.base.checked_add(alternate.size).ok_or(())?, false)
     } else if on_alternate {
-        (current, false)
+        // Already running on the alternate stack: preserve the interrupted handler's red zone.
+        (current, true)
     } else {
         (current, true)
     };

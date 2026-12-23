@@ -389,8 +389,10 @@ pub mod x86_64 {
     ///
     /// The FP state (`fpstate_len` bytes, for example [`FXSAVE_SIZE`]) sits at the top. It is
     /// 64-byte aligned, as XSAVE requires. The frame sits below it and is 8 mod 16, so that the
-    /// handler's `(rsp + 8)` is 16-byte aligned on entry. `skip_red_zone` is true for the
-    /// normal stack and false for an alternate stack, where Linux does not skip the red zone.
+    /// handler's `(rsp + 8)` is 16-byte aligned on entry. `skip_red_zone` is `false` only when
+    /// switching onto an unused alternate-stack top, and `true` whenever interrupting code on
+    /// either the normal stack or an already-active alternate stack so live red-zone locals are
+    /// preserved.
     ///
     /// Returns `None` when the stack has no room, or when a subtraction would wrap.
     #[must_use]
@@ -622,12 +624,13 @@ pub mod x86_64 {
         }
 
         #[test]
-        fn an_alternate_stack_frame_does_not_skip_the_red_zone() {
+        fn fresh_alternate_stack_uses_top_while_nested_frame_preserves_red_zone() {
             let top = 0x0001_0000;
-            let plain = frame_layout(top, FXSAVE_SIZE, false).expect("room");
-            let skipped = frame_layout(top, FXSAVE_SIZE, true).expect("room");
-            assert!(plain.fpstate + FXSAVE_SIZE <= top);
-            assert!(skipped.frame < plain.frame);
+            let fresh_alt = frame_layout(top, FXSAVE_SIZE, false).expect("room");
+            let nested_alt = frame_layout(top, FXSAVE_SIZE, true).expect("room");
+            assert!(fresh_alt.fpstate + FXSAVE_SIZE <= top);
+            assert!(nested_alt.fpstate + FXSAVE_SIZE <= top - RED_ZONE);
+            assert!(nested_alt.frame < fresh_alt.frame);
         }
 
         #[test]

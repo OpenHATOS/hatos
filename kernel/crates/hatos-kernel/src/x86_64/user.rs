@@ -3497,6 +3497,11 @@ fn deliver_signal(frame: &mut SyscallFrame, result: i64, signal: u8) -> Result<(
                 }
             } else if let Some(index) = control_index(signal) {
                 SIGNALS.control_actions[index] = [0; 4];
+                for task in &mut *addr_of_mut!(RUNNABLE) {
+                    if task.context.id.tgid == ACTIVE.tgid {
+                        task.context.signals.control_actions[index] = [0; 4];
+                    }
+                }
             } else {
                 reset_handler(signal);
             }
@@ -3582,15 +3587,15 @@ fn has_deliverable_signal() -> bool {
     pending_control_signal().is_some() || alarm_due() || child_signal_due()
 }
 
-/// `rt_sigpending` (127, issue #478): writes the thread's pending signal mask.
+/// `rt_sigpending` (127, issue #478): writes the thread's pending-and-blocked signal mask.
 fn rt_sigpending(set_address: u64, size: u64) -> Result<i64, i64> {
     if size != 8 {
         return Err(-errno::EINVAL);
     }
     let output = user_buffer(set_address, 8, true).ok_or(-errno::EFAULT)?;
     discard_ignored_unblocked();
-    let pending = pending_signals(u64::MAX);
-    // SAFETY: `output` was validated for 8 writable bytes.
+    // SAFETY: `SIGNAL_MASK` belongs to the active thread; `output` was validated for 8 bytes.
+    let pending = pending_signals(unsafe { SIGNAL_MASK });
     unsafe { output.cast::<u64>().write_unaligned(pending) };
     Ok(0)
 }
@@ -3600,6 +3605,19 @@ fn rt_sigpending(set_address: u64, size: u64) -> Result<i64, i64> {
 /// number. Returns `EAGAIN` on timeout expiration and `EINTR` if an unblocked non-watched signal
 /// interrupts the wait.
 fn rt_sigtimedwait(frame: &mut SyscallFrame) -> Result<i64, i64> {
+    let result = rt_sigtimedwait_inner(frame);
+    // Preserve `WAIT_DEADLINE` only when yielding for a syscall restart; clear it on every
+    // terminal return or error so a subsequent wait cannot inherit a stale deadline.
+    // SAFETY: The dispatcher owns `READINESS_RESTART` and `WAIT_DEADLINE`.
+    unsafe {
+        if !READINESS_RESTART {
+            WAIT_DEADLINE = None;
+        }
+    }
+    result
+}
+
+fn rt_sigtimedwait_inner(frame: &mut SyscallFrame) -> Result<i64, i64> {
     let [uthese, uinfo, uts, sigsetsize, ..] = frame.args;
     if sigsetsize != 8 {
         return Err(-errno::EINVAL);
@@ -3645,10 +3663,9 @@ fn rt_sigtimedwait(frame: &mut SyscallFrame) -> Result<i64, i64> {
         discard_ignored_unblocked();
         if let Some(signal) = sigmask::next_matching_signal(pending_signals(u64::MAX), watched) {
             let info = super::signal::siginfo_from_words(take_pending_signal_info(signal));
-            // SAFETY: The dispatcher owns `WAIT_DEADLINE` and `info_out` was validated above.
-            unsafe {
-                WAIT_DEADLINE = None;
-                if let Some(output) = info_out {
+            // SAFETY: `info_out` was validated above.
+            if let Some(output) = info_out {
+                unsafe {
                     output
                         .cast::<kernel_core::sigframe::x86_64::SigInfo>()
                         .write_unaligned(info);
@@ -3660,13 +3677,9 @@ fn rt_sigtimedwait(frame: &mut SyscallFrame) -> Result<i64, i64> {
             && (immediate_poll
                 || deadline.is_some_and(|dl| monotonic_ns().is_ok_and(|now| now >= dl)))
         {
-            // SAFETY: The dispatcher owns `WAIT_DEADLINE`.
-            unsafe { WAIT_DEADLINE = None };
             return Err(-errno::EAGAIN);
         }
         if has_deliverable_signal() {
-            // SAFETY: The dispatcher owns `WAIT_DEADLINE`.
-            unsafe { WAIT_DEADLINE = None };
             return Err(-errno::EINTR);
         }
         // SAFETY: Only the dispatcher reads and schedules tasks.

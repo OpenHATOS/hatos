@@ -29,7 +29,7 @@
 #![no_main]
 
 use core::{
-    arch::naked_asm,
+    arch::{asm, naked_asm},
     ffi::{c_char, c_int, c_long, c_ulong, c_void},
     panic::PanicInfo,
     ptr,
@@ -63,6 +63,8 @@ const NANOSLEEP: c_long = 35;
 const RT_SIGPENDING: c_long = 127;
 const RT_SIGTIMEDWAIT: c_long = 128;
 const RT_SIGSUSPEND: c_long = 130;
+const SIGALTSTACK: c_long = 131;
+const SA_ONSTACK: u64 = 0x0800_0000;
 const SCHED_YIELD: c_long = 24;
 const GETPID: c_long = 39;
 const SETUID: c_long = 105;
@@ -1152,6 +1154,40 @@ fn check_sigpending_and_sigtimedwait() -> bool {
     finish(child, ok, 0)
 }
 
+#[repr(C)]
+struct StackT {
+    ss_sp: *mut u8,
+    ss_flags: c_int,
+    _pad: c_int,
+    ss_size: usize,
+}
+
+#[repr(align(16))]
+#[allow(dead_code, reason = "backing storage for sigaltstack")]
+struct AltStack([u8; 16384]);
+
+static mut ALT_STACK: AltStack = AltStack([0; 16384]);
+
+/// Installs `handler` for `signal` with extra `flags` (such as `SA_ONSTACK`).
+fn install_with_flags(signal: c_int, handler: Handler, extra_flags: u64) -> c_long {
+    let action = SigAction {
+        handler: handler as *const () as usize,
+        flags: SA_SIGINFO | SA_RESTORER | extra_flags,
+        restorer: restorer as *const () as usize,
+        mask: 0,
+    };
+    // SAFETY: The action is a complete kernel sigaction for an 8-byte mask.
+    unsafe {
+        syscall(
+            RT_SIGACTION,
+            c_long::from(signal),
+            &raw const action,
+            ptr::null::<SigAction>(),
+            8 as c_long,
+        )
+    }
+}
+
 unsafe extern "C" fn inner_usr2_handler(signal: c_int, _info: *mut c_void, _ctx: *mut UContext) {
     if signal == SIGUSR2 {
         NESTED_INNER_RUNS.fetch_add(1, Ordering::Relaxed);
@@ -1163,17 +1199,38 @@ unsafe extern "C" fn outer_usr1_handler(signal: c_int, _info: *mut c_void, _ctx:
         return;
     }
     signal_peer(READY.load(Ordering::Relaxed));
-    // Wait for SIGUSR2 from inside the SIGUSR1 handler via rt_sigsuspend (#478).
+    // Wait for SIGUSR2 from inside the SIGUSR1 handler (running on the alternate stack) while
+    // verifying the kernel preserves the 128-byte x86-64 red zone during nested delivery (#478).
     let mask_during_inner = USR1;
-    // SAFETY: `mask_during_inner` is a valid 8-byte set.
-    let res = unsafe { suspend(&raw const mask_during_inner) };
-    if res == -1 && errno() == EINTR && NESTED_INNER_RUNS.load(Ordering::Relaxed) == 1 {
+    let sentinel: u64 = 0x5a5a_a5a5_dead_beef;
+    let after: u64;
+    let ret: c_long;
+    // SAFETY: `[rsp - 64]` is inside this frame's 128-byte x86-64 red zone on the 16 KiB
+    // alternate stack, and `mask_during_inner` is a valid 8-byte signal set.
+    unsafe {
+        asm!(
+            "mov [rsp - 64], {sentinel}",
+            "syscall",
+            "mov {after}, [rsp - 64]",
+            sentinel = in(reg) sentinel,
+            after = out(reg) after,
+            inlateout("rax") RT_SIGSUSPEND => ret,
+            in("rdi") &raw const mask_during_inner,
+            in("rsi") 8_usize,
+            out("rcx") _,
+            out("r11") _,
+        );
+    }
+    if ret == -c_long::from(EINTR)
+        && after == sentinel
+        && NESTED_INNER_RUNS.load(Ordering::Relaxed) == 1
+    {
         NESTED_SUSPEND_OK.store(1, Ordering::Relaxed);
     }
 }
 
-/// Check `rt_sigsuspend` called from inside a signal handler delivers a nested signal and returns
-/// EINTR (#478).
+/// Check `rt_sigsuspend` called from inside a signal handler on the alternate stack delivers a
+/// nested signal, preserves the outer handler's red zone, and returns EINTR (#478).
 fn check_nested_sigsuspend_in_handler() -> bool {
     let Some(ready) = pipe_pair() else {
         return false;
@@ -1182,8 +1239,17 @@ fn check_nested_sigsuspend_in_handler() -> bool {
     let child = fork_child(|| {
         NESTED_SUSPEND_OK.store(0, Ordering::Relaxed);
         NESTED_INNER_RUNS.store(0, Ordering::Relaxed);
-        if install(SIGUSR1, outer_usr1_handler) != 0
-            || install(SIGUSR2, inner_usr2_handler) != 0
+        let alt = StackT {
+            // SAFETY: Single-threaded fork child owns its copy of `ALT_STACK`.
+            ss_sp: (&raw mut ALT_STACK).cast::<u8>(),
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: size_of::<AltStack>(),
+        };
+        // SAFETY: `alt` is a valid `stack_t` describing the 16 KiB alternate stack.
+        if unsafe { syscall(SIGALTSTACK, &raw const alt, ptr::null::<StackT>()) } != 0
+            || install_with_flags(SIGUSR1, outer_usr1_handler, SA_ONSTACK) != 0
+            || install_with_flags(SIGUSR2, inner_usr2_handler, SA_ONSTACK) != 0
             || set_mask(SIG_SETMASK, USR2) != 0
         {
             // SAFETY: Ends child with failure status.
