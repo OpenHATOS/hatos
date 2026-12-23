@@ -631,6 +631,7 @@ HATOS is a focused research OS and hardware bring-up platform, not a full
 desktop distribution.
 
 - Default service units launch as `UID = 0`, while the kernel enforces `setuid`/`setgid`/DAC/capability checks once a process drops privileges
+- The AArch64 kernel builds the Linux arm64 signal frame, with FP/NEON state. It has no alternate signal stack ([#77](https://github.com/OpenHATOS/hatos/issues/77)), does not restart interrupted syscalls under `SA_RESTART` ([#98](https://github.com/OpenHATOS/hatos/issues/98)), and ends a process on most CPU faults instead of raising a signal ([#139](https://github.com/OpenHATOS/hatos/issues/139)). The x86-64 frame saves FXSAVE state only ([#140](https://github.com/OpenHATOS/hatos/issues/140)). See [signal frames](docs/kernel-build.md#aarch64-signal-frame-140).
 - One fullscreen 1024×768 RGB565 surface per app. Iced renders in software, and the compositor presents frames on `/dev/fb0`.
 - Basic US key map; Boot HID verified in hardware/QEMU while non-boot HID, USB mass storage (`/dev/sda`), USB audio (`/dev/audio-usb`), BT HCI (`/dev/hci0`), and CSI camera (`/dev/camera0`) await physical peripheral testing
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)

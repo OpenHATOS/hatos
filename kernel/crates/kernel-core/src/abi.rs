@@ -549,11 +549,20 @@ pub mod signal {
     pub const SIG_UNBLOCK: u64 = 1;
     pub const SIG_SETMASK: u64 = 2;
     pub const SA_NOCLDSTOP: u64 = 1;
+    pub const SA_SIGINFO: u64 = 4;
     pub const SA_RESTORER: u64 = 0x0400_0000;
+    pub const SA_ONSTACK: u64 = 0x0800_0000;
+    /// Stored by `rt_sigaction`; syscall restart is not implemented (#98).
+    pub const SA_RESTART: u64 = 0x1000_0000;
     pub const SA_NODEFER: u64 = 0x4000_0000;
     pub const SA_RESETHAND: u64 = 0x8000_0000;
     pub const SIGHUP: u32 = 1;
     pub const SIGINT: u32 = 2;
+    pub const SIGILL: u32 = 4;
+    pub const SIGTRAP: u32 = 5;
+    pub const SIGBUS: u32 = 7;
+    pub const SIGFPE: u32 = 8;
+    pub const SIGSEGV: u32 = 11;
     pub const SIGPIPE: u32 = 13;
     pub const SIGALRM: u32 = 14;
     pub const SIGCHLD: u32 = 17;
@@ -575,6 +584,10 @@ pub mod signal {
     pub const CLD_KILLED: i32 = 2;
     pub const CLD_STOPPED: i32 = 5;
     pub const CLD_CONTINUED: i32 = 6;
+    /// `siginfo_t` code of a `SIGBUS` for an address that does not exist.
+    pub const BUS_ADRERR: i32 = 2;
+    /// `stack_t.ss_flags`: no alternate signal stack.
+    pub const SS_DISABLE: i32 = 2;
 }
 
 /// Linux `AArch64` `siginfo_t` (128 bytes).

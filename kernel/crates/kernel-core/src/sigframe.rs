@@ -64,6 +64,547 @@ pub const fn validate_user_context(
     Ok(())
 }
 
+/// The `AArch64` Linux signal frame: `rt_sigframe`, `ucontext_t`, `sigcontext` and
+/// `fpsimd_context`, with the frame placement, handler entry and the record-list parse.
+pub mod aarch64 {
+    use crate::abi::{KernelSigAction, signal};
+    use core::mem::{offset_of, size_of};
+
+    /// `stack_t` has the same layout on both architectures.
+    pub use super::x86_64::StackT;
+
+    /// `FPSIMD_MAGIC`: the `fpsimd_context` record.
+    pub const FPSIMD_MAGIC: u32 = 0x4650_8001;
+    /// `ESR_MAGIC`: the `esr_context` record. It carries no state to restore.
+    pub const ESR_MAGIC: u32 = 0x4553_5201;
+    /// `sizeof(struct fpsimd_context)`, the size its record header carries.
+    pub const FPSIMD_SIZE: u32 = 0x210;
+    const _: () = assert!(size_of::<FpsimdContext>() == FPSIMD_SIZE as usize);
+    /// Size of `sigcontext.__reserved`, which holds the record list.
+    pub const RESERVED_SIZE: usize = 4096;
+    /// `sizeof(struct rt_sigframe)`: the stack that one delivery reserves.
+    pub const FRAME_SIZE: u64 =
+        (MCONTEXT_OFFSET + RESERVED_OFFSET_IN_CONTEXT + RESERVED_SIZE) as u64;
+    /// Byte offset of `uc` in `rt_sigframe`.
+    pub const UCONTEXT_OFFSET: u64 = offset_of!(SigFrame, uc_flags) as u64;
+    /// Byte offset of `uc.uc_mcontext` in `rt_sigframe`.
+    pub const MCONTEXT_OFFSET: usize = offset_of!(SigFrame, uc_mcontext);
+    /// Byte offset of `uc.uc_mcontext.__reserved` in `rt_sigframe`.
+    pub const RESERVED_OFFSET: usize = MCONTEXT_OFFSET + RESERVED_OFFSET_IN_CONTEXT;
+    const RESERVED_OFFSET_IN_CONTEXT: usize = offset_of!(SigContext, fpsimd);
+
+    /// The `_aarch64_ctx` header of a record in `__reserved`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct CtxHead {
+        /// Record type.
+        pub magic: u32,
+        /// Record length in bytes, header included.
+        pub size: u32,
+    }
+
+    /// The FP/NEON registers of a thread.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct FpState {
+        /// `FPSR`.
+        pub fpsr: u32,
+        /// `FPCR`.
+        pub fpcr: u32,
+        /// `V0` to `V31`.
+        pub vregs: [u128; 32],
+    }
+
+    /// `struct fpsimd_context`, 528 bytes.
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FpsimdContext {
+        /// Record header: [`FPSIMD_MAGIC`] and this structure's size.
+        pub head: CtxHead,
+        /// `FPSR`.
+        pub fpsr: u32,
+        /// `FPCR`.
+        pub fpcr: u32,
+        /// `V0` to `V31`.
+        pub vregs: [u128; 32],
+    }
+
+    impl FpsimdContext {
+        /// The registers that this record restores.
+        #[must_use]
+        pub const fn state(&self) -> FpState {
+            FpState {
+                fpsr: self.fpsr,
+                fpcr: self.fpcr,
+                vregs: self.vregs,
+            }
+        }
+    }
+
+    /// The part of `struct sigcontext` before `__reserved`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CpuRegs {
+        /// Faulting address for a fault signal, otherwise 0.
+        pub fault_address: u64,
+        /// `x0` to `x30`.
+        pub regs: [u64; 31],
+        /// `SP_EL0`.
+        pub sp: u64,
+        /// The interrupted program counter.
+        pub pc: u64,
+        /// `PSTATE`, as `SPSR_EL1` holds it.
+        pub pstate: u64,
+    }
+
+    /// `struct sigcontext` up to the end of the records that HATOS writes. The rest of the
+    /// 4096-byte `__reserved` area is reserved on the stack but not written.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SigContext {
+        /// The general-purpose registers.
+        pub cpu: CpuRegs,
+        /// Padding to the 16-byte alignment of `__reserved`; zero.
+        pub pad0: u64,
+        /// First record of `__reserved`.
+        pub fpsimd: FpsimdContext,
+        /// The null record that ends the list.
+        pub terminator: CtxHead,
+        /// Padding to the 16-byte structure alignment; zero.
+        pub pad1: u64,
+    }
+
+    /// `struct rt_sigframe` (`siginfo_t` then `ucontext_t`), up to the last written record.
+    /// Every padding byte is an explicit field, so a copy to user memory leaks nothing.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SigFrame {
+        /// `info`: the `siginfo_t`.
+        pub info: [u8; 128],
+        /// `uc.uc_flags`.
+        pub uc_flags: u64,
+        /// `uc.uc_link`.
+        pub uc_link: u64,
+        /// `uc.uc_stack`.
+        pub uc_stack: StackT,
+        /// `uc.uc_sigmask`: the mask to restore.
+        pub uc_sigmask: u64,
+        /// The rest of glibc's 1024-bit `sigset_t`; zero.
+        pub unused: [u8; 120],
+        /// Padding to the alignment of `uc_mcontext`; zero.
+        pub pad: u64,
+        /// `uc.uc_mcontext`: the interrupted machine state.
+        pub uc_mcontext: SigContext,
+    }
+
+    /// The EL0 registers that a signal interrupts and a handler entry replaces.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Machine {
+        /// `x0` to `x30`.
+        pub regs: [u64; 31],
+        /// `SP_EL0`.
+        pub sp: u64,
+        /// `ELR_EL1`.
+        pub pc: u64,
+        /// `SPSR_EL1`.
+        pub pstate: u64,
+    }
+
+    /// Where the kernel places a signal frame on the user stack.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FrameLayout {
+        /// Address of the `rt_sigframe`, which is also the handler's `sp`.
+        pub frame: u64,
+        /// Address of the `{ x29, x30 }` frame record above it, for unwinders.
+        pub record: u64,
+    }
+
+    /// Place a frame below `sp`, as `get_sigframe` in `arch/arm64/kernel/signal.c` does.
+    /// `AAPCS64` has no red zone. Returns `None` when the stack has no room.
+    #[must_use]
+    pub const fn frame_layout(sp: u64) -> Option<FrameLayout> {
+        let Some(top) = sp.checked_sub(16) else {
+            return None;
+        };
+        let record = top & !15;
+        match record.checked_sub(FRAME_SIZE) {
+            Some(frame) if frame != 0 => Some(FrameLayout { frame, record }),
+            _ => None,
+        }
+    }
+
+    /// Build the frame for a handler. `sigmask` is the mask to restore after the handler.
+    /// There is no alternate signal stack (#77), so `uc_stack` reports `SS_DISABLE`.
+    #[must_use]
+    pub const fn build_frame(
+        info: [u8; 128],
+        cpu: &Machine,
+        fault_address: u64,
+        sigmask: u64,
+        fp: &FpState,
+    ) -> SigFrame {
+        SigFrame {
+            info,
+            uc_flags: 0,
+            uc_link: 0,
+            uc_stack: StackT {
+                ss_sp: 0,
+                ss_flags: signal::SS_DISABLE,
+                pad: 0,
+                ss_size: 0,
+            },
+            uc_sigmask: sigmask,
+            unused: [0; 120],
+            pad: 0,
+            uc_mcontext: SigContext {
+                cpu: CpuRegs {
+                    fault_address,
+                    regs: cpu.regs,
+                    sp: cpu.sp,
+                    pc: cpu.pc,
+                    pstate: cpu.pstate,
+                },
+                pad0: 0,
+                fpsimd: FpsimdContext {
+                    head: CtxHead {
+                        magic: FPSIMD_MAGIC,
+                        size: FPSIMD_SIZE,
+                    },
+                    fpsr: fp.fpsr,
+                    fpcr: fp.fpcr,
+                    vregs: fp.vregs,
+                },
+                terminator: CtxHead { magic: 0, size: 0 },
+                pad1: 0,
+            },
+        }
+    }
+
+    /// Redirect `cpu` to the handler of `action`. `x1` and `x2` receive the `siginfo_t` and
+    /// `ucontext_t` pointers only with `SA_SIGINFO`, and the handler returns to `sa_restorer`
+    /// only with `SA_RESTORER`, otherwise to `trampoline` (Linux `setup_return`).
+    pub const fn enter_handler(
+        cpu: &mut Machine,
+        layout: FrameLayout,
+        signal_number: u32,
+        action: &KernelSigAction,
+        trampoline: u64,
+    ) {
+        cpu.regs[0] = signal_number as u64;
+        if action.flags & signal::SA_SIGINFO != 0 {
+            cpu.regs[1] = layout.frame;
+            cpu.regs[2] = layout.frame + UCONTEXT_OFFSET;
+        }
+        cpu.regs[29] = layout.record;
+        cpu.regs[30] = if action.flags & signal::SA_RESTORER != 0 {
+            action.restorer
+        } else {
+            trampoline
+        };
+        cpu.sp = layout.frame;
+        cpu.pc = action.handler;
+    }
+
+    /// Why the record list of a frame was refused on `rt_sigreturn`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RecordError {
+        /// A record header could not be read from user memory.
+        Unreadable,
+        /// The list is malformed, or holds no `fpsimd_context`.
+        Invalid,
+    }
+
+    /// Walk the record list of a user-supplied `__reserved` area, as `parse_user_sigframe`
+    /// does, and return the offset of its `fpsimd_context`.
+    ///
+    /// `read_head` returns the header at an offset into `__reserved`. Records that HATOS
+    /// never writes and cannot restore (`sve_context`, `extra_context`, ...) are refused.
+    ///
+    /// # Errors
+    /// [`RecordError::Unreadable`] when `read_head` returns `None`, otherwise
+    /// [`RecordError::Invalid`].
+    pub fn find_fpsimd(
+        mut read_head: impl FnMut(usize) -> Option<CtxHead>,
+    ) -> Result<usize, RecordError> {
+        let mut offset = 0;
+        let mut fpsimd = None;
+        // Every record advances `offset` by 16 bytes or more, so the walk ends.
+        loop {
+            let left = RESERVED_SIZE - offset;
+            if left < size_of::<CtxHead>() || offset % 16 != 0 {
+                return Err(RecordError::Invalid);
+            }
+            let head = read_head(offset).ok_or(RecordError::Unreadable)?;
+            let size = head.size as usize;
+            if size > left {
+                return Err(RecordError::Invalid);
+            }
+            match head.magic {
+                0 if size == 0 => return fpsimd.ok_or(RecordError::Invalid),
+                FPSIMD_MAGIC if fpsimd.is_none() && size == size_of::<FpsimdContext>() => {
+                    fpsimd = Some(offset);
+                }
+                ESR_MAGIC if size >= size_of::<CtxHead>() => {}
+                _ => return Err(RecordError::Invalid),
+            }
+            offset += size;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::abi::{KernelSigAction, SigInfo, signal};
+        use core::mem::{offset_of, size_of};
+
+        const TRAMPOLINE: u64 = 0x7f_fff8_0000;
+
+        fn machine() -> Machine {
+            let mut regs = [0u64; 31];
+            for (index, slot) in regs.iter_mut().enumerate() {
+                *slot = 0x100 + index as u64;
+            }
+            Machine {
+                regs,
+                sp: 0x7f_ff00_0010,
+                pc: 0x40_0000,
+                pstate: 0x6000_0000,
+            }
+        }
+
+        fn action(flags: u64) -> KernelSigAction {
+            KernelSigAction {
+                handler: 0x41_0000,
+                flags,
+                restorer: 0x42_0000,
+                mask: 0,
+            }
+        }
+
+        fn fp() -> FpState {
+            let mut vregs = [0u128; 32];
+            for (index, slot) in vregs.iter_mut().enumerate() {
+                *slot = (index as u128) << 64 | 0x55;
+            }
+            FpState {
+                fpsr: 0x0800_0000,
+                fpcr: 0x0040_0000,
+                vregs,
+            }
+        }
+
+        fn layout() -> FrameLayout {
+            frame_layout(machine().sp).expect("room")
+        }
+
+        // Offsets below are those of `arch/arm64/include/uapi/asm/{sigcontext,ucontext}.h` and
+        // `struct rt_sigframe { siginfo info; ucontext uc; }` in `arch/arm64/kernel/signal.c`.
+        #[test]
+        fn rt_sigframe_offsets_match_linux_arm64_uapi() {
+            assert_eq!(FRAME_SIZE, 4688, "sizeof(struct rt_sigframe)");
+            assert_eq!(offset_of!(SigFrame, info), 0);
+            assert_eq!(offset_of!(SigFrame, uc_flags), 128);
+            assert_eq!(offset_of!(SigFrame, uc_link), 128 + 8);
+            assert_eq!(offset_of!(SigFrame, uc_stack), 128 + 16);
+            assert_eq!(offset_of!(SigFrame, uc_sigmask), 128 + 40);
+            assert_eq!(offset_of!(SigFrame, uc_mcontext), 128 + 176);
+            assert_eq!(size_of::<StackT>(), 24);
+        }
+
+        #[test]
+        fn sigcontext_offsets_match_linux_arm64_uapi() {
+            assert_eq!(offset_of!(SigContext, cpu), 0);
+            assert_eq!(offset_of!(CpuRegs, fault_address), 0);
+            assert_eq!(offset_of!(CpuRegs, regs), 8);
+            assert_eq!(offset_of!(CpuRegs, sp), 256);
+            assert_eq!(offset_of!(CpuRegs, pc), 264);
+            assert_eq!(offset_of!(CpuRegs, pstate), 272);
+            // `__reserved` is 16-byte aligned and starts with the fpsimd record.
+            assert_eq!(offset_of!(SigContext, fpsimd), 288);
+            assert_eq!(offset_of!(SigContext, terminator), 288 + 528);
+            assert_eq!(MCONTEXT_OFFSET, 304);
+            assert_eq!(RESERVED_OFFSET, 304 + 288);
+        }
+
+        #[test]
+        fn fpsimd_context_matches_linux_arm64_uapi() {
+            assert_eq!(FPSIMD_MAGIC, 0x4650_8001);
+            assert_eq!(size_of::<FpsimdContext>(), 0x210);
+            assert_eq!(offset_of!(FpsimdContext, fpsr), 8);
+            assert_eq!(offset_of!(FpsimdContext, fpcr), 12);
+            assert_eq!(offset_of!(FpsimdContext, vregs), 16);
+        }
+
+        #[test]
+        fn frame_has_no_implicit_padding_that_could_leak_kernel_bytes() {
+            let context = size_of::<CpuRegs>() + 8 + size_of::<FpsimdContext>() + 8 + 8;
+            assert_eq!(size_of::<SigContext>(), context);
+            assert_eq!(
+                size_of::<SigFrame>(),
+                128 + 8 + 8 + 24 + 8 + 120 + 8 + context
+            );
+        }
+
+        #[test]
+        fn siginfo_offsets_match_linux() {
+            assert_eq!(size_of::<SigInfo>(), 128);
+            assert_eq!(offset_of!(SigInfo, si_signo), 0);
+            assert_eq!(offset_of!(SigInfo, si_errno), 4);
+            assert_eq!(offset_of!(SigInfo, si_code), 8);
+            assert_eq!(offset_of!(SigInfo, si_pid), 16, "also si_addr");
+            assert_eq!(offset_of!(SigInfo, si_uid), 20);
+            assert_eq!(offset_of!(SigInfo, si_value), 24);
+        }
+
+        #[test]
+        fn signal_constants_match_linux_uapi() {
+            assert_eq!(signal::SA_SIGINFO, 4);
+            assert_eq!(signal::SA_ONSTACK, 0x0800_0000);
+            assert_eq!(signal::SA_RESTART, 0x1000_0000);
+            assert_eq!(
+                [
+                    signal::SIGILL,
+                    signal::SIGTRAP,
+                    signal::SIGBUS,
+                    signal::SIGFPE,
+                    signal::SIGSEGV
+                ],
+                [4, 5, 7, 8, 11]
+            );
+            assert_eq!(signal::SS_DISABLE, 2);
+        }
+
+        #[test]
+        fn frame_and_frame_record_sit_below_sp_aligned() {
+            let layout = frame_layout(0x7f_ff00_0018).expect("room");
+            assert_eq!(layout.record, 0x7f_ff00_0000);
+            assert_eq!(layout.frame, 0x7f_ff00_0000 - 4688);
+            assert_eq!(layout.frame % 16, 0);
+        }
+
+        #[test]
+        fn frame_layout_refuses_a_stack_without_room() {
+            assert_eq!(frame_layout(0), None);
+            assert_eq!(frame_layout(4688), None);
+        }
+
+        #[test]
+        fn a_built_frame_holds_the_interrupted_state() {
+            let info = SigInfo::new(10, signal::SI_USER, 3, 4, 0).to_bytes();
+            let frame = build_frame(info, &machine(), 0x1234, 0x5, &fp());
+            assert_eq!(frame.info, info);
+            assert_eq!(frame.uc_flags, 0);
+            assert_eq!(frame.uc_link, 0);
+            assert_eq!(frame.uc_stack.ss_flags, 2, "SS_DISABLE: no alternate stack");
+            assert_eq!((frame.uc_stack.ss_sp, frame.uc_stack.ss_size), (0, 0));
+            assert_eq!(frame.uc_sigmask, 0x5);
+            let context = &frame.uc_mcontext;
+            assert_eq!(context.cpu.fault_address, 0x1234);
+            assert_eq!(context.cpu.regs, machine().regs);
+            assert_eq!(context.cpu.sp, machine().sp);
+            assert_eq!(context.cpu.pc, machine().pc);
+            assert_eq!(context.cpu.pstate, machine().pstate);
+            assert_eq!(context.fpsimd.head.magic, FPSIMD_MAGIC);
+            assert_eq!(context.fpsimd.head.size, 0x210);
+            assert_eq!(context.fpsimd.fpsr, fp().fpsr);
+            assert_eq!(context.fpsimd.fpcr, fp().fpcr);
+            assert_eq!(context.fpsimd.vregs, fp().vregs);
+            assert_eq!(context.fpsimd.state(), fp());
+            assert_eq!((context.terminator.magic, context.terminator.size), (0, 0));
+        }
+
+        #[test]
+        fn sa_siginfo_handler_gets_siginfo_and_ucontext_pointers() {
+            let mut cpu = machine();
+            enter_handler(
+                &mut cpu,
+                layout(),
+                10,
+                &action(signal::SA_SIGINFO | signal::SA_RESTORER),
+                TRAMPOLINE,
+            );
+            assert_eq!(cpu.regs[0], 10);
+            assert_eq!(cpu.regs[1], layout().frame);
+            assert_eq!(cpu.regs[2], layout().frame + 128);
+            assert_eq!(cpu.regs[29], layout().record);
+            assert_eq!(cpu.regs[30], 0x42_0000);
+            assert_eq!(cpu.sp, layout().frame);
+            assert_eq!(cpu.pc, 0x41_0000);
+            assert_eq!(cpu.pstate, machine().pstate);
+        }
+
+        #[test]
+        fn plain_handler_keeps_x1_x2_and_uses_the_trampoline_without_sa_restorer() {
+            let mut cpu = machine();
+            enter_handler(&mut cpu, layout(), 12, &action(0), TRAMPOLINE);
+            assert_eq!(cpu.regs[0], 12);
+            assert_eq!((cpu.regs[1], cpu.regs[2]), (0x101, 0x102));
+            assert_eq!(cpu.regs[30], TRAMPOLINE);
+        }
+
+        /// A `__reserved` area given as `(offset, magic, size)` record headers.
+        fn find(records: &[(usize, u32, u32)]) -> Result<usize, RecordError> {
+            find_fpsimd(|offset| {
+                records
+                    .iter()
+                    .find(|r| r.0 == offset)
+                    .map(|r| CtxHead {
+                        magic: r.1,
+                        size: r.2,
+                    })
+                    .or(Some(CtxHead {
+                        magic: 0xdead,
+                        size: 16,
+                    }))
+            })
+        }
+
+        #[test]
+        fn the_fpsimd_record_is_found_wherever_it_sits() {
+            assert_eq!(find(&[(0, FPSIMD_MAGIC, 528), (528, 0, 0)]), Ok(0));
+            assert_eq!(
+                find(&[(0, ESR_MAGIC, 16), (16, FPSIMD_MAGIC, 528), (544, 0, 0)]),
+                Ok(16)
+            );
+        }
+
+        #[test]
+        fn forged_record_lists_are_refused() {
+            let cases: [&[(usize, u32, u32)]; 9] = [
+                // No fpsimd record at all.
+                &[(0, 0, 0)],
+                // Unknown magic.
+                &[(0, 0x1234_5678, 16)],
+                // Terminator with a size.
+                &[(0, FPSIMD_MAGIC, 528), (528, 0, 16)],
+                // Wrong fpsimd size.
+                &[(0, FPSIMD_MAGIC, 512), (512, 0, 0)],
+                // Two fpsimd records.
+                &[
+                    (0, FPSIMD_MAGIC, 528),
+                    (528, FPSIMD_MAGIC, 528),
+                    (1056, 0, 0),
+                ],
+                // Zero size would not advance.
+                &[(0, ESR_MAGIC, 0)],
+                // Next record would be misaligned.
+                &[(0, ESR_MAGIC, 24), (24, 0, 0)],
+                // Larger than what is left of `__reserved`.
+                &[(0, ESR_MAGIC, 0xffff_fff0)],
+                // Runs off the end without a terminator.
+                &[(0, ESR_MAGIC, 4096)],
+            ];
+            for records in cases {
+                assert_eq!(find(records), Err(RecordError::Invalid), "{records:?}");
+            }
+        }
+
+        #[test]
+        fn an_unreadable_record_is_refused() {
+            assert_eq!(find_fpsimd(|_| None), Err(RecordError::Unreadable));
+        }
+    }
+}
+
 /// The x86-64 Linux signal frame (contract K2): `rt_sigframe`, `ucontext_t`, `sigcontext`,
 /// `siginfo_t` and `stack_t`, with the frame placement and the `rt_sigreturn` parse.
 ///

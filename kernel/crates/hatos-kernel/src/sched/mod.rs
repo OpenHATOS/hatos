@@ -8,7 +8,7 @@
 use crate::{
     arch::{
         self,
-        context::{CpuContext, child_ret_from_fork, switch_context},
+        context::{CpuContext, child_ret_from_fork, read_fp_state, switch_context, write_fp_state},
         exceptions::TrapFrame,
         pmap, uaccess,
     },
@@ -38,6 +38,7 @@ use kernel_core::{
     dtb::MAX_CPUS,
     jobctl::{self, WaitEventFlags},
     resource::{CpuAccounting, CpuLimitAction, ResourceLimits},
+    sigframe::aarch64 as sigframe,
     timer::{ItimerState, PosixTimerTable, TimerNotify},
 };
 
@@ -1280,16 +1281,6 @@ fn kill_inner(target: i32, sig: u32, thread_directed: bool) -> Result<(), i64> {
     }
 }
 
-/// Saved state pushed onto the EL0 stack when delivering a user signal handler.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct UserSignalFrame {
-    saved_frame: TrapFrame,
-    saved_mask: u64,
-    _pad: u64,
-    siginfo: [u8; 128],
-}
-
 /// Inspect or update a signal handler (`rt_sigaction`).
 ///
 /// # Errors
@@ -1626,49 +1617,73 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
             exit_group(status);
         }
 
-        deliver_signal_frame(frame, sig, info, act, old_mask);
+        deliver_signal_frame(frame, sig, info, act, old_mask, 0);
         return;
     }
 }
 
-/// Push a `UserSignalFrame` onto the EL0 stack and redirect `frame` to `act.handler`.
+/// End the process with `SIGSEGV` because no signal frame fits below `sp`. Prints one line,
+/// as the process cannot report this itself.
+fn kill_bad_signal_stack(sp: u64, errno: i64) -> ! {
+    kprintln!(
+        "HATOS-kernel: bad signal stack (pid {}, sp_el0 {:#x}, errno {})",
+        current_pid(),
+        sp,
+        errno
+    );
+    exit_group(11)
+}
+
+/// Push a Linux `rt_sigframe` onto the EL0 stack and redirect `frame` to `act.handler`.
+///
+/// `fault_address` is `sigcontext.fault_address`: the faulting address, or 0.
 fn deliver_signal_frame(
     frame: &mut TrapFrame,
     sig: u32,
     info: SigInfo,
     act: KernelSigAction,
     old_mask: u64,
+    fault_address: u64,
 ) {
-    // Push UserSignalFrame onto the EL0 stack (below a 128-byte margin, 16-byte aligned).
-    let frame_size = core::mem::size_of::<UserSignalFrame>() as u64;
-    let sp = (frame.sp_el0.saturating_sub(128).saturating_sub(frame_size)) & !0xf;
-    let uframe = UserSignalFrame {
-        saved_frame: *frame,
-        saved_mask: old_mask,
-        _pad: 0,
-        siginfo: info.to_bytes(),
+    let mut cpu = sigframe::Machine {
+        regs: frame.regs,
+        sp: frame.sp_el0,
+        pc: frame.elr_el1,
+        pstate: frame.spsr_el1,
     };
-    if uaccess::write_pod(sp, &uframe).is_err() {
-        exit_group(11); // SIGSEGV on bad user signal stack
+    let Some(layout) = sigframe::frame_layout(cpu.sp) else {
+        kill_bad_signal_stack(cpu.sp, errno::EFAULT);
+    };
+    let uframe = sigframe::build_frame(
+        info.to_bytes(),
+        &cpu,
+        fault_address,
+        old_mask,
+        &read_fp_state(),
+    );
+    // The `{ x29, x30 }` record lets unwinders step from the handler into the interrupted code.
+    let record = [cpu.regs[29], cpu.regs[30]];
+    if let Err(error) = uaccess::write_pod(layout.frame, &uframe)
+        .and_then(|()| uaccess::write_pod(layout.record, &record))
+    {
+        kill_bad_signal_stack(cpu.sp, -error);
     }
-    let siginfo_va = sp + core::mem::offset_of!(UserSignalFrame, siginfo) as u64;
-    frame.sp_el0 = sp;
-    frame.regs[0] = u64::from(sig);
-    frame.regs[1] = siginfo_va;
-    frame.regs[2] = sp;
-    frame.regs[30] = if act.restorer != 0 {
-        act.restorer
-    } else {
-        crate::mm::vm::SIGRETURN_TRAMPOLINE_VA
-    };
-    frame.elr_el1 = act.handler;
+    sigframe::enter_handler(
+        &mut cpu,
+        layout,
+        sig,
+        &act,
+        crate::mm::vm::SIGRETURN_TRAMPOLINE_VA,
+    );
+    frame.regs = cpu.regs;
+    frame.sp_el0 = cpu.sp;
+    frame.elr_el1 = cpu.pc;
 }
 
 /// Synchronously deliver `SIGBUS` (`7`) to the current process, consulting any installed
 /// `rt_sigaction` handler when `SIGBUS` is unblocked and falling back to default termination (#47).
 pub fn deliver_sync_sigbus(frame: &mut TrapFrame, fault_addr: u64) {
-    const SIGBUS: u32 = 7;
-    const BUS_ADRERR: i32 = 2;
+    const SIGBUS: u32 = signal::SIGBUS;
     let sig_bit = 1u64 << (SIGBUS - 1);
     let delivery = with_current_mut(|task| {
         if (task.sig_mask & sig_bit) != 0 {
@@ -1701,49 +1716,66 @@ pub fn deliver_sync_sigbus(frame: &mut TrapFrame, fault_addr: u64) {
     let info = SigInfo {
         si_signo: SIGBUS.cast_signed(),
         si_errno: 0,
-        si_code: BUS_ADRERR,
+        si_code: signal::BUS_ADRERR,
         // Linux 64-bit siginfo_t places `_sigfault._addr` at byte offset 16 (overlapping `si_pid`/`si_uid`).
         si_pid: i32::from_le_bytes([addr_bytes[0], addr_bytes[1], addr_bytes[2], addr_bytes[3]]),
         si_uid: u32::from_le_bytes([addr_bytes[4], addr_bytes[5], addr_bytes[6], addr_bytes[7]]),
         ..SigInfo::default()
     };
-    deliver_signal_frame(frame, SIGBUS, info, act, old_mask);
+    deliver_signal_frame(frame, SIGBUS, info, act, old_mask, fault_addr);
 }
 
-/// Restore the interrupted `TrapFrame` and signal mask on `rt_sigreturn`.
+/// Restore the interrupted registers, FP/NEON state and signal mask on `rt_sigreturn`.
+///
+/// A frame that fails a check ends the thread with `SIGSEGV`.
 pub fn sigreturn(frame: &mut TrapFrame) {
-    let sp = frame.sp_el0;
-    let frame_size = core::mem::size_of::<UserSignalFrame>() as u64;
-    // Stateless validation matching Linux `arch/arm64/kernel/signal.c` (#46): `sp` must be a
-    // 16-byte-aligned user address covering `UserSignalFrame`, and every restored field is
-    // validated as untrusted EL0 data.
-    if kernel_core::sigframe::validate_frame_pointer(sp, frame_size, uaccess::USER_VA_LIMIT)
-        .is_err()
-    {
-        exit_current(11);
-    }
-    let Ok(uframe) = uaccess::read_pod::<UserSignalFrame>(sp) else {
+    let Some((cpu, fp, sigmask)) = read_signal_frame(frame.sp_el0) else {
         exit_current(11);
     };
-    let saved = uframe.saved_frame;
-    // The frame lives in EL0-writable memory: never ERET to an attacker-chosen PSTATE/PC/SP.
-    if kernel_core::sigframe::validate_user_context(
-        saved.spsr_el1,
-        saved.elr_el1,
-        saved.sp_el0,
+    frame.regs = cpu.regs;
+    frame.sp_el0 = cpu.sp;
+    frame.elr_el1 = cpu.pc;
+    frame.spsr_el1 = cpu.pstate;
+    write_fp_state(&fp);
+    let _ = with_current_mut(|task| {
+        task.sig_mask = kernel_core::select::sanitize_sigreturn_mask(sigmask);
+    });
+}
+
+/// Read and check the signal frame at `sp`. Everything is read and checked before the caller
+/// changes a register, because the frame lives in EL0-writable memory.
+fn read_signal_frame(sp: u64) -> Option<(sigframe::Machine, sigframe::FpState, u64)> {
+    // Stateless validation matching Linux `arch/arm64/kernel/signal.c` (#46): `sp` must be a
+    // 16-byte-aligned user address covering the whole `rt_sigframe`.
+    kernel_core::sigframe::validate_frame_pointer(sp, sigframe::FRAME_SIZE, uaccess::USER_VA_LIMIT)
+        .ok()?;
+    let saved =
+        uaccess::read_pod::<sigframe::CpuRegs>(sp + sigframe::MCONTEXT_OFFSET as u64).ok()?;
+    // Never ERET to an attacker-chosen PSTATE/PC/SP.
+    kernel_core::sigframe::validate_user_context(
+        saved.pstate,
+        saved.pc,
+        saved.sp,
         uaccess::USER_VA_LIMIT,
     )
-    .is_err()
-    {
-        exit_current(11);
-    }
-    let (esr, far) = (frame.esr_el1, frame.far_el1);
-    *frame = saved;
-    frame.esr_el1 = esr;
-    frame.far_el1 = far;
-    let _ = with_current_mut(|task| {
-        task.sig_mask = kernel_core::select::sanitize_sigreturn_mask(uframe.saved_mask);
-    });
+    .ok()?;
+    let sigmask_va = sp + core::mem::offset_of!(sigframe::SigFrame, uc_sigmask) as u64;
+    let sigmask = uaccess::read_pod::<u64>(sigmask_va).ok()?;
+    let records = sp + sigframe::RESERVED_OFFSET as u64;
+    let fpsimd = sigframe::find_fpsimd(|offset| {
+        uaccess::read_pod::<sigframe::CtxHead>(records + offset as u64).ok()
+    })
+    .ok()?;
+    let fp = uaccess::read_pod::<sigframe::FpsimdContext>(records + fpsimd as u64)
+        .ok()?
+        .state();
+    let cpu = sigframe::Machine {
+        regs: saved.regs,
+        sp: saved.sp,
+        pc: saved.pc,
+        pstate: saved.pstate,
+    };
+    Some((cpu, fp, sigmask))
 }
 
 /// Yield the calling task back to the ready queue.

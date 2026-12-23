@@ -321,7 +321,7 @@ pub fn restore_saved_sigmask(sig_mask: &mut u64, saved_sigmask: &mut Option<u64>
     }
 }
 
-/// Compute the mask saved into `UserSignalFrame` and update `sig_mask` for handler entry.
+/// Compute the mask saved into the signal frame and update `sig_mask` for handler entry.
 ///
 /// If a temporary mask was active (`saved_sigmask.is_some()`), the signal frame records the
 /// original pre-`pselect6` mask (consuming `saved_sigmask`), while `sig_mask` during the handler
@@ -343,7 +343,7 @@ pub fn deliver_handler_sigmask(
     frame_saved
 }
 
-/// Sanitize a signal mask read from a `UserSignalFrame` on `rt_sigreturn`.
+/// Sanitize a signal mask read from a signal frame on `rt_sigreturn`.
 #[must_use]
 pub const fn sanitize_sigreturn_mask(frame_saved_mask: u64) -> u64 {
     frame_saved_mask & !UNMASKABLE_SIGNALS

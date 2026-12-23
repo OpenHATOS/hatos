@@ -474,6 +474,53 @@ Not covered yet: no fixture rejects a bad `rt_sigreturn` frame, the XSAVE and AV
 saved in signal frames ([#140](https://github.com/OpenHATOS/hatos/issues/140)), and the
 Linux fallback kernel does not run these fixtures (the UEFI harness boots only the Rust kernel).
 
+### AArch64 signal frame (#140)
+
+`kernel/crates/kernel-core/src/sigframe.rs`, module `aarch64`, defines the Linux arm64
+`rt_sigframe` (`siginfo_t`, then `ucontext_t` with `uc_stack`, `uc_sigmask` and `uc_mcontext`)
+and the `fpsimd_context` record, with the offsets of `arch/arm64/include/uapi/asm/` in
+`linux/`. `kernel/crates/hatos-kernel/src/sched/mod.rs` uses it.
+
+Delivery follows Linux `arch/arm64/kernel/signal.c`:
+
+- A frame record (`x29`, `x30`) and the 4688-byte frame go below `sp`, 16-byte aligned.
+  The kernel writes the frame up to the end of the record list; the rest of the 4096-byte
+  `__reserved` area is left as it was.
+- The handler gets the signal number in `x0`. `x1` (`siginfo_t *`) and `x2` (`ucontext_t *`)
+  are set only with `SA_SIGINFO`.
+- The handler returns to `sa_restorer` with `SA_RESTORER`, otherwise to the kernel's
+  `rt_sigreturn` trampoline page.
+- `v0` to `v31`, `FPSR` and `FPCR` are saved in the `fpsimd_context`.
+- `uc_stack` reports `SS_DISABLE`, and `sigcontext.fault_address` is set for the `SIGBUS` that
+  a file-mapping fault raises.
+- When the frame cannot be written below `sp`, the kernel prints one `bad signal stack` line
+  with the pid, `sp` and errno, and ends the process with `SIGSEGV`.
+
+`rt_sigreturn` checks the whole frame before it changes a register, and ends the thread with
+SIGSEGV when a check fails: `sp` must be a 16-byte-aligned user address that holds the whole
+frame, `pstate` must be `EL0t` with only `NZCV`, `pc` (4-byte aligned) and `sp` must be user
+addresses, and the record list must be well formed, with exactly one 528-byte
+`fpsimd_context`. `esr_context` records are ignored; other records are refused, because the
+kernel cannot restore them. The kernel keeps no table of frames (#46).
+
+`just check-kernel` runs the layout and parse tests. `just smoke-rust-sigframe` runs
+`tests/rust-sigframe.rs` in QEMU: a handler overwrites every FP/NEON register, a handler reads
+and edits the frame through musl's `ucontext_t` layout, forged frames are refused, and an
+unusable signal stack ends only its process.
+
+Limits:
+
+- There is no alternate signal stack: `sigaltstack` still reports success without acting, so
+  `SA_ONSTACK` handlers run on the normal stack
+  ([#77](https://github.com/OpenHATOS/hatos/issues/77)).
+- `SA_RESTART` is stored and reported by `rt_sigaction`, but an interrupted syscall still
+  returns `EINTR` ([#98](https://github.com/OpenHATOS/hatos/issues/98)).
+- Of the CPU faults, only the file-mapping `SIGBUS` reaches a handler; the others end the
+  process ([#139](https://github.com/OpenHATOS/hatos/issues/139)).
+- No `esr_context` record is written, and there is no SVE state (the Cortex-A53 has none).
+- The layout is checked against musl and the Linux uapi headers, not against glibc.
+- Tested in QEMU `raspi3b` only, not on physical Pi hardware.
+
 ### Address-space region map (contract K3)
 
 `kernel-core/src/vmspace.rs` holds the pure region map that the sparse address space needs
@@ -1707,8 +1754,8 @@ include:
   implementing `select`/`pselect` over the same `vfs::poll_file` readiness
   helper as `ppoll`, with `FD_SETSIZE` bitsets, `poll_select_finish` remaining
   timeout writeback, and atomic temporary signal masks whose `saved_sigmask` is
-  restored via `UserSignalFrame`/`rt_sigreturn` on `EINTR` or directly on
-  non-signal exits), AArch64 user signal delivery (`rt_sigaction`/
+  restored via the signal frame and `rt_sigreturn` on `EINTR` or directly on
+  non-signal exits), AArch64 user signal delivery with the [Linux frame](#aarch64-signal-frame-140) (`rt_sigaction`/
   `rt_sigprocmask`/`rt_sigreturn` trampoline), and queued POSIX signal syscalls
   (`rt_sigsuspend`, `rt_sigpending`, `rt_sigtimedwait`, `rt_sigqueueinfo`,
   `rt_tgsigqueueinfo`, plus FIFO real-time `SIGRTMIN..=SIGRTMAX` queueing with
