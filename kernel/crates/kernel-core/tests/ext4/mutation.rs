@@ -487,3 +487,49 @@ fn fallocate_punch_hole_promotes_inline_extents_to_depth_one_and_collapses_when_
     }
     fsck(&fixture, &bytes);
 }
+
+#[test]
+fn fallocate_enospc_after_inline_promotion_restores_root_and_free_blocks() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    {
+        let mut fs = writable(&mut bytes);
+        let ino = fs
+            .create(ROOT_INO, "four_inline", 0o644, (0, 0), TIME)
+            .unwrap();
+        let filler = fs.create(ROOT_INO, "filler", 0o644, (0, 0), TIME).unwrap();
+        let block = [0x22; 4096];
+        // Four disjoint inline extents at logical blocks 0, 2, 4, 6.
+        for logical in [0_u64, 2, 4, 6] {
+            assert_eq!(fs.write(ino, logical * 4096, &block, TIME), Ok(4096));
+        }
+        // Drain free space down to exactly 2 free blocks.
+        let free = fs.statfs().f_bfree;
+        assert!(free > 4);
+        let mut cursor = (free - 4) * 4096;
+        fs.fallocate(filler, 0, cursor, true, false, TIME).unwrap();
+        while fs.statfs().f_bfree > 2 {
+            fs.fallocate(filler, cursor, 4096, true, false, TIME)
+                .unwrap();
+            cursor += 4096;
+        }
+        assert_eq!(fs.statfs().f_bfree, 2);
+
+        let before = fs.stat(ino, 0).unwrap();
+        // Request covers 2 holes (logical 1 and 3): step 1 promotes the inline root (+1 data
+        // block, +1 leaf block -> 0 free blocks), then step 2 hits ENOSPC and must roll back
+        // both the added data block and the promotion leaf.
+        assert_eq!(
+            fs.fallocate(ino, 4096, 3 * 4096, false, false, TIME),
+            Err(Error::Io(-errno::ENOSPC))
+        );
+        let after = fs.stat(ino, 0).unwrap();
+        assert_eq!(after.st_size, before.st_size);
+        assert_eq!(after.st_blocks, before.st_blocks);
+        assert_eq!(fs.statfs().f_bfree, 2);
+
+        fs.unmount(TIME.unix_seconds).unwrap();
+    }
+    fsck(&fixture, &bytes);
+}

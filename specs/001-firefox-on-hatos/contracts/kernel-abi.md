@@ -606,7 +606,9 @@ the measured gap list are appended as K9 onwards during implementation.
 - `fallocate` (285, `#540`) with mode 0 reserves unwritten ext4 extents across `[offset, offset + length)`
   and extends the file to `offset + length`; the new bytes read as zeros and `st_blocks` increases.
   `FALLOC_FL_KEEP_SIZE` reserves unwritten ext4 extents without changing `st_size`. When free space
-  on ext4 is insufficient, both return `ENOSPC` without modifying `st_size` or `st_blocks`.
+  on ext4 is insufficient, both return `ENOSPC` without modifying `st_size` or `st_blocks` (note:
+  reservation accounts for data blocks; splitting an unwritten extent during a later partial write
+  may still need one free metadata block for an extent-tree leaf on a full volume).
   `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE` zeroes partial edge blocks, frees full interior
   blocks on ext4 (`st_blocks` drops while `st_size` stays unchanged), and zeroes the existing range
   in place on memory files and memfds (write-sealed memfds return `EPERM`). The checks run in

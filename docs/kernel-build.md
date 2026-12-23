@@ -1341,7 +1341,9 @@ Clause: [K28](../specs/001-firefox-on-hatos/contracts/kernel-abi.md#k28-file-ope
 - Checks: `HATOS_X86_SMOKE_CONTRACT=k28 python3 scripts/smoke-x86-rust-uefi.py` and the same with
   `k28-process`. The plain `just smoke-x86-rust-uefi` runs every fixture.
 - Limits: `ZERO_RANGE` and other unimplemented `fallocate` modes return `EOPNOTSUPP` (memory files
-  and memfds still grow/zero in place without block accounting); stored I/O priorities are not yet used by
+  and memfds still grow/zero in place without block accounting, and splitting an unwritten ext4
+  extent during a later partial write may still need a free metadata block for an extent-tree leaf
+  on a full volume); stored I/O priorities are not yet used by
   a block I/O scheduler; `PR_SET_PTRACER` checks the pid only. `futex` (202) is open.
 
 ### Capabilities (`capget` and `capset`, 2026-12-20, [#600](https://github.com/OpenHATOS/hatos/issues/600))

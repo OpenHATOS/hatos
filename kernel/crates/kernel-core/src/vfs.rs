@@ -1035,7 +1035,8 @@ impl MemFs {
     /// (`fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`, #540).
     ///
     /// # Errors
-    /// Returns `-EBADF` for a missing inode or `-EISDIR` for a non-file inode.
+    /// Returns `-EBADF` for a missing inode, `-EISDIR` for a non-file inode, or `-ENOSPC` if
+    /// copying a borrowed boot-archive payload runs out of memory.
     pub fn punch_hole(&mut self, id: InodeId, offset: usize, len: usize) -> Result<(), i64> {
         let Some(inode) = self.inodes.get_mut(&id) else {
             return Err(-errno::EBADF);
@@ -1043,9 +1044,13 @@ impl MemFs {
         let InodeKind::File(data) = &mut inode.kind else {
             return Err(-errno::EISDIR);
         };
-        let end = offset.saturating_add(len).min(data.len());
-        if offset < end {
-            data.to_mut()[offset..end].fill(0);
+        let current_len = data.len();
+        let end = offset.saturating_add(len).min(current_len);
+        if offset < end && data[offset..end].iter().any(|&byte| byte != 0) {
+            resize_payload(data, current_len)?;
+            if let Cow::Owned(bytes) = data {
+                bytes[offset..end].fill(0);
+            }
         }
         Ok(())
     }

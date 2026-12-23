@@ -372,14 +372,17 @@ impl<D: BlockDevice> Mutation<'_, D> {
             });
             delta += 1;
         }
+        if plan.indexes.len() == 1 && plan.entries.len() <= INLINE {
+            let leaf = plan.indexes.remove(0);
+            self.free_blocks(leaf.physical, 1)?;
+            delta -= 1;
+            encode(&mut root, &plan.entries, INLINE);
+            return Ok((root, delta));
+        }
         if plan.entries.is_empty() {
             let empty_leaf = plan.indexes.remove(plan.index);
             self.free_blocks(empty_leaf.physical, 1)?;
             delta -= 1;
-            if plan.indexes.is_empty() {
-                encode(&mut root, &[], INLINE);
-                return Ok((root, delta));
-            }
             write_header(&mut root, plan.indexes.len(), INLINE, 1);
             for (record, index) in root[HEADER..]
                 .as_chunks_mut::<RECORD>()
@@ -561,10 +564,11 @@ impl<D: BlockDevice> Mutation<'_, D> {
             let cut_end = entry.end().min(end_block);
             let phys_start = entry.physical + (cut_start - entry.start);
             let span = self.geometry.superblock.blocks_per_group;
-            let group_end = (phys_start / span + 1) * span;
-            let release = u32::try_from(cut_end - u64::from(cut_start))
-                .map_err(|_| Error::Corrupt("extent length", u64::from(inode.number)))?
-                .min(group_end - phys_start);
+            let group_end = (u64::from(phys_start) / u64::from(span) + 1) * u64::from(span);
+            let release = u32::try_from(
+                (cut_end - u64::from(cut_start)).min(group_end - u64::from(phys_start)),
+            )
+            .map_err(|_| Error::Corrupt("extent length", u64::from(inode.number)))?;
 
             let prefix_len = cut_start - entry.start;
             let suffix_start = u64::from(cut_start) + u64::from(release);
