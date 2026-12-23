@@ -2220,10 +2220,18 @@ Material limits of the current Rust kernel compared to Linux:
   Copy-on-Write `fork()`, `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`), and
   `/proc/vmstat` OOM/page-cache/swap tracking are active; default service units in
   `config/units/` still spawn as `UID = 0`.
-- A moving `mremap` reserves page tables for resident destination leaves
-  before staging any mapping. Growth pages are demand-zero. Threads sharing
-  an address space can observe staging, and writes through a copied resident
-  leaf modify the same frame until the move completes.
+- `VmSpace` stores per-page metadata in the fallible ordered
+  `kernel_core::pagemap::PageMap` (`try_reserve` / `try_insert_within_capacity`
+  / `try_insert_range`) instead of `BTreeMap`, returning `-ENOMEM` on kernel
+  heap exhaustion rather than panicking. All physical frame allocations inside
+  `PageTable` and `VmSpace` use non-reclaiming `mm::try_alloc_zeroed_frame`,
+  while page-cache/swap/OOM reclaim runs outside `VmSpace` locks (in user
+  demand/CoW fault handling, `fork`, `mremap`, `exec`, and device `mmap`) to
+  preserve `SCHEDULER -> VmSpace` lock ordering ([#50](https://github.com/OpenHATOS/hatos/issues/50)).
+- A moving `mremap` reserves page metadata slots and page tables for resident
+  destination leaves before staging any mapping. Growth pages are demand-zero.
+  Threads sharing an address space can observe staging, and writes through a
+  copied resident leaf modify the same frame until the move completes.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
   launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
   keyboard/mouse `evdev`) + copper Ethernet (SMSC9514 on Pi 3 B, USB CDC-ECM

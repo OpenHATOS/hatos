@@ -97,6 +97,10 @@ pub fn init(memory: &[PhysRange], reserved: &[PhysRange]) {
 }
 
 /// Allocate one 4 KiB physical frame with reference count `1` and zero its contents.
+///
+/// May invoke page-cache eviction or OOM victim selection (`SCHEDULER` -> `VmSpace` lock order).
+/// Callers that hold any `VmSpace` lock (or `SCHEDULER`) MUST call [`try_alloc_zeroed_frame`]
+/// instead, and perform any reclaim outside the lock (#50).
 #[must_use]
 pub fn alloc_zeroed_frame() -> Option<u64> {
     try_alloc_zeroed_frame().or_else(|| {
@@ -105,7 +109,11 @@ pub fn alloc_zeroed_frame() -> Option<u64> {
     })
 }
 
-fn try_alloc_zeroed_frame() -> Option<u64> {
+/// Non-reclaiming physical frame allocation: allocates and zeroes one 4 KiB frame with
+/// reference count `1`, returning `None` immediately on frame exhaustion without acquiring
+/// `PAGE_CACHE`, `SCHEDULER`, or any other task's `VmSpace` lock (#50).
+#[must_use]
+pub fn try_alloc_zeroed_frame() -> Option<u64> {
     let pa = FRAME_ALLOCATOR.lock().alloc_frame()?;
     if let Ok(idx) = usize::try_from(pa / PAGE_SIZE as u64)
         && idx < MAX_REF_FRAMES
@@ -175,10 +183,38 @@ pub fn memory_bytes() -> (u64, u64) {
     FRAME_ALLOCATOR.lock().memory_bytes()
 }
 
-/// Reclaim clean [`PageCache`] entries or invoke the OOM killer on the largest eligible task.
+/// Reclaim clean [`PageCache`] entries, page out anonymous frames to active swap, or invoke
+/// the OOM killer on the largest eligible task.
+///
+/// Must only be called when NO `VmSpace` lock and NO `SCHEDULER` lock is held (#50).
 pub fn try_reclaim_or_oom() -> bool {
-    let evicted = PAGE_CACHE.lock().evict_clean(16);
-    if evicted > 0 {
+    try_reclaim_frames(1)
+}
+
+/// Reclaim clean [`PageCache`] entries or swap out anonymous pages until at least
+/// `target_frames` physical frames are free (capped per call), falling back to OOM victim
+/// selection only if neither page-cache eviction nor swap reclaim frees any frame.
+///
+/// Must only be called when NO `VmSpace` lock and NO `SCHEDULER` lock is held (#50).
+pub fn try_reclaim_frames(target_frames: usize) -> bool {
+    let target_bytes = (target_frames as u64).saturating_mul(PAGE_SIZE as u64);
+    let max_steps = target_frames.clamp(1, 512);
+    let mut made_progress = false;
+    for _ in 0..max_steps {
+        if made_progress && memory_bytes().1 >= target_bytes {
+            return true;
+        }
+        if PAGE_CACHE.lock().evict_clean(16) > 0 {
+            made_progress = true;
+            continue;
+        }
+        if swap::reclaim() {
+            made_progress = true;
+            continue;
+        }
+        break;
+    }
+    if made_progress {
         return true;
     }
     if let Some(victim_pid) = crate::sched::oom_kill_largest() {

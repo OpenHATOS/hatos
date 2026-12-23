@@ -30,10 +30,10 @@ pub struct PageTable {
 }
 
 impl PageTable {
-    /// Allocate a zeroed L1 root page table frame.
+    /// Allocate a zeroed L1 root page table frame without invoking reclaim under a VM lock (#50).
     #[must_use]
     pub fn new() -> Option<Self> {
-        let root_pa = mm::alloc_zeroed_frame()?;
+        let root_pa = mm::try_alloc_zeroed_frame()?;
         Some(Self { root_pa })
     }
 
@@ -336,7 +336,8 @@ fn ensure_table(entry: &mut u64) -> Option<u64> {
     if (*entry & 0b11) == 0b11 {
         return Some(*entry & ADDR_MASK);
     }
-    let next_pa = mm::alloc_zeroed_frame()?;
+    // Non-reclaiming: page-table operations run under a VmSpace lock (#50).
+    let next_pa = mm::try_alloc_zeroed_frame()?;
     *entry = (next_pa & ADDR_MASK) | 0b11;
     Some(next_pa)
 }

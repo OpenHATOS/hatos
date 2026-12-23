@@ -31,6 +31,7 @@ pub mod limits;
 pub mod lock;
 pub mod mount;
 pub mod oom;
+pub mod pagemap;
 pub mod periph;
 pub mod pmap;
 pub mod procfs;
