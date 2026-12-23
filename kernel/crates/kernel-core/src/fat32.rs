@@ -111,6 +111,14 @@ fn looks_like_fat32_bpb(sec: &[u8; SECTOR_SIZE]) -> bool {
         && root_cluster >= 2
 }
 
+/// Stable opened-file identity on a FAT32 volume: starting cluster and byte size
+/// captured at open time so reads do not re-resolve paths after rename/replace (#47).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FatFileHandle {
+    pub first_cluster: u32,
+    pub size: u32,
+}
+
 impl<D: BlockDevice> Fat32Fs<D> {
     /// Inspect MBR (or superfloppy BPB) and mount a safe persistent `/data` root.
     ///
@@ -807,6 +815,109 @@ impl<D: BlockDevice> Fat32Fs<D> {
         self.insert_dir_entry(parent_cluster, leaf, ATTR_ARCHIVE, 0, 0)
     }
 
+    /// Capture a stable opened-file handle (`first_cluster`, `size`) for regular file `rel_path`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EISDIR`, or `-EIO`.
+    pub fn open_handle(&mut self, rel_path: &str) -> Result<FatFileHandle, i64> {
+        let (_, rec) = self.resolve_record(rel_path)?.ok_or(-errno::EISDIR)?;
+        if (rec.attr & ATTR_DIRECTORY) != 0 {
+            return Err(-errno::EISDIR);
+        }
+        Ok(FatFileHandle {
+            first_cluster: rec.first_cluster,
+            size: rec.size,
+        })
+    }
+
+    /// Stream up to `len` bytes from `handle` starting at `offset` into `sink(copied_so_far, chunk)`
+    /// using a single bounded FAT cluster-chain walk with zero chain-vector allocation (#47).
+    ///
+    /// # Errors
+    /// Returns `-EIO` on a truncated or cyclic FAT chain, or any error returned by `sink`.
+    pub fn read_handle_into(
+        &mut self,
+        handle: FatFileHandle,
+        offset: usize,
+        len: usize,
+        mut sink: impl FnMut(usize, &[u8]) -> Result<(), i64>,
+    ) -> Result<usize, i64> {
+        let file_len = handle.size as usize;
+        if offset >= file_len || len == 0 {
+            return Ok(0);
+        }
+        if handle.first_cluster < 2 {
+            return Err(-errno::EIO);
+        }
+        let to_read = len.min(file_len - offset);
+        let cbytes = self.cluster_bytes();
+        let first_idx = offset / cbytes;
+        let last_idx = (offset + to_read - 1) / cbytes;
+
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(cbytes).map_err(|_| -errno::ENOMEM)?;
+        buf.resize(cbytes, 0);
+
+        let mut cur = handle.first_cluster;
+        // Brent cycle detection in O(1) space bounded to `last_idx` clusters.
+        let mut checkpoint = cur;
+        let mut power = 1u32;
+        let mut distance = 0u32;
+        let mut copied = 0usize;
+
+        for c_idx in 0..=last_idx {
+            if c_idx >= first_idx {
+                self.read_cluster(cur, &mut buf)?;
+                let c_off = if c_idx == first_idx {
+                    offset % cbytes
+                } else {
+                    0
+                };
+                let take = (cbytes - c_off).min(to_read - copied);
+                sink(copied, &buf[c_off..c_off + take])?;
+                copied += take;
+                if copied >= to_read {
+                    return Ok(copied);
+                }
+            }
+            if c_idx == last_idx {
+                break;
+            }
+            let next = self.read_fat_entry(cur)?;
+            if !(2..FAT32_EOC).contains(&next) {
+                return Err(-errno::EIO);
+            }
+            distance += 1;
+            if next == checkpoint || u32::try_from(c_idx).unwrap_or(u32::MAX) >= self.total_clusters
+            {
+                return Err(-errno::EIO);
+            }
+            if distance == power {
+                checkpoint = next;
+                power = power.saturating_mul(2);
+                distance = 0;
+            }
+            cur = next;
+        }
+        Ok(copied)
+    }
+
+    /// Read up to `dst.len()` bytes from an opened [`FatFileHandle`] starting at `offset` (#47).
+    ///
+    /// # Errors
+    /// Returns `-EIO` or `-ENOMEM`.
+    pub fn read_handle(
+        &mut self,
+        handle: FatFileHandle,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.read_handle_into(handle, offset, dst.len(), |pos, chunk| {
+            dst[pos..pos + chunk.len()].copy_from_slice(chunk);
+            Ok(())
+        })
+    }
+
     /// Read up to `dst.len()` bytes from regular file `rel_path` starting at `offset`.
     ///
     /// # Errors
@@ -817,30 +928,8 @@ impl<D: BlockDevice> Fat32Fs<D> {
         offset: usize,
         dst: &mut [u8],
     ) -> Result<usize, i64> {
-        let (_, rec) = self.resolve_record(rel_path)?.ok_or(-errno::EISDIR)?;
-        if (rec.attr & ATTR_DIRECTORY) != 0 {
-            return Err(-errno::EISDIR);
-        }
-        let file_len = rec.size as usize;
-        if offset >= file_len || dst.is_empty() {
-            return Ok(0);
-        }
-        let to_read = dst.len().min(file_len - offset);
-        let chain = self.cluster_chain(rec.first_cluster)?;
-        let cbytes = self.cluster_bytes();
-        let mut buf = vec![0u8; cbytes];
-        let mut copied = 0usize;
-        while copied < to_read {
-            let pos = offset + copied;
-            let c_idx = pos / cbytes;
-            let c_off = pos % cbytes;
-            let cluster = *chain.get(c_idx).ok_or(-errno::EIO)?;
-            self.read_cluster(cluster, &mut buf)?;
-            let take = (cbytes - c_off).min(to_read - copied);
-            dst[copied..copied + take].copy_from_slice(&buf[c_off..c_off + take]);
-            copied += take;
-        }
-        Ok(copied)
+        let handle = self.open_handle(rel_path)?;
+        self.read_handle(handle, offset, dst)
     }
 
     /// Write `src` bytes into regular file `rel_path` at `offset`, extending clusters as needed.
@@ -1717,5 +1806,29 @@ mod tests {
         let mut buf = [0u8; 4];
         assert_eq!(fs.read_file("/file", 0, &mut buf), Ok(4));
         assert_eq!(&buf, b"keep");
+    }
+
+    #[test]
+    fn open_handle_reads_original_file_after_rename_with_bounded_traversal() {
+        let mut fs = Fat32Fs::mount(RamDisk::formatted_mbr_fat32(2)).unwrap();
+        fs.create_file("/target", false).unwrap();
+        let payload: Vec<u8> = (0..10_000usize)
+            .map(|i| u8::try_from((i * 31 + 7) & 0xff).unwrap_or(0))
+            .collect();
+        fs.write_file("/target", 0, &payload).unwrap();
+        let handle = fs.open_handle("/target").unwrap();
+
+        // Rename /target away and replace /target with different data.
+        fs.rename("/target", "/moved").unwrap();
+        fs.create_file("/target", false).unwrap();
+        fs.write_file("/target", 0, b"replacement").unwrap();
+
+        // Reading via the captured handle still yields the original file bytes.
+        let mut out = vec![0u8; 4096];
+        assert_eq!(fs.read_handle(handle, 4096, &mut out), Ok(4096));
+        assert_eq!(&out, &payload[4096..8192]);
+        let mut tail = vec![0u8; 4096];
+        assert_eq!(fs.read_handle(handle, 8192, &mut tail), Ok(10_000 - 8192));
+        assert_eq!(&tail[..10_000 - 8192], &payload[8192..]);
     }
 }

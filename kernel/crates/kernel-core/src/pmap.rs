@@ -603,9 +603,140 @@ pub const fn needs_icache_sync(now_exec: bool, is_resident: bool) -> bool {
     now_exec && is_resident
 }
 
+/// Validated layout of a `MAP_PRIVATE` regular-file `mmap` request (#47).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMmapPlan {
+    /// Page-aligned mapping length in bytes.
+    pub aligned_len: u64,
+    /// Placement strategy (`Free`, `Fixed`, or `FixedNoReplace`).
+    pub placement: MmapPlacement,
+    /// Total 4 KiB pages covered by the mapping.
+    pub total_pages: usize,
+    /// Leading pages that overlap `[0, file_size)` and must be populated from the file.
+    /// Pages in `populated_pages..total_pages` lie wholly past EOF and raise `SIGBUS`.
+    pub populated_pages: usize,
+    /// Exact byte count to read from the file starting at `offset` (zero-padded to page boundary).
+    pub populated_bytes: usize,
+}
+
+/// Input parameters for validating a regular-file `mmap` request (#47).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMmapRequest {
+    pub addr_hint: u64,
+    pub len: u64,
+    pub prot_bits: u64,
+    pub flags: u64,
+    pub offset: u64,
+    pub page_size: u64,
+    pub open_acc_mode: u32,
+    pub file_size: u64,
+}
+
+/// Validate Linux flags, access mode, alignment, and `off_t` span for a regular-file `mmap` (#47).
+///
+/// # Errors
+/// - `-EINVAL`: zero length, invalid `MAP_TYPE`, misaligned offset, or `MAP_GROWSDOWN | MAP_SHARED`.
+/// - `-EOPNOTSUPP`: `MAP_SHARED_VALIDATE` carrying an unknown/unsupported flag bit.
+/// - `-EACCES`: write-only descriptor (`O_WRONLY`), or `MAP_SHARED` + `PROT_WRITE` on a non-`O_RDWR` descriptor.
+/// - `-EOVERFLOW`: `offset` or `offset + aligned_len` exceeds `i64::MAX` (`off_t`).
+/// - `-ENOMEM`: `aligned_len` overflows `u64` or page count exceeds `usize::MAX`.
+/// - `-ENOSYS`: shared (`MAP_SHARED` / `MAP_SHARED_VALIDATE`) regular-file mapping (not yet supported).
+pub fn validate_file_mmap(req: FileMmapRequest) -> Result<FileMmapPlan, i64> {
+    use crate::abi::{errno, map_flags, open_flags, prot};
+
+    const VALIDATE_KNOWN_FLAGS: u64 = map_flags::SHARED_VALIDATE
+        | map_flags::FIXED
+        | map_flags::ANONYMOUS
+        | map_flags::GROWSDOWN
+        | map_flags::DENYWRITE
+        | map_flags::EXECUTABLE
+        | map_flags::NORESERVE
+        | map_flags::POPULATE
+        | map_flags::NONBLOCK
+        | map_flags::STACK
+        | map_flags::FIXED_NOREPLACE;
+
+    let FileMmapRequest {
+        addr_hint,
+        len,
+        prot_bits,
+        flags,
+        offset,
+        page_size,
+        open_acc_mode,
+        file_size,
+    } = req;
+
+    if len == 0 || page_size == 0 || !page_size.is_power_of_two() {
+        return Err(-errno::EINVAL);
+    }
+    if (offset & (page_size - 1)) != 0 {
+        return Err(-errno::EINVAL);
+    }
+    let map_type = flags & map_flags::TYPE_MASK;
+    match map_type {
+        map_flags::PRIVATE => {}
+        map_flags::SHARED => {
+            validate_mmap_stack_flags(flags)?;
+        }
+        map_flags::SHARED_VALIDATE => {
+            if (flags & !VALIDATE_KNOWN_FLAGS) != 0 {
+                return Err(-errno::EOPNOTSUPP);
+            }
+            validate_mmap_stack_flags(flags)?;
+        }
+        _ => return Err(-errno::EINVAL),
+    }
+
+    let aligned_len = len
+        .checked_next_multiple_of(page_size)
+        .ok_or(-errno::ENOMEM)?;
+    let max_off = i64::MAX as u64;
+    if offset > max_off
+        || offset
+            .checked_add(aligned_len)
+            .is_none_or(|end| end > max_off)
+    {
+        return Err(-errno::EOVERFLOW);
+    }
+
+    // Linux requires read access on the open file description for all regular-file mappings.
+    if open_acc_mode == open_flags::O_WRONLY {
+        return Err(-errno::EACCES);
+    }
+    if map_type != map_flags::PRIVATE {
+        if (prot_bits & prot::WRITE) != 0 && open_acc_mode != open_flags::O_RDWR {
+            return Err(-errno::EACCES);
+        }
+        return Err(-errno::ENOSYS);
+    }
+
+    let total_pages = usize::try_from(aligned_len / page_size).map_err(|_| -errno::ENOMEM)?;
+    let populated_u64 = file_size.saturating_sub(offset).min(aligned_len);
+    let populated_bytes = usize::try_from(populated_u64).map_err(|_| -errno::ENOMEM)?;
+    let populated_pages =
+        usize::try_from(populated_u64.div_ceil(page_size)).map_err(|_| -errno::ENOMEM)?;
+    let placement = if (flags & map_flags::FIXED_NOREPLACE) != 0 {
+        MmapPlacement::FixedNoReplace
+    } else if (flags & map_flags::FIXED) != 0 {
+        MmapPlacement::Fixed
+    } else {
+        MmapPlacement::Free { hint: addr_hint }
+    };
+
+    Ok(FileMmapPlan {
+        aligned_len,
+        placement,
+        total_pages,
+        populated_pages,
+        populated_bytes,
+    })
+}
+
 #[cfg(test)]
 mod icache_tests {
     use super::*;
+    use crate::abi::{errno, map_flags, open_flags, prot};
 
     #[test]
     fn sctlr_el0_cache_bits_and_icache_predicate() {
@@ -614,5 +745,95 @@ mod icache_tests {
         assert!(needs_icache_sync(true, true));
         assert!(!needs_icache_sync(true, false));
         assert!(!needs_icache_sync(false, true));
+    }
+
+    #[test]
+    fn file_mmap_validation_checks_flags_access_overflow_and_eof_pages() {
+        let base_req = FileMmapRequest {
+            addr_hint: 0,
+            len: 4096,
+            prot_bits: prot::READ,
+            flags: map_flags::PRIVATE,
+            offset: 0,
+            page_size: 4096,
+            open_acc_mode: open_flags::O_RDONLY,
+            file_size: 4096,
+        };
+        // Basic private mapping spanning 1 populated partial page + 2 whole past-EOF SIGBUS pages.
+        let plan = validate_file_mmap(FileMmapRequest {
+            len: 10_000,
+            file_size: 512,
+            ..base_req
+        })
+        .expect("valid MAP_PRIVATE");
+        assert_eq!(plan.aligned_len, 12_288);
+        assert_eq!(plan.total_pages, 3);
+        assert_eq!(plan.populated_pages, 1);
+        assert_eq!(plan.populated_bytes, 512);
+        assert_eq!(plan.placement, MmapPlacement::Free { hint: 0 });
+
+        // Offset strictly past EOF: zero populated pages, all pages SIGBUS.
+        let past_eof = validate_file_mmap(FileMmapRequest {
+            addr_hint: 0x20_0000,
+            flags: map_flags::PRIVATE | map_flags::FIXED_NOREPLACE,
+            offset: 8192,
+            file_size: 100,
+            ..base_req
+        })
+        .expect("past-EOF MAP_PRIVATE");
+        assert_eq!(past_eof.populated_pages, 0);
+        assert_eq!(past_eof.total_pages, 1);
+        assert_eq!(past_eof.placement, MmapPlacement::FixedNoReplace);
+
+        // Write-only descriptor returns EACCES even for PROT_READ or PROT_NONE.
+        assert_eq!(
+            validate_file_mmap(FileMmapRequest {
+                open_acc_mode: open_flags::O_WRONLY,
+                ..base_req
+            }),
+            Err(-errno::EACCES)
+        );
+        // Rounded offset span overflowing off_t returns EOVERFLOW.
+        let near_max = (i64::MAX as u64) & !0xfff;
+        assert_eq!(
+            validate_file_mmap(FileMmapRequest {
+                len: 8192,
+                offset: near_max,
+                ..base_req
+            }),
+            Err(-errno::EOVERFLOW)
+        );
+        // MAP_SHARED_VALIDATE rejects unknown flag bits with EOPNOTSUPP.
+        assert_eq!(
+            validate_file_mmap(FileMmapRequest {
+                flags: map_flags::SHARED_VALIDATE | (1 << 30),
+                ..base_req
+            }),
+            Err(-errno::EOPNOTSUPP)
+        );
+        // MAP_SHARED | PROT_WRITE on O_RDONLY returns EACCES.
+        assert_eq!(
+            validate_file_mmap(FileMmapRequest {
+                prot_bits: prot::READ | prot::WRITE,
+                flags: map_flags::SHARED,
+                ..base_req
+            }),
+            Err(-errno::EACCES)
+        );
+        // Missing MAP_TYPE or unaligned offset returns EINVAL.
+        assert_eq!(
+            validate_file_mmap(FileMmapRequest {
+                flags: 0,
+                ..base_req
+            }),
+            Err(-errno::EINVAL)
+        );
+        assert_eq!(
+            validate_file_mmap(FileMmapRequest {
+                offset: 1,
+                ..base_req
+            }),
+            Err(-errno::EINVAL)
+        );
     }
 }

@@ -7,7 +7,7 @@ mod timer;
 
 use crate::{
     arch::{self, exceptions::TrapFrame, uaccess},
-    drivers, kprintln, sched,
+    drivers, kprintln, sched, vfs,
 };
 use alloc::vec;
 use kernel_core::{
@@ -298,37 +298,128 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    let Some(entry) = fds.lock().get(fd_i32) else {
+    let Some(file) = fds.lock().get(fd_i32).map(|entry| entry.file.clone()) else {
         return -errno::EBADF;
     };
-    if matches!(
-        &*entry.file.object.lock(),
-        crate::vfs::FileObject::Framebuffer { .. }
+    let backing = match vfs::mmap_backing(&file) {
+        Ok(b) => b,
+        Err(err) => return err,
+    };
+    match backing {
+        vfs::MmapBacking::Framebuffer => {
+            let Some(fb) = drivers::fb::info() else {
+                return -errno::ENOENT;
+            };
+            if (offset & 0xfff) != 0 || len == 0 {
+                return -errno::EINVAL;
+            }
+            let fb_pages_bytes = fb.size.next_multiple_of(4096) as u64;
+            if offset.saturating_add(len) > fb_pages_bytes {
+                return -errno::EINVAL;
+            }
+            for attempt in 0..2 {
+                let result =
+                    vm.lock()
+                        .mmap_device(addr, len, fb.phys_addr + offset, prot, fixed, true);
+                match result {
+                    Ok(mapped) => return mapped.cast_signed(),
+                    Err(crate::mm::vm::VmError::FrameExhausted)
+                        if attempt == 0 && crate::mm::try_reclaim_frames(64) => {}
+                    Err(err) => return err.into_errno(),
+                }
+            }
+            -errno::ENOMEM
+        }
+        vfs::MmapBacking::Regular { size } => {
+            sys_mmap_private_file(&vm, &file, addr, len, prot, flags, offset, size)
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Direct mirror of Linux 6-arg mmap plus resolved VM, file handle, and file size"
+)]
+fn sys_mmap_private_file(
+    vm: &alloc::sync::Arc<crate::sync::IrqSpinLock<crate::mm::vm::VmSpace>>,
+    file: &alloc::sync::Arc<vfs::OpenFile>,
+    addr: u64,
+    len: u64,
+    prot: u64,
+    flags: u64,
+    offset: u64,
+    file_size: u64,
+) -> i64 {
+    let acc_mode = file.status_flags.lock().get() & kernel_core::abi::open_flags::O_ACCMODE;
+    let plan = match kernel_core::pmap::validate_file_mmap(kernel_core::pmap::FileMmapRequest {
+        addr_hint: addr,
+        len,
+        prot_bits: prot,
+        flags,
+        offset,
+        page_size: kernel_core::frame::PAGE_SIZE as u64,
+        open_acc_mode: acc_mode,
+        file_size,
+    }) {
+        Ok(p) => p,
+        Err(err) => return err,
+    };
+    let fixed = matches!(
+        plan.placement,
+        kernel_core::pmap::MmapPlacement::Fixed | kernel_core::pmap::MmapPlacement::FixedNoReplace
+    );
+    // Fail fast on RLIMIT_AS or invalid/occupied placement before staging frames or reading I/O.
+    {
+        let vm_guard = vm.lock();
+        if !fixed && !within_rlimit_as(&vm_guard, plan.aligned_len) {
+            return -errno::ENOMEM;
+        }
+        if let Err(err) =
+            vm_guard.validate_file_mmap_placement(addr, plan.aligned_len, plan.placement)
+        {
+            return err;
+        }
+    }
+    let Ok(offset_usize) = usize::try_from(offset) else {
+        return -errno::EOVERFLOW;
+    };
+    let staged = match crate::mm::vm::stage_file_frames(
+        plan.total_pages,
+        plan.populated_pages,
+        plan.populated_bytes,
+        prot,
+        |sink| vfs::read_regular_into(file, offset_usize, plan.populated_bytes, sink),
     ) {
-        let Some(fb) = drivers::fb::info() else {
-            return -errno::ENOENT;
+        Ok(frames) => frames,
+        Err(err) => return err,
+    };
+    for attempt in 0..2 {
+        let result = {
+            let mut vm_guard = vm.lock();
+            if !fixed && !within_rlimit_as(&vm_guard, plan.aligned_len) {
+                Err(crate::mm::vm::VmError::Errno(-errno::ENOMEM))
+            } else {
+                vm_guard.publish_private_file_pages(
+                    addr,
+                    plan.aligned_len,
+                    prot,
+                    plan.placement,
+                    &staged,
+                )
+            }
         };
-        if (offset & 0xfff) != 0 || len == 0 {
-            return -errno::EINVAL;
-        }
-        let fb_pages_bytes = fb.size.next_multiple_of(4096) as u64;
-        if offset.saturating_add(len) > fb_pages_bytes {
-            return -errno::EINVAL;
-        }
-        for attempt in 0..2 {
-            let result = vm
-                .lock()
-                .mmap_device(addr, len, fb.phys_addr + offset, prot, fixed, true);
-            match result {
-                Ok(mapped) => return mapped.cast_signed(),
-                Err(crate::mm::vm::VmError::FrameExhausted)
-                    if attempt == 0 && crate::mm::try_reclaim_frames(64) => {}
-                Err(err) => return err.into_errno(),
+        match result {
+            Ok(mapped) => return mapped.cast_signed(),
+            Err(crate::mm::vm::VmError::FrameExhausted)
+                if attempt == 0 && crate::mm::try_reclaim_frames(256) => {}
+            Err(err) => {
+                crate::mm::vm::free_staged_frames(&staged);
+                return err.into_errno();
             }
         }
-        return -errno::ENOMEM;
     }
-    -errno::ENOSYS
+    crate::mm::vm::free_staged_frames(&staged);
+    -errno::ENOMEM
 }
 
 fn sys_munmap(addr: u64, len: u64) -> i64 {

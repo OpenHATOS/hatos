@@ -75,6 +75,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke-rust-sd` | Yes | Checks Rust ext4 writes and persistence across a hard stop, image rebuild, and guest reboot |
 | `just smoke-rust-update-nodes` | Yes | Checks `/dev/watchdog`, inactive-slot writes with running-slot refusal, and `/dev/hatos-bootenv` in a QEMU guest |
 | `just smoke-rust-swap` | Yes | Checks swap paging, remap, fork, and swapoff under memory pressure |
+| `just smoke-rust-file-mmap` | Yes | Checks regular-file `MAP_PRIVATE` `mmap`, `SIGBUS` past EOF, `PROT_EXEC`, and validation errors |
 | `just smoke-forwarding-sdroot` | Yes (Linux) | Checks forwarded SD root preflight and clean teardown before reboot and poweroff |
 | `just smoke-linux-sd` | Yes (Linux) | Checks SDHOST, FAT32, journaled ext4, and active swap on a disposable QEMU HATOS card |
 | `just smoke-linux-root-handoff` | Yes (Linux) | Checks read-only SD root handoff and recovery console after failed preflight |

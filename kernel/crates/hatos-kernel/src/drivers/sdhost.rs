@@ -890,6 +890,84 @@ pub fn create_file(rel_path: &str, exclusive: bool) -> Result<(), i64> {
     })
 }
 
+/// Stable opened-file identity on legacy `/data` (`FAT32` or `ext2`), immune to later path
+/// renames or replacements (#47).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyFileId {
+    Fat(kernel_core::fat32::FatFileHandle),
+    Ext2(u32),
+}
+
+/// Resolve `rel_path` inside `/data` to a stable [`LegacyFileId`] (#47).
+///
+/// # Errors
+/// Returns `-ENOENT`, `-EISDIR`, or `-EIO`.
+pub fn open_file_id(rel_path: &str) -> Result<LegacyFileId, i64> {
+    with_fs(|data| match data {
+        DataFs::Fat32 { fs, .. } => fs.open_handle(rel_path).map(LegacyFileId::Fat),
+        DataFs::Ext2 { fs, .. } => fs.open_inode(rel_path).map(LegacyFileId::Ext2),
+    })
+}
+
+/// Return the current byte size of an opened [`LegacyFileId`] (#47).
+///
+/// # Errors
+/// Returns `-EISDIR`, `-EINVAL`, or `-EIO`.
+pub fn file_id_size(id: LegacyFileId) -> Result<u64, i64> {
+    with_fs(|data| match (data, id) {
+        (DataFs::Fat32 { .. }, LegacyFileId::Fat(handle)) => Ok(u64::from(handle.size)),
+        (DataFs::Ext2 { fs, .. }, LegacyFileId::Ext2(ino)) => fs.inode_size(ino),
+        _ => Err(-errno::EIO),
+    })
+}
+
+/// Read bytes starting at `offset` from a stable [`LegacyFileId`] without re-resolving paths (#47).
+///
+/// # Errors
+/// Returns `-EISDIR`, `-ENOMEM`, or `-EIO`.
+pub fn read_file_id(id: LegacyFileId, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
+    with_fs(|data| match (data, id) {
+        (DataFs::Fat32 { fs, .. }, LegacyFileId::Fat(handle)) => {
+            fs.read_handle(handle, offset, dst)
+        }
+        (DataFs::Ext2 { fs, .. }, LegacyFileId::Ext2(ino)) => fs.read_inode_data(ino, offset, dst),
+        _ => Err(-errno::EIO),
+    })
+}
+
+/// Stream up to `len` bytes from a stable [`LegacyFileId`] into `sink(copied_so_far, chunk)` using
+/// a single bounded traversal on FAT32 (#47).
+///
+/// # Errors
+/// Returns `-EISDIR`, `-ENOMEM`, `-EIO`, or any error returned by `sink`.
+pub fn read_file_id_into(
+    id: LegacyFileId,
+    offset: usize,
+    len: usize,
+    mut sink: impl FnMut(usize, &[u8]) -> Result<(), i64>,
+) -> Result<usize, i64> {
+    with_fs(|data| match (data, id) {
+        (DataFs::Fat32 { fs, .. }, LegacyFileId::Fat(handle)) => {
+            fs.read_handle_into(handle, offset, len, |pos, chunk| sink(pos, chunk))
+        }
+        (DataFs::Ext2 { fs, .. }, LegacyFileId::Ext2(ino)) => {
+            let mut buf = [0u8; 4096];
+            let mut done = 0usize;
+            while done < len {
+                let want = buf.len().min(len - done);
+                let n = fs.read_inode_data(ino, offset.saturating_add(done), &mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                sink(done, &buf[..n])?;
+                done += n;
+            }
+            Ok(done)
+        }
+        _ => Err(-errno::EIO),
+    })
+}
+
 /// Read bytes from `rel_path` inside `/data`.
 ///
 /// # Errors

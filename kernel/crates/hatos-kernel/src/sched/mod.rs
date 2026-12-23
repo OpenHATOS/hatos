@@ -351,6 +351,9 @@ pub fn handle_user_fault(
     for attempt in 0..2 {
         {
             let mut space = vm.lock();
+            if space.is_sigbus_access(fault_va, write, execute) {
+                return Err(-errno::EIO);
+            }
             let needs_alloc = space.needs_frame(fault_va, write, execute)
                 || (!execute && space.try_grow_stack(fault_va, sp_el0, rlim_stack)?)
                 || (write && space.needs_cow_frame(fault_va));

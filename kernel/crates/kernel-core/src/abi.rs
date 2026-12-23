@@ -253,11 +253,18 @@ pub mod prot {
 
 /// `mmap` flags.
 pub mod map_flags {
+    pub const TYPE_MASK: u64 = 0x0f;
     pub const SHARED: u64 = 0x01;
     pub const PRIVATE: u64 = 0x02;
+    pub const SHARED_VALIDATE: u64 = 0x03;
     pub const FIXED: u64 = 0x10;
     pub const ANONYMOUS: u64 = 0x20;
     pub const GROWSDOWN: u64 = 0x0100;
+    pub const DENYWRITE: u64 = 0x0800;
+    pub const EXECUTABLE: u64 = 0x1000;
+    pub const NORESERVE: u64 = 0x4000;
+    pub const POPULATE: u64 = 0x8000;
+    pub const NONBLOCK: u64 = 0x0001_0000;
     pub const STACK: u64 = 0x0002_0000;
     pub const FIXED_NOREPLACE: u64 = 0x10_0000;
 }

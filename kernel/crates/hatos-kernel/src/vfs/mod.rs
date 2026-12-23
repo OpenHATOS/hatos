@@ -399,6 +399,7 @@ pub enum FileObject {
     },
     FatFile {
         rel_path: String,
+        handle: Option<drivers::sdhost::LegacyFileId>,
         offset: usize,
     },
     Ext4File {
@@ -1135,9 +1136,11 @@ fn open_data(rel_path: &str, location: &Loc, flags: u32) -> Result<Arc<OpenFile>
     } else {
         0
     };
+    let handle = drivers::sdhost::open_file_id(rel_path).ok();
     Ok(OpenFile::new(
         FileObject::FatFile {
             rel_path: rel_path.to_string(),
+            handle,
             offset,
         },
         flags,
@@ -1532,9 +1535,11 @@ pub fn mkdir_path(path: &PathRequest, mode: u32) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
     let (parent, mount, sub) = match vfs.entry(path) {
-        Err(e) if e == -errno::EROFS && vfs.resolve(path, false).is_ok() => {
-            // mkdir(2) reports EEXIST for an existing entry on a read-only
-            // mount. create_dir_all relies on this for mountpoint setup.
+        Err(e)
+            if (e == -errno::EROFS || e == -errno::EINVAL) && vfs.resolve(path, false).is_ok() =>
+        {
+            // mkdir(2) reports EEXIST for an existing entry (including `.`, `..`, `/`,
+            // and entries on a read-only mount). create_dir_all relies on this.
             return Err(-errno::EEXIST);
         }
         result => result?,
@@ -1659,6 +1664,154 @@ pub fn chmod_path(path: &PathRequest, mode: u32) -> Result<(), i64> {
     Ok(())
 }
 
+/// Explicit backing classification for `mmap` (#47).
+///
+/// Distinguishes framebuffer and regular files from `eventfd`, `epoll`, pipes, sockets,
+/// directories, and devices (even when `fstat` synthesizes `S_IFREG`), so unsupported objects
+/// return `-ENODEV`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmapBacking {
+    Framebuffer,
+    Regular { size: u64 },
+}
+
+/// Inspect an open file's explicit `mmap` backing object and regular-file size (#47).
+///
+/// # Errors
+/// - `-EBADF` for `O_PATH` descriptors.
+/// - `-ENODEV` for non-mappable objects (including `eventfd`, `epoll`, pipes, sockets, dirs).
+pub fn mmap_backing(file: &OpenFile) -> Result<MmapBacking, i64> {
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
+    }
+    let fat_target = {
+        let guard = file.object.lock();
+        match &*guard {
+            FileObject::Framebuffer { .. } => return Ok(MmapBacking::Framebuffer),
+            FileObject::SyntheticFile { data, .. } => {
+                return Ok(MmapBacking::Regular {
+                    size: u64::try_from(data.len()).unwrap_or(u64::MAX),
+                });
+            }
+            FileObject::MemFile { mount, ino, .. } => {
+                let vfs_guard = VFS.lock();
+                let vfs = vfs_guard.as_ref().ok_or(-errno::EBADF)?;
+                let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
+                let st = fs.stat(*ino)?;
+                return Ok(MmapBacking::Regular {
+                    size: u64::try_from(st.st_size.max(0)).unwrap_or(0),
+                });
+            }
+            FileObject::Ext4File { volume, ino, .. } => {
+                let st = volume.stat(*ino)?;
+                return Ok(MmapBacking::Regular {
+                    size: u64::try_from(st.st_size.max(0)).unwrap_or(0),
+                });
+            }
+            FileObject::FatFile {
+                rel_path, handle, ..
+            } => Some((rel_path.clone(), *handle)),
+            _ => return Err(-errno::ENODEV),
+        }
+    };
+    if let Some((rel, handle)) = fat_target {
+        let size = if let Some(id) = handle {
+            drivers::sdhost::file_id_size(id)?
+        } else {
+            u64::try_from(drivers::sdhost::stat(&rel)?.st_size.max(0)).unwrap_or(0)
+        };
+        return Ok(MmapBacking::Regular { size });
+    }
+    Err(-errno::ENODEV)
+}
+
+/// Stream up to `len` bytes from a regular file starting at `offset` into `sink(copied, chunk)`
+/// without holding any `VmSpace` lock (#47).
+///
+/// # Errors
+/// Returns `-EBADF`, `-ENODEV`, `-ENOMEM`, `-EIO`, or any error returned by `sink`.
+pub fn read_regular_into(
+    file: &OpenFile,
+    offset: usize,
+    len: usize,
+    mut sink: impl FnMut(usize, &[u8]) -> Result<(), i64>,
+) -> Result<usize, i64> {
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let fat_target = {
+        let guard = file.object.lock();
+        if let FileObject::FatFile {
+            rel_path, handle, ..
+        } = &*guard
+        {
+            Some((rel_path.clone(), *handle))
+        } else {
+            None
+        }
+    };
+    if let Some((rel, handle)) = fat_target {
+        let id = match handle {
+            Some(id) => id,
+            None => drivers::sdhost::open_file_id(&rel)?,
+        };
+        return drivers::sdhost::read_file_id_into(id, offset, len, sink);
+    }
+    let ext4_target = {
+        let guard = file.object.lock();
+        if let FileObject::Ext4File { volume, ino, .. } = &*guard {
+            Some((volume.clone(), *ino))
+        } else {
+            None
+        }
+    };
+    if let Some((volume, ino)) = ext4_target {
+        let mut buf = [0u8; 4096];
+        let mut done = 0usize;
+        while done < len {
+            let want = buf.len().min(len - done);
+            let n = volume.read(ino, offset.saturating_add(done), &mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            sink(done, &buf[..n])?;
+            done += n;
+        }
+        return Ok(done);
+    }
+    match &*file.object.lock() {
+        FileObject::MemFile { mount, ino, .. } => {
+            let guard = VFS.lock();
+            let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
+            let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
+            let mut buf = [0u8; 4096];
+            let mut done = 0usize;
+            while done < len {
+                let want = buf.len().min(len - done);
+                let n = fs.read_at(*ino, offset.saturating_add(done), &mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                sink(done, &buf[..n])?;
+                done += n;
+            }
+            Ok(done)
+        }
+        FileObject::SyntheticFile { data, .. } => {
+            if offset >= data.len() {
+                return Ok(0);
+            }
+            let take = len.min(data.len() - offset);
+            sink(0, &data[offset..offset + take])?;
+            Ok(take)
+        }
+        _ => Err(-errno::ENODEV),
+    }
+}
+
 /// Read from an open regular/synthetic file at explicit offset (`pread64`).
 ///
 /// # Errors
@@ -1667,16 +1820,23 @@ pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usiz
     if file.is_path_only() {
         return Err(-errno::EBADF);
     }
-    let fat_path = {
+    let fat_target = {
         let guard = file.object.lock();
-        if let FileObject::FatFile { rel_path, .. } = &*guard {
-            Some(rel_path.clone())
+        if let FileObject::FatFile {
+            rel_path, handle, ..
+        } = &*guard
+        {
+            Some((rel_path.clone(), *handle))
         } else {
             None
         }
     };
-    if let Some(rel) = fat_path {
-        return drivers::sdhost::read_file(&rel, offset, dst);
+    if let Some((rel, handle)) = fat_target {
+        return if let Some(id) = handle {
+            drivers::sdhost::read_file_id(id, offset, dst)
+        } else {
+            drivers::sdhost::read_file(&rel, offset, dst)
+        };
     }
     match &*file.object.lock() {
         FileObject::MemFile { mount, ino, .. } => {
@@ -1722,7 +1882,12 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
     };
     if let Some(rel) = fat_path {
         file.require_backing_writable()?;
-        return drivers::sdhost::write_file(&rel, offset, src);
+        let n = drivers::sdhost::write_file(&rel, offset, src)?;
+        let refreshed = drivers::sdhost::open_file_id(&rel).ok();
+        if let FileObject::FatFile { handle, .. } = &mut *file.object.lock() {
+            *handle = refreshed;
+        }
+        return Ok(n);
     }
     match &mut *file.object.lock() {
         FileObject::Ext4File { volume, ino, .. } => {
@@ -1779,7 +1944,12 @@ pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
     };
     if let Some(rel) = fat_path {
         file.require_backing_writable()?;
-        return drivers::sdhost::truncate_file(&rel, len);
+        drivers::sdhost::truncate_file(&rel, len)?;
+        let refreshed = drivers::sdhost::open_file_id(&rel).ok();
+        if let FileObject::FatFile { handle, .. } = &mut *file.object.lock() {
+            *handle = refreshed;
+        }
+        return Ok(());
     }
     match &*file.object.lock() {
         FileObject::Ext4File { volume, ino, .. } => {
@@ -1814,16 +1984,21 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
         let guard = file.object.lock();
         if let FileObject::FatFile {
             rel_path,
+            handle,
             offset: off,
         } = &*guard
         {
-            Some((rel_path.clone(), *off))
+            Some((rel_path.clone(), *handle, *off))
         } else {
             None
         }
     };
-    if let Some((rel, cur)) = fat_info {
-        let size = usize::try_from(drivers::sdhost::stat(&rel)?.st_size.max(0)).unwrap_or(0);
+    if let Some((rel, handle, cur)) = fat_info {
+        let size = if let Some(id) = handle {
+            usize::try_from(drivers::sdhost::file_id_size(id)?).unwrap_or(0)
+        } else {
+            usize::try_from(drivers::sdhost::stat(&rel)?.st_size.max(0)).unwrap_or(0)
+        };
         let base: i64 = match whence {
             seek::SEEK_SET => 0,
             seek::SEEK_CUR => i64::try_from(cur).unwrap_or(0),
@@ -2245,7 +2420,7 @@ pub fn file_snd_timeout_ns(file: &OpenFile) -> Option<u64> {
 pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
     enum FastRead {
         Inet(Arc<SpinLock<InetSocket>>),
-        Fat(String, usize),
+        Fat(String, Option<drivers::sdhost::LegacyFileId>, usize),
     }
     if file.is_path_only() {
         return Err(-errno::EBADF);
@@ -2254,9 +2429,11 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
         let guard = file.object.lock();
         match &*guard {
             FileObject::InetSocket(s) => Some(FastRead::Inet(s.clone())),
-            FileObject::FatFile { rel_path, offset } => {
-                Some(FastRead::Fat(rel_path.clone(), *offset))
-            }
+            FileObject::FatFile {
+                rel_path,
+                handle,
+                offset,
+            } => Some(FastRead::Fat(rel_path.clone(), *handle, *offset)),
             _ => None,
         }
     };
@@ -2269,8 +2446,12 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
                 }
                 res
             }
-            FastRead::Fat(rel, off) => {
-                let n = drivers::sdhost::read_file(&rel, off, dst)?;
+            FastRead::Fat(rel, handle, off) => {
+                let n = if let Some(id) = handle {
+                    drivers::sdhost::read_file_id(id, off, dst)?
+                } else {
+                    drivers::sdhost::read_file(&rel, off, dst)?
+                };
                 if let FileObject::FatFile { offset, .. } = &mut *file.object.lock() {
                     *offset += n;
                 }
@@ -2415,9 +2596,9 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FileObject::BtHci => Some(FastWrite::BtHci),
             FileObject::Video => Some(FastWrite::Video),
             FileObject::InetSocket(s) => Some(FastWrite::Inet(s.clone())),
-            FileObject::FatFile { rel_path, offset } => {
-                Some(FastWrite::Fat(rel_path.clone(), *offset))
-            }
+            FileObject::FatFile {
+                rel_path, offset, ..
+            } => Some(FastWrite::Fat(rel_path.clone(), *offset)),
             _ => None,
         }
     };
@@ -2438,8 +2619,10 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FastWrite::Fat(rel, off) => {
                 file.require_backing_writable()?;
                 let n = drivers::sdhost::write_file(&rel, off, src)?;
-                if let FileObject::FatFile { offset, .. } = &mut *file.object.lock() {
+                let refreshed = drivers::sdhost::open_file_id(&rel).ok();
+                if let FileObject::FatFile { offset, handle, .. } = &mut *file.object.lock() {
                     *offset += n;
+                    *handle = refreshed;
                 }
                 Ok(n)
             }
