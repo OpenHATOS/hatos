@@ -131,18 +131,18 @@ extern "C" fn handle_el0_sync(frame: &mut TrapFrame) {
         match retry_user_abort(frame, ec == EC_INSN_ABORT_LOWER) {
             Ok(true) => return,
             Err(error) => {
-                kprintln!(
-                    "HATOS-kernel: user page fault failed (pid {}, errno {})",
-                    sched::current_pid(),
-                    -error
-                );
-                // Allocation exhaustion is fatal to this process. Failed backing
-                // I/O is reported as SIGBUS, retaining references in sibling VMs.
-                sched::exit_group(if error == -kernel_core::abi::errno::ENOMEM {
-                    9
-                } else {
-                    7
-                });
+                if error == -kernel_core::abi::errno::ENOMEM {
+                    kprintln!(
+                        "HATOS-kernel: user page fault failed (pid {}, errno {})",
+                        sched::current_pid(),
+                        -error
+                    );
+                    sched::exit_group(9);
+                }
+                // Past-EOF file-mapping faults and backing I/O errors deliver synchronous SIGBUS,
+                // consulting any registered unblocked handler before falling back to exit_group(7).
+                sched::deliver_sync_sigbus(frame, frame.far_el1);
+                return;
             }
             Ok(false) => (),
         }

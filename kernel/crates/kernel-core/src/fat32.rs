@@ -111,6 +111,21 @@ fn looks_like_fat32_bpb(sec: &[u8; SECTOR_SIZE]) -> bool {
         && root_cluster >= 2
 }
 
+/// Stable opened-file identity on a FAT32 volume (#47).
+///
+/// Captures both the directory-entry location (`entry_cluster`, `entry_offset`, `short_name`)
+/// so live writes and truncations made through other open descriptors or pathnames remain
+/// visible, and the open-time `(first_cluster, size)` fallback so reads still follow the
+/// original file if its directory entry is renamed away or replaced by another file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FatFileHandle {
+    pub first_cluster: u32,
+    pub size: u32,
+    pub entry_cluster: u32,
+    pub entry_offset: usize,
+    pub short_name: [u8; 11],
+}
+
 impl<D: BlockDevice> Fat32Fs<D> {
     /// Inspect MBR (or superfloppy BPB) and mount a safe persistent `/data` root.
     ///
@@ -807,6 +822,158 @@ impl<D: BlockDevice> Fat32Fs<D> {
         self.insert_dir_entry(parent_cluster, leaf, ATTR_ARCHIVE, 0, 0)
     }
 
+    /// Capture a stable opened-file handle for regular file `rel_path` (#47).
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EISDIR`, or `-EIO`.
+    pub fn open_handle(&mut self, rel_path: &str) -> Result<FatFileHandle, i64> {
+        let (_, rec) = self.resolve_record(rel_path)?.ok_or(-errno::EISDIR)?;
+        if (rec.attr & ATTR_DIRECTORY) != 0 {
+            return Err(-errno::EISDIR);
+        }
+        Ok(FatFileHandle {
+            first_cluster: rec.first_cluster,
+            size: rec.size,
+            entry_cluster: rec.entry_cluster,
+            entry_offset: rec.entry_offset,
+            short_name: rec.short_name,
+        })
+    }
+
+    /// Resolve the live `(first_cluster, size)` for an opened [`FatFileHandle`].
+    ///
+    /// Inspects the captured on-disk directory entry slot first so writes and truncations via
+    /// sibling descriptors or `truncate(path)` are visible immediately, falling back to the
+    /// open-time `(first_cluster, size)` if the entry was deleted, moved, or replaced by a
+    /// different file.
+    fn resolve_handle_state(&mut self, handle: FatFileHandle) -> Result<(u32, u32), i64> {
+        let cbytes = self.cluster_bytes();
+        if handle.entry_cluster >= 2
+            && handle.entry_cluster < self.total_clusters + 2
+            && handle.entry_offset + 32 <= cbytes
+        {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(cbytes).map_err(|_| -errno::ENOMEM)?;
+            buf.resize(cbytes, 0);
+            if self.read_cluster(handle.entry_cluster, &mut buf).is_ok() {
+                let raw = &buf[handle.entry_offset..handle.entry_offset + 32];
+                let alive = raw[0] != 0x00 && raw[0] != 0xe5;
+                let regular = (raw[11] & (ATTR_DIRECTORY | ATTR_VOLUME_ID)) == 0;
+                if alive && regular && raw[0..11] == handle.short_name {
+                    let hi = u32::from(u16::from_le_bytes([raw[20], raw[21]]));
+                    let lo = u32::from(u16::from_le_bytes([raw[26], raw[27]]));
+                    let live_cluster = ((hi << 16) | lo) & FAT32_MASK;
+                    let live_size = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
+                    let same_file = handle.first_cluster == 0
+                        || live_cluster == 0
+                        || live_cluster == handle.first_cluster;
+                    if same_file {
+                        return Ok((live_cluster, live_size));
+                    }
+                }
+            }
+        }
+        Ok((handle.first_cluster, handle.size))
+    }
+
+    /// Return the current byte size of an opened [`FatFileHandle`] (#47).
+    ///
+    /// # Errors
+    /// Returns `-ENOMEM` or `-EIO`.
+    pub fn handle_size(&mut self, handle: FatFileHandle) -> Result<u64, i64> {
+        let (_, size) = self.resolve_handle_state(handle)?;
+        Ok(u64::from(size))
+    }
+
+    /// Stream up to `len` bytes from `handle` starting at `offset` into `sink(copied_so_far, chunk)`
+    /// using a single bounded FAT cluster-chain walk with zero chain-vector allocation (#47).
+    ///
+    /// # Errors
+    /// Returns `-EIO` on a truncated or cyclic FAT chain, or any error returned by `sink`.
+    pub fn read_handle_into(
+        &mut self,
+        handle: FatFileHandle,
+        offset: usize,
+        len: usize,
+        mut sink: impl FnMut(usize, &[u8]) -> Result<(), i64>,
+    ) -> Result<usize, i64> {
+        let (first_cluster, size) = self.resolve_handle_state(handle)?;
+        let file_len = size as usize;
+        if offset >= file_len || len == 0 {
+            return Ok(0);
+        }
+        if first_cluster < 2 {
+            return Err(-errno::EIO);
+        }
+        let to_read = len.min(file_len - offset);
+        let cbytes = self.cluster_bytes();
+        let first_idx = offset / cbytes;
+        let last_idx = (offset + to_read - 1) / cbytes;
+
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(cbytes).map_err(|_| -errno::ENOMEM)?;
+        buf.resize(cbytes, 0);
+
+        let mut cur = first_cluster;
+        // Brent cycle detection in O(1) space bounded to `last_idx` clusters.
+        let mut checkpoint = cur;
+        let mut power = 1u32;
+        let mut distance = 0u32;
+        let mut copied = 0usize;
+
+        for c_idx in 0..=last_idx {
+            if c_idx >= first_idx {
+                self.read_cluster(cur, &mut buf)?;
+                let c_off = if c_idx == first_idx {
+                    offset % cbytes
+                } else {
+                    0
+                };
+                let take = (cbytes - c_off).min(to_read - copied);
+                sink(copied, &buf[c_off..c_off + take])?;
+                copied += take;
+                if copied >= to_read {
+                    return Ok(copied);
+                }
+            }
+            if c_idx == last_idx {
+                break;
+            }
+            let next = self.read_fat_entry(cur)?;
+            if !(2..FAT32_EOC).contains(&next) {
+                return Err(-errno::EIO);
+            }
+            distance += 1;
+            if next == checkpoint || u32::try_from(c_idx).unwrap_or(u32::MAX) >= self.total_clusters
+            {
+                return Err(-errno::EIO);
+            }
+            if distance == power {
+                checkpoint = next;
+                power = power.saturating_mul(2);
+                distance = 0;
+            }
+            cur = next;
+        }
+        Ok(copied)
+    }
+
+    /// Read up to `dst.len()` bytes from an opened [`FatFileHandle`] starting at `offset` (#47).
+    ///
+    /// # Errors
+    /// Returns `-EIO` or `-ENOMEM`.
+    pub fn read_handle(
+        &mut self,
+        handle: FatFileHandle,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.read_handle_into(handle, offset, dst.len(), |pos, chunk| {
+            dst[pos..pos + chunk.len()].copy_from_slice(chunk);
+            Ok(())
+        })
+    }
+
     /// Read up to `dst.len()` bytes from regular file `rel_path` starting at `offset`.
     ///
     /// # Errors
@@ -817,30 +984,8 @@ impl<D: BlockDevice> Fat32Fs<D> {
         offset: usize,
         dst: &mut [u8],
     ) -> Result<usize, i64> {
-        let (_, rec) = self.resolve_record(rel_path)?.ok_or(-errno::EISDIR)?;
-        if (rec.attr & ATTR_DIRECTORY) != 0 {
-            return Err(-errno::EISDIR);
-        }
-        let file_len = rec.size as usize;
-        if offset >= file_len || dst.is_empty() {
-            return Ok(0);
-        }
-        let to_read = dst.len().min(file_len - offset);
-        let chain = self.cluster_chain(rec.first_cluster)?;
-        let cbytes = self.cluster_bytes();
-        let mut buf = vec![0u8; cbytes];
-        let mut copied = 0usize;
-        while copied < to_read {
-            let pos = offset + copied;
-            let c_idx = pos / cbytes;
-            let c_off = pos % cbytes;
-            let cluster = *chain.get(c_idx).ok_or(-errno::EIO)?;
-            self.read_cluster(cluster, &mut buf)?;
-            let take = (cbytes - c_off).min(to_read - copied);
-            dst[copied..copied + take].copy_from_slice(&buf[c_off..c_off + take]);
-            copied += take;
-        }
-        Ok(copied)
+        let handle = self.open_handle(rel_path)?;
+        self.read_handle(handle, offset, dst)
     }
 
     /// Write `src` bytes into regular file `rel_path` at `offset`, extending clusters as needed.
@@ -1717,5 +1862,43 @@ mod tests {
         let mut buf = [0u8; 4];
         assert_eq!(fs.read_file("/file", 0, &mut buf), Ok(4));
         assert_eq!(&buf, b"keep");
+    }
+
+    #[test]
+    fn open_handle_reads_original_file_after_rename_with_bounded_traversal() {
+        let mut fs = Fat32Fs::mount(RamDisk::formatted_mbr_fat32(2)).unwrap();
+        fs.create_file("/target", false).unwrap();
+        let payload: Vec<u8> = (0..10_000usize)
+            .map(|i| u8::try_from((i * 31 + 7) & 0xff).unwrap_or(0))
+            .collect();
+        fs.write_file("/target", 0, &payload).unwrap();
+        let handle = fs.open_handle("/target").unwrap();
+
+        // Rename /target away and replace /target with different data.
+        fs.rename("/target", "/moved").unwrap();
+        fs.create_file("/target", false).unwrap();
+        fs.write_file("/target", 0, b"replacement").unwrap();
+
+        // Reading via the captured handle still yields the original file bytes.
+        let mut out = vec![0u8; 4096];
+        assert_eq!(fs.read_handle(handle, 4096, &mut out), Ok(4096));
+        assert_eq!(&out, &payload[4096..8192]);
+        let mut tail = vec![0u8; 4096];
+        assert_eq!(fs.read_handle(handle, 8192, &mut tail), Ok(10_000 - 8192));
+        assert_eq!(&tail[..10_000 - 8192], &payload[8192..]);
+
+        // Sibling descriptor opened on an empty file observes later writes and truncations.
+        fs.create_file("/shared", false).unwrap();
+        let handle_a = fs.open_handle("/shared").unwrap();
+        assert_eq!(fs.handle_size(handle_a), Ok(0));
+        fs.write_file("/shared", 0, b"written-by-b").unwrap();
+        assert_eq!(fs.handle_size(handle_a), Ok(12));
+        let mut seen = [0u8; 12];
+        assert_eq!(fs.read_handle(handle_a, 0, &mut seen), Ok(12));
+        assert_eq!(&seen, b"written-by-b");
+        fs.truncate_file("/shared", 7).unwrap();
+        assert_eq!(fs.handle_size(handle_a), Ok(7));
+        fs.truncate_file("/shared", 0).unwrap();
+        assert_eq!(fs.handle_size(handle_a), Ok(0));
     }
 }

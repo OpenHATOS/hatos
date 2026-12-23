@@ -2344,11 +2344,23 @@ Rust-kernel ELF loading rejects PT_LOAD ranges outside the 39-bit user address
 space and limits the sum of page-aligned segment sizes to 128 MiB per image.
 Overlapping segment pages count toward this limit more than once.
 Currently, the Rust kernel runs static AArch64 ELF64 binaries only (`PT_INTERP`
-is ignored) and supports `mmap` only for anonymous memory (honoring address hints,
+is ignored) and supports `mmap` for anonymous memory (honoring address hints,
 page-aligned `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, and `USER_VA_LIMIT`, with
-`/proc/self/maps` and `/proc/<pid>/maps` exposed for the owner) and `/dev/fb0`
-([#47](https://github.com/kerryhatcher/hatos/issues/47)); dynamic musl
-userspace and regular-file `mmap` are planned in
+`/proc/self/maps` and `/proc/<pid>/maps` exposed for the owner), `/dev/fb0`,
+and regular-file `MAP_PRIVATE` snapshots (MemFs, ext4, and FAT32/ext2 via
+stable open-time file handles — MemFs and ext4 retain open inodes across unlink,
+while legacy FAT32/ext2 deferred unlink remains tracked under
+[#27](https://github.com/kerryhatcher/hatos/issues/27); staging frames outside
+`vm.lock()` with D-cache clean / I-cache invalidation for `PROT_EXEC`,
+zero-padding partial trailing pages, delivering synchronous `SIGBUS` with
+`BUS_ADRERR` and faulting `si_addr` on whole pages strictly past EOF via any
+registered unblocked handler or default termination, refusing `mremap` growth
+on file-backed snapshots with `ENOMEM`, and rejecting non-mappable descriptors
+such as `eventfd`/`epoll` with `ENODEV`, `O_WRONLY` with `EACCES`, overflowing
+`off_t` spans with `EOVERFLOW`, and unknown `MAP_SHARED_VALIDATE` flags with
+`EOPNOTSUPP`; `MAP_SHARED` on regular files still returns `ENOSYS`, tracked in
+[#141](https://github.com/OpenHATOS/hatos/issues/141)). Dynamic musl
+userspace is planned in
 [Plan D4](superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md)
 ([#72](https://github.com/kerryhatcher/hatos/issues/72),
 [#95](https://github.com/kerryhatcher/hatos/issues/95)).

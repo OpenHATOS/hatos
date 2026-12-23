@@ -41,10 +41,36 @@ required = [
     b"processor\t: 3",
     b"HATOS PID 1 target=console.target",
     b"console.service active",
+    b"HGIT_RUST_KERNEL_PASS",
 ]
 
+hgit_cmd = (
+    b"mkdir -p /tmp/hgit-smoke && cd /tmp/hgit-smoke && "
+    b"/bin/hgit init && "
+    b'printf "[user]\\n\\tname = Test\\n\\temail = test@hatos.local\\n" >> .git/config && '
+    b'printf "hello-mmap\\n" > note.txt && '
+    b"/bin/hgit add note.txt && "
+    b"/bin/hgit status && "
+    b"/bin/hgit commit -m initial && "
+    b'printf "modified\\n" > note.txt && '
+    b"/bin/hgit status && "
+    b"/bin/hgit restore note.txt && "
+    b'test "$(cat note.txt)" = "hello-mmap" && '
+    b'printf "%s_%s\\n" HGIT RUST_KERNEL_PASS\n'
+)
+
+
+def write_paced(stream, payload: bytes) -> None:
+    """Feed serial input in small chunks so QEMU's 16-byte PL011 RX FIFO never drops bytes."""
+    for off in range(0, len(payload), 12):
+        stream.write(payload[off : off + 12])
+        stream.flush()
+        time.sleep(0.02)
+
+
 try:
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 60
+    brush_sent = False
     while time.monotonic() < deadline:
         for key, _ in s.select(0.5):
             chunk = os.read(key.fileobj.fileno(), 65536)
@@ -52,12 +78,19 @@ try:
                 raise RuntimeError("QEMU exited before Milestone 1 verification")
             log += chunk
             if not sent and b"hatos> " in log:
-                p.stdin.write(b"pid\nuname\ncpuinfo\nmeminfo\n/bin/hatosctl status\n")
-                p.stdin.flush()
+                write_paced(
+                    p.stdin,
+                    b"pid\nuname\ncpuinfo\nmeminfo\n/bin/hatosctl status\n/bin/brush --input-backend=basic\n",
+                )
                 sent = True
+            if sent and not brush_sent and b"brush-0.6# " in log:
+                write_paced(p.stdin, hgit_cmd)
+                brush_sent = True
             if sent and all(token in log for token in required):
                 Path("build/rust-kernel-smoke.log").write_bytes(log)
-                print("PASS: Milestone 1 Rust kernel verified (PID 1, serial shell, 4 CPUs, memory, hatosctl)")
+                print(
+                    "PASS: Milestone 1 Rust kernel verified (PID 1, serial shell, 4 CPUs, memory, hatosctl, hgit status/commit/restore)"
+                )
                 raise SystemExit(0)
     raise RuntimeError("Milestone 1 Rust kernel boot timed out")
 finally:

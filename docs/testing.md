@@ -1348,6 +1348,20 @@ most of the mapping, verifies fork and copy-on-write in the surviving
 window, and checks that successful swapoff restores the parent's data.
 The UART transcript is `build/rust-sd-swap.log`.
 
+`just smoke-rust-file-mmap` boots the slim AArch64 Rust kernel with
+`tests/rust-file-mmap.rs` and verifies regular-file `MAP_PRIVATE` mappings:
+multi-page snapshots, partial-page zero padding, private write isolation,
+`fork()` copy-on-write preservation, `SIGBUS` (both default termination and
+registered `SA_SIGINFO` handler with faulting `si_addr`) on whole pages past
+EOF, private `/proc/self/maps` reporting across past-EOF pages, `mremap` growth
+refusal (`ENOMEM`), non-zero page offsets, `MAP_FIXED_NOREPLACE` (`EEXIST`),
+atomic `MAP_FIXED` replacement, `PROT_EXEC` and `mprotect(..., PROT_EXEC)`
+I-cache maintenance, `close` + `unlink` + recreate survival, and ABI error
+checks (`eventfd`/`epoll` `ENODEV`, `O_WRONLY` `EACCES`, `off_t` `EOVERFLOW`,
+and `MAP_SHARED_VALIDATE` `EOPNOTSUPP`). `just smoke-rust-kernel` also runs
+`hgit init`, `add`, `status`, `commit`, and `restore` directly on the AArch64
+Rust kernel.
+
 `just smoke-linux-sd-persistence` writes and syncs a marker in each
 persistent directory. It sends SIGKILL to its QEMU process, checks that
 ext4 requires recovery, rebuilds the boot and root partitions, and checks
@@ -1476,7 +1490,7 @@ round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 
 The SSH and hgit smoke checks share QEMU, SSH and readiness setup in
 `scripts/smoke_common.py`. These entry points disable Python bytecode writes for
-their shared import. `just smoke-hgit` boots the Linux fallback guest and runs hgit restore (including executable mode on the guest memory filesystem), rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested). The executable-mode check compares `stat -c %a` with 755, because Brush's `test -x` uses `access()`, which the Rust kernel does not check. hgit index commands cannot run on the Rust kernel yet because it lacks file-backed `mmap` ([#47](https://github.com/kerryhatcher/hatos/issues/47)); its `fchmod` is covered by kernel-core host tests.
+their shared import. `just smoke-hgit` boots the Linux fallback guest and runs hgit restore (including executable mode on the guest memory filesystem), rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested). The executable-mode check compares `stat -c %a` with 755, because Brush's `test -x` uses `access()`, which the Rust kernel does not check. Local `hgit` index commands (`status`, `commit`, `restore`) now also run on the AArch64 Rust kernel via regular-file `MAP_PRIVATE` `mmap` (verified in `just smoke-rust-kernel` and `just smoke-rust-file-mmap`); `just smoke-hgit` exercises the full HTTP `clone`/`fetch` and Linux-fallback baseline, and `fchmod` is covered by kernel-core host tests.
 
 `just smoke-services` boots an isolated graphical-capable guest and controls PID 1
 through real SSH and the serial shell. It proves network-before-SSH readiness,

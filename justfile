@@ -582,8 +582,13 @@ smoke-rust-siglongjmp: build-rust-kernel-slim
     dtc -I dts -O dtb -o build/rust-kernel/qemu-raspi3b.dtb kernel/dts/qemu-raspi3b.dts
     python3 scripts/smoke-rust-siglongjmp.py
 
+# Verify AArch64 file-backed MAP_PRIVATE mmap, SIGBUS past EOF, PROT_EXEC, and validation in QEMU.
+smoke-rust-file-mmap: build-rust-kernel-slim
+    dtc -I dts -O dtb -o build/rust-kernel/qemu-raspi3b.dtb kernel/dts/qemu-raspi3b.dts
+    python3 scripts/smoke-rust-file-mmap.py
+
 # Build and verify the Rust kernel in headless QEMU.
-smoke-rust-kernel: smoke-rust-enosys smoke-rust-pselect6 smoke-rust-epoll-et smoke-rust-siglongjmp
+smoke-rust-kernel: smoke-rust-enosys smoke-rust-pselect6 smoke-rust-epoll-et smoke-rust-siglongjmp smoke-rust-file-mmap
     python3 scripts/smoke-rust-kernel.py
 
 # Exercise mount syscalls and pivot_root in a disposable, drive-less QEMU guest.

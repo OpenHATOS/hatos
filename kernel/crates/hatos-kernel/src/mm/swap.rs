@@ -228,7 +228,13 @@ pub(super) fn release(slot: Slot) {
     }
 }
 
-/// Reclaim one page without waiting for a busy address space.
+/// Reclaim one page from an eligible address space.
+///
+/// Uses a fast non-blocking `try_lock()` pass across live address spaces first, then falls back
+/// to blocking `lock()` when an address space was contended so concurrent swap I/O or `mremap`
+/// on another CPU cannot trigger spurious OOM kills while swappable pages remain.
+///
+/// Must only be called when no `VmSpace` lock, `SCHEDULER` lock, or `ACTIVE` lock is held.
 pub(super) fn reclaim() -> bool {
     if ACTIVE.lock().as_ref().is_none_or(|area| area.draining) {
         return false;
@@ -238,8 +244,27 @@ pub(super) fn reclaim() -> bool {
         return false;
     }
     let split = RECLAIM_CURSOR.fetch_add(1, Ordering::Relaxed) % spaces.len();
+    let mut saw_busy = false;
+    for (pid, vm) in spaces[split..].iter().chain(&spaces[..split]) {
+        if *pid <= 1 {
+            continue;
+        }
+        match vm.try_lock() {
+            Some(mut guard) => {
+                if guard.reclaim_page() {
+                    return true;
+                }
+            }
+            None => {
+                saw_busy = true;
+            }
+        }
+    }
+    if !saw_busy {
+        return false;
+    }
     spaces[split..]
         .iter()
         .chain(&spaces[..split])
-        .any(|(pid, vm)| *pid > 1 && vm.try_lock().is_some_and(|mut vm| vm.reclaim_page()))
+        .any(|(pid, vm)| *pid > 1 && vm.lock().reclaim_page())
 }
