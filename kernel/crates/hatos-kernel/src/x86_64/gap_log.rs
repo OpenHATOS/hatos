@@ -10,7 +10,7 @@
     reason = "the process table is a static that only the single-CPU syscall dispatcher touches"
 )]
 
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use kernel_core::abi::errno;
 use kernel_core::gap_log::{self, GapLog, Kind};
@@ -68,7 +68,7 @@ pub(super) fn observe(
     args: [u64; 6],
     result: i64,
     tid: i32,
-    read_path: fn(u64) -> Result<String, i64>,
+    read_path_bytes: fn(u64) -> Result<Vec<u8>, i64>,
 ) {
     if !ENABLED.load(Ordering::Relaxed) || super::user::current_tid() != tid {
         return;
@@ -76,8 +76,8 @@ pub(super) fn observe(
     let Some(error) = result.checked_neg().filter(|error| *error > 0) else {
         return;
     };
-    // HATOS: options and the calls K25 measures (sendmsg, recvmsg, getsockopt, fcntl) are named by
-    // `gap_log::option_name`, so their refusals are counted by errno as well.
+    // HATOS: options and the calls K25/K8 measure (ioctl, sendmsg, recvmsg, getsockopt, fcntl)
+    // are named by `gap_log::option_name`, so their refusals are counted by errno as well.
     let (kind, name) = if let Some(name) = gap_log::option_name(number, args, error) {
         (Kind::Option, name)
     } else if error == errno::ENOSYS {
@@ -86,15 +86,42 @@ pub(super) fn observe(
         let Some(index) = path_argument(number) else {
             return;
         };
-        let Ok(path) = read_path(args[index]) else {
+        let Ok(path) = read_path_bytes(args[index]) else {
             return;
         };
-        (Kind::Path, gap_log::encode_name(path.as_bytes()))
+        (Kind::Path, gap_log::encode_name(&path))
+    } else if error == errno::EINVAL {
+        // Non-UTF-8 paths fail UTF-8 decoding in `read_path` with EINVAL; log them via
+        // percent-encoding so non-UTF-8 path probes are visible in the gap list (#455).
+        let Some(index) = path_argument(number) else {
+            return;
+        };
+        let Ok(path) = read_path_bytes(args[index]) else {
+            return;
+        };
+        if core::str::from_utf8(&path).is_ok() {
+            return;
+        }
+        (Kind::Path, gap_log::encode_name(&path))
     } else {
         return;
     };
     let pid = current_pid();
     let line = with_log(|log| log.record(pid, kind, &name, gap_log::errno_name(error)));
+    if let Some(Some(line)) = line {
+        emit(&line);
+    }
+}
+
+/// Called when a user-mode fault terminates the active process (contract K8, #455).
+pub(super) fn faulted(signal: i32) {
+    if !enabled() {
+        return;
+    }
+    let pid = current_pid();
+    let name = format!("{signal}");
+    let line =
+        with_log(|log| log.record(pid, Kind::Fault, &name, gap_log::errno_name(errno::EFAULT)));
     if let Some(Some(line)) = line {
         emit(&line);
     }
@@ -150,12 +177,20 @@ pub(super) fn forked(parent: i32, child: i32) {
     with_log(|log| log.fork(parent.cast_unsigned(), child.cast_unsigned()));
 }
 
-/// Called when the current process ends. Writes the count lines for its repeated keys.
+/// Called when the current process ends. Writes the count lines for its repeated keys
+/// and reports any keys dropped past `KEYS_PER_PROCESS` (#455).
 pub(super) fn exited() {
     let pid = current_pid();
-    if let Some(lines) = with_log(|log| log.exit(pid)) {
-        for line in lines {
+    if let Some(summary) = with_log(|log| log.exit_summary(pid)) {
+        for line in summary.lines {
             emit(&line);
+        }
+        if summary.dropped > 0 {
+            emit(&gap_log::format_overflow(
+                pid,
+                &summary.comm,
+                summary.dropped,
+            ));
         }
     }
 }

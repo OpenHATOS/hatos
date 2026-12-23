@@ -293,6 +293,7 @@ fn log_failure(frame: &SyscallFrame, fault: &Fault) {
     let _ = fault::write_fault_map(&mut map, pid, frame.instruction, region);
     serial(&map);
     serial("\r\n");
+    super::gap_log::faulted(fault.signal.number());
 }
 
 /// Writes the failure record for a process that ends by a signal it does not handle, sent by

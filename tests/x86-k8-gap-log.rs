@@ -33,12 +33,22 @@ unsafe extern "C" {
 
 /// fork (57) and clone (56), called directly: musl's fork uses fork (57), and clone takes the
 /// flags CLONE_VM, CLONE_VFORK and SIGCHLD, which are fixed here.
+const SYS_IOCTL: c_long = 16;
+const SYS_FCNTL: c_long = 72;
 const SYS_FORK: c_long = 57;
 const SYS_CLONE: c_long = 56;
 const CLONE_VM: c_long = 0x100;
 const CLONE_VFORK: c_long = 0x4000;
+const SIGSEGV: c_int = 11;
 const SIGCHLD: c_long = 17;
 const EFAULT: c_int = 14;
+const ENOTTY: c_int = 25;
+/// An unknown ioctl request (0x5499 = 21657), refused with ENOTTY -> `16:0:21657`.
+const UNKNOWN_IOCTL_REQUEST: c_long = 0x5499;
+/// An unknown fcntl command (9999), refused with EINVAL -> `72:9999:0`.
+const UNKNOWN_FCNTL_COMMAND: c_long = 9999;
+/// A non-UTF-8 path, refused with EINVAL and percent-encoded as `/hatos-k8-%FF%FE`.
+const NON_UTF8_PATH: &[u8] = b"/hatos-k8-\xff\xfe\0";
 
 /// SOL_SOCKET, and a socket option no kernel defines. Refused with ENOPROTOOPT, logged as
 /// `kind=option` named `54:1:32767` (setsockopt is call 54, level 1).
@@ -91,6 +101,10 @@ extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *cons
     // SAFETY: MISSING_PATH is a NUL-terminated string that outlives the call.
     let opened = unsafe { open(MISSING_PATH.as_ptr(), 0) };
     passed &= opened == -1 && errno() == ENOENT;
+    // Non-UTF-8 path: refused with EINVAL and percent-encoded as `kind=path` (#455).
+    // SAFETY: NON_UTF8_PATH is NUL-terminated and outlives the call.
+    let bad_path = unsafe { open(NON_UTF8_PATH.as_ptr().cast::<c_char>(), 0) };
+    passed &= bad_path == -1 && errno() == EINVAL;
     // SAFETY: prctl takes an integer option. Unknown options are refused without effect.
     let prctl_result = unsafe { prctl(UNKNOWN_PRCTL_OPTION, ZERO, ZERO, ZERO, ZERO) };
     passed &= prctl_result == -1 && errno() == ENOSYS;
@@ -104,12 +118,21 @@ extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *cons
         setsockopt(pair[0], SOL_SOCKET, UNKNOWN_SOCKET_OPTION, (&raw const value).cast::<c_void>(), 4)
     };
     passed &= paired && set == -1 && errno() == ENOPROTOOPT;
+    // Unknown ioctl request: refused with ENOTTY -> `kind=option name=16:0:21657` (#455).
+    // SAFETY: pair[0] is an open descriptor and UNKNOWN_IOCTL_REQUEST reads no pointer.
+    let ioctl_res = unsafe { syscall(SYS_IOCTL, c_long::from(pair[0]), UNKNOWN_IOCTL_REQUEST, ZERO) };
+    passed &= ioctl_res == -1 && errno() == ENOTTY;
+    // Unknown fcntl command: refused with EINVAL -> `kind=option name=72:9999:0` (#455).
+    // SAFETY: pair[0] is an open descriptor and UNKNOWN_FCNTL_COMMAND reads no pointer.
+    let fcntl_res = unsafe { syscall(SYS_FCNTL, c_long::from(pair[0]), UNKNOWN_FCNTL_COMMAND, ZERO) };
+    passed &= fcntl_res == -1 && errno() == EINVAL;
     // An arch_prctl code the kernel does not define is refused with EINVAL, logged as
     // `kind=option` named `158:<code>` (Firefox's wasm runtime fails this way for ARCH_SET_GS).
     // SAFETY: arch_prctl takes an integer code and an address; an unknown code reads nothing.
     let arch = unsafe { syscall(ARCH_PRCTL, UNKNOWN_ARCH_CODE, ZERO) };
     passed &= arch == -1 && errno() == EINVAL;
     passed &= refused_process_requests();
+    passed &= faulted_child_logs_fault_gap();
     if passed {
         say(b"HATOS K8 gap log: PASS\n");
         0
@@ -151,6 +174,26 @@ fn refused_process_requests() -> bool {
         syscall(SYS_CLONE, CLONE_VM | CLONE_VFORK | SIGCHLD, ZERO, ZERO, ZERO, ZERO, ZERO)
     };
     child_exited_zero && cloned == -1 && errno() == EFAULT
+}
+
+/// Forks a child that triggers a fatal SIGSEGV so the kernel logs `kind=fault name=11 result=EFAULT` (#455).
+fn faulted_child_logs_fault_gap() -> bool {
+    // SAFETY: fork takes no arguments and returns in both processes.
+    let child = unsafe { syscall(SYS_FORK, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO) };
+    if child == 0 {
+        // SAFETY: Deliberate unmapped read in the child to trigger a user-mode page fault (SIGSEGV).
+        unsafe {
+            let _ = core::ptr::read_volatile(core::ptr::without_provenance::<u8>(0x1000));
+            _exit(1);
+        }
+    }
+    if child < 0 {
+        return false;
+    }
+    let mut status: c_int = -1;
+    // SAFETY: `status` is a writable c_int for the duration of the call.
+    let reaped = unsafe { waitpid(child as c_int, &raw mut status, 0) };
+    reaped == child as c_int && (status & 0x7f) == SIGSEGV
 }
 
 #[panic_handler]

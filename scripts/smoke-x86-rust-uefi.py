@@ -388,9 +388,13 @@ GAP_LOG_EXPECTED = {
     # (kind, name, result, process) -> total count, from tests/x86-k8-gap-log.rs.
     ("syscall", "9999", "ENOSYS", "init"): 3,
     ("path", "/hatos-k8-missing", "ENOENT", "init"): 1,
+    ("path", "/hatos-k8-%FF%FE", "EINVAL", "init"): 1,
     ("option", "157:0:9999", "ENOSYS", "init"): 1,
     ("option", "54:1:32767", "ENOPROTOOPT", "init"): 1,
+    ("option", "16:0:21657", "ENOTTY", "init"): 1,
+    ("option", "72:9999:0", "EINVAL", "init"): 1,
     ("option", "158:0:30583", "EINVAL", "init"): 1,
+    ("fault", "11", "EFAULT", "init"): 1,
     # Contract K20: a forked child's execve of a missing path, and a clone with no stack.
     ("process", "59:load", "ENOENT", "init"): 1,
     ("process", "56:address", "EFAULT", "init"): 1,

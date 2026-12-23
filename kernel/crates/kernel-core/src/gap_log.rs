@@ -13,9 +13,9 @@
 //! - Later refusals of the same key are counted and return nothing.
 //! - When the process ends, each key refused more than once returns its total as the
 //!   same line with ` count=<n>` appended.
-//! - A process tracks at most [`KEYS_PER_PROCESS`] distinct keys. Refusals of further
-//!   keys are neither printed nor counted. This is a documented limit (see the K8
-//!   clause and `docs/kernel-build.md`).
+//! - A process tracks at most [`KEYS_PER_PROCESS`] distinct keys. Further new keys
+//!   are counted in the process's dropped total and reported on exit so cap overflow
+//!   is visible (#455).
 //! - Each key keeps the comm it was first printed with, so a line and its count line
 //!   always name the same process name, even after an `exec`.
 
@@ -41,8 +41,10 @@ pub enum Kind {
     Syscall,
     /// An option the kernel refused, written as `<call>:<level>:<option>`.
     Option,
-    /// A path that was not found.
+    /// A path that was not found or failed UTF-8 decoding.
     Path,
+    /// A fatal user-mode fault, named by its signal number (contract K8, #455).
+    Fault,
     /// A fork, clone or execve the kernel refused, named `<call>:<reason>` (see [`reason`]).
     /// HATOS: added for contract K20 so the cause of a refused fork is measured, not guessed.
     Process,
@@ -56,6 +58,7 @@ impl Kind {
             Self::Syscall => "syscall",
             Self::Option => "option",
             Self::Path => "path",
+            Self::Fault => "fault",
             Self::Process => "process",
         }
     }
@@ -81,6 +84,7 @@ pub fn errno_name(value: i64) -> &'static str {
         errno::EINVAL => "EINVAL",
         errno::ENFILE => "ENFILE",
         errno::EMFILE => "EMFILE",
+        errno::ENOTTY => "ENOTTY",
         errno::E2BIG => "E2BIG",
         errno::ENOEXEC => "ENOEXEC",
         errno::ECHILD => "ECHILD",
@@ -146,6 +150,9 @@ pub fn refusal_name(call: u64, reason: &str) -> String {
 /// Call numbers (x86-64 Linux) whose refusals are logged as `kind=option` (contracts K8 and
 /// K25). HATOS: K25 added the four socket and descriptor calls, so their refusals are measured.
 pub mod call {
+    /// ioctl. An unsupported request refused with ENOTTY, EOPNOTSUPP or ENOSYS is named
+    /// `16:0:<request>` (low 32 bits, matching Linux `unsigned int request`, #455).
+    pub const IOCTL: u64 = 16;
     /// setsockopt. An option refused with ENOPROTOOPT is named `54:<level>:<option>`.
     pub const SETSOCKOPT: u64 = 54;
     /// getsockopt. An option refused with ENOPROTOOPT is named `55:<level>:<option>`.
@@ -175,6 +182,9 @@ pub mod call {
 #[must_use]
 pub fn option_name(number: u64, args: [u64; 6], error: i64) -> Option<String> {
     let (level, option) = match (number, error) {
+        (call::IOCTL, errno::ENOTTY | errno::EOPNOTSUPP | errno::ENOSYS) => {
+            (0, args[1] & 0xffff_ffff)
+        }
         (call::PRCTL, errno::ENOSYS | errno::EOPNOTSUPP) | (call::ARCH_PRCTL, errno::EINVAL) => {
             (0, args[0])
         }
@@ -283,6 +293,25 @@ pub fn format_line(
     }
 }
 
+/// Formats the diagnostic overflow line emitted on process exit when new keys were
+/// dropped past [`KEYS_PER_PROCESS`] (#455). Uses its own prefix so the gap grammar
+/// parser ignores it while operators can see the exact dropped count.
+#[must_use]
+pub fn format_overflow(pid: u32, comm: &str, dropped: u64) -> String {
+    format!("HATOS gap overflow: pid={pid} comm={comm} dropped={dropped}")
+}
+
+/// Summary returned by [`GapLog::exit_summary`] when a process exits.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ExitSummary {
+    /// Final `count=<n>` gap lines for keys refused more than once.
+    pub lines: Vec<String>,
+    /// Number of new-key refusals dropped past [`KEYS_PER_PROCESS`] (or OOM).
+    pub dropped: u64,
+    /// Final process `comm`.
+    pub comm: String,
+}
+
 /// Per-process record of which requests were already reported.
 #[derive(Debug, Default)]
 pub struct GapLog {
@@ -294,6 +323,7 @@ struct Process {
     pid: u32,
     comm: String,
     keys: Vec<Key>,
+    dropped: u64,
 }
 
 #[derive(Debug)]
@@ -322,6 +352,7 @@ impl GapLog {
             pid,
             comm: String::from(comm),
             keys: Vec::new(),
+            dropped: 0,
         };
         if let Some(index) = self.position(pid) {
             self.processes[index] = process;
@@ -366,9 +397,13 @@ impl GapLog {
             return None;
         }
         if process.keys.len() >= KEYS_PER_PROCESS {
+            process.dropped = process.dropped.saturating_add(1);
             return None;
         }
-        process.keys.try_reserve(1).ok()?;
+        if process.keys.try_reserve(1).is_err() {
+            process.dropped = process.dropped.saturating_add(1);
+            return None;
+        }
         let comm = process.comm.clone();
         let line = format_line(kind, name, errno, pid, &comm, None);
         process.keys.push(Key {
@@ -381,14 +416,21 @@ impl GapLog {
         Some(line)
     }
 
-    /// End `pid`: forget it and return the count line for each key refused more than
-    /// once, in the order the keys were first seen.
-    pub fn exit(&mut self, pid: u32) -> Vec<String> {
+    /// Number of new-key refusals dropped for `pid` beyond [`KEYS_PER_PROCESS`].
+    #[must_use]
+    pub fn dropped(&self, pid: u32) -> u64 {
+        self.position(pid)
+            .map_or(0, |index| self.processes[index].dropped)
+    }
+
+    /// End `pid`: forget it and return the count lines together with any dropped-key
+    /// overflow count (#455).
+    pub fn exit_summary(&mut self, pid: u32) -> ExitSummary {
         let Some(index) = self.position(pid) else {
-            return Vec::new();
+            return ExitSummary::default();
         };
         let process = self.processes.swap_remove(index);
-        process
+        let lines = process
             .keys
             .iter()
             .filter(|key| key.count >= 2)
@@ -402,7 +444,18 @@ impl GapLog {
                     Some(key.count),
                 )
             })
-            .collect()
+            .collect();
+        ExitSummary {
+            lines,
+            dropped: process.dropped,
+            comm: process.comm,
+        }
+    }
+
+    /// End `pid`: forget it and return the count line for each key refused more than
+    /// once, in the order the keys were first seen.
+    pub fn exit(&mut self, pid: u32) -> Vec<String> {
+        self.exit_summary(pid).lines
     }
 
     fn position(&self, pid: u32) -> Option<usize> {
@@ -419,6 +472,7 @@ impl GapLog {
                 pid,
                 comm: String::from("unknown"),
                 keys: Vec::new(),
+                dropped: 0,
             });
             self.processes.len() - 1
         };
@@ -644,11 +698,29 @@ mod tests {
             );
         }
         assert_eq!(log.record(1, Kind::Syscall, "5000", "ENOSYS"), None);
+        assert_eq!(log.record(1, Kind::Syscall, "5001", "ENOSYS"), None);
         assert_eq!(log.record(1, Kind::Syscall, "0", "ENOSYS"), None);
-        let lines = log.exit(1);
+        assert_eq!(log.dropped(1), 2);
+        let summary = log.exit_summary(1);
         assert_eq!(
-            lines,
+            summary.lines,
             vec!["HATOS gap: kind=syscall name=0 result=ENOSYS pid=1 comm=init count=2"]
+        );
+        assert_eq!(summary.dropped, 2);
+        assert_eq!(summary.comm, "init");
+        assert_eq!(
+            format_overflow(1, &summary.comm, summary.dropped),
+            "HATOS gap overflow: pid=1 comm=init dropped=2"
+        );
+    }
+
+    #[test]
+    fn fault_kind_and_enotty_match_gap_grammar() {
+        assert_eq!(Kind::Fault.as_str(), "fault");
+        assert_eq!(errno_name(errno::ENOTTY), "ENOTTY");
+        assert_eq!(
+            format_line(Kind::Fault, "11", "EFAULT", 9, "firefox-bin", None),
+            "HATOS gap: kind=fault name=11 result=EFAULT pid=9 comm=firefox-bin"
         );
     }
 
@@ -792,6 +864,34 @@ mod option_name_tests {
         assert_eq!(
             option_name(call::GETSOCKOPT, [5, 1, 7, 0, 0, 0], errno::ENOPROTOOPT).as_deref(),
             Some("55:1:7")
+        );
+    }
+
+    #[test]
+    fn a_refused_ioctl_is_named_by_its_32_bit_request_code() {
+        // Unknown ioctl refused with ENOTTY, EOPNOTSUPP or ENOSYS is logged as 16:0:<req>.
+        assert_eq!(
+            option_name(call::IOCTL, [5, 0x5499, 0, 0, 0, 0], errno::ENOTTY).as_deref(),
+            Some("16:0:21657")
+        );
+        // Sign-extended 64-bit C int ioctl requests are masked to 32 bits.
+        assert_eq!(
+            option_name(
+                call::IOCTL,
+                [5, 0xffff_ffff_8004_1234, 0, 0, 0, 0],
+                errno::EOPNOTSUPP
+            )
+            .as_deref(),
+            Some("16:0:2147750452")
+        );
+        assert_eq!(
+            option_name(call::IOCTL, [5, 0x5499, 0, 0, 0, 0], errno::ENOSYS).as_deref(),
+            Some("16:0:21657")
+        );
+        // Bad user pointer on a known ioctl is EFAULT, not an unknown request gap.
+        assert_eq!(
+            option_name(call::IOCTL, [5, 0x5401, 0, 0, 0, 0], errno::EFAULT),
+            None
         );
     }
 
