@@ -103,10 +103,13 @@ on the host. `just smoke-hgit` boots the QEMU guest and runs restore, rm, mv, ta
 - **`checkout` is conservative.** It refuses when any tracked file has staged or
   unstaged changes, or when an untracked file would be overwritten.
 - **Worktree changes:** `checkout` and `restore` snapshot touched paths before
-  mutating the worktree and roll back worktree, index, and `HEAD` changes on
-  mid-operation I/O, index-publish, or `HEAD`-update failures; concurrent
-  hostile writers inside the worktree remain outside the trust boundary. `mv`
-  records no rename.
+  mutating the worktree and perform best-effort rollback of worktree, index,
+  and `HEAD` changes while `.git/index.lock` stays held on mid-operation I/O,
+  `HEAD`-update, or index-commit failures. If recovery itself fails, the error
+  reports which paths did not restore and writes backup copies of unsaved bytes
+  to a private temporary file, so a failed command can still leave changes when
+  recovery fails. Concurrent hostile writers inside the worktree remain outside
+  the trust boundary. `mv` records no rename.
 - **Tag and commit messages** gain a final newline without Git whitespace cleanup.
   Annotated tags require `-m`; signing and tag listing options are unavailable.
   A concurrent creation of the same tag at the same target may go unreported.

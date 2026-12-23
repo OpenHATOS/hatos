@@ -31,7 +31,7 @@ pub fn restore(
     let confined = worktree::Worktree::open(&root)?;
     let cwd = std::fs::canonicalize(cwd)?;
     let specs = pathspec::resolve_specs(&root, &cwd, specs)?;
-    let lock = worktree::IndexLock::acquire(repo)?;
+    let mut lock = worktree::IndexLock::acquire(repo)?;
     let mut index = commit::load_index(repo)?;
     let before = index.clone();
     let mut original = BTreeMap::new();
@@ -199,39 +199,45 @@ pub fn restore(
         index.sort_entries();
     }
     let mut txn = worktree::WorktreeTxn::new(&confined);
-    if work {
-        for path in &selected {
-            if tree_backed
-                && !source.contains_key(path)
-                && matches!(
-                    confined.classify(path)?,
-                    worktree::Entry::File | worktree::Entry::Symlink
-                )
-            {
-                txn.remove_and_prune(path)?;
-            }
-        }
-        for path in &selected {
-            let value = if tree_backed {
-                source.get(path).copied()
-            } else {
-                original.get(path).map(|(id, mode, _)| (*id, *mode))
-            };
-            if let Some((id, mode)) = value {
-                if matches!(confined.classify(path)?, worktree::Entry::Dir) {
-                    txn.remove_dir(path)?;
-                }
-                let stat = txn.write_blob(repo, path, id, mode)?;
-                if (options.staged || options.source.is_none())
-                    && let Ok(position) = index.entry_index_by_path(path.as_str().into())
+    let work_result = (|| -> Result<()> {
+        if work {
+            for path in &selected {
+                if tree_backed
+                    && !source.contains_key(path)
+                    && matches!(
+                        confined.classify(path)?,
+                        worktree::Entry::File | worktree::Entry::Symlink
+                    )
                 {
-                    let entry = &mut index.entries_mut()[position];
-                    if entry.id == id && entry.mode == mode {
-                        entry.stat = stat;
+                    txn.remove_and_prune(path)?;
+                }
+            }
+            for path in &selected {
+                let value = if tree_backed {
+                    source.get(path).copied()
+                } else {
+                    original.get(path).map(|(id, mode, _)| (*id, *mode))
+                };
+                if let Some((id, mode)) = value {
+                    if matches!(confined.classify(path)?, worktree::Entry::Dir) {
+                        txn.remove_dir(path)?;
+                    }
+                    let stat = txn.write_blob(repo, path, id, mode)?;
+                    if (options.staged || options.source.is_none())
+                        && let Ok(position) = index.entry_index_by_path(path.as_str().into())
+                    {
+                        let entry = &mut index.entries_mut()[position];
+                        if entry.id == id && entry.mode == mode {
+                            entry.stat = stat;
+                        }
                     }
                 }
             }
         }
+        Ok(())
+    })();
+    if let Err(error) = work_result {
+        return Err(worktree::combine_rollback_error(error, &txn.rollback()));
     }
     let changed = before.entries().len() != index.entries().len()
         || before
@@ -246,7 +252,9 @@ pub fn restore(
                     || old.stat != new.stat
             });
     if changed {
-        lock.publish(&index)?;
+        if let Err(error) = lock.stage(&index).and_then(|()| lock.commit()) {
+            return Err(worktree::combine_rollback_error(error, &txn.rollback()));
+        }
     }
     txn.commit();
     Ok(())

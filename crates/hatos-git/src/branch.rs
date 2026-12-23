@@ -24,12 +24,11 @@ fn branch_name(name: &str) -> Result<gix::refs::FullName> {
         .map_err(|_| Error::msg(format!("'{name}' is not a valid branch name")))
 }
 
-/// Create branch `name` at `start` (a branch, tag or commit id), or at HEAD.
-///
-/// # Errors
-///
-/// Returns an error if the name is invalid or taken, or `start` is unknown.
-pub fn create_branch(repo: &gix::Repository, name: &str, start: Option<&str>) -> Result<()> {
+fn create_branch_inner(
+    repo: &gix::Repository,
+    name: &str,
+    start: Option<&str>,
+) -> Result<(gix::refs::FullName, gix::ObjectId)> {
     let full = branch_name(name)?;
     let id = match start {
         Some(start) => {
@@ -45,12 +44,22 @@ pub fn create_branch(repo: &gix::Repository, name: &str, start: Option<&str>) ->
             .detach(),
     };
     repo.reference(
-        full,
+        full.clone(),
         id,
         PreviousValue::MustNotExist,
         format!("branch: Created from {}", start.unwrap_or("HEAD")),
     )
     .map_err(|_| Error::msg(format!("a branch named '{name}' already exists")))?;
+    Ok((full, id))
+}
+
+/// Create branch `name` at `start` (a branch, tag or commit id), or at HEAD.
+///
+/// # Errors
+///
+/// Returns an error if the name is invalid or taken, or `start` is unknown.
+pub fn create_branch(repo: &gix::Repository, name: &str, start: Option<&str>) -> Result<()> {
+    create_branch_inner(repo, name, start)?;
     Ok(())
 }
 
@@ -77,11 +86,12 @@ fn flatten(
     Ok(files)
 }
 
-fn set_head(repo: &gix::Repository, target: gix::refs::Target, message: String) -> Result<()> {
-    #[cfg(test)]
-    if worktree::take_fail_head_update() {
-        return Err(Error::msg("injected HEAD update failure"));
-    }
+fn edit_head(
+    repo: &gix::Repository,
+    expected: PreviousValue,
+    target: gix::refs::Target,
+    message: String,
+) -> Result<()> {
     repo.edit_reference(RefEdit {
         change: RefChange::Update {
             log: LogChange {
@@ -89,13 +99,21 @@ fn set_head(repo: &gix::Repository, target: gix::refs::Target, message: String) 
                 force_create_reflog: false,
                 message: message.into(),
             },
-            expected: PreviousValue::Any,
+            expected,
             new: target,
         },
         name: "HEAD".try_into().map_err(|_| Error::msg("invalid HEAD"))?,
         deref: false,
     })?;
     Ok(())
+}
+
+fn set_head(repo: &gix::Repository, target: gix::refs::Target, message: String) -> Result<()> {
+    #[cfg(test)]
+    if worktree::take_fail_head_update() {
+        return Err(Error::msg("injected HEAD update failure"));
+    }
+    edit_head(repo, PreviousValue::Any, target, message)
 }
 
 type Files = BTreeMap<String, (gix::ObjectId, gix::object::tree::EntryMode)>;
@@ -196,44 +214,57 @@ fn apply(
 /// untracked file is in the way.
 ///
 /// Files are written byte for byte: no line-ending conversion, filters or
-/// submodule updates. On a mid-operation worktree, index, or HEAD failure, the
-/// worktree and index are rolled back to their pre-checkout state (#30).
+/// submodule updates. On a mid-operation worktree, `HEAD`, or index-commit
+/// failure, best-effort rollback restores the worktree and `HEAD` while
+/// `.git/index.lock` stays held (and reports any recovery failure alongside the
+/// original error) (#30).
 ///
 /// # Errors
 ///
 /// Returns an error if the target is unknown or the working tree is not clean.
 pub fn checkout(repo: &gix::Repository, target: &str, create: bool) -> Result<()> {
     if create {
-        let full = branch_name(target)?;
-        create_branch(repo, target, None)?;
+        let (full, created_id) = create_branch_inner(repo, target, None)?;
         if let Err(error) = set_head(
             repo,
             gix::refs::Target::Symbolic(full.clone()),
             format!("checkout: moving to {target}"),
         ) {
-            if let Ok(Some(reference)) = repo.try_find_reference(full.as_ref()) {
-                let _ = reference.delete();
-            }
-            return Err(error);
+            // Only delete the branch if it still points to the exact commit we created.
+            let cleanup = repo.edit_reference(RefEdit {
+                change: RefChange::Delete {
+                    expected: PreviousValue::MustExistAndMatch(gix::refs::Target::Object(
+                        created_id,
+                    )),
+                    log: RefLog::AndReference,
+                },
+                name: full,
+                deref: false,
+            });
+            return match cleanup {
+                Ok(_) => Err(error),
+                Err(cleanup_err) => Err(Error::msg(format!(
+                    "{error}; could not remove newly created branch '{target}' (manual cleanup may be required): {cleanup_err}"
+                ))),
+            };
         }
         return Ok(());
     }
     let (branch, commit_id) = resolve(repo, target)?;
     let root = workdir(repo)?;
     let worktree = worktree::Worktree::open(&root)?;
-    let lock = worktree::IndexLock::acquire(repo)?;
+    let mut lock = worktree::IndexLock::acquire(repo)?;
     require_clean(repo)?;
-    let old_index_bytes = match std::fs::read(repo.index_path()) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
+    let old_head = repo
+        .try_find_reference("HEAD")?
+        .map(|reference| reference.target().into_owned());
     let new_tree = repo.find_commit(commit_id)?.tree()?;
     let old = match repo.head_commit() {
         Ok(commit) => flatten(&commit.tree()?)?,
         Err(_) => BTreeMap::new(),
     };
-    // Validate the whole new tree and prepare the replacement index before touching the worktree.
+    // Validate the whole new tree and stage the replacement index while keeping `.git/index.lock`
+    // held across worktree mutation, `HEAD` update, and any rollback.
     let new = flatten(&new_tree)?;
     let new_index = repo.index_from_tree(&new_tree.id)?;
     let tracked = old
@@ -241,11 +272,13 @@ pub fn checkout(repo: &gix::Repository, target: &str, create: bool) -> Result<()
         .map(std::path::PathBuf::from)
         .collect::<std::collections::HashSet<_>>();
     crate::net_safe_tree::check_checkout(repo, commit_id, &root, &tracked)?;
+    // Empty stat entries avoid re-resolving paths through replaced ancestors.
+    lock.stage(&new_index)?;
 
     let mut txn = worktree::WorktreeTxn::new(&worktree);
-    apply(repo, &worktree, &mut txn, &old, &new)?;
-    // Empty stat entries avoid re-resolving paths through replaced ancestors.
-    lock.publish(&new_index)?;
+    if let Err(error) = apply(repo, &worktree, &mut txn, &old, &new) {
+        return Err(worktree::combine_rollback_error(error, &txn.rollback()));
+    }
 
     let (head, name) = match branch {
         Some(full) => (gix::refs::Target::Symbolic(full), target.to_owned()),
@@ -254,10 +287,23 @@ pub fn checkout(repo: &gix::Repository, target: &str, create: bool) -> Result<()
             commit_id.to_hex_with_len(7).to_string(),
         ),
     };
-    if let Err(error) = set_head(repo, head, format!("checkout: moving to {name}")) {
-        worktree::restore_index_bytes(repo, old_index_bytes.as_deref());
-        txn.rollback();
-        return Err(error);
+    if let Err(error) = set_head(repo, head.clone(), format!("checkout: moving to {name}")) {
+        return Err(worktree::combine_rollback_error(error, &txn.rollback()));
+    }
+    if let Err(error) = lock.commit() {
+        let mut recovery_errors = Vec::new();
+        if let Some(previous_head) = old_head
+            && let Err(head_err) = edit_head(
+                repo,
+                PreviousValue::MustExistAndMatch(head),
+                previous_head,
+                format!("checkout: rollback after failed index commit for {name}"),
+            )
+        {
+            recovery_errors.push(format!("HEAD restore failed: {head_err}"));
+        }
+        recovery_errors.extend(txn.rollback());
+        return Err(worktree::combine_rollback_error(error, &recovery_errors));
     }
     txn.commit();
     Ok(())
