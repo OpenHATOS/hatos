@@ -12,12 +12,12 @@
 //! - A child that overflows its stack with no handler ends by SIGSEGV.
 //! - A child that lowers the soft limit to 1 MiB still grows the stack inside the limit, and a
 //!   write 2 MiB below the top ends by SIGSEGV.
-//! - A child that raises the soft limit to unlimited grows the stack to 1 GiB less 1 MiB below
-//!   the top. Linux grows the stack the same way, so this clause holds on both kernels.
-//!
-//! The 256-page guard gap is not tested here. Linux's guard sits above the next mapping and does
-//! not limit an unlimited stack to 1 GiB, so a fixture check would pass on HATOS and fail on the
-//! Linux control. The kernel-core unit tests cover the guard.
+//! - A child that raises the soft limit above 1 GiB (1 GiB + 128 MiB) grows the stack past 1 GiB
+//!   (to 1 GiB + 64 MiB below the top), matching Linux (#545).
+//! - A child with an unlimited soft limit places a 1-page mapping 16 MiB below the stack, grows
+//!   the stack to 2 MiB above that mapping (above the 256-page guard gap), and then touches inside
+//!   the 256-page (1 MiB) guard gap above the mapping, which ends by SIGSEGV on both HATOS and
+//!   Linux (#545).
 #![no_std]
 #![no_main]
 
@@ -37,22 +37,25 @@ unsafe extern "C" {
     fn _exit(status: c_int) -> !;
 }
 
+const MMAP: c_long = 9;
 const RT_SIGACTION: c_long = 13;
 const WAIT4: c_long = 61;
 const GETRLIMIT: c_long = 97;
 const SETRLIMIT: c_long = 160;
 const SIGALTSTACK: c_long = 131;
 const RLIMIT_STACK: c_long = 3;
+const PROT_READ_WRITE: c_long = 3;
+const MAP_PRIVATE_ANON_FIXED_NOREPLACE: c_long = 0x10_0022;
 const SIGSEGV: c_int = 11;
 const SA_SIGINFO: u64 = 0x4;
 const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_RESTORER: u64 = 0x0400_0000;
 const RLIM_INFINITY: u64 = u64::MAX;
+const PAGE_SIZE: usize = 4096;
 const EIGHT_MIB: u64 = 8 << 20;
 const ONE_MIB: usize = 1 << 20;
 const HALF_MIB: usize = 512 << 10;
-/// Size of the `PROT_NONE` reservation below the stack (contract K5 and `kernel-core::stack`).
-const RESERVE: usize = 1 << 30;
+const ONE_GIB: usize = 1 << 30;
 /// Bytes of stack used by one recursion frame in `touch_stack`.
 const FRAME_BYTES: usize = 64 * 1024;
 /// Frames that cover about 7 MiB, under the 8 MiB limit.
@@ -214,19 +217,60 @@ fn child_lowered_limit() -> ! {
     unsafe { _exit(8) }
 }
 
-/// Raises the soft limit to unlimited. A write 1 GiB less 1 MiB below the top grows the stack into
-/// the reservation, and reading it back gives the byte written.
+/// Raises the soft limit above 1 GiB (to 1 GiB + 128 MiB) and writes 1 GiB + 64 MiB below the
+/// stack, proving stack growth is not capped at 1 GiB (#545).
 fn child_raised_limit_grows() -> ! {
-    if !set_stack_soft_limit(RLIM_INFINITY) {
+    if !set_stack_soft_limit((ONE_GIB + 128 * ONE_MIB) as u64) {
         // SAFETY: Ends this child with a distinct failure status.
         unsafe { _exit(7) }
     }
-    let target = here() - (RESERVE - ONE_MIB);
+    let target = (here() & !(PAGE_SIZE - 1)) - (ONE_GIB + 64 * ONE_MIB);
     touch(target);
     // SAFETY: The write above committed the page, so the address is readable.
     let value = unsafe { ptr::read_volatile(target as *const u8) };
     // SAFETY: Ends the child with the status that the parent checks.
     unsafe { _exit(if value == 1 { 0 } else { 9 }) }
+}
+
+/// Places a 1-page mapping 16 MiB below the stack under an unlimited soft limit, confirms growth
+/// succeeds 2 MiB above that mapping (outside the 256-page guard gap), and confirms a write
+/// 512 KiB above the mapping (inside the 256-page guard gap) ends by SIGSEGV on both HATOS and
+/// Linux (#545).
+fn child_guard_gap() -> ! {
+    if !set_stack_soft_limit(RLIM_INFINITY) {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(7) }
+    }
+    let anchor = (here() & !(PAGE_SIZE - 1)) - 16 * ONE_MIB;
+    // SAFETY: Anonymous fixed mapping with MAP_FIXED_NOREPLACE at a page-aligned unmapped address.
+    let mapped = unsafe {
+        syscall(
+            MMAP,
+            anchor as c_long,
+            PAGE_SIZE as c_long,
+            PROT_READ_WRITE,
+            MAP_PRIVATE_ANON_FIXED_NOREPLACE,
+            -1 as c_long,
+            0 as c_long,
+        )
+    };
+    if mapped != anchor as c_long {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(10) }
+    }
+    let anchor_end = anchor + PAGE_SIZE;
+    // 2 MiB above the lower mapping is above the 256-page (1 MiB) guard gap and must grow.
+    let safe_target = anchor_end + 2 * ONE_MIB;
+    touch(safe_target);
+    // SAFETY: The write above committed the page.
+    if unsafe { ptr::read_volatile(safe_target as *const u8) } != 1 {
+        // SAFETY: Ends this child with a distinct failure status.
+        unsafe { _exit(11) }
+    }
+    // 512 KiB (128 pages) above the lower mapping lies inside the 256-page guard gap: SIGSEGV.
+    touch(anchor_end + 128 * PAGE_SIZE);
+    // SAFETY: Reached only if the guard-gap write did not fault.
+    unsafe { _exit(12) }
 }
 
 /// Forks a child, runs `body`, and returns its wait status.
@@ -258,6 +302,7 @@ extern "C" fn main(_argc: c_int, _argv: *const *const c_char, _env: *const *cons
     passed &= matches!(run_child(child_overflow_default), Some(status) if status & 0x7f == SIGSEGV && status >> 8 == 0);
     passed &= matches!(run_child(child_lowered_limit), Some(status) if status & 0x7f == SIGSEGV);
     passed &= matches!(run_child(child_raised_limit_grows), Some(0));
+    passed &= matches!(run_child(child_guard_gap), Some(status) if status & 0x7f == SIGSEGV);
     if passed {
         say(b"HATOS K5 stack: PASS\n");
         0

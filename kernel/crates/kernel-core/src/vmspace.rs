@@ -265,6 +265,17 @@ impl VmSpace {
             .filter(|region| address < region.end)
     }
 
+    /// The highest region whose `end <= address`, if any (used to locate the mapping
+    /// directly below the stack for the 256-page guard gap, #545).
+    #[must_use]
+    pub fn region_below(&self, address: u64) -> Option<Region> {
+        self.regions
+            .range(..address)
+            .next_back()
+            .map(|(_, region)| *region)
+            .filter(|region| region.end <= address)
+    }
+
     /// Whether every byte of `[address, address + length)` lies in some region.
     #[must_use]
     pub fn is_covered(&self, address: u64, length: u64) -> bool {
@@ -1084,5 +1095,34 @@ mod range_tests {
         assert_eq!(window.uniform_protection(BASE + 16 * KIB, 4 * KIB), None);
         assert_eq!(window.uniform_protection(BASE + 1, 4 * KIB), None);
         assert_eq!(window.uniform_protection(BASE, 0), None);
+    }
+
+    #[test]
+    fn region_below_finds_highest_mapping_below_address() {
+        let mut space = VmSpace::new(BASE, BASE + 64 * GIB, 4 * GIB).unwrap();
+        assert_eq!(space.region_below(BASE + 64 * GIB), None);
+        let first = space
+            .map(Placement::Fixed(BASE + 4 * KIB), 8 * KIB, Prot::READ_WRITE)
+            .unwrap();
+        let second = space
+            .map(Placement::Fixed(BASE + 32 * KIB), 4 * KIB, Prot::READ)
+            .unwrap();
+        assert_eq!(
+            space.region_below(BASE + 64 * GIB),
+            Some(Region {
+                start: second,
+                end: second + 4 * KIB,
+                prot: Prot::READ
+            })
+        );
+        assert_eq!(
+            space.region_below(second),
+            Some(Region {
+                start: first,
+                end: first + 8 * KIB,
+                prot: Prot::READ_WRITE
+            })
+        );
+        assert_eq!(space.region_below(first), None);
     }
 }

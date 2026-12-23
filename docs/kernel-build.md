@@ -174,8 +174,8 @@ The VM path runs one task at a time. Each process has a sparse address space
 (`PROT_NONE`) costs no memory. Committed pages are charged against a 4 GiB limit
 per process, and a commit beyond it returns `ENOMEM`. Pages are committed by
 `mprotect` or `MAP_FIXED`, or on first touch. The program image loads at the start
-of the window, and the stack sits at its top, above a 1 GiB reservation with a guard gap (see
-[Stack limit](#stack-limit-and-refused-probes-contracts-k5-k7)). `brk` moves within a 1 GiB span
+of the window, and the stack sits at its top, growing downward on demand with a 256-page guard gap
+above lower mappings (see [Stack limit](#stack-limit-and-refused-probes-contracts-k5-k7)). `brk` moves within a 1 GiB span
 that starts at 48 MiB (744 MiB in the desktop profile). Position-independent
 x86 guest executables load at the start of the window. The kernel's own lazy heap
 lies at 512 GiB, above the window.
@@ -562,32 +562,28 @@ Limits of this implementation:
 ### Stack limit and refused probes (contracts K5, K7)
 
 - The main-thread stack ends at the top of the process window. At `execve` it commits 64 KiB
-  (`INITIAL_COMMIT` in `kernel-core/src/stack.rs`). Below it lies a `PROT_NONE` reservation of
-  1 GiB (`RESERVE`), and below that a 256-page guard gap (`GUARD_GAP`, the Linux
-  `stack_guard_gap`), which `mmap` never uses. A fault in the reservation commits the pages from
-  its page up to the stack, if the stack would then span no more than the soft `RLIMIT_STACK`.
-  The decision is `growth_start` in `kernel-core/src/stack.rs`. The kernel applies it in
-  `vm.rs` (`grow_if_reserved`) on both page faults and kernel accesses to user memory, so a
-  `read` or `write` into the stack also grows it. A fault past the soft limit or in the guard gap
-  ends the process with SIGSEGV, unless it has a SIGSEGV handler on an alternate stack.
+  (`INITIAL_COMMIT` in `kernel-core/src/stack.rs`). Unmapped space below it grows on demand up to
+  the soft `RLIMIT_STACK` (with no fixed 1 GiB cap, bounded by the process 4 GiB commit limit)
+  while keeping a 256-page guard gap (`GUARD_GAP`, the Linux `stack_guard_gap`) above the highest
+  mapping below the stack (#545). The decision is `growth_start` in `kernel-core/src/stack.rs`.
+  The kernel applies it in `vm.rs` (`grow_stack_if_needed`) on both page faults and kernel accesses
+  to user memory, so a `read` or `write` into the stack also grows it. A fault past the soft limit
+  or inside the guard gap ends the process with SIGSEGV, unless it has a SIGSEGV handler on an
+  alternate stack.
 - `getrlimit(RLIMIT_STACK)` reports a soft limit of 8 MiB and an unlimited hard limit, as Linux
   does. `setrlimit` stores both values for the process. It rejects a soft limit above the hard
   limit with `EINVAL` and a raised hard limit without `CAP_SYS_RESOURCE` with `EPERM`. A fork
-  copies the limits, and an exec keeps them. A lowered soft limit applies to later growth.
-- Limit: the growth reservation is 1 GiB. A soft limit above 1 GiB is stored and reported, but
-  the stack grows only to 1 GiB, so a larger soft limit has no further effect. Linux grows the
-  stack to the soft limit, so the two differ above 1 GiB ([#545](https://github.com/OpenHATOS/hatos/issues/545)).
+  copies the limits, and an exec keeps them. A lowered or raised soft limit applies to later growth.
 - Limit: the stack is not shrunk, and `munmap` or `mprotect` of stack pages changes the
-  reservation like any other range. A process that remaps its own stack top gets growth on the
+  mapping like any other range. A process that remaps its own stack top gets growth on the
   region that replaces it.
-- Covered by `tests/x86-k5-stack.rs`, which also runs on the Linux control: the reported limits;
+- Covered by `tests/x86-k5-stack.rs`, which passes on both HATOS and Linux: the reported limits;
   7 MiB of recursion on the stack (growth past the initial 64 KiB); an overflow with an alternate
   stack and with no handler; a soft limit lowered to 1 MiB (a write 512 KiB below the top grows,
-  one 2 MiB below ends by SIGSEGV); and a soft limit raised to unlimited (a write 1 GiB less 1 MiB
-  below the top grows). Results are in [the Linux control](x86-linux-abi.md#fixture-controls-k1-k2-k5-k7).
-- Not covered by a fixture: the 256-page guard gap. Linux keeps the guard above the next mapping
-  and does not stop an unlimited stack at 1 GiB, so a fixture check fails on the control. The
-  guard is covered by the `kernel-core` unit tests in `stack.rs` only.
+  one 2 MiB below ends by SIGSEGV); a soft limit raised above 1 GiB (1 GiB + 128 MiB, growing to
+  1 GiB + 64 MiB below the top, #545); and the 256-page guard gap above a `MAP_FIXED_NOREPLACE`
+  mapping placed 16 MiB below the stack (2 MiB above grows; 512 KiB above ends by SIGSEGV, #545).
+  Results are in [the Linux control](x86-linux-abi.md#fixture-controls-k1-k2-k5-k7).
 - Refused probes: `prctl(PR_SET_SECCOMP)` returns `EINVAL`; `seccomp(2)` returns `ENOSYS`;
   `socket` with `AF_NETLINK` or `AF_INET6` returns `EAFNOSUPPORT`; `setsockopt` with an
   unknown option on an `AF_INET` stream socket returns `ENOPROTOOPT`; `memfd_create` with

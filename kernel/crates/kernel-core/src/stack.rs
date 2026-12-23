@@ -1,13 +1,13 @@
-//! Growth of the x86-64 main-thread stack (contract K5), as address-range decisions.
+//! Growth of the x86-64 main-thread stack (contract K5, #545), as address-range decisions.
 //!
-//! The stack sits at the top of the user window. Its committed part is `[lowest, top)`, and a
-//! `PROT_NONE` reservation of [`RESERVE`] bytes lies below it, followed by a guard gap of
-//! [`GUARD_GAP`] bytes. A fault in the reservation commits the pages from its page up to `lowest`,
-//! when the stack would then span no more than the soft `RLIMIT_STACK`. A fault in the guard gap,
-//! or past the soft limit, is refused, and the process gets SIGSEGV.
+//! The stack sits at the top of the user window. Its committed part is `[lowest, top)`. A fault in
+//! unmapped space below `lowest` grows the stack downward from its page up to `lowest`, provided:
+//! - the resulting stack span `top - page` does not exceed the soft `RLIMIT_STACK` (rounded down to
+//!   a page, with no fixed 1 GiB ceiling); and
+//! - `page` stays at least [`GUARD_GAP`] (256 pages, Linux's `stack_guard_gap` default) above the
+//!   highest mapping below the stack (`floor_below`, or the window base if none exists).
 //!
-//! The guard gap is the Linux `stack_guard_gap` default (256 pages). Nothing is mapped inside the
-//! reservation, so `mmap` never places a region within the gap.
+//! A fault past the soft limit or inside the guard gap is refused, and the process gets SIGSEGV.
 
 use crate::vmspace::PAGE_SIZE;
 
@@ -15,38 +15,37 @@ use crate::vmspace::PAGE_SIZE;
 pub const INITIAL_COMMIT: u64 = 64 * 1024;
 /// Soft `RLIMIT_STACK` of a new process (8 MiB, as Linux).
 pub const DEFAULT_SOFT: u64 = 8 * 1024 * 1024;
-/// Most bytes the stack may ever span: the size of the `PROT_NONE` reservation below it.
-/// A soft limit above this is clamped to it.
-pub const RESERVE: u64 = 1 << 30;
-/// Unmapped bytes kept below the reservation, which `mmap` never uses (Linux `stack_guard_gap`).
+/// Unmapped bytes kept between the stack and the next mapping below it (Linux `stack_guard_gap`).
 pub const GUARD_GAP: u64 = 256 * PAGE_SIZE;
 
-/// Bytes the stack may span under a soft limit of `soft`: the limit rounded down to a page, and at
-/// most [`RESERVE`]. `RLIM_INFINITY` gives [`RESERVE`].
+/// Bytes the stack may span under a soft limit of `soft`: the limit rounded down to a page.
+/// `RLIM_INFINITY` leaves growth bounded only by the guard gap above lower mappings and the
+/// process commit limit (#545).
 #[must_use]
 pub const fn span_limit(soft: u64) -> u64 {
-    let bytes = if soft > RESERVE { RESERVE } else { soft };
-    bytes & !(PAGE_SIZE - 1)
-}
-
-/// Lowest address of the reservation below a stack that ends at `top`, guard gap included.
-#[must_use]
-pub const fn reservation_floor(top: u64) -> u64 {
-    top.saturating_sub(RESERVE + GUARD_GAP)
+    soft & !(PAGE_SIZE - 1)
 }
 
 /// The page to commit when a fault at `fault` grows a stack that ends at `top` and whose committed
-/// part starts at `lowest`. `None` when the fault is not in the growable reservation: it is at or
-/// above `lowest`, it is in the guard gap, or the stack would span more than the soft limit allows.
+/// part starts at `lowest`, with the highest mapping below the stack ending at `floor_below` (or
+/// the window base when no mapping lies below). `None` when the fault is at or above `lowest`,
+/// would intrude into the 256-page guard gap above `floor_below`, or would exceed `soft`.
 #[must_use]
-pub const fn growth_start(fault: u64, lowest: u64, top: u64, soft: u64) -> Option<u64> {
+pub const fn growth_start(
+    fault: u64,
+    lowest: u64,
+    top: u64,
+    soft: u64,
+    floor_below: u64,
+) -> Option<u64> {
     if fault >= lowest {
         return None;
     }
     let page = fault & !(PAGE_SIZE - 1);
-    // The stack would span `top - page` bytes. A page in the guard gap spans more than RESERVE,
-    // so the reservation's limit refuses it as well.
     if top.saturating_sub(page) > span_limit(soft) {
+        return None;
+    }
+    if page < floor_below.saturating_add(GUARD_GAP) {
         return None;
     }
     Some(page)
@@ -58,7 +57,9 @@ mod tests {
     use crate::abi::rlimit::RLIM_INFINITY;
 
     const MIB: u64 = 1 << 20;
-    /// A stack top that is page-aligned and far enough from zero for every offset used below.
+    const GIB: u64 = 1 << 30;
+    /// A stack top and window base matching the x86-64 128 GiB user window.
+    const BASE: u64 = 0x0000_0100_0000_0000;
     const TOP: u64 = 0x0000_0120_0000_0000;
 
     #[test]
@@ -67,20 +68,15 @@ mod tests {
     }
 
     #[test]
-    fn unlimited_soft_limit_is_clamped_to_the_reservation() {
-        assert_eq!(span_limit(RLIM_INFINITY), RESERVE);
-        assert_eq!(span_limit(RESERVE + MIB), RESERVE);
+    fn soft_limit_above_one_gib_is_not_clamped() {
+        assert_eq!(span_limit(2 * GIB), 2 * GIB);
+        assert_eq!(span_limit(RLIM_INFINITY), RLIM_INFINITY & !(PAGE_SIZE - 1));
     }
 
     #[test]
     fn soft_limit_is_rounded_down_to_a_page_and_zero_spans_nothing() {
         assert_eq!(span_limit(MIB + 100), MIB);
         assert_eq!(span_limit(0), 0);
-    }
-
-    #[test]
-    fn reservation_floor_sits_one_guard_gap_below_the_reserve() {
-        assert_eq!(reservation_floor(TOP), TOP - RESERVE - GUARD_GAP);
     }
 
     #[test]
@@ -92,7 +88,7 @@ mod tests {
     fn fault_just_below_the_committed_stack_commits_its_page() {
         let lowest = TOP - INITIAL_COMMIT;
         assert_eq!(
-            growth_start(lowest - 1, lowest, TOP, DEFAULT_SOFT),
+            growth_start(lowest - 1, lowest, TOP, DEFAULT_SOFT, BASE),
             Some(lowest - PAGE_SIZE)
         );
     }
@@ -100,20 +96,20 @@ mod tests {
     #[test]
     fn fault_at_or_above_the_committed_stack_does_not_grow() {
         let lowest = TOP - INITIAL_COMMIT;
-        assert_eq!(growth_start(lowest, lowest, TOP, DEFAULT_SOFT), None);
-        assert_eq!(growth_start(TOP - 8, lowest, TOP, DEFAULT_SOFT), None);
+        assert_eq!(growth_start(lowest, lowest, TOP, DEFAULT_SOFT, BASE), None);
+        assert_eq!(growth_start(TOP - 8, lowest, TOP, DEFAULT_SOFT, BASE), None);
     }
 
     #[test]
     fn growth_reaches_the_soft_limit_and_no_further() {
         let lowest = TOP - INITIAL_COMMIT;
         assert_eq!(
-            growth_start(TOP - 8 * MIB, lowest, TOP, DEFAULT_SOFT),
+            growth_start(TOP - 8 * MIB, lowest, TOP, DEFAULT_SOFT, BASE),
             Some(TOP - 8 * MIB)
         );
         // The page below the limit spans 8 MiB plus one page.
         assert_eq!(
-            growth_start(TOP - 8 * MIB - 1, lowest, TOP, DEFAULT_SOFT),
+            growth_start(TOP - 8 * MIB - 1, lowest, TOP, DEFAULT_SOFT, BASE),
             None
         );
     }
@@ -121,42 +117,47 @@ mod tests {
     #[test]
     fn lowering_the_soft_limit_refuses_growth_past_it() {
         let lowest = TOP - INITIAL_COMMIT;
-        assert_eq!(growth_start(TOP - 2 * MIB, lowest, TOP, MIB), None);
-        assert_eq!(growth_start(TOP - MIB, lowest, TOP, MIB), Some(TOP - MIB));
-    }
-
-    #[test]
-    fn unlimited_soft_limit_grows_up_to_the_reserve() {
-        let lowest = TOP - INITIAL_COMMIT;
+        assert_eq!(growth_start(TOP - 2 * MIB, lowest, TOP, MIB, BASE), None);
         assert_eq!(
-            growth_start(TOP - RESERVE, lowest, TOP, RLIM_INFINITY),
-            Some(TOP - RESERVE)
+            growth_start(TOP - MIB, lowest, TOP, MIB, BASE),
+            Some(TOP - MIB)
         );
     }
 
     #[test]
-    fn a_fault_in_the_guard_gap_is_refused_even_with_an_unlimited_soft_limit() {
+    fn raised_and_unlimited_soft_limits_grow_past_one_gib() {
         let lowest = TOP - INITIAL_COMMIT;
-        let guard_top = TOP - RESERVE;
+        let beyond = TOP - (GIB + 64 * MIB);
+        assert_eq!(
+            growth_start(beyond, lowest, TOP, 2 * GIB, BASE),
+            Some(beyond)
+        );
+        assert_eq!(
+            growth_start(beyond, lowest, TOP, RLIM_INFINITY, BASE),
+            Some(beyond)
+        );
+    }
+
+    #[test]
+    fn guard_gap_above_lower_mapping_is_enforced_even_when_unlimited() {
+        let lowest = TOP - INITIAL_COMMIT;
+        let mapping_end = TOP - 16 * MIB;
+        let allowed = mapping_end + GUARD_GAP;
+        assert_eq!(
+            growth_start(allowed, lowest, TOP, RLIM_INFINITY, mapping_end),
+            Some(allowed)
+        );
         for fault in [
-            guard_top - 1,
-            guard_top - GUARD_GAP / 2,
-            reservation_floor(TOP),
+            allowed - 1,
+            mapping_end + GUARD_GAP / 2,
+            mapping_end,
+            mapping_end - PAGE_SIZE,
         ] {
             assert_eq!(
-                growth_start(fault, lowest, TOP, RLIM_INFINITY),
+                growth_start(fault, lowest, TOP, RLIM_INFINITY, mapping_end),
                 None,
                 "fault {fault:#x}"
             );
         }
-    }
-
-    #[test]
-    fn a_fault_below_the_guard_gap_is_refused() {
-        let lowest = TOP - INITIAL_COMMIT;
-        assert_eq!(
-            growth_start(reservation_floor(TOP) - MIB, lowest, TOP, RLIM_INFINITY),
-            None
-        );
     }
 }
