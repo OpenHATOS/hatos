@@ -408,10 +408,24 @@ done
 pkg_loader=$pkg_root/lib/ld-musl-x86_64.so.1
 
 # The test network (QEMU restrict=off, GUEST_RESTRICT in scripts/smoke-x86-firefox.py) names the gateway 10.0.2.2 as
-# the router in its DHCP reply, so the base installs a default route through the host. The harness runs QEMU in a
-# network namespace with no route out (isolation_command), so that route leads nowhere. The kernel has no SIOCDELRT
-# (`route del` fails), so the route stays. The probe's own `ip route add` is gone: it failed here (AF_NETLINK, #554).
-echo "FIREFOX SMOKE NET table-before=$(echo $(/bin/busybox route -n 2>&1))"
+# the router in its DHCP reply, so the Rust kernel installs a default route through the host and exposes it in
+# /proc/net/route (#554). The harness runs QEMU in a network namespace with no route out (isolation_command), so that
+# route leads nowhere. The kernel has no SIOCDELRT (`route del` fails), so the route stays.
+route_table=$(/bin/busybox route -n 2>&1)
+route_rc=$?
+echo "FIREFOX SMOKE NET table-before=$(echo $route_table)"
+route_default_status=1
+if [ "$route_rc" -eq 0 ] && [ -r /proc/net/route ]; then
+    while read -r iface dest gw flags rest; do
+        if [ "$iface" != "Iface" ] && [ "$dest" = "00000000" ] && [ "$gw" != "00000000" ]; then
+            if printf '%s\n' "$route_table" | /bin/busybox grep -q '^0\.0\.0\.0[[:space:]][[:space:]]*10\.0\.2\.2[[:space:]]'; then
+                route_default_status=0
+            fi
+            break
+        fi
+    done < /proc/net/route
+fi
+echo "FIREFOX SMOKE NET route=default via=10.0.2.2 status=$route_default_status"
 echo "FIREFOX SMOKE NET table-after=$(echo $(/bin/busybox route -n 2>&1))"
 mkdir -p /run/hatos
 echo "nameserver 10.0.2.3" > /run/hatos/resolv.conf

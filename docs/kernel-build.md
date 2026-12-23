@@ -1697,7 +1697,7 @@ include:
   (`0x3f98_0000`), SMSC9514 (`0424:ec00`) USB Ethernet driver, in-kernel
   `smoltcp` IPv4/DHCPv4/ICMP/TCP/UDP stack (4-socket listen backlog + loopback
   fallback) backing Linux `AF_INET` sockets, `SO_ERROR`/`SO_RCVTIMEO`/
-  `SO_SNDTIMEO`, `SIOC*` ioctls, `/proc/net/ip`, `/sys/class/net/{lo,eth0}`,
+  `SO_SNDTIMEO`, `SIOC*` ioctls, `/proc/net/ip`, `/proc/net/route`, `/sys/class/net/{lo,eth0}`,
   and HTTP/1.0 initramfs netboot (`hatos.net_initrd=IP:PORT/PATH`, ~11 MiB/s),
   plus `CLONE_THREAD` pthreads, `futex`, `CLOCK_SETTIME`/`CLOCK_REALTIME`,
   `epoll_*`, `eventfd2`, Unix98 PTYs (`/dev/ptmx`, `/dev/pts/*`, 36-byte kernel

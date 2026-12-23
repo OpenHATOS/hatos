@@ -51,7 +51,10 @@ sources and `sha256sum`) are omitted. See
 
 ## Network implementation
 
-The Rust kernel negotiates IPv4 through DHCP on Ethernet. `hatos-net` waits
+The Rust kernel negotiates IPv4 through DHCP on Ethernet, installs the leased
+default route in its IPv4 stack, and exposes the active interface state in
+`/proc/net/ip` and the Linux-compatible routing table in `/proc/net/route` (so
+`busybox route -n` displays the default and connected subnet routes, #554). `hatos-net` waits
 for the lease reported in `/proc/net/ip`, publishes the gateway and address in
 `/run/network.ready`, and uses the leased resolver for `/etc/resolv.conf`. The Rust kernel returns
 the IPv4 sender from `recvmsg` so the musl resolver can match DNS replies to

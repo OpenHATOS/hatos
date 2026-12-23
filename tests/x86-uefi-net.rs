@@ -25,7 +25,7 @@ fn ready(fd: i32, events: i16) -> bool {
 
 type Ip = [u8; 4];
 
-fn lease() -> Option<(Ip, Ip)> {
+fn lease() -> Option<(Ip, Ip, Ip)> {
     use core::net::Ipv4Addr;
     let mut status = [0; 160];
     // SAFETY: Static C path, bounded read, and no poll array when nfds is zero.
@@ -54,12 +54,100 @@ fn lease() -> Option<(Ip, Ip)> {
                     return None;
                 }
                 report(bytes);
-                return Some((ip.octets(), dns.octets()));
+                return Some((ip.octets(), gw.octets(), dns.octets()));
             }
             syscall(7, 0_u64, 0_u64, 25_i32);
         }
     }
     None
+}
+
+fn check_route(gw: Ip, vm: bool) -> bool {
+    let mut table = [0u8; 512];
+    // SAFETY: Static C path and bounded buffer.
+    let n = unsafe {
+        let fd = open(c"/proc/net/route".as_ptr(), 0);
+        if fd < 0 {
+            return false;
+        }
+        let n = read(fd, table.as_mut_ptr(), table.len());
+        close(fd);
+        n
+    };
+    let Some(bytes) = usize::try_from(n).ok().and_then(|len| table.get(..len)) else {
+        return false;
+    };
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return false;
+    };
+    if !header.starts_with("Iface\tDestination\tGateway") {
+        return false;
+    }
+    let want_gw = u32::from_ne_bytes(gw);
+    let mut saw_default = false;
+    let mut saw_subnet = false;
+    for line in lines {
+        let mut cols = line.split_ascii_whitespace();
+        let (
+            Some(iface),
+            Some(dest),
+            Some(gateway),
+            Some(flags),
+            Some(_refcnt),
+            Some(_use),
+            Some(_metric),
+            Some(mask),
+            Some(_mtu),
+            Some(_win),
+            Some(_irtt),
+            None,
+        ) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        )
+        else {
+            return false;
+        };
+        if iface != "eth0" {
+            continue;
+        }
+        let Ok(dest_val) = u32::from_str_radix(dest, 16) else {
+            return false;
+        };
+        let Ok(gw_val) = u32::from_str_radix(gateway, 16) else {
+            return false;
+        };
+        let Ok(mask_val) = u32::from_str_radix(mask, 16) else {
+            return false;
+        };
+        if dest_val == 0 && gw_val == want_gw && flags == "0003" && mask_val == 0 {
+            saw_default = true;
+        }
+        if dest_val != 0
+            && gw_val == 0
+            && flags == "0001"
+            && (!vm
+                || (dest_val == u32::from_ne_bytes([10, 0, 2, 0])
+                    && mask_val == u32::from_ne_bytes([255, 255, 255, 0])))
+        {
+            saw_subnet = true;
+        }
+    }
+    saw_default && saw_subnet
 }
 
 fn datagram(protocol: i32, to: &[u8; 16], request: &[u8], reply: &mut [u8]) -> Option<usize> {
@@ -274,11 +362,16 @@ fn download(to: &[u8; 16], local: Ip) -> bool {
 }
 
 pub fn run() -> i32 {
-    let Some((local, dns)) = lease() else {
+    let Some((local, gw, dns)) = lease() else {
         return 91;
     };
     report(b"userspace DHCP: PASS\n");
     let vm = local == [10, 0, 2, 15];
+    if !check_route(gw, vm) {
+        report(b"userspace route: FAIL\n");
+        return 99;
+    }
+    report(b"userspace route: PASS\n");
     let host = if vm {
         [10, 0, 2, 2]
     } else if let Some(ip) =

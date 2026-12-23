@@ -1341,4 +1341,4 @@ Nothing was committed. The changes are in the working tree of the branch.
 - `smoke-x86-firefox-lifecycle` still uses `PageServer()`'s default address `10.0.2.100`, which is not forwarded by any harness. Its page URL is unchanged by this session and not measured here.
 - No CA bundle is added. The package's NSS has the built-in roots module `libnssckbi`, with about 167 roots, measured with `certutil`. Whether a CA bundle is needed is decided by the TLS run.
 - DNS through the resolver is unverified (#556).
-- The default route is unverified (#554).
+- `/proc/net/route` is now exposed by the Rust kernel from its DHCP IPv4 stack, so `busybox route -n` displays the DHCP default route and connected subnet route and the probe reports `FIREFOX SMOKE NET route=default via=10.0.2.2 status=0` (#554; verified on both `igb` and `virtio` via `just smoke-x86-rust-net`).

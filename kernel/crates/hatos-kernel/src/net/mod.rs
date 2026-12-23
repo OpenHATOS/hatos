@@ -781,6 +781,44 @@ pub fn status_text() -> String {
     out
 }
 
+/// Format current IPv4 routes for Linux-compatible `/proc/net/route` (#554).
+#[must_use]
+pub fn route_text() -> String {
+    poll_now();
+    let mut entries = Vec::new();
+    let net_entry = NET.lock().as_ref().and_then(|stack| {
+        let cidr = stack.ipv4_cidr?;
+        if stack.ifname == "lo" {
+            return None;
+        }
+        Some(kernel_core::procfs::RouteEntry {
+            iface: stack.ifname,
+            ip: cidr.address().octets(),
+            prefix_len: cidr.prefix_len(),
+            gateway: stack.gateway.map(|gw| gw.octets()),
+        })
+    });
+    if let Some(entry) = net_entry {
+        entries.push(entry);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let wlan_entry = WLAN.lock().as_ref().and_then(|wlan| {
+            let cidr = wlan.ipv4_cidr?;
+            Some(kernel_core::procfs::RouteEntry {
+                iface: wlan.ifname,
+                ip: cidr.address().octets(),
+                prefix_len: cidr.prefix_len(),
+                gateway: wlan.gateway.map(|gw| gw.octets()),
+            })
+        });
+        if let Some(entry) = wlan_entry {
+            entries.push(entry);
+        }
+    }
+    kernel_core::procfs::net_route_text(&entries)
+}
+
 /// Handle `SIOCSIFADDR` for `eth0` (preserves DHCP lease against QEMU's hardcoded `10.0.2.15`).
 #[cfg(target_arch = "aarch64")]
 pub fn ioctl_set_ipv4(ifname: &str, octets: [u8; 4]) -> i64 {

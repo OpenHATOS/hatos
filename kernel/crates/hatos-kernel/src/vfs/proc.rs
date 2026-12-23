@@ -210,6 +210,11 @@ pub(super) fn open(
                 name: "ip".into(),
                 kind: d_type::DT_REG,
             },
+            DirEntry {
+                ino: 26,
+                name: "route".into(),
+                kind: d_type::DT_REG,
+            },
         ]);
         return Ok(OpenFile::new(
             FileObject::Dir {
@@ -225,6 +230,18 @@ pub(super) fn open(
     if sub == "/net/ip" {
         let data = net::status_text().into_bytes();
         let stat = synthetic_stat(9, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/net/route" {
+        let data = net::route_text().into_bytes();
+        let stat = synthetic_stat(26, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
             FileObject::SyntheticFile {
                 data,
@@ -440,6 +457,14 @@ pub(super) fn stat(bootargs: &str, sub: &str) -> Result<Stat, i64> {
     } else if sub == "/net/ip" {
         let data = net::status_text();
         Ok(synthetic_stat(9, 3, file_mode::S_IFREG | 0o444, data.len()))
+    } else if sub == "/net/route" {
+        let data = net::route_text();
+        Ok(synthetic_stat(
+            26,
+            3,
+            file_mode::S_IFREG | 0o444,
+            data.len(),
+        ))
     } else if sub == "/audio" {
         let data = drivers::audio::status_text();
         Ok(synthetic_stat(
