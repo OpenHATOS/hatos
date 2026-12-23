@@ -328,12 +328,16 @@ impl Space {
             return Err(-kernel_core::abi::errno::EINVAL);
         }
         // The grown mapping is charged once the old one has given up its charge, so the limit
-        // check is made on the total that will remain (file-backed mappings stay uncharged, #465).
+        // check subtracts only the source's actual charged bytes and compares against the
+        // destination's charge before moving any frames (#465).
+        let old_charged = self.regions.committed_in_range(old, old_length);
         let charged = self.regions.any_charged(old, old_length);
-        if charged
-            && prot.is_committed()
-            && self.regions.committed().saturating_sub(old_length) + new_length
-                > self.regions.limit()
+        let new_charged = if charged && prot.is_committed() {
+            new_length
+        } else {
+            0
+        };
+        if self.regions.committed().saturating_sub(old_charged) + new_charged > self.regions.limit()
         {
             return Err(-kernel_core::abi::errno::ENOMEM);
         }
@@ -427,8 +431,9 @@ impl Space {
         true
     }
 
-    /// Unmaps cached PTEs for `file` at file byte offsets `>= first_byte_offset` so pages past
-    /// EOF after a truncate drop their cache references and fault with `SIGBUS` on access (#465).
+    /// Unmaps every present PTE (both cached and private CoW) for `file` at whole-page file
+    /// offsets `>= first_byte_offset` so pages past EOF after a truncate release their frames and
+    /// fault with `SIGBUS` on access (#465).
     pub(super) fn invalidate_file_pages_from(&mut self, file: FileId, first_byte_offset: u64) {
         if !self.retained.contains(&file) {
             return;
@@ -439,7 +444,7 @@ impl Space {
                 vstart as usize,
                 vend as usize,
                 |address, value, entry| {
-                    if value & X86_PTE_PRESENT != 0 && value & lazy::CACHED != 0 {
+                    if value & X86_PTE_PRESENT != 0 {
                         drop_frame(value);
                         write(entry, 0);
                         invalidate(address);

@@ -397,6 +397,13 @@ impl VmSpace {
             })
     }
 
+    /// Committed charged bytes inside `[address, address + length)` (0 if invalid or uncharged).
+    #[must_use]
+    pub fn committed_in_range(&self, address: u64, length: u64) -> u64 {
+        self.window_range(address, length)
+            .map_or(0, |(start, end)| self.committed_in(start, end))
+    }
+
     /// The protection that every byte of `[address, address + length)` has, when the range is
     /// fully mapped and all of it has one protection. `None` otherwise.
     #[must_use]
@@ -1359,6 +1366,8 @@ mod range_tests {
             .map_uncharged_below(Placement::Fixed(anon), 8 * KIB, Prot::READ, BASE + 64 * KIB)
             .unwrap();
         assert_eq!(space.committed(), 8 * KIB);
+        assert_eq!(space.committed_in_range(anon, 16 * KIB), 8 * KIB);
+        assert_eq!(space.committed_in_range(file_addr, 32 * KIB), 0);
         assert!(space.is_consistent());
         space.unmap(file_addr, 32 * KIB).unwrap();
         assert_eq!(space.committed(), 8 * KIB);

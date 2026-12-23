@@ -427,28 +427,48 @@ fn check_coherence_sigbus_fixed_and_reuse() -> bool {
     }
     let page_a = [0xaa_u8; PAGE];
     let page_b = [0xbb_u8; PAGE];
+    let page_c = [0xcc_u8; PAGE];
     // SAFETY: Buffers are valid for PAGE bytes.
     let wrote_ok = unsafe {
         pwrite(cfd, page_a.as_ptr().cast(), PAGE, 0) == PAGE as isize
             && pwrite(cfd, page_b.as_ptr().cast(), PAGE, PAGE as c_long) == PAGE as isize
+            && pwrite(cfd, page_c.as_ptr().cast(), PAGE, (2 * PAGE) as c_long) == PAGE as isize
     };
     if !check(b"initial pwrite coherent.bin failed", wrote_ok) {
         unsafe { close(cfd) };
         return false;
     }
-    let Ok(cmap) = map_file(cfd, 0, 2 * PAGE, PROT_READ, MAP_SHARED) else {
+    let Ok(cmap) = map_file(cfd, 0, 3 * PAGE, PROT_READ, MAP_SHARED) else {
         unsafe { close(cfd) };
         return check(b"mmap coherent.bin failed", false);
     };
-    // Fault both pages into the cache before mutating the file.
-    // SAFETY: `cmap` maps 2 * PAGE readable bytes of `coherent.bin`.
+    // Fault all three pages into the cache before mutating the file.
+    // SAFETY: `cmap` maps 3 * PAGE readable bytes of `coherent.bin`.
     let initial_ok = unsafe {
         read_volatile(cmap as *const u8) == 0xaa
             && read_volatile((cmap + PAGE) as *const u8) == 0xbb
+            && read_volatile((cmap + 2 * PAGE) as *const u8) == 0xcc
     };
     if !check(b"initial coherent.bin read mismatch", initial_ok) {
         unsafe {
-            munmap(cmap as *mut c_void, 2 * PAGE);
+            munmap(cmap as *mut c_void, 3 * PAGE);
+            close(cfd);
+        }
+        return false;
+    }
+    // Self-overlapping pwrite from the live mapping itself: [A, B, C] -> [A, A, B], NOT [A, A, A].
+    // SAFETY: `cmap` is readable for 2 * PAGE bytes.
+    let self_wrote =
+        unsafe { pwrite(cfd, cmap as *const c_void, 2 * PAGE, PAGE as c_long) == (2 * PAGE) as isize };
+    let self_ok = self_wrote
+        && unsafe {
+            read_volatile(cmap as *const u8) == 0xaa
+                && read_volatile((cmap + PAGE) as *const u8) == 0xaa
+                && read_volatile((cmap + 2 * PAGE) as *const u8) == 0xbb
+        };
+    if !check(b"self-overlapping pwrite corrupted cached pages", self_ok) {
+        unsafe {
+            munmap(cmap as *mut c_void, 3 * PAGE);
             close(cfd);
         }
         return false;
@@ -458,12 +478,12 @@ fn check_coherence_sigbus_fixed_and_reuse() -> bool {
     let patched = unsafe { pwrite(cfd, patch.as_ptr().cast(), patch.len(), 16) == 8 };
     let mut seen_patch = [0_u8; 8];
     for (i, slot) in seen_patch.iter_mut().enumerate() {
-        // SAFETY: `cmap + 16 + i` is inside the 2-page readable mapping.
+        // SAFETY: `cmap + 16 + i` is inside the 3-page readable mapping.
         *slot = unsafe { read_volatile((cmap + 16 + i) as *const u8) };
     }
     if !check(b"pwrite not coherent with live MAP_SHARED", patched && &seen_patch == patch) {
         unsafe {
-            munmap(cmap as *mut c_void, 2 * PAGE);
+            munmap(cmap as *mut c_void, 3 * PAGE);
             close(cfd);
         }
         return false;
@@ -478,11 +498,11 @@ fn check_coherence_sigbus_fixed_and_reuse() -> bool {
             PAGE as c_long,
         ) == 0
     };
-    // SAFETY: `cmap + 16` is inside the 2-page readable mapping.
+    // SAFETY: `cmap + 16` is inside the 3-page readable mapping.
     let zeroed = unsafe { read_volatile((cmap + 16) as *const u8) == 0 };
     if !check(b"PUNCH_HOLE not coherent with live MAP_SHARED", punched && zeroed) {
         unsafe {
-            munmap(cmap as *mut c_void, 2 * PAGE);
+            munmap(cmap as *mut c_void, 3 * PAGE);
             close(cfd);
         }
         return false;
@@ -492,14 +512,14 @@ fn check_coherence_sigbus_fixed_and_reuse() -> bool {
     let shrunk = unsafe { ftruncate(cfd, PAGE as c_long) == 0 };
     if !check(b"ftruncate coherent.bin failed", shrunk) {
         unsafe {
-            munmap(cmap as *mut c_void, 2 * PAGE);
+            munmap(cmap as *mut c_void, 3 * PAGE);
             close(cfd);
         }
         return false;
     }
     let trunc_bus = expect_sigbus(cmap, PAGE, 0);
     unsafe {
-        munmap(cmap as *mut c_void, 2 * PAGE);
+        munmap(cmap as *mut c_void, 3 * PAGE);
         close(cfd);
     }
     if !check(b"touching truncated cached page did not raise SIGBUS", trunc_bus) {

@@ -395,6 +395,10 @@ pub(super) fn file_frame(
 
 /// Updates any cached frames of `file` overlapping `[offset, offset + bytes.len())` in place so
 /// live mappings stay coherent with `write(2)` / `pwrite(2)` (#465).
+///
+/// Snapshots every overlapping source slice before mutating any cached frame, so a self-write
+/// whose `bytes` buffer is itself a mapping of `file` neither aliases `&mut [u8]` with `bytes`
+/// nor overwrites later source pages before they are read.
 pub(super) fn sync_file_write(file: FileId, offset: u64, bytes: &[u8]) {
     let Some((first_page, last_page)) =
         kernel_core::filemap::page_span(offset, bytes.len() as u64, PAGE as u64)
@@ -402,16 +406,19 @@ pub(super) fn sync_file_write(file: FileId, offset: u64, bytes: &[u8]) {
         return;
     };
     let cache = file_cache();
+    let mut updates: alloc::vec::Vec<(u64, usize, alloc::vec::Vec<u8>)> = alloc::vec::Vec::new();
     for (&(_, page_index), &frame) in cache.by_page.range((file, first_page)..=(file, last_page)) {
-        let Some((src_off, dst_off, count)) =
+        if let Some((src_off, dst_off, count)) =
             kernel_core::filemap::page_overlap(page_index, offset, bytes.len() as u64, PAGE as u64)
-        else {
-            continue;
-        };
-        // SAFETY: `frame` is a live cached 4 KiB page in the identity map, and `page_overlap`
-        // guarantees `dst_off + count <= PAGE` and `src_off + count <= bytes.len()`.
+        {
+            updates.push((frame, dst_off, bytes[src_off..src_off + count].to_vec()));
+        }
+    }
+    for (frame, dst_off, data) in updates {
+        // SAFETY: `frame` is a live cached 4 KiB page in the identity map; `data` is an owned
+        // copy so no alias with user `bytes` exists, and `dst_off + data.len() <= PAGE`.
         let dst = unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE) };
-        dst[dst_off..dst_off + count].copy_from_slice(&bytes[src_off..src_off + count]);
+        dst[dst_off..dst_off + data.len()].copy_from_slice(&data);
     }
 }
 
