@@ -2421,7 +2421,10 @@ fn read_path_bytes(address: u64) -> Result<alloc::vec::Vec<u8>, i64> {
 
 fn read_path(address: u64) -> Result<alloc::string::String, i64> {
     let bytes = read_path_bytes(address)?;
-    alloc::string::String::from_utf8(bytes).map_err(|_| -22)
+    alloc::string::String::from_utf8(bytes).map_err(|error| {
+        super::gap_log::invalid_utf8_path(error.as_bytes());
+        -22
+    })
 }
 
 /// `gettimeofday` (96): the realtime clock as a `timeval`, and the zero timezone (contract K28).

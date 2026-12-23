@@ -90,24 +90,26 @@ pub(super) fn observe(
             return;
         };
         (Kind::Path, gap_log::encode_name(&path))
-    } else if error == errno::EINVAL {
-        // Non-UTF-8 paths fail UTF-8 decoding in `read_path` with EINVAL; log them via
-        // percent-encoding so non-UTF-8 path probes are visible in the gap list (#455).
-        let Some(index) = path_argument(number) else {
-            return;
-        };
-        let Ok(path) = read_path_bytes(args[index]) else {
-            return;
-        };
-        if core::str::from_utf8(&path).is_ok() {
-            return;
-        }
-        (Kind::Path, gap_log::encode_name(&path))
     } else {
         return;
     };
     let pid = current_pid();
     let line = with_log(|log| log.record(pid, kind, &name, gap_log::errno_name(error)));
+    if let Some(Some(line)) = line {
+        emit(&line);
+    }
+}
+
+/// Called directly from `read_path` when a user path fails UTF-8 decoding (`EINVAL`, #455).
+/// Recording at the decoder avoids misattributing unrelated `EINVAL` flag or mode refusals.
+pub(super) fn invalid_utf8_path(path: &[u8]) {
+    if !enabled() {
+        return;
+    }
+    let pid = current_pid();
+    let name = gap_log::encode_name(path);
+    let line =
+        with_log(|log| log.record(pid, Kind::Path, &name, gap_log::errno_name(errno::EINVAL)));
     if let Some(Some(line)) = line {
         emit(&line);
     }

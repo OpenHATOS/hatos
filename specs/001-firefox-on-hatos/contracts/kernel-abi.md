@@ -145,15 +145,17 @@ the measured gap list are appended as K9 onwards during implementation.
 - Implemented for #455: `kind=option` for `ioctl` (16) refused with `ENOTTY`, `EOPNOTSUPP`, or
   `ENOSYS`, named `16:0:<request>` (low 32 bits); `kind=fault` for fatal user-mode faults, named
   by signal number with `result=EFAULT`; `kind=path` for non-UTF-8 paths (percent-encoded from raw
-  bytes, logged with `EINVAL` when rejected by UTF-8 path decoding or `ENOENT` if missing); and a
-  dropped-key counter per process, printed on exit as
-  `HATOS gap overflow: pid=<n> comm=<name> dropped=<n>` when any new keys exceeded the cap.
+  bytes directly when `read_path` rejects invalid UTF-8 with `EINVAL`, while `ENOENT` applies to
+  valid-UTF-8 missing paths that reach filesystem lookup); and a dropped-key counter per process,
+  printed on exit as `HATOS gap overflow: pid=<n> comm=<name> dropped=<n>` when any new keys
+  exceeded the cap or failed to reserve storage.
 - Diagnostic, not a gap line: the first `sendmsg` refusal per descriptor kind prints
   `HATOS rights refusal: pid=<n> fd=<n> file=<kind>` (at most 64 lines), which names the file
   kind that cannot be passed (K25).
 - Each process records at most 1024 distinct keys (raised from 128 by #455, because
-  the Firefox run reached 128 and hid the rest). Further new keys increment the process's
-  dropped counter and are reported via `HATOS gap overflow:` on exit. An `exec` replaces the comm
+  the Firefox run reached 128 and hid the rest). Further new keys (or new keys whose storage
+  reservation fails) increment the process's dropped counter and are reported via
+  `HATOS gap overflow:` on exit. An `exec` replaces the comm
   used for new keys; keys already reported keep their comm, so each key's lines agree. The count
   lines are written when the process ends, and before `/init exit=` for PID 1.
 - Checked by `just smoke-x86-rust-syscall-log`, which runs
