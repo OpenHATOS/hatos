@@ -153,6 +153,18 @@ impl Space {
         }
     }
 
+    /// Exclusive upper bound for advisory (`Placement::Any`) mappings so non-fixed hints near
+    /// the main-thread stack cannot block stack growth (#545).
+    fn stack_advisory_end(&self) -> u64 {
+        let Some(committed) = self.regions.region_at((USER_END - PAGE) as u64) else {
+            return USER_END as u64;
+        };
+        if !committed.prot.is_committed() || committed.end != USER_END as u64 {
+            return USER_END as u64;
+        }
+        stack::advisory_ceiling(committed.start, committed.end, user::stack_soft_limit())
+    }
+
     /// Maps `length` bytes with `prot` and returns the start address. Frames that the new
     /// region replaces are returned to the pool, so a `MAP_FIXED` range starts empty.
     pub(super) fn map(
@@ -161,9 +173,10 @@ impl Space {
         length: u64,
         prot: Prot,
     ) -> Result<u64, i64> {
+        let advisory_end = self.stack_advisory_end();
         let start = self
             .regions
-            .map(placement, length, prot)
+            .map_below(placement, length, prot, advisory_end)
             .map_err(vm_error)?;
         let end = start + round_up(length)?;
         if self.files.overlaps(start, end) {
@@ -265,15 +278,16 @@ impl Space {
         }
         let tail = old + old_length;
         // A file mapping moves rather than grows in place, so the new tail is never file pages.
+        // Also keep in-place growth below the stack's advisory ceiling (#545).
+        let growth = new_length - old_length;
         if fixed.is_none()
             && !self.files.overlaps(old, tail)
+            && tail
+                .checked_add(growth)
+                .is_some_and(|end| end <= self.stack_advisory_end())
             && self
                 .regions
-                .map(
-                    Placement::FixedNoReplace(tail),
-                    new_length - old_length,
-                    prot,
-                )
+                .map(Placement::FixedNoReplace(tail), growth, prot)
                 .is_ok()
         {
             return Ok(old);
@@ -407,7 +421,12 @@ impl Space {
             self.retained.insert(file);
             true
         };
-        let start = match self.regions.map(placement, length, prot).map_err(vm_error) {
+        let advisory_end = self.stack_advisory_end();
+        let start = match self
+            .regions
+            .map_below(placement, length, prot, advisory_end)
+            .map_err(vm_error)
+        {
             Ok(start) => start,
             Err(error) => {
                 if newly_retained {
@@ -524,36 +543,44 @@ impl Space {
         copied.ok_or(-kernel_core::abi::errno::ENOMEM)
     }
 
-    /// Commits the stack pages that an access at `address` needs, when `address` lies in the
-    /// uncommitted reservation below the stack (contract K5). Any other access is left alone, so
-    /// a refused one still fails in the caller.
-    fn grow_if_reserved(&mut self, address: usize) {
-        let Some(reservation) = self.regions.region_at(address as u64) else {
-            return;
-        };
-        if reservation.prot.is_committed() {
+    /// Grows the main-thread stack downward when an access at `address` lands in unmapped space
+    /// below the stack, within the soft `RLIMIT_STACK` and at least `GUARD_GAP` above the highest
+    /// mapping below the stack (contract K5, #545). Any other access is left alone.
+    fn grow_stack_if_needed(&mut self, address: usize) {
+        if self.regions.region_at(address as u64).is_some() {
             return;
         }
-        // The stack is the committed region that ends at the top of the window, and the reservation
-        // must end where the stack begins.
-        let Some(committed) = self.regions.region_at(reservation.end) else {
+        // The main-thread stack is the committed region that ends at the top of the user window.
+        let Some(committed) = self.regions.region_at((USER_END - PAGE) as u64) else {
             return;
         };
         if !committed.prot.is_committed() || committed.end != USER_END as u64 {
             return;
         }
+        let floor_below = self
+            .regions
+            .region_below(committed.start)
+            .map_or(USER_BASE as u64, |region| region.end);
         let limit = user::stack_soft_limit();
-        if let Some(page) =
-            stack::growth_start(address as u64, committed.start, committed.end, limit)
-        {
-            // A failed commit (over the commit limit) leaves the reservation as it was.
-            let _ = self.protect(page, committed.start - page, Prot::READ_WRITE);
+        if let Some(page) = stack::growth_start(
+            address as u64,
+            committed.start,
+            committed.end,
+            limit,
+            floor_below,
+        ) {
+            // A failed commit (over COMMIT_LIMIT) leaves the space unchanged.
+            let _ = self.regions.map(
+                Placement::FixedNoReplace(page),
+                committed.start - page,
+                Prot::READ_WRITE,
+            );
         }
     }
 
     /// Resolves one access to the page at `address` under the region's protection.
     fn resolve(&mut self, address: usize, writing: bool) -> bool {
-        self.grow_if_reserved(address);
+        self.grow_stack_if_needed(address);
         let Some(Region { prot, .. }) = self.regions.region_at(address as u64) else {
             return false;
         };
@@ -585,7 +612,7 @@ impl Space {
 
     /// The physical address of the byte at `address`, giving its page a frame if it has none.
     fn frame(&mut self, address: usize) -> Option<u64> {
-        self.grow_if_reserved(address);
+        self.grow_stack_if_needed(address);
         let prot = self.regions.region_at(address as u64)?.prot;
         if !prot.is_committed() {
             return None;

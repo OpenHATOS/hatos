@@ -234,7 +234,7 @@ def verify_usb_sound(recording, periods):
 CONTRACT_FIXTURES = {
     "k1": ("tests/x86-k1-fault-survive.rs", "HATOS K1 fault survive: PASS", [11, 11, 4, 8, 5]),
     "k2": ("tests/x86-k2-signal-handler.rs", "HATOS K2 signal handler: PASS", [11, 11]),
-    "k5": ("tests/x86-k5-stack.rs", "HATOS K5 stack: PASS", [11, 11]),
+    "k5": ("tests/x86-k5-stack.rs", "HATOS K5 stack: PASS", [11, 11, 11]),
     "k5-heavy": ("tests/x86-k5-stack-heavy.rs", "HATOS K5 stack heavy: PASS", []),
     "k7": ("tests/x86-k7-probes.rs", "HATOS K7 probes: PASS", []),
     "k3": ("tests/x86-k3-address-space.rs", "HATOS K3 address space: PASS", [11]),

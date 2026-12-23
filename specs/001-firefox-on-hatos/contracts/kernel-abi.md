@@ -67,19 +67,17 @@ the measured gap list are appended as K9 onwards during implementation.
 
 ### Implementation status (T034, x86-64 Rust kernel)
 
-- Met: the stack commits 64 KiB at `execve` and grows on fault inside a 1 GiB `PROT_NONE`
-  reservation, up to the soft `RLIMIT_STACK`, with a 256-page guard gap below the reservation
-  (`kernel-core/src/stack.rs`, `vm.rs`). `getrlimit` reports 8 MiB soft and unlimited hard, as
-  Linux does. `setrlimit` stores both values; a lowered soft limit applies to later growth.
-  Overflow past the soft limit or into the guard gap is SIGSEGV.
-- Not met: a soft limit above 1 GiB is stored, but growth stops at 1 GiB. Linux grows to the
-  soft limit ([#545](https://github.com/OpenHATOS/hatos/issues/545)). The contract's wording
-  does not require more than 8 MiB.
-- Fixture: `tests/x86-k5-stack.rs`, with the failure records `[11, 11]` checked by
-  `scripts/smoke-x86-rust-uefi.py`. It passes on the Linux control as well
-  ([results](../../../docs/x86-linux-abi.md#fixture-controls-k1-k2-k5-k7)). The 256-page guard
-  gap is not in the fixture, because Linux does not keep the same guard for an unlimited stack.
-  The kernel-core unit tests cover it.
+- Met: the stack commits 64 KiB at `execve` and grows downward on fault into unmapped space up to
+  the soft `RLIMIT_STACK` (with no fixed 1 GiB cap, bounded by the process 4 GiB commit limit)
+  while keeping a 256-page guard gap above the highest mapping below the stack
+  (`kernel-core/src/stack.rs`, `vmspace.rs`, `vm.rs`, [#545](https://github.com/OpenHATOS/hatos/issues/545)).
+  `getrlimit` reports 8 MiB soft and unlimited hard, as Linux does. `setrlimit` stores both values;
+  a lowered or raised soft limit (including above 1 GiB) applies to later growth. Overflow past the
+  soft limit or into the 256-page guard gap is SIGSEGV.
+- Fixture: `tests/x86-k5-stack.rs`, with the failure records `[11, 11, 11]` checked by
+  `scripts/smoke-x86-rust-uefi.py`. It exercises growth past 1 GiB and the 256-page guard gap above
+  a `MAP_FIXED_NOREPLACE` mapping below the stack, and passes on both HATOS and the Linux control
+  ([results](../../../docs/x86-linux-abi.md#fixture-controls-k1-k2-k5-k7)).
 - Heavy fixture: `tests/x86-k5-stack-heavy.rs` (`HATOS_X86_SMOKE_CONTRACT=k5-heavy`, which also
   runs under `HATOS_X86_SMOKE_COSMIC_MEMORY=1`). It covers a 256 KiB and a 2 MiB frame, 1 MiB of
   recursion, pipe I/O with buffers below the committed stack, three 2 MiB pthread stacks, a

@@ -205,15 +205,9 @@ fn install_image(
     if let Some((elf, image)) = interpreter {
         map_segments(space, elf, image)?;
     }
-    // The stack commits only its top pages now. Below it lies a `PROT_NONE` reservation, with the
-    // guard gap at its bottom, and a fault in the reservation commits pages on demand (contract K5).
-    let floor = kernel_core::stack::reservation_floor(USER_END as u64) as usize;
+    // The stack commits only its top pages now; unmapped space below it grows on demand up to the
+    // soft `RLIMIT_STACK` while keeping a 256-page guard gap above lower mappings (contract K5, #545).
     let initial = kernel_core::stack::INITIAL_COMMIT as usize;
-    space.map(
-        Placement::Fixed(floor as u64),
-        (USER_END - initial - floor) as u64,
-        Prot::NONE,
-    )?;
     space.map(
         Placement::Fixed((USER_END - initial) as u64),
         initial as u64,
