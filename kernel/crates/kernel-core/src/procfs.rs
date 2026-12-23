@@ -51,6 +51,78 @@ pub fn sys_block_text(minor: u8, sectors: u64, attr: &str) -> Option<String> {
     }
 }
 
+/// IPv4 interface configuration used to render Linux-compatible `/proc/net/route` rows (#554).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteEntry<'a> {
+    /// Interface name (for example `"eth0"` or `"wlan0"`).
+    pub iface: &'a str,
+    /// Assigned IPv4 address octets.
+    pub ip: [u8; 4],
+    /// CIDR prefix length (`0..=32`).
+    pub prefix_len: u8,
+    /// Optional default gateway IPv4 address octets.
+    pub gateway: Option<[u8; 4]>,
+}
+
+/// Convert a CIDR prefix length (`0..=32`) to an IPv4 netmask in network byte order.
+const fn ipv4_prefix_mask(prefix_len: u8) -> [u8; 4] {
+    let bits = if prefix_len == 0 {
+        0_u32
+    } else if prefix_len >= 32 {
+        !0_u32
+    } else {
+        !0_u32 << (32 - prefix_len)
+    };
+    bits.to_be_bytes()
+}
+
+/// Format an IPv4 address as the 8-digit uppercase hex word used in Linux `/proc/net/route`
+/// (`u32::from_ne_bytes`, matching Linux's `(__force u32)ip` printed with `%08X`).
+const fn ipv4_route_hex(octets: [u8; 4]) -> u32 {
+    u32::from_ne_bytes(octets)
+}
+
+/// Render Linux-compatible `/proc/net/route` text for `entries` (#554).
+///
+/// Each configured interface with a non-zero gateway emits a default route (`Flags = 0003`,
+/// `RTF_UP | RTF_GATEWAY`), and each interface with `prefix_len > 0` emits its directly connected
+/// subnet route (`Flags = 0001`, `RTF_UP`).
+#[must_use]
+pub fn net_route_text(entries: &[RouteEntry<'_>]) -> String {
+    let mut out = String::from(
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n",
+    );
+    for entry in entries {
+        if let Some(gw) = entry.gateway
+            && gw != [0, 0, 0, 0]
+        {
+            let _ = writeln!(
+                out,
+                "{}\t00000000\t{:08X}\t0003\t0\t0\t0\t00000000\t0\t0\t0",
+                entry.iface,
+                ipv4_route_hex(gw),
+            );
+        }
+        if entry.prefix_len > 0 {
+            let mask = ipv4_prefix_mask(entry.prefix_len);
+            let network = [
+                entry.ip[0] & mask[0],
+                entry.ip[1] & mask[1],
+                entry.ip[2] & mask[2],
+                entry.ip[3] & mask[3],
+            ];
+            let _ = writeln!(
+                out,
+                "{}\t{:08X}\t00000000\t0001\t0\t0\t0\t{:08X}\t0\t0\t0",
+                entry.iface,
+                ipv4_route_hex(network),
+                ipv4_route_hex(mask),
+            );
+        }
+    }
+    out
+}
+
 /// What `/proc/self/stat`, `/proc/self/task/<tid>/stat` and `/proc/self/status` report about one
 /// process or thread (contract K6). A field HATOS cannot supply is written as zero.
 pub struct Facts<'a> {
@@ -640,5 +712,67 @@ mod other_process_tests {
         assert!(sleeping.contains("State:\tS (sleeping)\n"), "{sleeping}");
         let running = status_text(&facts('R'));
         assert!(running.contains("State:\tR (running)\n"), "{running}");
+    }
+
+    #[test]
+    fn net_route_text_formats_default_and_connected_routes() {
+        let empty = net_route_text(&[]);
+        assert_eq!(
+            empty,
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+        );
+        let dhcp = net_route_text(&[RouteEntry {
+            iface: "eth0",
+            ip: [10, 0, 2, 15],
+            prefix_len: 24,
+            gateway: Some([10, 0, 2, 2]),
+        }]);
+        let lines: Vec<&str> = dhcp.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("Iface\tDestination\tGateway"));
+        assert_eq!(
+            lines[1],
+            format!(
+                "eth0\t00000000\t{:08X}\t0003\t0\t0\t0\t00000000\t0\t0\t0",
+                u32::from_ne_bytes([10, 0, 2, 2])
+            )
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "eth0\t{:08X}\t00000000\t0001\t0\t0\t0\t{:08X}\t0\t0\t0",
+                u32::from_ne_bytes([10, 0, 2, 0]),
+                u32::from_ne_bytes([255, 255, 255, 0])
+            )
+        );
+        // Without a gateway (for example QEMU restrict=on) or with an all-zero gateway,
+        // only the connected subnet route is emitted.
+        let no_gw = net_route_text(&[
+            RouteEntry {
+                iface: "eth0",
+                ip: [10, 0, 2, 15],
+                prefix_len: 24,
+                gateway: None,
+            },
+            RouteEntry {
+                iface: "wlan0",
+                ip: [192, 168, 1, 5],
+                prefix_len: 32,
+                gateway: Some([0, 0, 0, 0]),
+            },
+            RouteEntry {
+                iface: "eth1",
+                ip: [172, 16, 0, 1],
+                prefix_len: 0,
+                gateway: Some([172, 16, 0, 254]),
+            },
+        ]);
+        let no_gw_lines: Vec<&str> = no_gw.lines().collect();
+        assert_eq!(no_gw_lines.len(), 4);
+        assert!(no_gw_lines[1].starts_with("eth0\t") && no_gw_lines[1].contains("\t0001\t"));
+        assert!(no_gw_lines[2].starts_with("wlan0\t") && no_gw_lines[2].contains("\tFFFFFFFF\t"));
+        assert!(
+            no_gw_lines[3].starts_with("eth1\t00000000\t") && no_gw_lines[3].contains("\t0003\t")
+        );
     }
 }

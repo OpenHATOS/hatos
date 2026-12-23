@@ -1032,6 +1032,7 @@ impl Namespace {
                 volume.create_file("/meminfo", 0o444, false)?;
                 volume.mkdir_all("/net", 0o555)?;
                 volume.create_file("/net/ip", 0o444, false)?;
+                volume.create_file("/net/route", 0o444, false)?;
                 let cmdline = volume.create_file("/cmdline", 0o444, false)?;
                 volume.write_at(cmdline, 0, &self.cmdline)?;
             }
@@ -1904,6 +1905,10 @@ impl Namespace {
                     let status = super::net::status_text();
                     volume.truncate(inode, 0)?;
                     volume.write_at(inode, 0, status.as_bytes())?;
+                } else if fstype == "proc" && volume.node_path(inode)? == "/net/route" {
+                    let routes = super::net::route_text();
+                    volume.truncate(inode, 0)?;
+                    volume.write_at(inode, 0, routes.as_bytes())?;
                 } else if truncate {
                     volume.truncate(inode, 0)?;
                 }

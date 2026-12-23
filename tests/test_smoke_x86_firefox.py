@@ -731,10 +731,12 @@ class IsolatedNetworkTests(unittest.TestCase):
         self.assertNotIn("10.0.2.101", probe)
 
     def test_the_probe_never_adds_a_default_route(self):
-        # The base's kernel refuses `ip route add` (AF_NETLINK, #554), and a default route added by the probe would
-        # lead out of the isolated namespace only if it worked: the probe does not add one.
+        # The base's kernel installs the DHCP default route and exposes it in /proc/net/route (#554);
+        # the probe verifies it via `busybox route -n` and /proc/net/route without adding one.
         probe = (REPO / "config/firefox/smoke/hatos-firefox-smoke.sh").read_text()
         self.assertNotIn("ip route add default", probe)
+        self.assertIn("/proc/net/route", probe)
+        self.assertIn("FIREFOX SMOKE NET route=default via=10.0.2.2 status=", probe)
 
     def test_the_probe_measures_the_outside_with_a_documentation_address(self):
         probe = (REPO / "config/firefox/smoke/hatos-firefox-smoke.sh").read_text()
