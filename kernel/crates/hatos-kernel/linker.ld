@@ -2,6 +2,13 @@ ENTRY(_start)
 
 PHYS_OFFSET = 0xffffff8000000000;
 
+PHDRS
+{
+    text PT_LOAD FLAGS(5);   /* R + X */
+    rodata PT_LOAD FLAGS(4); /* R */
+    data PT_LOAD FLAGS(6);   /* R + W */
+}
+
 SECTIONS
 {
     . = PHYS_OFFSET + 0x80000;
@@ -11,7 +18,7 @@ SECTIONS
     .text : AT(ADDR(.text) - PHYS_OFFSET) ALIGN(4096) {
         KEEP(*(.text.boot))
         *(.text .text.*)
-    }
+    } :text
 
     .rodata : AT(ADDR(.rodata) - PHYS_OFFSET) ALIGN(4096) {
         *(.rodata .rodata.*)
@@ -19,11 +26,11 @@ SECTIONS
         __ex_table_start = .;
         KEEP(*(.ex_table))
         __ex_table_end = .;
-    }
+    } :rodata
 
     .data : AT(ADDR(.data) - PHYS_OFFSET) ALIGN(4096) {
         *(.data .data.*)
-    }
+    } :data
 
     .bss (NOLOAD) : AT(ADDR(.bss) - PHYS_OFFSET) ALIGN(4096) {
         __bss_start = .;
@@ -33,7 +40,7 @@ SECTIONS
         . = ALIGN(16);
         __bss_end = .;
         __bss_end_pa = . - PHYS_OFFSET;
-    }
+    } :data
 
     /* Static 4 KiB-aligned bootstrap page tables (1 L1 + 2 L2 = 12 KiB covering 0..2 GiB). */
     . = ALIGN(4096);
