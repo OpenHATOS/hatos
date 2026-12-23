@@ -13,7 +13,7 @@ Two rules must hold for the payload tree:
    config/licenses/firefox/, which scripts/firefox_licences.py writes.
 
 The check also computes the files the launcher needs at run time (the closure of DT_NEEDED from
-the Firefox binary, `libxul.so` and the loader copy, plus the data files in DATA_FILES). It
+the Firefox binary, `glxtest`, `libxul.so` and the loader copy, plus the data files in DATA_FILES). It
 writes them to `--required-out`, and the launcher refuses to start when one is missing.
 
 Only the standard library is used. ELF parsing reads the program headers and the dynamic
@@ -26,7 +26,12 @@ import sys
 from xml.parsers import expat
 
 
-ROOTS = ("firefox-esr/firefox-esr", "firefox-esr/libxul.so", "firefox-esr/ld-musl-x86_64.so.1")
+ROOTS = (
+    "firefox-esr/firefox-esr",
+    "firefox-esr/glxtest",
+    "firefox-esr/libxul.so",
+    "firefox-esr/ld-musl-x86_64.so.1",
+)
 # share/icu/78.3/icudt78l.dat is ICU's data file. The launcher points ICU_DATA at its directory
 # (issue #487); without it Firefox aborts during JavaScript start-up.
 #

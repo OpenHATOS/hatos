@@ -114,11 +114,21 @@ GOOD_FONTCONFIG = """<?xml version="1.0"?>
 """
 
 
-def make_payload(root, *, provide_missing_library, skip_licence_file=None, fontconfig=GOOD_FONTCONFIG):
-    """A fixture payload: a Firefox-like binary that needs libmissing.so.1, with the licence files."""
+def make_payload(
+    root,
+    *,
+    provide_missing_library,
+    provide_glxtest_library=True,
+    skip_licence_file=None,
+    fontconfig=GOOD_FONTCONFIG,
+):
+    """A fixture payload: Firefox and glxtest binaries, libraries, and licence files."""
     files = {
         "firefox-esr/firefox-esr": elf(
             needed=["libc.musl-x86_64.so.1", "libmissing.so.1"],
+            interp="/lib/ld-musl-x86_64.so.1"),
+        "firefox-esr/glxtest": elf(
+            needed=["libc.musl-x86_64.so.1", "libglxhelper.so.1"],
             interp="/lib/ld-musl-x86_64.so.1"),
         "firefox-esr/libxul.so": elf(needed=["libc.musl-x86_64.so.1"], soname="libxul.so"),
         "firefox-esr/ld-musl-x86_64.so.1": elf(soname="ld-musl-x86_64.so.1"),
@@ -132,11 +142,13 @@ def make_payload(root, *, provide_missing_library, skip_licence_file=None, fontc
     }
     if provide_missing_library:
         files["lib/libmissing.so.1"] = elf(soname="libmissing.so.1")
+    if provide_glxtest_library:
+        files["lib/libglxhelper.so.1"] = elf(soname="libglxhelper.so.1")
     for relative, contents in files.items():
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(contents)
-        path.chmod(0o755 if relative.endswith((".so.1", "firefox-esr")) else 0o644)
+        path.chmod(0o755 if relative.endswith((".so.1", "firefox-esr", "glxtest")) else 0o644)
     add_licence_files(root, skip=skip_licence_file)
     return root
 
@@ -210,6 +222,37 @@ class PayloadCheckTests(unittest.TestCase):
             check.check_payload(payload, LOCK, self.licences)
 
         self.assertIn("firefox-esr/firefox-esr", str(raised.exception))
+
+    def test_includes_glxtest_and_its_libraries_in_required_runtime_files(self):
+        payload = make_payload(self.root / "payload", provide_missing_library=True)
+
+        required = check.check_payload(payload, LOCK, self.licences)
+
+        self.assertIn("firefox-esr/glxtest", required)
+        self.assertIn("lib/libglxhelper.so.1", required)
+
+    def test_refuses_a_payload_missing_a_glxtest_library(self):
+        payload = make_payload(
+            self.root / "payload",
+            provide_missing_library=True,
+            provide_glxtest_library=False,
+        )
+
+        with self.assertRaises(check.PayloadError) as raised:
+            check.check_payload(payload, LOCK, self.licences)
+
+        message = str(raised.exception)
+        self.assertIn("firefox-esr/glxtest", message)
+        self.assertIn("libglxhelper.so.1", message)
+
+    def test_refuses_a_payload_with_no_glxtest_helper(self):
+        payload = make_payload(self.root / "payload", provide_missing_library=True)
+        (payload / "firefox-esr" / "glxtest").unlink()
+
+        with self.assertRaises(check.PayloadError) as raised:
+            check.check_payload(payload, LOCK, self.licences)
+
+        self.assertIn("firefox-esr/glxtest", str(raised.exception))
 
 
 class FontconfigCheckTests(unittest.TestCase):
@@ -338,6 +381,13 @@ class LauncherStartFailureTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("firefox-esr/firefox-esr", result.stderr)
+        self.assertIn("Firefox cannot start", result.stderr)
+
+    def test_a_removed_glxtest_library_refuses_the_start(self):
+        result = self.start_after_removing("lib/libglxhelper.so.1")
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("lib/libglxhelper.so.1", result.stderr)
         self.assertIn("Firefox cannot start", result.stderr)
 
 
