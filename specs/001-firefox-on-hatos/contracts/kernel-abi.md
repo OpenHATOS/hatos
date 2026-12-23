@@ -617,10 +617,16 @@ the measured gap list are appended as K9 onwards during implementation.
   missing name is `ENOENT`, and a relative name from a non-directory is `ENOTDIR`.
 - `gettimeofday` (96) writes the realtime clock as a `timeval` with microseconds. Either pointer
   may be NULL; a bad pointer is `EFAULT`. The timezone is zero.
-- `ioprio_get` (252) with `IOPRIO_WHO_PROCESS` returns `0` for a live process, which is the value
-  Linux gives for a priority never set. `IOPRIO_WHO_PGRP` and `IOPRIO_WHO_USER` return
-  `IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 4)` (16388) when a live process matches; no match is `ESRCH`.
-  An unknown `which` is `EINVAL`.
+- `ioprio_set` (251, `#541`) and `ioprio_get` (252, `#541`) store a per-task 16-bit I/O priority
+  (copied on fork/clone, cleared to `0` on `execve`). `ioprio_set` validates classes/levels
+  (`IOPRIO_CLASS_RT` requires `CAP_SYS_ADMIN` or `CAP_SYS_NICE`, `IOPRIO_CLASS_NONE` requires level
+  `0`, unknown classes or out-of-range values are `EINVAL`) and checks target UID / permitted
+  capabilities (`EPERM`) before updating any matching task (`ESRCH` when no task matches).
+  `ioprio_get` with `IOPRIO_WHO_PROCESS` returns the raw stored value (`0` if never set);
+  `IOPRIO_WHO_PGRP` and `IOPRIO_WHO_USER` compute each member's effective priority (mapping unset
+  tasks to best-effort `(nice + 20) / 5`, which is `16388` at nice `0`) and return the best
+  (numerically smallest) value among matching live tasks (`ESRCH` when none match; unknown `which`
+  is `EINVAL`).
 - `prctl(PR_SET_PTRACER)` (`0x59616d61`) returns `0` for `0`, for `PR_SET_PTRACER_ANY` (-1) and for a
   live pid. A pid that is not live, or another negative pid, is `EINVAL`, as Linux with Yama.
 - `prctl(PR_CAPBSET_READ, cap)` (option `23`, `#542`) returns `1` for valid capability numbers
@@ -628,10 +634,10 @@ the measured gap list are appended as K9 onwards during implementation.
   Linux with a full bounding set.
 - `clone(SIGCHLD, stack)` is `fork`: the child is a copy of the caller, and it runs on `stack` when
   `stack` is not zero. The other flag combinations keep their refusals.
-- Limits, not part of this clause: `ioprio_set` is `ENOSYS`; `PR_SET_PTRACER` records nothing,
-  because HATOS has no ptrace; `PR_CAPBSET_DROP` is not implemented; `PUNCH_HOLE` and `ZERO_RANGE` are not implemented; `fallocate`
-  reserves no blocks; the `ioprio` default for a group or user is the default of every process, not
-  an aggregate of stored priorities; `futex` (202) is not in K28.
+- Limits, not part of this clause: stored I/O priorities are not yet used by a block I/O scheduler;
+  `PR_SET_PTRACER` records nothing, because HATOS has no ptrace; `PR_CAPBSET_DROP` is not implemented;
+  `PUNCH_HOLE` and `ZERO_RANGE` are not implemented; `fallocate` reserves no blocks; `futex` (202)
+  is not in K28.
 - Status (x86-64 Rust kernel): implemented. Checked by `tests/x86-k28-fileops.rs` (contract `k28`,
   on an NVMe data volume that holds the ext4 `/data`) and `tests/x86-k28-process.rs` (contract
   `k28-process`). The fixtures were red on the kernel before this clause: `fallocate`, `fchownat`,

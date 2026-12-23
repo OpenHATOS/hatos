@@ -526,6 +526,9 @@ struct Identity {
     /// The nice value (`-20..=19`) that `setpriority` stored (contract K21). It is not yet used
     /// by the scheduler.
     nice: i32,
+    /// The raw 16-bit I/O priority stored by `ioprio_set` (contract K28, #541). `0`
+    /// (`IOPRIO_CLASS_NONE`, level 0) when unset. Fork/clone copy it; exec clears it.
+    ioprio: u16,
     /// The user namespace this task is in (ADR 0011, stage 1). 0 is the initial namespace. Entering
     /// one never changes the credentials, so no global check passes because of it.
     userns: u32,
@@ -665,6 +668,7 @@ static mut ACTIVE: Identity = Identity {
     comm: *b"init\0\0\0\0\0\0\0\0\0\0\0\0",
     umask: 0o022,
     nice: 0,
+    ioprio: kernel_core::ioprio::IOPRIO_DEFAULT,
     userns: 0,
     namespace_caps: [0; 2],
 };
@@ -1657,6 +1661,8 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         }
         // Exec clears the expedited membarrier registrations, as on Linux (contract K10).
         ACTIVE.membarrier = advisory::Registration::NONE;
+        // Exec clears the stored I/O priority (#541).
+        ACTIVE.ioprio = kernel_core::ioprio::IOPRIO_DEFAULT;
         *frame = SyscallFrame {
             args: [0; 6],
             instruction: entry.instruction,
@@ -2439,39 +2445,128 @@ fn gettimeofday(tv: u64, tz: u64) -> Result<i64, i64> {
     Ok(0)
 }
 
-/// `ioprio_get` (252): the I/O priority of a process, group or user (contract K28). HATOS keeps
-/// no priority per task, so a live target reports its default (`kernel_core::ioprio`). A target
-/// with no live process is `ESRCH`; a zero `who` names the caller.
-fn ioprio_get(which: u64, who: u64) -> i64 {
-    use kernel_core::ioprio::{IOPRIO_WHO_PGRP, IOPRIO_WHO_PROCESS, default_for};
-    let which = pid_arg(which);
-    let default = match default_for(which) {
-        Ok(default) => default,
-        Err(error) => return error,
-    };
-    let who = pid_arg(who);
-    // SAFETY: The dispatcher owns the active identity, and this call only copies it.
-    let caller = unsafe { ACTIVE };
-    let live = live_identities();
-    let found = match which {
+/// Whether task `id` is selected by `(which, who)` for `ioprio_get` / `ioprio_set`.
+/// Zero names the caller's own pid, process group, or real user ID.
+fn ioprio_target(which: i32, who: i32, caller: &Identity, id: &Identity) -> bool {
+    use kernel_core::ioprio::{IOPRIO_WHO_PGRP, IOPRIO_WHO_PROCESS};
+    match which {
         IOPRIO_WHO_PROCESS => {
             let pid = if who == 0 { caller.pid } else { who };
-            live.iter().any(|id| id.pid == pid)
+            id.pid == pid
         }
         IOPRIO_WHO_PGRP => {
             let group = if who == 0 { caller.group } else { who };
-            live.iter().any(|id| id.group == group)
+            id.group == group
         }
         _ => {
+            if who == -1 {
+                return false;
+            }
             let uid = if who == 0 {
                 caller.credentials.uid
             } else {
                 who.cast_unsigned()
             };
-            live.iter().any(|id| id.credentials.uid == uid)
+            id.credentials.uid == uid
         }
-    };
-    if found { default } else { -errno::ESRCH }
+    }
+}
+
+/// `ioprio_set` (251): sets the per-task I/O priority for a process, group, or user (#541).
+/// Validates the priority and target permissions before mutating any task.
+fn ioprio_set(which: u64, who: u64, ioprio: u64) -> Result<i64, i64> {
+    use kernel_core::cred::{CAP_SYS_ADMIN, CAP_SYS_NICE};
+    use kernel_core::ioprio::{may_set_target, validate_ioprio, which_valid};
+    let ids = live_identities();
+    let caller = ids[0];
+    let has_cap_sys_nice = caller.credentials.is_privileged(CAP_SYS_NICE);
+    let can_set_rt = has_cap_sys_nice || caller.credentials.is_privileged(CAP_SYS_ADMIN);
+    let value = validate_ioprio(pid_arg(ioprio), can_set_rt)?;
+    let which = pid_arg(which);
+    which_valid(which)?;
+    let who = pid_arg(who);
+    let mut targets = Vec::new();
+    for id in ids
+        .iter()
+        .filter(|id| ioprio_target(which, who, &caller, id))
+    {
+        let (caller_permitted, target_permitted, has_ns_cap_sys_nice) = if id.userns == 0 {
+            (
+                caller.credentials.caps_permitted,
+                id.credentials.caps_permitted,
+                has_cap_sys_nice,
+            )
+        } else {
+            let caller_ns_perm = if caller.userns == id.userns {
+                caller.namespace_caps[1]
+            } else {
+                caller.credentials.caps_permitted
+            };
+            // SAFETY: Only the synchronous dispatcher accesses the user-namespace table.
+            let holds_ns = unsafe { (*addr_of_mut!(USERNS)).holds_in(caller.userns, id.userns) };
+            let ns_nice =
+                has_cap_sys_nice || (caller.namespace_caps[0] & CAP_SYS_NICE != 0 && holds_ns);
+            (caller_ns_perm, id.namespace_caps[1], ns_nice)
+        };
+        if !may_set_target(
+            caller.credentials.uid,
+            caller.credentials.euid,
+            caller_permitted,
+            id.credentials.uid,
+            target_permitted,
+            has_cap_sys_nice,
+            has_ns_cap_sys_nice,
+        ) {
+            return Err(-errno::EPERM);
+        }
+        targets.push(id.pid);
+    }
+    if targets.is_empty() {
+        return Err(-errno::ESRCH);
+    }
+    // SAFETY: Only the synchronous dispatcher modifies active and queued task identities.
+    unsafe {
+        for pid in targets {
+            if ACTIVE.pid == pid {
+                ACTIVE.ioprio = value;
+            }
+            if let Some(parent) = (*addr_of_mut!(VFORK_PARENT)).as_mut()
+                && parent.id.pid == pid
+            {
+                parent.id.ioprio = value;
+            }
+            for task in (*addr_of_mut!(RUNNABLE)).iter_mut() {
+                if task.context.id.pid == pid {
+                    task.context.id.ioprio = value;
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// `ioprio_get` (252): the I/O priority of a process, group or user (contract K28, #541).
+/// `IOPRIO_WHO_PROCESS` returns the raw stored value (`0` if unset); `IOPRIO_WHO_PGRP` and
+/// `IOPRIO_WHO_USER` return the best effective priority among matching live tasks.
+fn ioprio_get(which: u64, who: u64) -> Result<i64, i64> {
+    use kernel_core::ioprio::{IOPRIO_WHO_PROCESS, aggregate_ioprio, which_valid};
+    let which = pid_arg(which);
+    which_valid(which)?;
+    let who = pid_arg(who);
+    let ids = live_identities();
+    let caller = ids[0];
+    if which == IOPRIO_WHO_PROCESS {
+        return ids
+            .iter()
+            .find(|id| ioprio_target(which, who, &caller, id))
+            .map(|id| i64::from(id.ioprio))
+            .ok_or(-errno::ESRCH);
+    }
+    aggregate_ioprio(
+        ids.iter()
+            .filter(|id| ioprio_target(which, who, &caller, id))
+            .map(|id| (id.ioprio, id.nice)),
+    )
 }
 
 /// `fchownat` (260): the owner and group of a name relative to a directory descriptor (contract
@@ -6149,7 +6244,8 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         86 | 88 | 265 | 266 => link_call(number, args).map_or_else(|e| e, |()| 0),
         95 => super::fs::umask(args[0]),
         96 => gettimeofday(args[0], args[1]).unwrap_or_else(|error| error),
-        252 => ioprio_get(args[0], args[1]),
+        251 => ioprio_set(args[0], args[1], args[2]).unwrap_or_else(|error| error),
+        252 => ioprio_get(args[0], args[1]).unwrap_or_else(|error| error),
         260 => fchownat(args),
         285 => super::fs::fallocate(args[0], args[1] as u32, args[2] as i64, args[3] as i64),
         280 => utimensat(args).map_or_else(|e| e, |()| 0),
