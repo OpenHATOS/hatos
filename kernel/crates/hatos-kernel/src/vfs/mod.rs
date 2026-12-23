@@ -1882,12 +1882,7 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
     };
     if let Some(rel) = fat_path {
         file.require_backing_writable()?;
-        let n = drivers::sdhost::write_file(&rel, offset, src)?;
-        let refreshed = drivers::sdhost::open_file_id(&rel).ok();
-        if let FileObject::FatFile { handle, .. } = &mut *file.object.lock() {
-            *handle = refreshed;
-        }
-        return Ok(n);
+        return drivers::sdhost::write_file(&rel, offset, src);
     }
     match &mut *file.object.lock() {
         FileObject::Ext4File { volume, ino, .. } => {
@@ -1944,12 +1939,7 @@ pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
     };
     if let Some(rel) = fat_path {
         file.require_backing_writable()?;
-        drivers::sdhost::truncate_file(&rel, len)?;
-        let refreshed = drivers::sdhost::open_file_id(&rel).ok();
-        if let FileObject::FatFile { handle, .. } = &mut *file.object.lock() {
-            *handle = refreshed;
-        }
-        return Ok(());
+        return drivers::sdhost::truncate_file(&rel, len);
     }
     match &*file.object.lock() {
         FileObject::Ext4File { volume, ino, .. } => {
@@ -2619,10 +2609,8 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FastWrite::Fat(rel, off) => {
                 file.require_backing_writable()?;
                 let n = drivers::sdhost::write_file(&rel, off, src)?;
-                let refreshed = drivers::sdhost::open_file_id(&rel).ok();
-                if let FileObject::FatFile { offset, handle, .. } = &mut *file.object.lock() {
+                if let FileObject::FatFile { offset, .. } = &mut *file.object.lock() {
                     *offset += n;
-                    *handle = refreshed;
                 }
                 Ok(n)
             }

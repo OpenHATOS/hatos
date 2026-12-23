@@ -249,8 +249,23 @@ fn within_rlimit_as(vm: &crate::mm::vm::VmSpace, growth_bytes: u64) -> bool {
     if limit == rlimit::RLIM_INFINITY {
         return true;
     }
-    let current_bytes = (vm.mapped_page_count() as u64).saturating_mul(4096);
+    let current_bytes = (vm.reserved_page_count() as u64).saturating_mul(4096);
     current_bytes.saturating_add(growth_bytes) <= limit
+}
+
+fn within_rlimit_as_for_range(
+    vm: &crate::mm::vm::VmSpace,
+    base: u64,
+    end: u64,
+    placement: kernel_core::pmap::MmapPlacement,
+) -> bool {
+    let aligned_len = end.saturating_sub(base);
+    let replaced_bytes = if matches!(placement, kernel_core::pmap::MmapPlacement::Fixed) {
+        (vm.count_pages_in(base, end) as u64).saturating_mul(4096)
+    } else {
+        0
+    };
+    within_rlimit_as(vm, aligned_len.saturating_sub(replaced_bytes))
 }
 
 fn sys_brk(addr: u64) -> i64 {
@@ -282,9 +297,15 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
             .max(1)
             .checked_next_multiple_of(4096)
             .unwrap_or(u64::MAX);
-        if !fixed
-            && (flags & map_flags::FIXED_NOREPLACE) == 0
-            && !within_rlimit_as(&vm_guard, aligned_len)
+        let placement = if (flags & map_flags::FIXED_NOREPLACE) != 0 {
+            kernel_core::pmap::MmapPlacement::FixedNoReplace
+        } else if fixed {
+            kernel_core::pmap::MmapPlacement::Fixed
+        } else {
+            kernel_core::pmap::MmapPlacement::Free { hint: addr }
+        };
+        if let Ok((base, end)) = vm_guard.validate_file_mmap_placement(addr, aligned_len, placement)
+            && !within_rlimit_as_for_range(&vm_guard, base, end, placement)
         {
             return -errno::ENOMEM;
         }
@@ -364,20 +385,16 @@ fn sys_mmap_private_file(
         Ok(p) => p,
         Err(err) => return err,
     };
-    let fixed = matches!(
-        plan.placement,
-        kernel_core::pmap::MmapPlacement::Fixed | kernel_core::pmap::MmapPlacement::FixedNoReplace
-    );
     // Fail fast on RLIMIT_AS or invalid/occupied placement before staging frames or reading I/O.
     {
         let vm_guard = vm.lock();
-        if !fixed && !within_rlimit_as(&vm_guard, plan.aligned_len) {
+        let (base, end) =
+            match vm_guard.validate_file_mmap_placement(addr, plan.aligned_len, plan.placement) {
+                Ok(range) => range,
+                Err(err) => return err,
+            };
+        if !within_rlimit_as_for_range(&vm_guard, base, end, plan.placement) {
             return -errno::ENOMEM;
-        }
-        if let Err(err) =
-            vm_guard.validate_file_mmap_placement(addr, plan.aligned_len, plan.placement)
-        {
-            return err;
         }
     }
     let Ok(offset_usize) = usize::try_from(offset) else {
@@ -396,16 +413,23 @@ fn sys_mmap_private_file(
     for attempt in 0..2 {
         let result = {
             let mut vm_guard = vm.lock();
-            if !fixed && !within_rlimit_as(&vm_guard, plan.aligned_len) {
-                Err(crate::mm::vm::VmError::Errno(-errno::ENOMEM))
-            } else {
-                vm_guard.publish_private_file_pages(
+            let placement_check = vm_guard
+                .validate_file_mmap_placement(addr, plan.aligned_len, plan.placement)
+                .map_err(crate::mm::vm::VmError::Errno);
+            match placement_check {
+                Err(err) => Err(err),
+                Ok((base, end))
+                    if !within_rlimit_as_for_range(&vm_guard, base, end, plan.placement) =>
+                {
+                    Err(crate::mm::vm::VmError::Errno(-errno::ENOMEM))
+                }
+                Ok(_) => vm_guard.publish_private_file_pages(
                     addr,
                     plan.aligned_len,
                     prot,
                     plan.placement,
                     &staged,
-                )
+                ),
             }
         };
         match result {

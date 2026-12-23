@@ -915,7 +915,7 @@ pub fn open_file_id(rel_path: &str) -> Result<LegacyFileId, i64> {
 /// Returns `-EISDIR`, `-EINVAL`, or `-EIO`.
 pub fn file_id_size(id: LegacyFileId) -> Result<u64, i64> {
     with_fs(|data| match (data, id) {
-        (DataFs::Fat32 { .. }, LegacyFileId::Fat(handle)) => Ok(u64::from(handle.size)),
+        (DataFs::Fat32 { fs, .. }, LegacyFileId::Fat(handle)) => fs.handle_size(handle),
         (DataFs::Ext2 { fs, .. }, LegacyFileId::Ext2(ino)) => fs.inode_size(ino),
         _ => Err(-errno::EIO),
     })

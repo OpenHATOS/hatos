@@ -24,12 +24,48 @@ const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 const EACCES: i32 = 13;
 const EEXIST: i32 = 17;
 const ENODEV: i32 = 19;
+const ENOMEM: i32 = 12;
 const EOVERFLOW: i32 = 75;
 const EOPNOTSUPP: i32 = 95;
 const SIGBUS: i32 = 7;
+const SA_SIGINFO: usize = 4;
+const MREMAP_MAYMOVE: i32 = 1;
 
 const SYS_EVENTFD2: i64 = 19;
 const SYS_EPOLL_CREATE1: i64 = 20;
+
+#[repr(C)]
+struct SigAction {
+    sa_handler: usize,
+    sa_flags: usize,
+    sa_restorer: usize,
+    sa_mask: [u64; 16],
+}
+
+#[repr(C)]
+struct SigInfo {
+    si_signo: i32,
+    si_errno: i32,
+    si_code: i32,
+    _pad0: i32,
+    si_addr: usize,
+}
+
+static EXPECTED_SIGBUS_ADDR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+extern "C" fn sigbus_handler(sig: i32, info: *const SigInfo, _ucontext: *const c_void) {
+    // SAFETY: Kernel passes valid `SigInfo` pointer for `SA_SIGINFO` synchronous SIGBUS delivery.
+    let addr = unsafe { (*info).si_addr };
+    let expected = EXPECTED_SIGBUS_ADDR.load(std::sync::atomic::Ordering::Relaxed);
+    let code = if sig == SIGBUS && addr == expected {
+        77
+    } else {
+        78
+    };
+    // SAFETY: Async-signal-safe process exit.
+    unsafe { _exit(code) };
+}
 
 unsafe extern "C" {
     fn mmap(
@@ -41,7 +77,21 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut c_void;
     fn mprotect(addr: *mut c_void, length: usize, prot: i32) -> i32;
+    fn mremap(
+        old_address: *mut c_void,
+        old_size: usize,
+        new_size: usize,
+        flags: i32,
+    ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> i32;
+    fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
+    fn mount(
+        source: *const u8,
+        target: *const u8,
+        filesystemtype: *const u8,
+        mountflags: usize,
+        data: *const c_void,
+    ) -> i32;
     fn fork() -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn _exit(status: i32) -> !;
@@ -69,6 +119,17 @@ fn pattern(idx: usize) -> u8 {
 
 fn run_tests() {
     let _ = std::fs::create_dir_all("/tmp");
+    let _ = std::fs::create_dir_all("/proc");
+    // SAFETY: Mounting procfs at /proc when running as slim PID 1 /init.
+    unsafe {
+        let _ = mount(
+            b"proc\0".as_ptr(),
+            b"/proc\0".as_ptr(),
+            b"proc\0".as_ptr(),
+            0,
+            std::ptr::null(),
+        );
+    }
     let payload: Vec<u8> = (0..5000usize).map(pattern).collect();
     let path_a = "/tmp/mmap-a.bin";
     let path_b = "/tmp/mmap-b.bin";
@@ -157,6 +218,74 @@ fn run_tests() {
     check(
         (status & 0x7f) == SIGBUS,
         "whole page past EOF raised SIGBUS",
+    );
+
+    // 3b. Installed SA_SIGINFO SIGBUS handler receives SIGBUS + faulting address.
+    let sigbus_addr = (mapped as usize) + 2 * PAGE_SIZE;
+    EXPECTED_SIGBUS_ADDR.store(sigbus_addr, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: Forking single-threaded test process to verify synchronous SIGBUS handler delivery.
+    let handler_pid = unsafe { fork() };
+    check(handler_pid >= 0, "fork for SIGBUS handler check");
+    if handler_pid == 0 {
+        let act = SigAction {
+            sa_handler: sigbus_handler as *const () as usize,
+            sa_flags: SA_SIGINFO,
+            sa_restorer: 0,
+            sa_mask: [0; 16],
+        };
+        // SAFETY: Valid `SigAction` pointer.
+        if unsafe { sigaction(SIGBUS, &raw const act, std::ptr::null_mut()) } != 0 {
+            unsafe { _exit(79) };
+        }
+        // SAFETY: Touching whole page past EOF to invoke `sigbus_handler`.
+        unsafe {
+            let _ = mapped.cast::<u8>().add(2 * PAGE_SIZE).read_volatile();
+            _exit(80);
+        }
+    }
+    let mut hstatus = 0i32;
+    // SAFETY: Valid child pid and status pointer.
+    check(
+        unsafe { waitpid(handler_pid, &raw mut hstatus, 0) } == handler_pid,
+        "waitpid SIGBUS handler child",
+    );
+    check(
+        (hstatus & 0x7f) == 0 && ((hstatus >> 8) & 0xff) == 77,
+        "installed SIGBUS handler received SIGBUS with faulting si_addr",
+    );
+
+    // 3c. /proc/self/maps reports all 3 pages (including past-EOF Sigbus page) as private (`rw-p`).
+    let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+    let map_start = mapped as usize;
+    let map_end = map_start + 3 * PAGE_SIZE;
+    let covered_private = maps.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else {
+            return false;
+        };
+        let Some(perms) = parts.next() else {
+            return false;
+        };
+        let Some((lo, hi)) = range.split_once('-') else {
+            return false;
+        };
+        let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+        else {
+            return false;
+        };
+        perms == "rw-p" && lo <= map_start && hi >= map_end
+    });
+    check(
+        covered_private,
+        "proc/self/maps reports past-EOF page as private",
+    );
+
+    // 3d. Growing a file-backed mapping via mremap is refused with ENOMEM instead of zero-filling.
+    // SAFETY: Probing refusal of mremap growth on file-backed mapping.
+    let grown = unsafe { mremap(mapped, 3 * PAGE_SIZE, 4 * PAGE_SIZE, MREMAP_MAYMOVE) };
+    check(
+        grown == MAP_FAILED && last_errno() == ENOMEM,
+        "mremap growth on file-backed mapping returns ENOMEM",
     );
 
     // 4. Non-zero page-aligned offset = 4096.

@@ -78,6 +78,7 @@ struct VmPage {
     flags: MapFlags,
     owned: bool,
     cow: bool,
+    file_backed: bool,
 }
 
 impl VmPage {
@@ -146,13 +147,26 @@ impl VmSpace {
         self.page_table.root_pa()
     }
 
-    /// Number of resident 4 KiB user pages currently mapped in this address space.
+    /// Number of resident 4 KiB user pages currently mapped in this address space (RSS).
     #[must_use]
     pub fn mapped_page_count(&self) -> usize {
         self.pages
             .values()
             .filter(|page| page.frame().is_some())
             .count()
+    }
+
+    /// Total number of reserved 4 KiB virtual pages (including lazy, swapped, and past-EOF
+    /// `Sigbus` pages) tracked in this address space for `RLIMIT_AS` accounting.
+    #[must_use]
+    pub fn reserved_page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Number of currently reserved virtual pages within `[start, end)`.
+    #[must_use]
+    pub fn count_pages_in(&self, start: u64, end: u64) -> usize {
+        self.pages.range(start..end).len()
     }
 
     /// Copy-on-Write clone all mapped user pages into an independent child [`VmSpace`] for `fork()`.
@@ -523,6 +537,7 @@ impl VmSpace {
                     flags,
                     owned: true,
                     cow: false,
+                    file_backed: false,
                 },
             )
             .expect("pre-reserved ensure_page slot");
@@ -1088,6 +1103,7 @@ impl VmSpace {
                     flags: hw_flags,
                     owned: true,
                     cow: false,
+                    file_backed: true,
                 }
             } else {
                 VmPage {
@@ -1095,6 +1111,7 @@ impl VmSpace {
                     flags: hw_flags,
                     owned: false,
                     cow: false,
+                    file_backed: true,
                 }
             };
             next_entries.push((va, page));
@@ -1131,7 +1148,8 @@ impl VmSpace {
                 let read = page.flags.contains(MapFlags::READ);
                 let write = page.flags.contains(MapFlags::WRITE);
                 let execute = page.flags.contains(MapFlags::EXEC);
-                (va, read, write, execute, !page.owned)
+                let shared = !page.owned && !matches!(page.backing, Backing::Sigbus);
+                (va, read, write, execute, shared)
             }),
             PAGE_SIZE as u64,
         );
@@ -1214,6 +1232,7 @@ impl VmSpace {
                     flags,
                     owned: false,
                     cow: false,
+                    file_backed: false,
                 },
             ));
             offset += PAGE_SIZE as u64;
@@ -1347,6 +1366,16 @@ impl VmSpace {
         if old_len > 0 && first_page.is_none() {
             return Err(VmError::Errno(-errno::EFAULT));
         }
+        if new_len > old_len
+            && self
+                .pages
+                .range(old_addr..old_end)
+                .any(|(_, page)| page.file_backed)
+        {
+            // File-backed snapshot mappings cannot synthesize new file pages on mremap growth;
+            // shrinking and moving existing pages remain supported.
+            return Err(VmError::Errno(-errno::ENOMEM));
+        }
         let grow_flags = first_page
             .map_or(MapFlags::USER | MapFlags::READ | MapFlags::WRITE, |p| {
                 p.flags
@@ -1433,6 +1462,7 @@ impl VmSpace {
                     flags: normalize_flags(grow_flags),
                     owned: true,
                     cow: false,
+                    file_backed: false,
                 })
             };
             if let Some(page) = next {
@@ -1531,6 +1561,7 @@ impl VmSpace {
             flags: normalize_flags(flags),
             owned: true,
             cow: false,
+            file_backed: false,
         };
         self.pages
             .try_insert_range(start, count, PAGE_SIZE as u64, page)

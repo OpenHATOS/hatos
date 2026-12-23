@@ -1351,13 +1351,16 @@ The UART transcript is `build/rust-sd-swap.log`.
 `just smoke-rust-file-mmap` boots the slim AArch64 Rust kernel with
 `tests/rust-file-mmap.rs` and verifies regular-file `MAP_PRIVATE` mappings:
 multi-page snapshots, partial-page zero padding, private write isolation,
-`fork()` copy-on-write preservation, `SIGBUS` on whole pages past EOF,
-non-zero page offsets, `MAP_FIXED_NOREPLACE` (`EEXIST`), atomic `MAP_FIXED`
-replacement, `PROT_EXEC` and `mprotect(..., PROT_EXEC)` I-cache maintenance,
-`close` + `unlink` + recreate survival, and ABI error checks (`eventfd`/`epoll`
-`ENODEV`, `O_WRONLY` `EACCES`, `off_t` `EOVERFLOW`, and `MAP_SHARED_VALIDATE`
-`EOPNOTSUPP`). `just smoke-rust-kernel` also runs `hgit init`, `add`, `status`,
-`commit`, and `restore` directly on the AArch64 Rust kernel.
+`fork()` copy-on-write preservation, `SIGBUS` (both default termination and
+registered `SA_SIGINFO` handler with faulting `si_addr`) on whole pages past
+EOF, private `/proc/self/maps` reporting across past-EOF pages, `mremap` growth
+refusal (`ENOMEM`), non-zero page offsets, `MAP_FIXED_NOREPLACE` (`EEXIST`),
+atomic `MAP_FIXED` replacement, `PROT_EXEC` and `mprotect(..., PROT_EXEC)`
+I-cache maintenance, `close` + `unlink` + recreate survival, and ABI error
+checks (`eventfd`/`epoll` `ENODEV`, `O_WRONLY` `EACCES`, `off_t` `EOVERFLOW`,
+and `MAP_SHARED_VALIDATE` `EOPNOTSUPP`). `just smoke-rust-kernel` also runs
+`hgit init`, `add`, `status`, `commit`, and `restore` directly on the AArch64
+Rust kernel.
 
 `just smoke-linux-sd-persistence` writes and syncs a marker in each
 persistent directory. It sends SIGKILL to its QEMU process, checks that
